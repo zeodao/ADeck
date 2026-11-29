@@ -7,9 +7,11 @@
 //!   [`job_manager`] (async `Queued → Running → Succeeded / Failed` jobs under a hard timeout),
 //!   and [`mcp_server`] (the `POST /mcp` JSON-RPC surface exposing `submit_solution`,
 //!   `get_solution_status`, and `refine_solution`).
-//! * `M3-T2`: the [`SolutionBackend`] implementations — the validating schema self-repair wrapper,
-//!   the Antigravity Python SDK subprocess supervisor, and the test double — behind the trait
-//!   declared here.
+//! * `M3-T2` (this slice): the backend module — the one-retry schema self-repair wrapper
+//!   ([`ValidatingBackendWrapper`]), the Antigravity Python SDK subprocess supervisor
+//!   ([`AntigravitySdkBackend`] over `runners/agy_runner.py`), the deterministic test double
+//!   ([`MockSolutionBackend`]), and its process-group hygiene — all behind the
+//!   [`SolutionBackend`] trait declared here.
 //!
 //! Three credentials never mix: a `panel-web` session cookie and a `panel-hub` Worker `Node Token`
 //! are both refused by [`token_auth`], which knows only its own Domain C hashes. Blindness is
@@ -21,6 +23,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod backend;
 pub mod job_manager;
 pub mod mcp_server;
 pub mod token_auth;
@@ -29,6 +32,10 @@ use async_trait::async_trait;
 use panel_protocol::{ProposalBody, RequirementBrief, SanitizedRepoFacts};
 use serde::{Deserialize, Serialize};
 
+pub use backend::{
+    AntigravitySdkBackend, McpProposal, MockMode, MockSolutionBackend, ProposalSource,
+    ValidatingBackendWrapper,
+};
 pub use job_manager::{JobError, JobManager};
 pub use mcp_server::McpServer;
 pub use token_auth::{JobPermit, McpTokenConfig, QuotaExceeded, TokenAuthError, TokenRegistry};
@@ -78,10 +85,10 @@ pub enum BackendError {
 
 /// A pluggable high-compute reasoning backend.
 ///
-/// The single method returns the raw JSON text so the validating wrapper (`M3-T2`) owns schema
-/// conformance: it parses a [`ProposalBody`], re-asks once with `schema_error_feedback`, and only
-/// then hands a validated proposal to the job manager. `schema_error_feedback` is `None` on the
-/// first attempt.
+/// The single method returns the raw JSON text so the validating wrapper
+/// ([`ValidatingBackendWrapper`]) owns schema conformance: it parses a [`ProposalBody`], re-asks
+/// once with `schema_error_feedback`, and only then hands a validated proposal to the job manager.
+/// `schema_error_feedback` is `None` on the first attempt.
 #[async_trait]
 pub trait SolutionBackend: Send + Sync {
     /// Generates one `McpProposal` (as JSON) for `input`.
@@ -90,6 +97,23 @@ pub trait SolutionBackend: Send + Sync {
         input: &McpSolutionInput,
         schema_error_feedback: Option<&str>,
     ) -> Result<String, BackendError>;
+}
+
+/// Sharing a backend behind an [`Arc`] is not a different backend: forward to the inner one.
+///
+/// This is what lets one process own a backend for the job manager while a test (or an operator
+/// endpoint) keeps a handle on the same instance to read its call log.
+#[async_trait]
+impl<T: SolutionBackend + ?Sized> SolutionBackend for std::sync::Arc<T> {
+    async fn generate_proposal(
+        &self,
+        input: &McpSolutionInput,
+        schema_error_feedback: Option<&str>,
+    ) -> Result<String, BackendError> {
+        self.as_ref()
+            .generate_proposal(input, schema_error_feedback)
+            .await
+    }
 }
 
 #[cfg(test)]
@@ -105,7 +129,6 @@ pub(crate) mod support {
     use tokio::sync::Notify;
 
     use super::{BackendError, McpSolutionInput, SolutionBackend};
-
     /// What the double answers a call with.
     pub(crate) enum MockReply {
         /// A valid `ProposalBody`, serialized for the caller.
@@ -247,6 +270,16 @@ pub(crate) mod support {
                 signature: "pub struct SubmitSolutionArgs".to_string(),
             }],
             constraints_and_debt: vec!["panel-protocol must stay zero-I/O".to_string()],
+        }
+    }
+
+    /// The blind input a `submit_solution` job hands its backend.
+    pub(crate) fn sample_input() -> McpSolutionInput {
+        McpSolutionInput {
+            brief: sample_brief(),
+            repo_facts: sample_repo_facts(),
+            focus_hints: Vec::new(),
+            refinement_context: None,
         }
     }
 
