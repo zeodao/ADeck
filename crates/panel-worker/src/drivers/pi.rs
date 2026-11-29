@@ -144,6 +144,8 @@ impl PiDriver {
             abort_grace_period: self.abort_grace_period,
             next_command_sequence: 0,
             reaped: false,
+            #[cfg(test)]
+            group_signals: 0,
         })
     }
 }
@@ -205,6 +207,10 @@ pub struct PiManagedSession {
     /// Set once this session has reaped its child. A reaped pid can be reused, so after that point
     /// the driver must never signal "its" process group again.
     reaped: bool,
+    /// How many group signals this session has issued. Test instrumentation: it is the only way to
+    /// observe that the `reaped` guard actually prevents a signal.
+    #[cfg(test)]
+    group_signals: u32,
 }
 
 impl PiManagedSession {
@@ -216,6 +222,12 @@ impl PiManagedSession {
     /// The child's pid, which is also its process-group id.
     pub fn pid(&self) -> u32 {
         self.pid
+    }
+
+    /// How many process-group signals this session has issued so far (test instrumentation).
+    #[cfg(test)]
+    fn group_signals(&self) -> u32 {
+        self.group_signals
     }
 
     async fn write_command(&mut self, command: &RpcCommand) -> Result<(), DriverError> {
@@ -234,10 +246,19 @@ impl PiManagedSession {
     }
 
     /// Kill the whole process group, unless this session already reaped its child.
+    ///
+    /// Every termination path — `abort` and `Drop` alike — goes through here so that the `reaped`
+    /// guard cannot be bypassed: once this session has reaped its child, the pid may belong to
+    /// someone else and must never be signalled again.
     fn terminate_group(&mut self) {
-        if !self.reaped {
-            process_group::terminate_process_group(self.pid);
+        if self.reaped {
+            return;
         }
+        #[cfg(test)]
+        {
+            self.group_signals += 1;
+        }
+        process_group::terminate_process_group(self.pid);
     }
 }
 
@@ -269,8 +290,10 @@ impl ManagedAgentSession for PiManagedSession {
 
         // At this point the leader is either still running or an unreaped zombie, so its pid still
         // reserves its process-group id. Signalling the group can therefore only reach this
-        // session's own processes, and it sweeps any descendant the agent left behind.
-        process_group::terminate_process_group(self.pid);
+        // session's own processes, and it sweeps any descendant the agent left behind. The
+        // `reaped` guard in `terminate_group` is what makes a *second* abort a no-op instead of a
+        // SIGKILL aimed at a pid the OS may already have handed to an unrelated process group.
+        self.terminate_group();
         let _ = self.child.wait().await;
         self.reaped = true;
         Ok(())
@@ -299,13 +322,32 @@ fn spawn_event_reader(
     tokio::spawn(async move {
         // `pi` frames records with LF only; a generic line reader would also split on U+2028.
         let mut lines = BufReader::new(stdout).lines();
+        // Whether the most recent run was already closed by an `agent_end`. Starts `false` so a
+        // child that dies before emitting anything is still reported as ended.
+        let mut ended = false;
         while let Ok(Some(line)) = lines.next_line().await {
             if let Some(event) = telemetry::parse_stdout_line(&session_id, &line) {
+                match &event {
+                    // A fresh run re-opens the session: an earlier `agent_end` no longer means
+                    // the process is finished.
+                    AgentTelemetryEvent::SessionStarted { .. } => ended = false,
+                    AgentTelemetryEvent::SessionEnded { .. } => ended = true,
+                    _ => {}
+                }
                 // No subscriber is not a failure, and a slow one must never stall the child.
                 let _ = events.send(event);
             }
         }
-        // Stdout closed: the leader is gone (and, deliberately, still unreaped).
+        // Stdout closed. If no `agent_end` closed the run, the child crashed or was killed
+        // mid-run; this stream is the sole authoritative lifecycle source, so it must still say
+        // the session ended rather than leave subscribers unable to tell dead from running.
+        if !ended {
+            let _ = events.send(AgentTelemetryEvent::SessionEnded {
+                session_id: session_id.clone(),
+                will_retry: false,
+            });
+        }
+        // The leader is gone (and, deliberately, still unreaped).
         let _ = exit_signal.send(());
     })
 }
@@ -319,7 +361,10 @@ fn drain_stderr(stderr: ChildStderr) {
     });
 }
 
-#[cfg(test)]
+// These tests drive real Unix subprocesses (executable bits, process-group isolation,
+// `/proc/<pid>` liveness), so the module is gated exactly like `process_group`'s tests: the
+// production code keeps its non-Unix fallback, the tests do not pretend to be portable.
+#[cfg(all(test, unix))]
 mod tests {
     use std::collections::BTreeMap;
     use std::os::unix::fs::PermissionsExt;
@@ -335,6 +380,37 @@ mod tests {
 
     const MOCK_PI: &str = include_str!("testdata/mock_pi.sh");
     const SESSION_ID: &str = "sess-42";
+    /// `ETXTBSY`: the file being exec'd still has a write descriptor open somewhere.
+    const TEXT_FILE_BUSY: i32 = 26;
+
+    /// How the mock `pi` should behave; the three failures the driver must survive.
+    #[derive(Debug, Clone, Copy, Default)]
+    struct MockBehavior {
+        /// Exit cleanly when the `abort` record arrives.
+        exit_on_abort: bool,
+        /// Leave a long-running descendant behind in the session's process group.
+        background_child: bool,
+        /// Die mid-run after `agent_start`, without ever emitting `agent_end`.
+        crash_without_end: bool,
+    }
+
+    impl MockBehavior {
+        /// A well-behaved agent that honours `abort`.
+        fn cooperative() -> Self {
+            Self {
+                exit_on_abort: true,
+                ..Self::default()
+            }
+        }
+
+        /// An agent that ignores `abort` and leaves a descendant running.
+        fn stubborn_with_descendant() -> Self {
+            Self {
+                background_child: true,
+                ..Self::default()
+            }
+        }
+    }
 
     /// A deterministic stand-in for `pi --mode rpc`, installed as an executable in a temp dir.
     struct MockPi {
@@ -343,15 +419,14 @@ mod tests {
     }
 
     impl MockPi {
-        fn install(exit_on_abort: bool, background_child: bool) -> Self {
+        fn install(behavior: MockBehavior) -> Self {
             let dir = tempfile::tempdir().expect("tempdir");
+            let flag = |enabled: bool| if enabled { "1" } else { "0" };
             let script = MOCK_PI
                 .replace("@DIR@", &dir.path().display().to_string())
-                .replace("@EXIT_ON_ABORT@", if exit_on_abort { "1" } else { "0" })
-                .replace(
-                    "@BACKGROUND_CHILD@",
-                    if background_child { "1" } else { "0" },
-                );
+                .replace("@EXIT_ON_ABORT@", flag(behavior.exit_on_abort))
+                .replace("@BACKGROUND_CHILD@", flag(behavior.background_child))
+                .replace("@CRASH_WITHOUT_END@", flag(behavior.crash_without_end));
             let exe = dir.path().join("pi");
             std::fs::write(&exe, script).expect("write mock pi");
             let mut permissions = std::fs::metadata(&exe).expect("stat").permissions();
@@ -390,6 +465,47 @@ mod tests {
 
         async fn wait_for_line(&self, name: &str) -> String {
             self.wait_for_lines(name, 1).await.remove(0)
+        }
+
+        /// Spawn a session against this mock and keep the concrete handle.
+        ///
+        /// `exec` can fail with `ETXTBSY` when another test thread happens to fork while this
+        /// thread's mock-script write is still referenced by the forked child, so the spawn is
+        /// retried instead of flaking. It is an artefact of tests running in threads of one
+        /// process; production never re-execs a file it just wrote.
+        async fn spawn_session(
+            &self,
+            driver: &PiDriver,
+            profile: AgentSessionProfile,
+        ) -> PiManagedSession {
+            for _ in 0..50 {
+                match driver.spawn_session(self.config(profile.clone())).await {
+                    Ok(session) => return session,
+                    Err(DriverError::Io(error)) if error.raw_os_error() == Some(TEXT_FILE_BUSY) => {
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                    }
+                    Err(error) => panic!("spawn: {error}"),
+                }
+            }
+            panic!("spawn: the mock pi stayed busy ({TEXT_FILE_BUSY}) after retries");
+        }
+
+        /// Spawn a session and hand it back as the trait object the scheduler sees.
+        async fn spawn_boxed(
+            &self,
+            driver: &PiDriver,
+            profile: AgentSessionProfile,
+        ) -> Box<dyn ManagedAgentSession> {
+            for _ in 0..50 {
+                match driver.spawn(self.config(profile.clone())).await {
+                    Ok(session) => return session,
+                    Err(DriverError::Io(error)) if error.raw_os_error() == Some(TEXT_FILE_BUSY) => {
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                    }
+                    Err(error) => panic!("spawn: {error}"),
+                }
+            }
+            panic!("spawn: the mock pi stayed busy ({TEXT_FILE_BUSY}) after retries");
         }
 
         fn config(&self, profile: AgentSessionProfile) -> SpawnConfig {
@@ -552,11 +668,8 @@ mod tests {
 
     #[tokio::test]
     async fn spawning_stage2_starts_pi_with_the_read_only_flags_and_panel_env() {
-        let mock = MockPi::install(false, false);
-        let session = PiDriver::new()
-            .spawn_session(mock.config(stage2(1)))
-            .await
-            .expect("spawn");
+        let mock = MockPi::install(MockBehavior::default());
+        let session = mock.spawn_session(&PiDriver::new(), stage2(1)).await;
         assert_eq!(session.session_id(), SESSION_ID);
 
         let argv = mock.wait_for_lines("argv.txt", 1).await;
@@ -584,11 +697,8 @@ mod tests {
 
     #[tokio::test]
     async fn spawning_stage3_hands_the_child_its_owned_paths() {
-        let mock = MockPi::install(false, false);
-        let session = PiDriver::new()
-            .spawn_session(mock.config(stage3()))
-            .await
-            .expect("spawn");
+        let mock = MockPi::install(MockBehavior::default());
+        let session = mock.spawn_session(&PiDriver::new(), stage3()).await;
 
         let argv = mock.wait_for_lines("argv.txt", 1).await;
         assert_eq!(argv, vec!["--mode", "rpc"]);
@@ -619,11 +729,8 @@ mod tests {
 
     #[tokio::test]
     async fn send_prompt_writes_one_jsonl_record_and_flushes_it_immediately() {
-        let mock = MockPi::install(false, false);
-        let mut session = PiDriver::new()
-            .spawn_session(mock.config(stage2(1)))
-            .await
-            .expect("spawn");
+        let mock = MockPi::install(MockBehavior::default());
+        let mut session = mock.spawn_session(&PiDriver::new(), stage2(1)).await;
         let mut events = session.subscribe_events();
 
         session
@@ -649,11 +756,8 @@ mod tests {
 
     #[tokio::test]
     async fn inject_feedback_writes_a_steering_prompt_record() {
-        let mock = MockPi::install(false, false);
-        let mut session = PiDriver::new()
-            .spawn_session(mock.config(stage3()))
-            .await
-            .expect("spawn");
+        let mock = MockPi::install(MockBehavior::default());
+        let mut session = mock.spawn_session(&PiDriver::new(), stage3()).await;
 
         session.send_prompt("ticket 14").await.expect("prompt");
         session
@@ -677,12 +781,13 @@ mod tests {
 
     #[tokio::test]
     async fn stdout_jsonl_events_are_broadcast_as_typed_telemetry() {
-        let mock = MockPi::install(false, false);
-        let mut session: Box<dyn ManagedAgentSession> = PiDriver::new()
-            .with_abort_grace_period(Duration::from_millis(300))
-            .spawn(mock.config(stage2(1)))
-            .await
-            .expect("spawn");
+        let mock = MockPi::install(MockBehavior::default());
+        let mut session: Box<dyn ManagedAgentSession> = mock
+            .spawn_boxed(
+                &PiDriver::new().with_abort_grace_period(Duration::from_millis(300)),
+                stage2(1),
+            )
+            .await;
         let mut events = session.subscribe_events();
 
         session.send_prompt("explore").await.expect("prompt");
@@ -723,23 +828,59 @@ mod tests {
             ]
         );
 
-        // `agent_settled` follows `agent_end` on the wire but models no extra event.
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert!(events.try_recv().is_err(), "no duplicate session events");
+        // `agent_settled` follows `agent_end` on the wire but models no extra event. Rather than
+        // assert that with a sleep, prompt a second turn: the next event must be that turn's
+        // `SessionStarted`, so a mapped `agent_settled` would show up ahead of it.
+        session.send_prompt("explore again").await.expect("prompt");
+        assert_eq!(
+            next_event(&mut events).await,
+            AgentTelemetryEvent::SessionStarted {
+                session_id: SESSION_ID.to_owned()
+            }
+        );
 
         session.abort().await.expect("abort");
+    }
+
+    #[tokio::test]
+    async fn a_child_that_dies_without_agent_end_still_ends_the_session() {
+        let mock = MockPi::install(MockBehavior {
+            crash_without_end: true,
+            ..MockBehavior::default()
+        });
+        let mut session = mock.spawn_session(&PiDriver::new(), stage2(1)).await;
+        let mut events = session.subscribe_events();
+
+        session.send_prompt("explore").await.expect("prompt");
+
+        assert_eq!(
+            next_event(&mut events).await,
+            AgentTelemetryEvent::SessionStarted {
+                session_id: SESSION_ID.to_owned()
+            }
+        );
+        // The child died mid-run without `agent_end`; the driver must close the session itself
+        // rather than leave a subscriber unable to tell a crash from a live session.
+        assert_eq!(
+            next_event(&mut events).await,
+            AgentTelemetryEvent::SessionEnded {
+                session_id: SESSION_ID.to_owned(),
+                will_retry: false,
+            }
+        );
     }
 
     // ----- abort & process-group hygiene -----------------------------------------------------
 
     #[tokio::test]
     async fn abort_sends_the_command_and_lets_a_cooperative_child_exit() {
-        let mock = MockPi::install(true, false);
-        let mut session = PiDriver::new()
-            .with_abort_grace_period(Duration::from_secs(10))
-            .spawn_session(mock.config(stage3()))
-            .await
-            .expect("spawn");
+        let mock = MockPi::install(MockBehavior::cooperative());
+        let mut session = mock
+            .spawn_session(
+                &PiDriver::new().with_abort_grace_period(Duration::from_secs(10)),
+                stage3(),
+            )
+            .await;
         session.send_prompt("ticket 14").await.expect("prompt");
         let pid = pid_from(&mock, "pid.txt").await;
         assert!(alive(pid), "the agent is running before the abort");
@@ -755,13 +896,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_second_abort_never_signals_the_already_reaped_process_group() {
+        let mock = MockPi::install(MockBehavior::cooperative());
+        let mut session = mock
+            .spawn_session(
+                &PiDriver::new().with_abort_grace_period(Duration::from_secs(10)),
+                stage3(),
+            )
+            .await;
+        session.send_prompt("ticket 14").await.expect("prompt");
+
+        session.abort().await.expect("first abort");
+        assert_eq!(
+            session.group_signals(),
+            1,
+            "the first abort sweeps the group"
+        );
+
+        // A supervisor can abort twice (timeout abort, then shutdown abort). The pid is reaped by
+        // then, so the second abort must not aim a SIGKILL at a possibly recycled process group.
+        session.abort().await.expect("second abort is a no-op");
+        assert_eq!(
+            session.group_signals(),
+            1,
+            "a reaped session must never signal its process-group id again"
+        );
+    }
+
+    #[tokio::test]
     async fn abort_force_kills_the_process_group_when_the_child_ignores_it() {
-        let mock = MockPi::install(false, true);
-        let mut session = PiDriver::new()
-            .with_abort_grace_period(Duration::from_millis(300))
-            .spawn_session(mock.config(stage3()))
-            .await
-            .expect("spawn");
+        let mock = MockPi::install(MockBehavior::stubborn_with_descendant());
+        let mut session = mock
+            .spawn_session(
+                &PiDriver::new().with_abort_grace_period(Duration::from_millis(300)),
+                stage3(),
+            )
+            .await;
         session.send_prompt("ticket 14").await.expect("prompt");
         let pid = pid_from(&mock, "pid.txt").await;
         let grandchild = pid_from(&mock, "grandchild.txt").await;
@@ -778,12 +948,16 @@ mod tests {
 
     #[tokio::test]
     async fn abort_sweeps_descendants_left_behind_by_a_cooperative_exit() {
-        let mock = MockPi::install(true, true);
-        let mut session = PiDriver::new()
-            .with_abort_grace_period(Duration::from_secs(10))
-            .spawn_session(mock.config(stage3()))
-            .await
-            .expect("spawn");
+        let mock = MockPi::install(MockBehavior {
+            exit_on_abort: true,
+            ..MockBehavior::stubborn_with_descendant()
+        });
+        let mut session = mock
+            .spawn_session(
+                &PiDriver::new().with_abort_grace_period(Duration::from_secs(10)),
+                stage3(),
+            )
+            .await;
         session.send_prompt("ticket 14").await.expect("prompt");
         let pid = pid_from(&mock, "pid.txt").await;
         let grandchild = pid_from(&mock, "grandchild.txt").await;
@@ -799,11 +973,8 @@ mod tests {
 
     #[tokio::test]
     async fn dropping_a_session_kills_its_process_group() {
-        let mock = MockPi::install(false, true);
-        let session = PiDriver::new()
-            .spawn_session(mock.config(stage3()))
-            .await
-            .expect("spawn");
+        let mock = MockPi::install(MockBehavior::stubborn_with_descendant());
+        let session = mock.spawn_session(&PiDriver::new(), stage3()).await;
         let pid = pid_from(&mock, "pid.txt").await;
         let grandchild = pid_from(&mock, "grandchild.txt").await;
 
@@ -818,11 +989,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_session_whose_child_exited_rejects_further_commands() {
-        let mock = MockPi::install(true, false);
-        let mut session = PiDriver::new()
-            .spawn_session(mock.config(stage3()))
-            .await
-            .expect("spawn");
+        let mock = MockPi::install(MockBehavior::cooperative());
+        let mut session = mock.spawn_session(&PiDriver::new(), stage3()).await;
         session.abort().await.expect("abort");
         assert!(matches!(
             session.send_prompt("too late").await,

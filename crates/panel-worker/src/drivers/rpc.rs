@@ -11,20 +11,26 @@
 //! abort   {"id":"cmd-3","type":"abort"}
 //! ```
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 /// How `pi` should treat a prompt that arrives while it is already streaming.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// `pi`'s `AgentSession.prompt` consults `streamingBehavior` only while it is streaming: if the
+/// agent is busy and no behaviour is given it rejects the prompt with "Agent is already processing.
+/// Specify streamingBehavior ('steer' or 'followUp') to queue the message." When the agent is idle
+/// the field is ignored and the prompt simply starts a run. `steer` delivers the message after the
+/// current turn's tool calls finish and before the next model call, which is the behaviour a
+/// verification retry wants. (Verified against the installed `pi` RPC implementation, not inferred:
+/// `docs/rpc-commands.md` §prompt/§steer plus `AgentSession.prompt` in the shipped bundle.)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum StreamingBehavior {
     /// Deliver the message once the current turn's tool calls finish, before the next model call.
     Steer,
-    /// Deliver the message only after the agent stops.
-    FollowUp,
 }
 
 /// One RPC command record.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RpcCommand {
     /// Start or continue the agent's work.
@@ -62,7 +68,7 @@ impl RpcCommand {
     ///
     /// `steer` is used rather than a plain prompt because a Phase A or Phase B retry is injected
     /// while the session may still be finishing its turn; a plain prompt would be rejected as
-    /// out-of-band streaming traffic. When the session is already idle, `pi` simply starts a run.
+    /// out-of-band streaming traffic.
     pub fn feedback(id: impl Into<String>, message: impl Into<String>) -> Self {
         RpcCommand::Prompt {
             id: id.into(),
@@ -74,13 +80,6 @@ impl RpcCommand {
     /// A graceful abort request.
     pub fn abort(id: impl Into<String>) -> Self {
         RpcCommand::Abort { id: id.into() }
-    }
-
-    /// The correlation id this record was sent under.
-    pub fn id(&self) -> &str {
-        match self {
-            RpcCommand::Prompt { id, .. } | RpcCommand::Abort { id } => id,
-        }
     }
 
     /// This record as one JSONL frame: a single JSON object terminated by `\n`.
@@ -112,9 +111,12 @@ mod tests {
 
     #[test]
     fn feedback_steers_into_a_running_turn() {
-        let command = RpcCommand::feedback("cmd-2", "Phase A failed: cargo test drivers");
         assert_eq!(
-            serde_json::to_value(&command).expect("json"),
+            serde_json::to_value(RpcCommand::feedback(
+                "cmd-2",
+                "Phase A failed: cargo test drivers"
+            ))
+            .expect("json"),
             json!({
                 "id": "cmd-2",
                 "type": "prompt",
@@ -126,10 +128,8 @@ mod tests {
 
     #[test]
     fn abort_is_a_bare_abort_record() {
-        let command = RpcCommand::abort("cmd-3");
-        assert_eq!(command.id(), "cmd-3");
         assert_eq!(
-            serde_json::to_value(&command).expect("json"),
+            serde_json::to_value(RpcCommand::abort("cmd-3")).expect("json"),
             json!({"id": "cmd-3", "type": "abort"})
         );
     }

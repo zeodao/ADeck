@@ -5,8 +5,23 @@
 //! cannot write a file or run `bash` even if its prompt is subverted. `Stage3Ticket` keeps the
 //! full tool set (a ticket is supposed to edit code) and instead scopes *where* it may write via
 //! `PANEL_OWNED_PATHS`, enforced by the L1 `tool_call` hook.
-
-use serde::{Deserialize, Serialize};
+//!
+//! # Decision: the `PANEL_PROFILE` spelling for Stage 2
+//!
+//! Two repo specs disagree. `docs/specs/m6-agent-plugins.md` §2 "Environment Variables Injected by
+//! `PiDriver`" and its L2 good-test example both list `stage2_explore` / `stage2_compare`, while
+//! `docs/specs/stage2-dual-proposal.md` line 72 and m6 User Story 3 mention `stage2_ro`.
+//!
+//! This module follows the m6 §2 env list, because that section is the ticket's own contract and
+//! the ticket never mentions `stage2_ro`. The same spec's User Story 3 is loose prose, and
+//! `stage2-dual-proposal.md` predates the explore/compare split that the comparison round needs
+//! (a single `stage2_ro` cannot distinguish Stage 2.1 from Stage 2.3).
+//!
+//! The strings below are the contract for L1 `pi-panel-bridge` (ticket #15): it must key tool
+//! registration on `stage2_explore` / `stage2_compare` / `stage3_ticket`, or a Stage 2 session
+//! registers no `git_ro_query` / `submit_stage2_*` tools. The stale line in
+//! `docs/specs/stage2-dual-proposal.md` is outside this ticket's owned paths and still needs a
+//! follow-up doc fix.
 
 /// The built-in tools a `Stage2ReadOnly` session is allowed to keep.
 ///
@@ -15,8 +30,7 @@ use serde::{Deserialize, Serialize};
 pub const STAGE2_READ_ONLY_TOOLS: [&str; 4] = ["read", "grep", "find", "ls"];
 
 /// The role a managed session plays.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgentSessionProfile {
     /// A Stage 2 exploration session: read-only, either the Worker's own proposal round or the
     /// comparison round that follows `McpProposal` generation.
@@ -66,14 +80,6 @@ impl AgentSessionProfile {
         match self {
             AgentSessionProfile::Stage2ReadOnly { .. } => None,
             AgentSessionProfile::Stage3Ticket { owned_paths, .. } => Some(owned_paths),
-        }
-    }
-
-    /// The Stage 2 round, when this is a Stage 2 session.
-    pub fn round(&self) -> Option<u32> {
-        match self {
-            AgentSessionProfile::Stage2ReadOnly { round, .. } => Some(*round),
-            AgentSessionProfile::Stage3Ticket { .. } => None,
         }
     }
 }

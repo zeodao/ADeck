@@ -8,9 +8,9 @@ description = "Work PC daemon: the L2 managed agent driver layer that spawns and
 publish = false
 
 [dependencies]
-# The L2 driver emits `panel-protocol` run states for the telemetry it parses, so the contract
-# crate owns the vocabulary rather than this crate inventing a parallel one.
-panel-protocol = { path = "../panel-protocol" }
+# The driver speaks `pi`'s JSONL protocol and its own typed telemetry. It deliberately does not
+# depend on `panel-protocol`: mapping a sampled telemetry event onto a `WorkerEvent` envelope
+# (including the monotonic `seq_id`) belongs to the M4 supervisor, not to the child-process driver.
 async-trait = "0.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

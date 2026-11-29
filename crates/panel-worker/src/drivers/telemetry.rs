@@ -7,8 +7,15 @@
 //!
 //! `pi` also streams `message_update` deltas, queue changes, and compaction events. None of them
 //! belong in the control plane's state machine, so they are dropped here rather than forwarded.
+//!
+//! # No sequence numbers here
+//!
+//! These events are not sequenced. `docs/architecture.md` describes the L2 stream as carrying a
+//! monotonic `seq_id`, but that number is assigned by `panel-protocol`'s `WorkerEventEnvelope` at
+//! the Hub-upload boundary, together with the event's `worker_id` and `emitted_at_ms`. The driver
+//! deliberately does not invent a second sequence: its events are consumed in stream order, and a
+//! sampled subset later becomes an envelope.
 
-use panel_protocol::AgentRunState;
 use serde_json::Value;
 
 /// One lifecycle event from a managed session.
@@ -18,6 +25,9 @@ use serde_json::Value;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgentTelemetryEvent {
     /// The session started a low-level run (`agent_start`).
+    ///
+    /// A new run also re-opens the session: an `agent_end` seen earlier no longer means the
+    /// session is finished.
     SessionStarted {
         /// The `PANEL_SESSION_ID` the record was attributed to.
         session_id: String,
@@ -51,27 +61,17 @@ pub enum AgentTelemetryEvent {
         /// How many tool results the turn produced.
         tool_result_count: usize,
     },
-    /// The session's low-level run ended (`agent_end`).
+    /// The session's run ended, either because `pi` said so (`agent_end`) or because the session's
+    /// `stdout` closed without one — a crash that would otherwise look like a live session.
     SessionEnded {
         /// The session that ended.
         session_id: String,
-        /// True when `pi` intends to retry the run automatically.
+        /// True when `pi` said it intends to retry the run automatically.
         will_retry: bool,
     },
 }
 
 impl AgentTelemetryEvent {
-    /// The wire-ish name of this event, for logs and dedup keys.
-    pub fn kind(&self) -> &'static str {
-        match self {
-            AgentTelemetryEvent::SessionStarted { .. } => "session_started",
-            AgentTelemetryEvent::ToolExecutionStart { .. } => "tool_execution_start",
-            AgentTelemetryEvent::ToolExecutionEnd { .. } => "tool_execution_end",
-            AgentTelemetryEvent::TurnCompleted { .. } => "turn_completed",
-            AgentTelemetryEvent::SessionEnded { .. } => "session_ended",
-        }
-    }
-
     /// The session this event belongs to.
     pub fn session_id(&self) -> &str {
         match self {
@@ -80,25 +80,6 @@ impl AgentTelemetryEvent {
             | AgentTelemetryEvent::ToolExecutionEnd { session_id, .. }
             | AgentTelemetryEvent::TurnCompleted { session_id, .. }
             | AgentTelemetryEvent::SessionEnded { session_id, .. } => session_id,
-        }
-    }
-
-    /// The run state this event implies, for the protocol's agent state machine.
-    ///
-    /// A session that has only been observed working is `Running`; an ended run that `pi` will not
-    /// retry is `Completed`. Retries and failures are decided by the supervisor, not guessed here.
-    pub fn run_state(&self) -> AgentRunState {
-        match self {
-            AgentTelemetryEvent::SessionEnded {
-                will_retry: false, ..
-            } => AgentRunState::Completed,
-            AgentTelemetryEvent::SessionEnded {
-                will_retry: true, ..
-            }
-            | AgentTelemetryEvent::SessionStarted { .. }
-            | AgentTelemetryEvent::ToolExecutionStart { .. }
-            | AgentTelemetryEvent::ToolExecutionEnd { .. }
-            | AgentTelemetryEvent::TurnCompleted { .. } => AgentRunState::Running,
         }
     }
 }
@@ -206,6 +187,7 @@ mod tests {
                 is_error: true,
             }
         );
+        assert_eq!(end.session_id(), SESSION);
     }
 
     #[test]
@@ -226,26 +208,15 @@ mod tests {
 
     #[test]
     fn agent_end_becomes_session_ended_and_carries_the_retry_flag() {
-        let event = parse_stdout_line(
-            SESSION,
-            r#"{"type":"agent_end","messages":[],"willRetry":true}"#,
-        )
-        .expect("end event");
         assert_eq!(
-            event,
-            AgentTelemetryEvent::SessionEnded {
+            parse_stdout_line(
+                SESSION,
+                r#"{"type":"agent_end","messages":[],"willRetry":true}"#
+            ),
+            Some(AgentTelemetryEvent::SessionEnded {
                 session_id: SESSION.to_owned(),
                 will_retry: true,
-            }
-        );
-        assert_eq!(event.run_state(), AgentRunState::Running);
-        assert_eq!(
-            AgentTelemetryEvent::SessionEnded {
-                session_id: SESSION.to_owned(),
-                will_retry: false,
-            }
-            .run_state(),
-            AgentRunState::Completed
+            })
         );
     }
 
@@ -261,31 +232,5 @@ mod tests {
         ] {
             assert_eq!(parse_stdout_line(SESSION, line), None, "line: {line}");
         }
-    }
-
-    #[test]
-    fn event_kinds_are_stable_names() {
-        assert_eq!(
-            AgentTelemetryEvent::SessionStarted {
-                session_id: SESSION.to_owned()
-            }
-            .kind(),
-            "session_started"
-        );
-        assert_eq!(
-            AgentTelemetryEvent::TurnCompleted {
-                session_id: SESSION.to_owned(),
-                tool_result_count: 0
-            }
-            .session_id(),
-            SESSION
-        );
-        assert_eq!(
-            AgentTelemetryEvent::SessionStarted {
-                session_id: SESSION.to_owned()
-            }
-            .run_state(),
-            AgentRunState::Running
-        );
     }
 }
