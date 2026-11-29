@@ -1,0 +1,310 @@
+/**
+ * The Auth/Tokens seam: `docs/specs/m5-panel-web.md` ticket M5-T1's fourth acceptance criterion —
+ * "`AuthAndTokens.tsx` supports administrator login, displays newly issued Worker `Node Token`
+ * plaintext once with a copy action, lists active Workers with `last_seen_at_ms` status, and revokes
+ * a Worker token upon confirmation".
+ *
+ * The view is driven the way a Commander drives it: type into the forms, click the buttons, and
+ * assert both the DOM and the requests `panel-hub` actually received.
+ */
+import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, describe, expect, test, vi } from "vitest";
+
+import { CSRF_HEADER, PanelClient } from "../src/api/client";
+import type { LoginResponse, SessionResponse, WorkerTokenSummary } from "../src/api/hub_rest";
+import { AuthAndTokens, formatLastSeen } from "../src/views/AuthAndTokens";
+import { MockHub } from "./support/mock_transport";
+
+afterEach(cleanup);
+
+const LOGIN_PATH = "/api/v1/auth/login";
+const TOKENS_PATH = "/api/v1/admin/worker-tokens";
+
+/** The session a login hands back. */
+const SESSION: SessionResponse = {
+  user_id: "user-1",
+  username: "commander",
+  csrf_token: "csrf-1",
+  expires_at_ms: 1_700_000_000_000,
+};
+
+/** One live Worker, seen 20 s before `NOW`. */
+const NOW = 1_700_000_100_000;
+
+function worker(overrides: Partial<WorkerTokenSummary> = {}): WorkerTokenSummary {
+  return {
+    worker_id: "worker-1",
+    name: "work-wsl-01",
+    last_seen_at_ms: NOW - 20_000,
+    last_ack_seq_id: 12,
+    status: "active",
+    revoked_at_ms: null,
+    ...overrides,
+  };
+}
+
+/** A Hub with one live Worker and a working token endpoint set. */
+function scriptedHub(workers: WorkerTokenSummary[] = [worker()]): MockHub {
+  return new MockHub()
+    .reply("POST", LOGIN_PATH, { ...SESSION, csrf_token: "csrf-1" } satisfies LoginResponse)
+    .reply("GET", TOKENS_PATH, { workers })
+    .reply(
+      "POST",
+      TOKENS_PATH,
+      {
+        worker_id: "worker-2",
+        name: "work-wsl-02",
+        node_token: "pnl_node_plaintext_once",
+        issued_at_ms: NOW,
+      },
+      201,
+    )
+    .reply("DELETE", `${TOKENS_PATH}/worker-1`, { worker_id: "worker-1", revoked_at_ms: NOW });
+}
+
+/** A clipboard that records what the console asked it to copy. */
+function recordingClipboard(): { writeText: (text: string) => Promise<void>; copied: string[] } {
+  const copied: string[] = [];
+  return {
+    copied,
+    writeText: async (text: string) => {
+      copied.push(text);
+    },
+  };
+}
+
+/** Render the login screen. */
+function renderLogin(hub: MockHub = scriptedHub()): {
+  hub: MockHub;
+  onSessionChange: ReturnType<typeof vi.fn>;
+  client: PanelClient;
+} {
+  const client = new PanelClient({ fetch: hub.fetch });
+  const onSessionChange = vi.fn();
+  render(
+    <AuthAndTokens
+      client={client}
+      session={null}
+      onSessionChange={onSessionChange}
+      now={() => NOW}
+    />,
+  );
+  return { hub, onSessionChange, client };
+}
+
+/** Render the signed-in token console. */
+function renderConsole(
+  hub: MockHub = scriptedHub(),
+  clipboard = recordingClipboard(),
+): {
+  hub: MockHub;
+  client: PanelClient;
+  clipboard: ReturnType<typeof recordingClipboard>;
+  onSessionChange: ReturnType<typeof vi.fn>;
+} {
+  const client = new PanelClient({ fetch: hub.fetch });
+  client.setCsrfToken(SESSION.csrf_token);
+  const onSessionChange = vi.fn();
+  render(
+    <AuthAndTokens
+      client={client}
+      session={SESSION}
+      onSessionChange={onSessionChange}
+      clipboard={clipboard}
+      now={() => NOW}
+    />,
+  );
+  return { hub, client, clipboard, onSessionChange };
+}
+
+describe("AuthAndTokens", () => {
+  describe("administrator login", () => {
+    test("the login form posts credentials and hands the session to the shell", async () => {
+      const user = userEvent.setup();
+      const { hub, onSessionChange } = renderLogin();
+
+      await user.type(screen.getByLabelText(/username/i), "commander");
+      await user.type(screen.getByLabelText(/password/i), "correct horse");
+      await user.click(screen.getByRole("button", { name: /log in/i }));
+
+      await waitFor(() => expect(onSessionChange).toHaveBeenCalledTimes(1));
+      expect(onSessionChange).toHaveBeenCalledWith(
+        expect.objectContaining({ username: "commander", csrf_token: "csrf-1" }),
+      );
+      const [request] = hub.requestsTo("POST", LOGIN_PATH);
+      expect(request?.body).toEqual({ username: "commander", password: "correct horse" });
+      expect(request?.credentials).toBe("same-origin");
+      // Nothing to protect yet: the CSRF token does not exist until this call answers.
+      expect(request?.headers[CSRF_HEADER.toLowerCase()]).toBeUndefined();
+    });
+
+    test("a rejected login shows the Hub's reason and keeps the shell signed out", async () => {
+      const user = userEvent.setup();
+      const hub = scriptedHub().fail(
+        "POST",
+        LOGIN_PATH,
+        401,
+        "invalid_credentials",
+        "username or password is incorrect",
+      );
+      const { onSessionChange } = renderLogin(hub);
+
+      await user.type(screen.getByLabelText(/username/i), "commander");
+      await user.type(screen.getByLabelText(/password/i), "wrong");
+      await user.click(screen.getByRole("button", { name: /log in/i }));
+
+      expect(await screen.findByRole("alert")).toHaveTextContent(
+        "username or password is incorrect",
+      );
+      expect(onSessionChange).not.toHaveBeenCalled();
+      expect(screen.getByRole("button", { name: /log in/i })).toBeEnabled();
+    });
+
+    test("the submit button reports progress instead of accepting a double login", async () => {
+      const user = userEvent.setup();
+      const hub = scriptedHub();
+      let release: (() => void) | undefined;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      hub.route("POST", LOGIN_PATH, async () => {
+        await gate;
+        return { body: SESSION };
+      });
+      renderLogin(hub);
+
+      await user.type(screen.getByLabelText(/username/i), "commander");
+      await user.type(screen.getByLabelText(/password/i), "correct horse");
+      await user.click(screen.getByRole("button", { name: /log in/i }));
+
+      const pending = await screen.findByRole("button", { name: /logging in/i });
+      expect(pending).toBeDisabled();
+      release?.();
+      await waitFor(() => expect(screen.queryByRole("button", { name: /logging in/i })).toBeNull());
+    });
+  });
+
+  describe("Worker Node Tokens", () => {
+    test("the console lists Workers with their last_seen_at_ms liveness", async () => {
+      const { hub } = renderConsole(
+        scriptedHub([
+          worker(),
+          worker({
+            worker_id: "worker-9",
+            name: "work-wsl-09",
+            last_seen_at_ms: null,
+            last_ack_seq_id: 0,
+            status: "revoked",
+            revoked_at_ms: NOW - 1_000,
+          }),
+        ]),
+      );
+
+      await screen.findByText("work-wsl-01");
+      const rows = screen.getAllByRole("row");
+      const live = within(rows[1] as HTMLElement);
+      const never = within(rows[2] as HTMLElement);
+
+      expect(live.getByText("work-wsl-01")).toBeTruthy();
+      expect(live.getByText("worker-1")).toBeTruthy();
+      expect(live.getByText(/last seen 20 s ago/)).toBeTruthy();
+      expect(live.getByText("active")).toBeTruthy();
+      expect(never.getByText(/never connected/)).toBeTruthy();
+      expect(never.getByText("revoked")).toBeTruthy();
+      expect(hub.requestsTo("GET", TOKENS_PATH)).toHaveLength(1);
+    });
+
+    test("issuing a Node Token shows the plaintext once, with a copy action", async () => {
+      const user = userEvent.setup();
+      const { hub, clipboard } = renderConsole();
+      await screen.findByText("work-wsl-01");
+
+      await user.type(screen.getByLabelText(/worker name/i), "work-wsl-02");
+      await user.click(screen.getByRole("button", { name: /issue node token/i }));
+
+      const issued = await screen.findByRole("status");
+      expect(issued).toHaveTextContent("pnl_node_plaintext_once");
+      expect(hub.requestsTo("POST", TOKENS_PATH)[0]?.body).toEqual({ name: "work-wsl-02" });
+      expect(hub.requestsTo("POST", TOKENS_PATH)[0]?.headers[CSRF_HEADER.toLowerCase()]).toBe(
+        "csrf-1",
+      );
+
+      await user.click(within(issued).getByRole("button", { name: /copy/i }));
+      await waitFor(() => expect(clipboard.copied).toEqual(["pnl_node_plaintext_once"]));
+
+      await user.click(within(issued).getByRole("button", { name: /stored it/i }));
+      expect(screen.queryByText("pnl_node_plaintext_once")).toBeNull();
+    });
+
+    test("a refused issue keeps the plaintext hidden and reports why", async () => {
+      const user = userEvent.setup();
+      const hub = scriptedHub().fail(
+        "POST",
+        TOKENS_PATH,
+        409,
+        "worker_name_taken",
+        "a live worker already holds that name",
+      );
+      renderConsole(hub);
+      await screen.findByText("work-wsl-01");
+
+      await user.type(screen.getByLabelText(/worker name/i), "work-wsl-01");
+      await user.click(screen.getByRole("button", { name: /issue node token/i }));
+
+      expect(await screen.findByRole("alert")).toHaveTextContent(
+        "a live worker already holds that name",
+      );
+      expect(screen.queryByRole("status")).toBeNull();
+    });
+
+    test("revoking asks for confirmation and only then calls the Hub", async () => {
+      const user = userEvent.setup();
+      const hub = scriptedHub();
+      renderConsole(hub);
+      await screen.findByText("work-wsl-01");
+
+      await user.click(screen.getByRole("button", { name: /^revoke$/i }));
+
+      expect(await screen.findByText(/loses access immediately/i)).toBeTruthy();
+      expect(hub.requestsTo("DELETE", `${TOKENS_PATH}/worker-1`)).toHaveLength(0);
+
+      hub.reply("GET", TOKENS_PATH, {
+        workers: [worker({ status: "revoked", revoked_at_ms: NOW })],
+      });
+      await user.click(screen.getByRole("button", { name: /confirm revoke/i }));
+
+      await waitFor(() => expect(hub.requestsTo("DELETE", `${TOKENS_PATH}/worker-1`)).toHaveLength(1));
+      expect(hub.requestsTo("DELETE", `${TOKENS_PATH}/worker-1`)[0]?.headers[
+        CSRF_HEADER.toLowerCase()
+      ]).toBe("csrf-1");
+      // The Hub's own list is re-read, so the console never guesses at revocation state.
+      await waitFor(() => expect(screen.getAllByText("revoked")).toHaveLength(1));
+      expect(hub.requestsTo("GET", TOKENS_PATH)).toHaveLength(2);
+    });
+
+    test("cancelling the confirmation leaves the Worker alone", async () => {
+      const user = userEvent.setup();
+      const hub = scriptedHub();
+      renderConsole(hub);
+      await screen.findByText("work-wsl-01");
+
+      await user.click(screen.getByRole("button", { name: /^revoke$/i }));
+      await user.click(screen.getByRole("button", { name: /cancel/i }));
+
+      expect(hub.requestsTo("DELETE", `${TOKENS_PATH}/worker-1`)).toHaveLength(0);
+      expect(screen.getByText("active")).toBeTruthy();
+    });
+  });
+
+  describe("formatLastSeen", () => {
+    test("renders liveness as an age, and an absent Worker as never connected", () => {
+      expect(formatLastSeen(null, NOW)).toBe("never connected");
+      expect(formatLastSeen(NOW, NOW)).toBe("last seen just now");
+      expect(formatLastSeen(NOW - 20_000, NOW)).toBe("last seen 20 s ago");
+      expect(formatLastSeen(NOW - 5 * 60_000, NOW)).toBe("last seen 5 min ago");
+      expect(formatLastSeen(NOW - 3 * 3_600_000, NOW)).toBe("last seen 3 h ago");
+      expect(formatLastSeen(NOW - 2 * 86_400_000, NOW)).toBe("last seen 2 d ago");
+    });
+  });
+});

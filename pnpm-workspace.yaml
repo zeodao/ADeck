@@ -1,0 +1,7 @@
+# The panel workspace: Rust crates live in `crates/`, the TypeScript console lives under `packages/`.
+packages:
+  - "packages/*"
+
+# esbuild (vitest's transform engine) needs its platform binary linked at install time.
+onlyBuiltDependencies:
+  - esbuild
