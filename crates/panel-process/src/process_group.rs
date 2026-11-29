@@ -1,19 +1,18 @@
-//! OS process-group hygiene for the Python runner.
+//! OS process-group hygiene for spawned supervised processes.
 //!
-//! `agy_runner.py` is not necessarily one process: a Python SDK client can shell out, spawn helper
-//! threads that fork, or leave a model transport child behind. Killing only the runner leader
-//! leaves those descendants orphaned and still burning the quota the timeout was meant to reclaim,
-//! so [`super::agy_sdk::AntigravitySdkBackend`] spawns each runner as the leader of a **new process
-//! group** (`process_group(0)`) and terminates the whole group.
+//! A supervised session is not one process: a `pi` agent runs shell commands and tools as children,
+//! and a Python SDK runner can shell out or fork a transport helper. Killing only the leader leaves
+//! those descendants orphaned and still consuming the machine (and, for the runner, the quota the
+//! timeout was meant to reclaim), so every supervisor spawns its child as the leader of a **new
+//! process group** (`process_group(0)`) and terminates the whole group.
 //!
-//! `nix` wraps the syscall, which keeps this crate free of `unsafe`.
+//! `nix` wraps the syscall, which keeps the dependent crates free of `unsafe`.
 
 /// Signal every process in `process_group_id` to terminate immediately.
 ///
-/// `process_group_id` is the pid of the group leader, which is why the SDK backend spawns each
-/// runner with `process_group(0)`. Returns `true` when the signal was delivered; a dead or
-/// already-reaped group reports `false` and is not an error, because that is the state the caller
-/// wanted.
+/// `process_group_id` is the pid of the group leader, which is why every caller spawns its child
+/// with `process_group(0)`. Returns `true` when the signal was delivered; a dead or already-reaped
+/// group reports `false` and is not an error, because that is the state the caller wanted.
 #[cfg(unix)]
 pub fn terminate_process_group(process_group_id: u32) -> bool {
     use nix::sys::signal::{killpg, Signal};
@@ -26,13 +25,16 @@ pub fn terminate_process_group(process_group_id: u32) -> bool {
 }
 
 /// Non-Unix platforms have no process groups to signal; the child is still killed through
-/// `kill_on_drop`, which is the fallback this backend relies on everywhere.
+/// `kill_on_drop`, which is the fallback every caller relies on.
 #[cfg(not(unix))]
 pub fn terminate_process_group(_process_group_id: u32) -> bool {
     false
 }
 
-#[cfg(all(test, unix))]
+/// The liveness probe and the group assertions below read `/proc`, which only Linux has. Gating the
+/// tests on `unix` instead would compile them on macOS and fail every assertion there, so the gate
+/// is the platform the probe actually works on.
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};

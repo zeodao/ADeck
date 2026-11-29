@@ -30,13 +30,19 @@
 //! completed round over a leaked directory would be worse than the leak: the caller would retry a
 //! round the Hub has already accepted, and `worktree_mgr` reclaims the path on the next attempt.
 //!
-//! # Why only completion events leave this module
+//! # A failed round is reported, not just returned
 //!
-//! A timeout, an abort, or an agent that dies without submitting returns an error to the caller and
-//! leaves the Hub's `Stage2SubState` untouched: turning "this attempt failed" into a
-//! `Stage2Failed`/`DegradedRecovery` decision is the Stage 2 state machine's job (it owns
-//! `proposal_round` and the retry budget), not the executor's. The executor's contract is: the
-//! session is stopped, the snapshot is gone, and the caller knows exactly what happened.
+//! A timeout, an abort, or an agent that dies without submitting still returns its error to the
+//! caller, and it *also* queues `WorkerEvent::Stage2Failed`. That event is the only producer of the
+//! Hub's `FailedDegraded` / `DegradedRecovery` recovery path (`workflow_engine::on_stage2_failed`):
+//! the Worker owns the executor and therefore the only place that knows a Stage 2 session is gone,
+//! while the Hub owns `proposal_round` and the retry budget. Reporting the failure is what turns
+//! "nothing came back" into a Commander-visible decision instead of a brief parked forever.
+//!
+//! The failure text is path-free by construction and is additionally passed through the project
+//! [`Sanitizer`](crate::Sanitizer) when the daemon gives the runner one
+//! ([`ExploreCompareRunner::with_sanitizer`]): a failure message is an outbound payload like any
+//! other, so it earns the same three-layer gate the completions get.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -44,7 +50,8 @@ use std::time::Duration;
 
 use panel_protocol::{
     Stage2CompareAccepted, Stage2CompareCompletedEvent, Stage2ExploreAccepted,
-    Stage2ExploreCompletedEvent, WorkerEvent, WorkerEventEnvelope,
+    Stage2ExploreCompletedEvent, Stage2FailedEvent, Stage2SubState, WorkerEvent,
+    WorkerEventEnvelope,
 };
 use tokio::sync::broadcast;
 
@@ -53,6 +60,7 @@ use crate::drivers::{
 };
 use crate::hub_link::{HubLinkError, OutboundEventSink};
 use crate::local_ipc::{AcceptedStage2Artifact, RunningLocalIpc};
+use crate::sanitizer::Sanitizer;
 use crate::worktree_mgr::{WorktreeError, WorktreeManager};
 
 /// How long one Stage 2 round may run before the session is aborted and the snapshot reclaimed.
@@ -293,6 +301,7 @@ pub struct ExploreCompareRunner {
     outbound: Arc<dyn OutboundEventSink>,
     timeout: Duration,
     agent_binary_path: PathBuf,
+    sanitizer: Option<Sanitizer>,
 }
 
 impl ExploreCompareRunner {
@@ -316,7 +325,17 @@ impl ExploreCompareRunner {
             outbound,
             timeout: DEFAULT_STAGE2_TIMEOUT,
             agent_binary_path: agent_binary_path.into(),
+            sanitizer: None,
         }
+    }
+
+    /// Pass every failure summary through `sanitizer` before it is queued for the Hub.
+    ///
+    /// The daemon sets this to the same project sanitizer `hub_link` and `local_ipc` use, so a
+    /// diagnostic that quotes a path still leaves the workstation as `<REPO_ROOT>/…`.
+    pub fn with_sanitizer(mut self, sanitizer: Sanitizer) -> Self {
+        self.sanitizer = Some(sanitizer);
+        self
     }
 
     /// Override how long a round may run before the session is aborted.
@@ -386,10 +405,23 @@ impl ExploreCompareRunner {
         let _ = session.abort().await;
         let released = snapshot.release().await;
 
-        // A validated submission is the round's product, so it reaches the Hub even if the local
-        // teardown failed: dropping it would lose a completed round over a leaked directory. A
-        // failed round returns here, and its own error is what the caller acts on.
-        let event = submission?;
+        // A failed round still owes the Hub an event: `Stage2Failed` is what reaches the Hub's
+        // `FailedDegraded` / `DegradedRecovery` path, so a round that produced no submission must
+        // not simply return in silence. Queueing the report cannot mask the round's own error — the
+        // caller still receives it below — and a sink failure is logged rather than raised, because
+        // the local error is the more actionable one.
+        let event = match submission {
+            Ok(event) => event,
+            Err(error) => {
+                if let Err(sink_error) = self.report_failure(&request, &error) {
+                    eprintln!(
+                        "panel-worker: could not queue the Stage 2 failure report for \
+                         {session_id}: {sink_error}"
+                    );
+                }
+                return Err(error);
+            }
+        };
         let envelope = self.outbound.enqueue_event(event.clone())?;
         Ok(Stage2RunOutcome {
             session_id,
@@ -398,6 +430,69 @@ impl ExploreCompareRunner {
             envelope,
             snapshot_teardown_failure: released.err().map(|error| error.to_string()),
         })
+    }
+
+    /// Queue `WorkerEvent::Stage2Failed` for a round that produced no submission.
+    ///
+    /// `substate` is the sub-state the round is *left* in — `WorkerExploring` for 2.1 and
+    /// `WorkerComparing` for 2.3 — because that is what the Hub keys its recovery card on: a failure
+    /// while solving is degraded, a failure while exploring or comparing offers a re-dispatch.
+    fn report_failure(
+        &self,
+        request: &Stage2RunRequest,
+        error: &Stage2RunError,
+    ) -> Result<WorkerEventEnvelope, HubLinkError> {
+        let event = WorkerEvent::Stage2Failed(Stage2FailedEvent {
+            brief_id: request.brief_id.clone(),
+            proposal_round: request.proposal_round,
+            substate: match request.round_kind {
+                Stage2RoundKind::Explore => Stage2SubState::WorkerExploring,
+                Stage2RoundKind::Compare => Stage2SubState::WorkerComparing,
+            },
+            error: self.failure_summary(request, error),
+        });
+        self.outbound.enqueue_event(event)
+    }
+
+    /// The sanitized, path-free summary a `Stage2Failed` event carries.
+    ///
+    /// Every variant is rendered from its own structured fields, so the text names the step and the
+    /// timeout without quoting a filesystem path; the project sanitizer is applied on top when one is
+    /// configured, so a driver diagnostic that does quote one is rewritten rather than dropped.
+    fn failure_summary(&self, request: &Stage2RunRequest, error: &Stage2RunError) -> String {
+        let kind = request.round_kind;
+        let summary = match error {
+            Stage2RunError::TimedOut { after, .. } => format!(
+                "the stage 2 {kind} session exceeded its {}s budget; \
+                 the agent was aborted and the snapshot reclaimed",
+                after.as_secs()
+            ),
+            Stage2RunError::SessionEndedWithoutSubmission { session_id, .. } => format!(
+                "the stage 2 {kind} agent session `{session_id}` ended without \
+                 a validated submission"
+            ),
+            Stage2RunError::ArtifactPipelineClosed => {
+                "no stage 2 submission can arrive: the loopback IPC \
+                 accepted-artifact channel closed"
+                    .to_string()
+            }
+            Stage2RunError::Driver(error) => {
+                format!("the stage 2 {kind} agent session failed: {error}")
+            }
+            Stage2RunError::Worktree(error) => {
+                format!("the stage 2 {kind} read-only snapshot failed: {error}")
+            }
+            Stage2RunError::InvalidRequest(detail) => {
+                format!("the stage 2 {kind} request was rejected before it ran: {detail}")
+            }
+            Stage2RunError::Outbound(error) => {
+                format!("the stage 2 {kind} completion could not be queued: {error}")
+            }
+        };
+        match &self.sanitizer {
+            Some(sanitizer) => sanitizer.scrub_str(&summary),
+            None => summary,
+        }
     }
 
     /// Wait for *this* session's validated artifact, giving up on timeout or on session death.
@@ -1197,9 +1292,61 @@ mod tests {
             "unexpected error: {error:?}"
         );
         assert!(diary.submissions().is_empty());
-        assert!(harness.sink.events().is_empty(), "no completion event is queued");
+        assert!(
+            matches!(
+                harness.sink.events().as_slice(),
+                [WorkerEvent::Stage2Failed(event)]
+                    if event.brief_id == BRIEF_ID
+                        && event.proposal_round == 1
+                        && event.substate == Stage2SubState::WorkerExploring
+                        && event.error.contains("ended without a validated submission")
+            ),
+            "a dead session reports Stage2Failed so the Hub can open its recovery card: {:?}",
+            harness.sink.events()
+        );
         assert!(!harness.snapshot_path(1).exists(), "the snapshot is reclaimed");
         assert_eq!(diary.aborts(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_comparison_round_reports_the_comparing_substate() {
+        let harness = Harness::start().await;
+        let head = harness.repo.head_sha();
+        let request = Stage2RunRequest::compare(
+            PROJECT_ID,
+            BRIEF_ID,
+            1,
+            head,
+            "compare the proposals and decompose the ticket DAG",
+        );
+        let diary = Arc::new(Diary::default());
+        let driver = Arc::new(ScriptedDriver::new(Step::EndWithoutSubmit, Arc::clone(&diary)));
+        // A failure summary that quotes the repository path must leave as `<REPO_ROOT>/…`: the report
+        // is an outbound payload and earns the same L2 rewriting as every completion.
+        let runner = harness
+            .runner(driver, Duration::from_secs(30))
+            .with_sanitizer(Sanitizer::new(crate::SanitizerConfig::new(
+                &harness.repo.root,
+                &harness.repo.root,
+            )));
+
+        runner
+            .run(request)
+            .await
+            .expect_err("a comparison that dies without submitting fails the round");
+
+        let events = harness.sink.events();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert!(
+            matches!(
+                &events[0],
+                WorkerEvent::Stage2Failed(event)
+                    if event.substate == Stage2SubState::WorkerComparing
+                        && event.proposal_round == 1
+                        && !event.error.contains(harness.repo.root.to_str().expect("utf-8"))
+            ),
+            "the comparison failure names `WorkerComparing` and carries no local path: {events:?}"
+        );
     }
 
     #[tokio::test]
@@ -1374,7 +1521,15 @@ mod tests {
             "unexpected error: {error:?}"
         );
         assert!(!harness.snapshot_path(1).exists(), "the snapshot is reclaimed");
-        assert!(harness.sink.events().is_empty());
+        assert!(
+            matches!(
+                harness.sink.events().as_slice(),
+                [WorkerEvent::Stage2Failed(event)]
+                    if event.error.contains("accepted-artifact channel closed")
+            ),
+            "a closed pipeline is reported to the Hub too: {:?}",
+            harness.sink.events()
+        );
     }
 
     #[tokio::test]

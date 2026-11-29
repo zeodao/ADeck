@@ -30,7 +30,8 @@ use std::process::ExitCode;
 use panel_protocol::{
     AcceptanceBundle, ActiveSessionReport, AgentRunState, AttentionCard, AttentionKind,
     AttentionPriorityFactors, AttentionResolution, AttentionStatus, AttentionTier,
-    ComparisonReport, ContractDiffSummary, GetSolutionStatusArgs, GetSolutionStatusResult,
+    ComparisonReport, ContractDiffSummary, EventsAccepted, GetSolutionStatusArgs,
+    GetSolutionStatusResult,
     HubCommand, HubCommandEnvelope, IpcValidationErrorResponse, LocalIpcRequest, LocalIpcResponse,
     ProposalBody, ReconcileDirective, ReconcileSnapshot, RefineSolutionArgs, RefineSolutionResult,
     RepoBaselineFacts, RequirementBrief, SanitizedRepoFacts, Stage2SubState, SubmitSolutionArgs,
@@ -135,6 +136,7 @@ fn schema_roots() -> Vec<(&'static str, Value)> {
         "WorkerEventEnvelope" => WorkerEventEnvelope,
         "WorkerEvent" => WorkerEvent,
         "WorkerEventBatch" => WorkerEventBatch,
+        "EventsAccepted" => EventsAccepted,
         "ReconcileSnapshot" => ReconcileSnapshot,
         "ReconcileDirective" => ReconcileDirective,
         "ActiveSessionReport" => ActiveSessionReport,

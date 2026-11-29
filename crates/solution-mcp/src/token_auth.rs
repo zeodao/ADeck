@@ -121,6 +121,17 @@ impl TokenRegistry {
     }
 
     /// Registers (or replaces) a token.
+    /// True when no Domain C token is registered, so every request would answer `401`.
+    ///
+    /// The binary reports this at startup instead of failing: an operator may legitimately boot the
+    /// server before the Hub's token is known.
+    pub fn is_empty(&self) -> bool {
+        self.tables
+            .lock()
+            .map(|tables| tables.by_hash.is_empty())
+            .unwrap_or(false)
+    }
+
     pub fn register(&mut self, config: McpTokenConfig) {
         let entry = Arc::new(TokenEntry {
             token_id: config.token_id,

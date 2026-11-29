@@ -17,10 +17,12 @@
 
 pub mod agy_sdk;
 pub mod mock;
-pub mod process_group;
+// The process-group helper is shared with `panel-worker` through `panel-process`: one copy, so the
+// two supervisors cannot drift.
+pub use panel_process::process_group;
 pub mod validating;
 
-pub use agy_sdk::AntigravitySdkBackend;
+pub use agy_sdk::{default_runner_path, AntigravitySdkBackend};
 pub use mock::{mock_proposal_body, MockMode, MockSolutionBackend};
 pub use validating::{validate_output, ValidatingBackendWrapper};
 

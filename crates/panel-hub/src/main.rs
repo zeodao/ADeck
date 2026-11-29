@@ -23,6 +23,10 @@
 //! limiter uses the TCP peer address and cannot be spoofed; behind a proxy that overwrites
 //! `X-Forwarded-For`, turn it on so each real client gets its own bucket.
 //!
+//! At boot the Hub replays the applied-event ledger
+//! (`WebRuntime::apply_pending`): an event that was acknowledged but whose state-machine effect did
+//! not land is applied before the listener opens, so the ingest transaction's ack can never lose it.
+//!
 //! `PANEL_HUB_SOLUTION_MCP_URL` and `PANEL_HUB_SOLUTION_MCP_TOKEN` attach the
 //! [`BlindMcpClient`] the Stage 2 decision cards need: without them the Hub still ranks the inbox,
 //! schedules Stage 3 and signs off Stage 4, but resolving a Stage 2 decision answers
@@ -89,6 +93,20 @@ async fn main() -> Result<(), Box<dyn Error>> {
             "panel-hub: no PANEL_HUB_SOLUTION_MCP_URL/PANEL_HUB_SOLUTION_MCP_TOKEN; Stage 2 card \
              decisions will answer 503 stage2_engine_unavailable"
         ),
+    }
+
+    // Boot replay: anything the previous process ingested but never applied (a crash between the
+    // ingest transaction and the workflow effect, or a Stage 2 event that arrived before its brief)
+    // is applied now, so the ledger starts the boot empty rather than owing work forever.
+    match state.web.apply_pending(&state.gateway).await {
+        Ok(applied) if !applied.is_empty() => {
+            println!(
+                "panel-hub: replayed {} ingested worker event(s) from the apply ledger",
+                applied.len()
+            );
+        }
+        Ok(_) => {}
+        Err(error) => eprintln!("panel-hub: boot replay left events owed: {error}"),
     }
 
     let listener = tokio::net::TcpListener::bind(&bind_addr).await?;

@@ -193,6 +193,14 @@ export interface EstimatedScope {
   modules_touched: Array<string>;
 }
 
+export interface EventsAccepted {
+  acked_cmd_ids?: Array<string>;
+  applied_seq_ids?: Array<number>;
+  ignored_seq_ids?: Array<number>;
+  last_accepted_seq_id: number;
+  worker_id: string;
+}
+
 export interface FileDiffSummary {
   additions: number;
   deletions: number;
@@ -351,7 +359,9 @@ export interface ReconcileDirective {
   abort_session_ids: Array<string>;
   decided_at_ms: number;
   keep_waiting_cmd_ids: Array<string>;
+  last_ack_seq_id?: number | null;
   reenqueue_commands: Array<HubCommandEnvelope>;
+  replayed_seq_ids?: Array<number>;
   worker_id: string;
 }
 

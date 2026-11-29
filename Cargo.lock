@@ -1412,6 +1412,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "panel-process"
+version = "0.1.0"
+dependencies = [
+ "nix",
+ "tempfile",
+]
+
+[[package]]
 name = "panel-protocol"
 version = "0.1.0"
 dependencies = [
@@ -1430,7 +1438,7 @@ dependencies = [
  "axum",
  "axum-server",
  "getrandom 0.4.3",
- "nix",
+ "panel-process",
  "panel-protocol",
  "rcgen",
  "regex",
@@ -2123,7 +2131,7 @@ dependencies = [
  "async-trait",
  "axum",
  "http-body-util",
- "nix",
+ "panel-process",
  "panel-protocol",
  "serde",
  "serde_json",

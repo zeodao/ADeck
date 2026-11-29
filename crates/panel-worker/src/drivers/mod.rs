@@ -32,7 +32,9 @@ use async_trait::async_trait;
 use tokio::sync::broadcast;
 
 pub mod pi;
-pub mod process_group;
+// The process-group helper is shared with `solution-mcp` through `panel-process`: one copy, so the
+// two supervisors cannot drift and the platform-specific parts are reviewed once.
+pub use panel_process::process_group;
 pub mod profile;
 pub mod rpc;
 pub mod telemetry;

@@ -290,6 +290,31 @@ impl WorkerEventBatch {
     }
 }
 
+/// The Hub's answer to one [`WorkerEventBatch`] upload (`POST /api/v1/worker/events`).
+///
+/// This is the *only* definition of that response on the wire: `panel-hub` renders it and
+/// `panel-worker` consumes it, so the two sides cannot drift into two hand-written envelopes
+/// (`GLOSSARY.md`: `panel-protocol` is the single source of truth for wire contracts).
+///
+/// `applied_seq_ids` and `ignored_seq_ids` make idempotency observable from the wire: an
+/// overlapping retry reports the duplicates it dropped instead of applying them twice.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct EventsAccepted {
+    /// The Worker that uploaded the batch.
+    pub worker_id: String,
+    /// Highest `seq_id` the Hub now considers ingested; the Worker may prune up to here.
+    pub last_accepted_seq_id: u64,
+    /// The events this batch applied, in ascending `seq_id` order.
+    #[serde(default)]
+    pub applied_seq_ids: Vec<u64>,
+    /// The events this batch silently dropped because a previous batch already applied them.
+    #[serde(default)]
+    pub ignored_seq_ids: Vec<u64>,
+    /// The commands this batch retired from the outbox.
+    #[serde(default)]
+    pub acked_cmd_ids: Vec<String>,
+}
+
 /// A baseline scan finished; the facts are ready for Stage 1 and Stage 2 reuse.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct BaselineScannedEvent {
@@ -494,6 +519,21 @@ pub struct ReconcileDirective {
     pub keep_waiting_cmd_ids: Vec<String>,
     /// Commands the Hub lost confidence in: re-queue them for the next poll.
     pub reenqueue_commands: Vec<HubCommandEnvelope>,
+    /// The Hub's own `last_ack_seq_id` for this Worker, so the two sides can see a divergence.
+    ///
+    /// `None` only for a Worker the Hub has never registered. A Worker that reports a *higher*
+    /// `reported_seq_id` than this still has events the Hub has not ingested, so it re-sends them;
+    /// a Worker that reports a *lower* `last_ack_seq_id` has lost local state the Hub has already
+    /// applied, and must not renumber below it.
+    #[serde(default)]
+    pub last_ack_seq_id: Option<u64>,
+    /// Ingested events the Hub still owes a state-machine effect, in `seq_id` order.
+    ///
+    /// The Hub replays them itself before answering, so in a healthy reconcile this is empty; it is
+    /// reported because it is the Hub's own measure of "acked but not yet applied" and the whole
+    /// point of the applied-event ledger is that this number is observable.
+    #[serde(default)]
+    pub replayed_seq_ids: Vec<u64>,
     /// When the Hub made the decision, in Unix milliseconds.
     pub decided_at_ms: i64,
 }
@@ -1249,6 +1289,8 @@ mod tests {
             worker_id: "work-wsl-01".to_string(),
             abort_session_ids: vec!["sess-orphan".to_string()],
             keep_waiting_cmd_ids: vec!["cmd-3".to_string()],
+            last_ack_seq_id: Some(3),
+            replayed_seq_ids: vec![4],
             reenqueue_commands: vec![
                 envelope(4, HubCommand::AbortSession(sample_abort_session())),
                 envelope(
@@ -1487,6 +1529,8 @@ mod tests {
                 13,
                 HubCommand::AbortSession(sample_abort_session()),
             )],
+            last_ack_seq_id: Some(12),
+            replayed_seq_ids: vec![],
             decided_at_ms: 1_732_000_600_000,
         };
         assert_conforms(

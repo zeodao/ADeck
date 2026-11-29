@@ -1,0 +1,994 @@
+//! The `panel-worker` daemon: the composition root that turns the crate's modules into the M4
+//! process the specs describe.
+//!
+//! `docs/specs/m4-panel-worker.md` §"Solution" describes one long-lived binary on the work PC. This
+//! module is the only place that knows how the pieces fit together, and it owns exactly four
+//! responsibilities:
+//!
+//! 1. **Configuration** — [`DaemonConfig::from_env`] reads the Hub URL, the `Node Token`, the
+//!    project/repository binding and the agent binary path from the environment, and derives every
+//!    other path from `~/.panel`. A missing `HOME` is fatal: without it there is nowhere private for
+//!    the offline event buffer or the IPC token.
+//! 2. **Assembly** — [`Daemon::start`] builds one [`HubLink`] (the outbound WAL queue and long
+//!    poll), one [`LocalIpcServer`] (the loopback bridge surface), one [`WorktreeManager`], one
+//!    [`PiDriver`], and the two executors over them: [`ExploreCompareRunner`] for Stage 2 and
+//!    [`VerifyLoop`] for Stage 3/4. Every outbound payload goes through the *same* [`Sanitizer`]
+//!    instance, so there is one `<REPO_ROOT>` rewriting policy in the process.
+//! 3. **Dispatch** — [`Daemon::dispatch`] maps one [`HubCommand`] onto the executor that owns it.
+//!    This is what makes the protocol's directives real: before this module existed nothing matched
+//!    a `HubCommand` variant outside tests, so `DispatchExplore`, `DispatchTicket`, `ScanBaseline`,
+//!    `DecisionReply` and `FinalizeAcceptance` were never acted on.
+//! 4. **Lifecycle** — [`Daemon::run`] drives [`HubLink::run`] (reconcile → 25 s long poll → flush →
+//!    backoff) and applies every directive it delivers, tracking in-flight sessions so
+//!    `AbortSession` can actually stop one.
+//!
+//! # What the daemon reports on its own
+//!
+//! * `BaselineScanned` at startup (and on every `ScanBaseline`), so Stage 1/2 always start from
+//!   accurate repository facts — master plan §4 Scenario 1 step 1's "Worker scans the temp Git repo
+//!   and uploads sanitized `RepoBaselineFacts`".
+//! * `Stage2Failed` from the runner when a Stage 2 session dies or times out, so the Hub's
+//!   `FailedDegraded` / `DegradedRecovery` path is reachable.
+//! * `TicketSucceeded` / `TicketFailed` / `AcceptanceBundleReady` from [`VerifyLoop`].
+//!
+//! Everything is queued through the WAL, so a dead Hub only delays a report — it never loses one.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use panel_protocol::{
+    HubCommand, HubCommandEnvelope, ProposalBody, RepoBaselineFacts, RequirementBrief, WorkerEvent,
+};
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+
+use crate::baseline_scanner::{BaselineScanError, BaselineScanner};
+use crate::drivers::PiDriver;
+use crate::explore_compare_runner::{ExploreCompareRunner, Stage2RunRequest};
+use crate::hub_link::{HubLink, HubLinkConfig, HubLinkError, OutboundEventSink};
+use crate::local_ipc::{LocalIpcConfig, LocalIpcError, RunningLocalIpc};
+use crate::sanitizer::{Sanitizer, SanitizerConfig};
+use crate::verify_loop::{
+    AgentSpawnDefaults, Stage3Request, Stage4Acceptance, Stage4Request, TicketRunRequest,
+    VerifyLoop, VerifyLoopError,
+};
+use crate::worktree_mgr::{WorktreeError, WorktreeManager};
+use crate::panel_home_dir;
+use panel_protocol::FinalizeAcceptanceCommand;
+
+/// The Hub base URL, e.g. `https://hub.example.com`.
+pub const HUB_URL_ENV: &str = "PANEL_HUB_URL";
+/// The Worker identity the Hub deduplicates `(worker_id, seq_id)` by.
+pub const WORKER_ID_ENV: &str = "PANEL_WORKER_ID";
+/// The Worker `Node Token` the Hub issued (stored only as a SHA-256 digest on the Hub).
+pub const NODE_TOKEN_ENV: &str = "PANEL_NODE_TOKEN";
+/// The bound repository the daemon scans, snapshots and merges.
+pub const REPO_ROOT_ENV: &str = "PANEL_REPO_ROOT";
+/// The `project_id` this Worker's repository is bound to on the Hub.
+pub const PROJECT_ID_ENV: &str = "PANEL_PROJECT_ID";
+/// The resolved absolute path of the `pi` executable the drivers spawn.
+pub const PI_BINARY_ENV: &str = "PANEL_PI_BINARY";
+/// Optional PEM file with the corporate root CA that terminates the enterprise TLS proxy.
+pub const HUB_CA_CERT_ENV: &str = "PANEL_HUB_CA_CERT";
+/// Optional loopback port for the IPC server; `0` (the default) picks an ephemeral one.
+pub const IPC_PORT_ENV: &str = "PANEL_IPC_PORT";
+/// Optional local branch a Stage 4 sign-off merges into.
+pub const TARGET_BRANCH_ENV: &str = "PANEL_TARGET_BRANCH";
+/// Optional comma-separated `global_acceptance_cmds` run for Stage 4.
+pub const ACCEPTANCE_CMDS_ENV: &str = "PANEL_ACCEPTANCE_CMDS";
+
+/// Offset added to one hub detection: the process-wide mpsc depth for delivered directives.
+const COMMAND_CHANNEL_CAPACITY: usize = 64;
+
+/// Everything the daemon needs, resolved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DaemonConfig {
+    /// The Hub base URL.
+    pub hub_base_url: String,
+    /// This Worker's identity.
+    pub worker_id: String,
+    /// This Worker's `Node Token`.
+    pub node_token: String,
+    /// The bound repository.
+    pub repo_root: PathBuf,
+    /// The project the repository is bound to on the Hub.
+    pub project_id: String,
+    /// The `pi` executable every managed session is spawned from.
+    pub pi_binary_path: PathBuf,
+    /// `~/.panel` — where the offline queue, the IPC token and the worktrees live.
+    pub panel_dir: PathBuf,
+    /// Optional corporate root CA PEM.
+    pub custom_ca_cert_path: Option<PathBuf>,
+    /// Loopback port for the IPC server; `0` means ephemeral.
+    pub ipc_port: u16,
+    /// The local branch a Stage 4 sign-off merges into.
+    pub target_branch: String,
+    /// The `global_acceptance_cmds` Stage 4 runs on the integration branch.
+    pub global_acceptance_cmds: Vec<String>,
+}
+
+/// Why the daemon could not be configured or started.
+#[derive(Debug, thiserror::Error)]
+pub enum DaemonError {
+    /// A required environment variable is missing or empty.
+    #[error("`{variable}` must be set: {why}")]
+    Config {
+        /// The variable that is missing.
+        variable: &'static str,
+        /// Why the daemon cannot proceed without it.
+        why: &'static str,
+    },
+    /// The offline queue, the TLS client or the IPC server refused to start.
+    #[error(transparent)]
+    HubLink(#[from] HubLinkError),
+    /// The loopback IPC server refused to bind or write its token.
+    #[error(transparent)]
+    Ipc(#[from] LocalIpcError),
+    /// The worktree manager could not resolve `~/.panel` or the repository.
+    #[error(transparent)]
+    Worktree(#[from] WorktreeError),
+    /// The bound repository could not be scanned.
+    #[error(transparent)]
+    Baseline(#[from] BaselineScanError),
+    /// A Stage 3/4 step failed.
+    #[error(transparent)]
+    Verify(#[from] VerifyLoopError),
+}
+
+impl DaemonConfig {
+    /// Read the configuration from the process environment.
+    pub fn from_env() -> Result<Self, DaemonError> {
+        Self::from_lookup(|name| std::env::var(name).ok())
+    }
+
+    /// [`Self::from_env`] against an injected environment, so the parsing is testable.
+    pub fn from_lookup<F>(lookup: F) -> Result<Self, DaemonError>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let panel_dir = panel_home_dir().ok_or(DaemonError::Config {
+            variable: "HOME",
+            why: "the daemon keeps its offline event queue, its IPC token and its worktrees under \
+                  ~/.panel, and refuses to fall back to the working directory",
+        })?;
+
+        let repo_root = PathBuf::from(required(&lookup, REPO_ROOT_ENV, "the bound repository")?);
+        let global_acceptance_cmds = lookup(ACCEPTANCE_CMDS_ENV)
+            .map(|raw| {
+                raw.split(',')
+                    .map(str::trim)
+                    .filter(|command| !command.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        Ok(Self {
+            hub_base_url: required(&lookup, HUB_URL_ENV, "the Hub this Worker reports to")?,
+            worker_id: required(&lookup, WORKER_ID_ENV, "the Hub deduplicates by this id")?,
+            node_token: required(&lookup, NODE_TOKEN_ENV, "every Worker route authenticates by it")?,
+            repo_root,
+            project_id: required(&lookup, PROJECT_ID_ENV, "events are attributed to a project")?,
+            pi_binary_path: PathBuf::from(required(
+                &lookup,
+                PI_BINARY_ENV,
+                "every managed session spawns it, and there is deliberately no PATH default",
+            )?),
+            panel_dir,
+            custom_ca_cert_path: lookup(HUB_CA_CERT_ENV).map(PathBuf::from),
+            ipc_port: lookup(IPC_PORT_ENV)
+                .and_then(|raw| raw.parse::<u16>().ok())
+                .unwrap_or(0),
+            target_branch: lookup(TARGET_BRANCH_ENV).unwrap_or_else(|| "main".to_string()),
+            global_acceptance_cmds,
+        })
+    }
+
+    /// The `~/.panel/worker-state.db` WAL queue path.
+    pub fn state_db_path(&self) -> PathBuf {
+        self.panel_dir.join("worker-state.db")
+    }
+
+    /// The `~/.panel/ipc.token` path.
+    pub fn ipc_token_path(&self) -> PathBuf {
+        self.panel_dir.join("ipc.token")
+    }
+
+    /// The `~/.panel/worktrees` root every Stage 2 snapshot and ticket worktree lives under.
+    pub fn worktrees_dir(&self) -> PathBuf {
+        self.panel_dir.join("worktrees")
+    }
+
+    /// The `HubLinkConfig` this daemon runs with.
+    pub fn hub_link_config(&self) -> HubLinkConfig {
+        let mut config = HubLinkConfig::new(
+            self.hub_base_url.clone(),
+            self.worker_id.clone(),
+            self.node_token.clone(),
+            self.state_db_path(),
+        );
+        if let Some(ca) = &self.custom_ca_cert_path {
+            config = config.with_custom_ca_cert(ca.clone());
+        }
+        config
+    }
+
+    /// The `LocalIpcConfig` this daemon serves on.
+    pub fn ipc_config(&self) -> Option<LocalIpcConfig> {
+        let home = self.repo_root.parent().map(Path::to_path_buf)?;
+        Some(
+            LocalIpcConfig::new(self.ipc_token_path(), self.repo_root.clone(), home)
+                .with_bind_addr(std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, self.ipc_port))),
+        )
+    }
+
+    /// The sanitizer every outbound payload in this process passes through.
+    pub fn sanitizer(&self) -> Sanitizer {
+        Sanitizer::new(SanitizerConfig::new(
+            self.repo_root.clone(),
+            self.repo_root
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| self.repo_root.clone()),
+        ))
+    }
+}
+
+/// One required environment value.
+fn required<F>(lookup: &F, variable: &'static str, why: &'static str) -> Result<String, DaemonError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    match lookup(variable) {
+        Some(value) if !value.trim().is_empty() => Ok(value.trim().to_string()),
+        _ => Err(DaemonError::Config { variable, why }),
+    }
+}
+
+/// The in-flight managed sessions, so `AbortSession` can stop one.
+///
+/// A Stage 2 round or a Stage 3 ticket runs inside a task that owns its `ManagedAgentSession`, so
+/// aborting that task is what releases the session (its `PiManagedSession` is `kill_on_drop`). The
+/// registry is keyed by the session id the Hub also knows, which is what lets an `AbortSession`
+/// directive — including a reconcile-discovered orphan — name its victim.
+#[derive(Debug, Default)]
+pub struct SessionRegistry {
+    running: Mutex<HashMap<String, JoinHandle<()>>>,
+}
+
+impl SessionRegistry {
+    /// Register the task serving `session_id`, replacing a stale entry.
+    pub fn track(&self, session_id: impl Into<String>, handle: JoinHandle<()>) {
+        let session_id = session_id.into();
+        let mut running = self.lock();
+        if let Some(previous) = running.insert(session_id, handle) {
+            previous.abort();
+        }
+    }
+
+    /// Forget `session_id` once its task finished on its own.
+    pub fn forget(&self, session_id: &str) {
+        self.lock().remove(session_id);
+    }
+
+    /// Abort the session the Hub asked to stop. Returns whether a live session was found.
+    pub fn abort(&self, session_id: &str) -> bool {
+        match self.lock().remove(session_id) {
+            Some(handle) => {
+                handle.abort();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Every session id currently running, in ascending order.
+    pub fn running(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self.lock().keys().cloned().collect();
+        ids.sort();
+        ids
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, JoinHandle<()>>> {
+        self.running
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+/// The assembled daemon.
+pub struct Daemon {
+    config: DaemonConfig,
+    link: Arc<HubLink>,
+    ipc: Arc<RunningLocalIpc>,
+    runner: Arc<ExploreCompareRunner>,
+    verify: Arc<VerifyLoop>,
+    baseline: BaselineScanner,
+    sanitizer: Sanitizer,
+    sessions: Arc<SessionRegistry>,
+}
+
+impl std::fmt::Debug for Daemon {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Daemon")
+            .field("hub_base_url", &self.config.hub_base_url)
+            .field("worker_id", &self.config.worker_id)
+            .field("project_id", &self.config.project_id)
+            .field("repo_root", &self.config.repo_root)
+            .field("ipc", &self.ipc.base_url())
+            .field("running_sessions", &self.sessions.running())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Daemon {
+    /// Assemble the daemon from `config`: WAL queue, TLS client, loopback IPC, worktrees, driver,
+    /// Stage 2 runner and Stage 3/4 verify loop over one sanitizer.
+    pub async fn start(config: DaemonConfig) -> Result<Self, DaemonError> {
+        let sanitizer = config.sanitizer();
+        let link = Arc::new(HubLink::new(config.hub_link_config())?);
+
+        // The IPC server is started before the executors because both hand the agent a URL and a
+        // token for in-turn validation; a Stage 2 round cannot run without one.
+        let ipc_config = config
+            .ipc_config()
+            .ok_or(DaemonError::Config {
+                variable: REPO_ROOT_ENV,
+                why: "the IPC token and the worktrees live beside the repository's home directory",
+            })?
+            .with_sanitizer(sanitizer.clone());
+        let ipc = Arc::new(
+            crate::local_ipc::LocalIpcServer::start(
+                ipc_config,
+                Arc::clone(&link) as Arc<dyn OutboundEventSink>,
+            )
+            .await?,
+        );
+
+        // The worktree root is the daemon's own `~/.panel/worktrees`, never the repository: a Stage 2
+        // snapshot or a ticket worktree must not appear in the developer's `git worktree list`.
+        let worktrees =
+            WorktreeManager::with_worktrees_dir(&config.repo_root, config.worktrees_dir());
+        let driver: Arc<dyn crate::drivers::AgentDriver> = Arc::new(PiDriver::new());
+        let agent = AgentSpawnDefaults {
+            ipc_url: ipc.base_url(),
+            ipc_token: ipc.token().to_string(),
+            pi_binary_path: config.pi_binary_path.clone(),
+        };
+
+        let outbound: Arc<dyn OutboundEventSink> = Arc::clone(&link) as Arc<dyn OutboundEventSink>;
+        let runner = Arc::new(
+            ExploreCompareRunner::new(
+                worktrees.clone(),
+                Arc::clone(&driver),
+                Arc::clone(&ipc) as Arc<dyn crate::explore_compare_runner::Stage2IpcEndpoint>,
+                Arc::clone(&outbound),
+                config.pi_binary_path.clone(),
+            )
+            .with_sanitizer(sanitizer.clone()),
+        );
+        let verify = Arc::new(VerifyLoop::new(
+            worktrees,
+            driver,
+            outbound,
+            sanitizer.clone(),
+            agent,
+        ));
+
+        Ok(Self {
+            baseline: BaselineScanner::new(config.project_id.clone()),
+            config,
+            link,
+            ipc,
+            runner,
+            verify,
+            sanitizer,
+            sessions: Arc::new(SessionRegistry::default()),
+        })
+    }
+
+    /// The configuration this daemon runs with.
+    pub fn config(&self) -> &DaemonConfig {
+        &self.config
+    }
+
+    /// The loopback IPC server, for the daemon's own diagnostics.
+    pub fn ipc(&self) -> &RunningLocalIpc {
+        &self.ipc
+    }
+
+    /// The sessions this daemon is running right now.
+    pub fn running_sessions(&self) -> Vec<String> {
+        self.sessions.running()
+    }
+
+    /// Scan the bound repository and queue the sanitized facts for the Hub.
+    ///
+    /// Called once at startup and again on every `HubCommand::ScanBaseline`, which is what keeps
+    /// Stage 1/2 anchored to the repository's current `HEAD`.
+    pub async fn report_baseline(&self) -> Result<RepoBaselineFacts, DaemonError> {
+        let scanner = self.baseline.clone();
+        let repo_root = self.config.repo_root.clone();
+        let facts = tokio::task::spawn_blocking(move || scanner.scan(&repo_root))
+            .await
+            .expect("the baseline scan task does not panic")?;
+        self.emit(WorkerEvent::BaselineScanned(
+            panel_protocol::BaselineScannedEvent {
+                facts: facts.clone(),
+            },
+        ));
+        Ok(facts)
+    }
+
+    /// Apply one directive from the Hub.
+    ///
+    /// A directive that fails is logged and its own module reports the failure where the protocol
+    /// has an event for it (`Stage2Failed`, `TicketFailed`): the daemon never silently drops work,
+    /// and it never turns a local failure into a panic that would take the whole Work PC down.
+    pub async fn dispatch(&self, envelope: HubCommandEnvelope) {
+        // The Hub retires a command by `cmd_id` on the next upload; acknowledging it here means a
+        // directive is never re-delivered once this process has accepted responsibility for it.
+        self.link.ack_command(envelope.cmd_id.clone());
+        match envelope.command {
+            HubCommand::ScanBaseline(command) => {
+                if command.project_id != self.config.project_id {
+                    eprintln!(
+                        "panel-worker: ignoring ScanBaseline for project `{}` (this Worker owns `{}`)",
+                        command.project_id, self.config.project_id
+                    );
+                    return;
+                }
+                if let Err(error) = self.report_baseline().await {
+                    eprintln!("panel-worker: baseline scan failed: {error}");
+                }
+            }
+            HubCommand::DispatchExplore(command) => {
+                let request = Stage2RunRequest::explore(
+                    self.config.project_id.clone(),
+                    command.brief.brief_id.clone(),
+                    command.proposal_round,
+                    command.head_commit_sha.clone(),
+                    stage2_explore_prompt(&command.brief),
+                );
+                self.spawn_stage2(request).await;
+            }
+            HubCommand::DispatchCompare(command) => {
+                let request = Stage2RunRequest::compare(
+                    self.config.project_id.clone(),
+                    command.brief.brief_id.clone(),
+                    command.proposal_round,
+                    command.head_commit_sha.clone(),
+                    stage2_compare_prompt(
+                        &command.brief,
+                        &command.worker_proposal,
+                        command.mcp_proposal.as_ref(),
+                    ),
+                );
+                self.spawn_stage2(request).await;
+            }
+            HubCommand::DispatchTicket(command) => {
+                let request = Stage3Request {
+                    project_id: self.config.project_id.clone(),
+                    brief_id: command.ticket.brief_id.clone(),
+                    base_commit_sha: command.integration_head_sha.clone(),
+                };
+                self.spawn_ticket(request, command.ticket).await;
+            }
+            HubCommand::DecisionReply(command) => {
+                for resolution in command.resolutions {
+                    let session_id = resolution.card_id.clone();
+                    if !self.ipc.resolve_human_ask(&session_id, resolution.clone()) {
+                        eprintln!(
+                            "panel-worker: Commander decision for card `{}` arrived with no waiting \
+                             `human/ask`",
+                            resolution.card_id
+                        );
+                    }
+                }
+            }
+            HubCommand::AbortSession(command) => {
+                if !self.sessions.abort(&command.session_id) {
+                    eprintln!(
+                        "panel-worker: abort requested for `{}` ({}), which is not running here",
+                        command.session_id, command.reason
+                    );
+                }
+            }
+            HubCommand::FinalizeAcceptance(command) => {
+                if let Err(error) = self.finalize(command).await {
+                    eprintln!("panel-worker: finalizing the acceptance failed: {error}");
+                }
+            }
+        }
+    }
+
+    /// Run one accepted requirement's Stage 4 sign-off when the Hub asks for it.
+    pub async fn finalize(&self, command: FinalizeAcceptanceCommand) -> Result<(), DaemonError> {
+        self.verify.finalize_acceptance(command).await?;
+        Ok(())
+    }
+
+    /// Build, sanitize and queue the requirement's `AcceptanceBundle`.
+    ///
+    /// The expected ticket set comes from the Hub (it owns the frozen DAG); the loop refuses until
+    /// every one of them has landed on the integration branch.
+    pub async fn accept(
+        &self,
+        brief_id: &str,
+        expected_ticket_ids: Vec<String>,
+    ) -> Result<Stage4Acceptance, DaemonError> {
+        Ok(self
+            .verify
+            .stage4_accept(Stage4Request {
+                project_id: self.config.project_id.clone(),
+                brief_id: brief_id.to_string(),
+                target_branch: self.config.target_branch.clone(),
+                global_acceptance_cmds: self.config.global_acceptance_cmds.clone(),
+                expected_ticket_ids,
+            })
+            .await?)
+    }
+
+    /// Drive the link: reconcile, long poll, flush, back off — applying every directive it delivers.
+    pub async fn run<F>(self, shutdown: F)
+    where
+        F: std::future::Future<Output = ()>,
+    {
+        if let Err(error) = self.report_baseline().await {
+            eprintln!("panel-worker: the startup baseline scan failed: {error}");
+        }
+
+        let (commands_tx, mut commands_rx) = mpsc::channel(COMMAND_CHANNEL_CAPACITY);
+        let link = Arc::clone(&self.link);
+        tokio::pin!(shutdown);
+
+        // The link and the command consumer run side by side: the poll loop must keep draining the
+        // Hub while a directive is being executed, exactly as the offline-queue contract assumes.
+        let consumer = async {
+            while let Some(envelope) = commands_rx.recv().await {
+                self.dispatch(envelope).await;
+            }
+        };
+        tokio::select! {
+            _ = &mut shutdown => {}
+            _ = link.run(commands_tx, async {}) => {}
+            _ = consumer => {}
+        }
+
+        // Stop the loopback server last: an in-flight bridge submission is finished rather than
+        // severed, and the 0600 token file outlives the process for the next boot.
+        if let Ok(ipc) = Arc::try_unwrap(self.ipc) {
+            ipc.shutdown().await;
+        }
+    }
+
+    /// Queue one sanitized event for the Hub.
+    fn emit(&self, event: WorkerEvent) {
+        let mut event = event;
+        if let Err(error) = self.sanitizer.scrub_and_validate(&mut event) {
+            eprintln!("panel-worker: refusing to queue an unsanitized event: {error}");
+            return;
+        }
+        if let Err(error) = self.link.enqueue(event) {
+            eprintln!("panel-worker: could not queue an event for the Hub: {error}");
+        }
+    }
+
+    /// Run one Stage 2 round in the background, tracked so `AbortSession` can stop it.
+    async fn spawn_stage2(&self, request: Stage2RunRequest) {
+        let session_id = request.session_id();
+        let runner = Arc::clone(&self.runner);
+        let sessions = Arc::clone(&self.sessions);
+        let tracked = session_id.clone();
+        let handle = tokio::spawn(async move {
+            match runner.run(request).await {
+                Ok(outcome) => {
+                    if let Some(failure) = outcome.snapshot_teardown_failure {
+                        eprintln!(
+                            "panel-worker: Stage 2 session {} completed but its snapshot leaked: {failure}",
+                            outcome.session_id
+                        );
+                    }
+                }
+                // The runner has already queued `Stage2Failed`; the error only needs to reach the log.
+                Err(error) => eprintln!("panel-worker: Stage 2 session {tracked} failed: {error}"),
+            }
+            sessions.forget(&tracked);
+        });
+        self.sessions.track(session_id, handle);
+    }
+
+    /// Open the requirement's integration branch and run one ticket in the background.
+    async fn spawn_ticket(
+        &self,
+        stage3: Stage3Request,
+        ticket: panel_protocol::TicketSpec,
+    ) {
+        let session_id = format!("stage3-{}-{}", ticket.brief_id, ticket.ticket_id);
+        let verify = Arc::clone(&self.verify);
+        let sessions = Arc::clone(&self.sessions);
+        let project_id = self.config.project_id.clone();
+        let tracked = session_id.clone();
+        let handle = tokio::spawn(async move {
+            if let Err(error) = verify.start_stage3(&stage3).await {
+                eprintln!(
+                    "panel-worker: could not open the integration branch for {}: {error}",
+                    stage3.brief_id
+                );
+                sessions.forget(&tracked);
+                return;
+            }
+            match verify
+                .run_ticket(TicketRunRequest::new(project_id, ticket))
+                .await
+            {
+                Ok(landed) => {
+                    if let Some(failure) = landed.worktree_teardown_failure {
+                        eprintln!(
+                            "panel-worker: ticket {} landed but its worktree leaked: {failure}",
+                            landed.ticket_id
+                        );
+                    }
+                }
+                // `run_ticket` already queued `TicketFailed` when the budget ran out.
+                Err(error) => eprintln!("panel-worker: ticket session {tracked} failed: {error}"),
+            }
+            sessions.forget(&tracked);
+        });
+        self.sessions.track(session_id, handle);
+    }
+}
+
+/// The Stage 2.1 prompt: what to explore, and the exact declaration that must be submitted.
+pub fn stage2_explore_prompt(brief: &RequirementBrief) -> String {
+    format!(
+        "You are the local Stage 2.1 explorer for requirement `{brief_id}`: {title}.\n\
+         Goal: {goal}\n\
+         Target modules: {modules}\n\
+         Constraints:\n{constraints}\n\
+         \n\
+         Work inside this read-only snapshot only. Explore the code, then submit a sanitized \
+         `RepoBaselineFacts` plus your own `ProposalBody` with `POST $PANEL_IPC_URL/ipc/v1/stage2/\
+         submit-explore`, carrying the `X-Panel-Ipc-Token` header and `session_id` = $PANEL_SESSION_ID. \
+         Cite repository paths as `<REPO_ROOT>/...`; a `422` answer names the exact violations to fix \
+         in the same turn.",
+        brief_id = brief.brief_id,
+        title = brief.title,
+        goal = brief.goal,
+        modules = brief.target_modules.join(", "),
+        constraints = brief
+            .constraints
+            .iter()
+            .map(|constraint| format!("- {constraint}"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+}
+
+/// The Stage 2.3 prompt: compare the two proposals and decompose the ticket DAG.
+pub fn stage2_compare_prompt(
+    brief: &RequirementBrief,
+    worker_proposal: &ProposalBody,
+    mcp_proposal: Option<&ProposalBody>,
+) -> String {
+    let external = match mcp_proposal {
+        Some(proposal) => format!(
+            "The blind external proposal (authored from sanitized facts alone):\n{understanding}\n",
+            understanding = proposal.understanding
+        ),
+        None => "This requirement is on the fast track: no blind external proposal exists, so \
+                 synthesize from your own exploration alone.\n"
+            .to_string(),
+    };
+    format!(
+        "You are the local Stage 2.3 comparer for requirement `{brief_id}`: {title}.\n\
+         Goal: {goal}\n\
+         Your Stage 2.1 proposal:\n{understanding}\n\
+         {external}\
+         \n\
+         Compare both against the real code, adopt or reject each idea with evidence, and submit the \
+         validated decision package (including the executable `TicketDAGDraft`) with `POST \
+         $PANEL_IPC_URL/ipc/v1/stage2/submit-compare`, carrying the `X-Panel-Ipc-Token` header and \
+         `session_id` = $PANEL_SESSION_ID. Every rejection needs a code reference, and a `422` answer \
+         names the exact violations to fix.",
+        brief_id = brief.brief_id,
+        title = brief.title,
+        goal = brief.goal,
+        understanding = worker_proposal.understanding,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn env<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |name| {
+            pairs
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| (*value).to_string())
+        }
+    }
+
+    #[test]
+    fn a_missing_required_variable_names_itself_and_why_it_matters() {
+        let error = DaemonConfig::from_lookup(env(&[])).expect_err("nothing is configured");
+        assert!(
+            matches!(
+                error,
+                DaemonError::Config {
+                    variable: REPO_ROOT_ENV,
+                    ..
+                }
+            ),
+            "the repository binding is checked first: {error}"
+        );
+
+        let error = DaemonConfig::from_lookup(env(&[(REPO_ROOT_ENV, "/repo")]))
+            .expect_err("the Hub URL is still missing");
+        assert!(error.to_string().contains(HUB_URL_ENV), "{error}");
+
+        let error = DaemonConfig::from_lookup(env(&[
+            (REPO_ROOT_ENV, "/repo"),
+            (HUB_URL_ENV, "https://hub.example.com"),
+            (WORKER_ID_ENV, "work-wsl-01"),
+            (NODE_TOKEN_ENV, "node-token"),
+            (PROJECT_ID_ENV, "project-1"),
+        ]))
+        .expect_err("the agent binary has no default");
+        assert!(error.to_string().contains(PI_BINARY_ENV), "{error}");
+    }
+
+    #[test]
+    fn the_configuration_derives_every_path_from_the_panel_directory() {
+        let config = DaemonConfig::from_lookup(env(&[
+            (REPO_ROOT_ENV, "/work/repo"),
+            (HUB_URL_ENV, "https://hub.example.com"),
+            (WORKER_ID_ENV, "work-wsl-01"),
+            (NODE_TOKEN_ENV, "node-token"),
+            (PROJECT_ID_ENV, "project-1"),
+            (PI_BINARY_ENV, "/usr/local/bin/pi"),
+            (HUB_CA_CERT_ENV, "/etc/ssl/corp.pem"),
+            (IPC_PORT_ENV, "43117"),
+            (ACCEPTANCE_CMDS_ENV, "cargo test --workspace, cargo clippy -D warnings"),
+        ]))
+        .expect("a fully configured daemon");
+
+        assert_eq!(config.repo_root, PathBuf::from("/work/repo"));
+        assert!(config.state_db_path().ends_with(".panel/worker-state.db"));
+        assert!(config.ipc_token_path().ends_with(".panel/ipc.token"));
+        assert_eq!(config.ipc_port, 43117);
+        assert_eq!(
+            config.global_acceptance_cmds,
+            vec![
+                "cargo test --workspace".to_string(),
+                "cargo clippy -D warnings".to_string()
+            ]
+        );
+        let link = config.hub_link_config();
+        assert_eq!(link.hub_base_url, "https://hub.example.com");
+        assert_eq!(link.custom_ca_cert_path, Some(PathBuf::from("/etc/ssl/corp.pem")));
+        assert_eq!(link.poll_timeout, crate::hub_link::DEFAULT_POLL_TIMEOUT);
+        assert_eq!(config.target_branch, "main");
+
+        let ipc = config.ipc_config().expect("the IPC config is derivable");
+        assert_eq!(ipc.bind_addr.port(), 43117);
+        assert_eq!(ipc.token_path, config.ipc_token_path());
+    }
+
+    #[test]
+    fn the_stage2_prompts_state_the_requirement_and_the_submission_call() {
+        let brief = RequirementBrief {
+            project_id: "project-1".to_string(),
+            brief_id: "brief-7".to_string(),
+            title: "Stage 2 dual proposal".to_string(),
+            goal: "deliver the blind proposal pipeline".to_string(),
+            target_modules: vec!["<REPO_ROOT>/crates/panel-hub".to_string()],
+            constraints: vec!["no private source leaves the work PC".to_string()],
+            fast_track: false,
+            created_at_ms: 1_732_000_000_000,
+        };
+        let proposal = ProposalBody {
+            understanding: "the Hub needs a blind second opinion".to_string(),
+            architecture_changes: vec![],
+            interface_and_data_flow: "Worker -> Hub -> Stage 2.3".to_string(),
+            ux_or_interaction_design: "no change".to_string(),
+            assumptions: vec![],
+            risks_and_mitigations: vec![],
+            estimated_scope: panel_protocol::EstimatedScope {
+                complexity: panel_protocol::ScopeComplexity::Small,
+                modules_touched: vec![],
+                estimated_ticket_count: 1,
+            },
+        };
+
+        let explore = stage2_explore_prompt(&brief);
+        assert!(explore.contains("brief-7"));
+        assert!(explore.contains("deliver the blind proposal pipeline"));
+        assert!(explore.contains("<REPO_ROOT>/crates/panel-hub"));
+        assert!(explore.contains("/ipc/v1/stage2/submit-explore"));
+        assert!(explore.contains("PANEL_SESSION_ID"));
+
+        let compare = stage2_compare_prompt(&brief, &proposal, None);
+        assert!(compare.contains("fast track"), "no external proposal means fast track");
+        assert!(compare.contains("the Hub needs a blind second opinion"));
+        assert!(compare.contains("/ipc/v1/stage2/submit-compare"));
+
+        let compared = stage2_compare_prompt(&brief, &proposal, Some(&proposal));
+        assert!(compared.contains("blind external proposal"));
+    }
+
+    #[test]
+    fn the_session_registry_tracks_and_aborts_exactly_one_session() {
+        let registry = SessionRegistry::default();
+        assert!(registry.running().is_empty());
+        assert!(!registry.abort("stage2-explore-brief-7-r1"));
+
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let handle = runtime.spawn(async {
+            tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+        });
+        registry.track("stage2-explore-brief-7-r1", handle);
+        assert_eq!(
+            registry.running(),
+            vec!["stage2-explore-brief-7-r1".to_string()]
+        );
+        assert!(registry.abort("stage2-explore-brief-7-r1"));
+        assert!(registry.running().is_empty());
+    }
+
+    // -- the dispatch surface, against a real WAL queue ---------------------
+
+    /// A daemon whose only live dependency is the WAL queue: every executor would spawn `pi`, so the
+    /// dispatch assertions read the durable event queue instead. That is exactly the daemon's
+    /// contract for the baseline report — the event is queued, and `hub_link` delivers it later.
+    async fn queued_daemon(dir: &Path) -> (Daemon, Arc<HubLink>) {
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(repo.join("src")).expect("repo dir");
+        for args in [
+            vec!["init", "--initial-branch=main", "--quiet"],
+            vec!["add", "-A"],
+        ] {
+            let _ = args;
+        }
+        run_git(&repo, &["init", "--initial-branch=main", "--quiet"]);
+        std::fs::write(repo.join("Cargo.toml"), "[package]\nname = \"demo\"\n").expect("manifest");
+        std::fs::write(repo.join("src/lib.rs"), "pub fn base() -> u8 {\n    1\n}\n")
+            .expect("source");
+        run_git(&repo, &["add", "-A"]);
+        run_git(
+            &repo,
+            &[
+                "-c",
+                "user.email=panel@example.com",
+                "-c",
+                "user.name=panel",
+                "commit",
+                "--quiet",
+                "-m",
+                "initial",
+            ],
+        );
+
+        let config = DaemonConfig {
+            hub_base_url: "https://hub.invalid".to_string(),
+            worker_id: "work-wsl-01".to_string(),
+            node_token: "node-token".to_string(),
+            repo_root: repo.clone(),
+            project_id: "project-7".to_string(),
+            pi_binary_path: PathBuf::from("/bin/true"),
+            panel_dir: dir.join(".panel"),
+            custom_ca_cert_path: None,
+            ipc_port: 0,
+            target_branch: "main".to_string(),
+            global_acceptance_cmds: vec![],
+        };
+        let link = Arc::new(HubLink::new(config.hub_link_config()).expect("the WAL queue opens"));
+
+        // The executors are assembled over the real link and loopback server; no test dispatches a
+        // directive that would spawn `pi`.
+        let daemon = Daemon::start(config).await.expect("the daemon assembles");
+        (daemon, link)
+    }
+
+    /// The events sitting in the daemon's own WAL queue, read the way `hub_link` sees them.
+    fn queued_events(link: &Arc<HubLink>) -> Vec<panel_protocol::WorkerEventEnvelope> {
+        let worker_id = link.config().worker_id.clone();
+        let queue = link.queue();
+        queue.pending(&worker_id, 64).expect("the WAL queue is readable")
+    }
+
+    fn run_git(repo: &Path, args: &[&str]) {
+        let status = std::process::Command::new("git")
+            .args(args)
+            .current_dir(repo)
+            .status()
+            .expect("git runs");
+        assert!(status.success(), "git {args:?} failed");
+    }
+
+    #[tokio::test]
+    async fn a_scan_baseline_directive_queues_the_sanitized_facts() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (daemon, link) = queued_daemon(dir.path()).await;
+
+        let envelope = HubCommandEnvelope {
+            cmd_id: "cmd_scan".to_string(),
+            worker_id: "work-wsl-01".to_string(),
+            seq_id: 1,
+            issued_at_ms: 1_732_000_000_000,
+            command: HubCommand::ScanBaseline(panel_protocol::ScanBaselineCommand {
+                project_id: "project-7".to_string(),
+            }),
+        };
+        daemon.dispatch(envelope).await;
+
+        let pending = queued_events(&link);
+        assert_eq!(pending.len(), 1, "one event is queued: {pending:?}");
+        let panel_protocol::WorkerEvent::BaselineScanned(event) = &pending[0].event else {
+            panic!("expected BaselineScanned, got {:?}", pending[0].event);
+        };
+        assert_eq!(event.facts.project_id, "project-7");
+        assert!(
+            !event.facts.head_commit_sha.is_empty(),
+            "the scan reports the repository's HEAD"
+        );
+        for module in &event.facts.module_topology {
+            assert!(
+                !module.path.contains(dir.path().to_str().expect("utf-8")),
+                "the facts are scrubbed of the local path: {module:?}"
+            );
+        }
+        assert_eq!(
+            link.state(),
+            crate::hub_link::HubLinkState::Connecting,
+            "queueing an event never moves the link's lifecycle"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_scan_baseline_for_another_project_is_ignored() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (daemon, link) = queued_daemon(dir.path()).await;
+
+        daemon
+            .dispatch(HubCommandEnvelope {
+                cmd_id: "cmd_other".to_string(),
+                worker_id: "work-wsl-01".to_string(),
+                seq_id: 1,
+                issued_at_ms: 1_732_000_000_000,
+                command: HubCommand::ScanBaseline(panel_protocol::ScanBaselineCommand {
+                    project_id: "project-other".to_string(),
+                }),
+            })
+            .await;
+
+        assert!(
+            queued_events(&link).is_empty(),
+            "a Worker never reports another project's baseline"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_abort_directive_for_an_unknown_session_is_survivable() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (daemon, _link) = queued_daemon(dir.path()).await;
+
+        daemon
+            .dispatch(HubCommandEnvelope {
+                cmd_id: "cmd_abort".to_string(),
+                worker_id: "work-wsl-01".to_string(),
+                seq_id: 1,
+                issued_at_ms: 1_732_000_000_000,
+                command: HubCommand::AbortSession(panel_protocol::AbortSessionCommand {
+                    session_id: "stage2-explore-brief-7-r1".to_string(),
+                    reason: "superseded by round 2".to_string(),
+                }),
+            })
+            .await;
+
+        assert!(daemon.running_sessions().is_empty());
+    }
+}

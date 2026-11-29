@@ -1,0 +1,50 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "The Hub's answer to one [`WorkerEventBatch`] upload (`POST /api/v1/worker/events`).\n\nThis is the *only* definition of that response on the wire: `panel-hub` renders it and\n`panel-worker` consumes it, so the two sides cannot drift into two hand-written envelopes\n(`GLOSSARY.md`: `panel-protocol` is the single source of truth for wire contracts).\n\n`applied_seq_ids` and `ignored_seq_ids` make idempotency observable from the wire: an\noverlapping retry reports the duplicates it dropped instead of applying them twice.",
+  "properties": {
+    "acked_cmd_ids": {
+      "default": [],
+      "description": "The commands this batch retired from the outbox.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "applied_seq_ids": {
+      "default": [],
+      "description": "The events this batch applied, in ascending `seq_id` order.",
+      "items": {
+        "format": "uint64",
+        "minimum": 0,
+        "type": "integer"
+      },
+      "type": "array"
+    },
+    "ignored_seq_ids": {
+      "default": [],
+      "description": "The events this batch silently dropped because a previous batch already applied them.",
+      "items": {
+        "format": "uint64",
+        "minimum": 0,
+        "type": "integer"
+      },
+      "type": "array"
+    },
+    "last_accepted_seq_id": {
+      "description": "Highest `seq_id` the Hub now considers ingested; the Worker may prune up to here.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "worker_id": {
+      "description": "The Worker that uploaded the batch.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "worker_id",
+    "last_accepted_seq_id"
+  ],
+  "title": "EventsAccepted",
+  "type": "object"
+}

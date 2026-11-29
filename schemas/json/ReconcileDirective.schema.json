@@ -735,10 +735,30 @@
       },
       "type": "array"
     },
+    "last_ack_seq_id": {
+      "default": null,
+      "description": "The Hub's own `last_ack_seq_id` for this Worker, so the two sides can see a divergence.\n\n`None` only for a Worker the Hub has never registered. A Worker that reports a *higher*\n`reported_seq_id` than this still has events the Hub has not ingested, so it re-sends them;\na Worker that reports a *lower* `last_ack_seq_id` has lost local state the Hub has already\napplied, and must not renumber below it.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
     "reenqueue_commands": {
       "description": "Commands the Hub lost confidence in: re-queue them for the next poll.",
       "items": {
         "$ref": "#/$defs/HubCommandEnvelope"
+      },
+      "type": "array"
+    },
+    "replayed_seq_ids": {
+      "default": [],
+      "description": "Ingested events the Hub still owes a state-machine effect, in `seq_id` order.\n\nThe Hub replays them itself before answering, so in a healthy reconcile this is empty; it is\nreported because it is the Hub's own measure of \"acked but not yet applied\" and the whole\npoint of the applied-event ledger is that this number is observable.",
+      "items": {
+        "format": "uint64",
+        "minimum": 0,
+        "type": "integer"
       },
       "type": "array"
     },

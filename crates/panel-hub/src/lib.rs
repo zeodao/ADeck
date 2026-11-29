@@ -33,6 +33,12 @@
 //! | `GET /api/v1/worker/poll` | B (Worker) | bearer; `25 s` long poll, `204` on the ceiling |
 //! | `POST /api/v1/worker/events` | B (Worker) | bearer; idempotent by `(worker_id, seq_id)` |
 //! | `POST /api/v1/worker/reconcile` | B (Worker) | bearer; `ReconcileSnapshot` → `ReconcileDirective` |
+//! | `POST /api/v1/projects` | A (Web) | cookie + `X-CSRF-Token`; bind a repository to a Worker |
+//! | `GET /api/v1/projects` | A (Web) | cookie; every project with its Stage 1 baseline |
+//! | `GET /api/v1/projects/{project_id}` | A (Web) | cookie; one project, its baseline, its briefs |
+//! | `POST /api/v1/projects/{project_id}/briefs` | A (Web) | cookie + `X-CSRF-Token`; freeze Stage 1 |
+//! | `GET /api/v1/projects/{project_id}/briefs` | A (Web) | cookie; the project's briefs |
+//! | `GET /api/v1/briefs/{brief_id}` | A (Web) | cookie; round, report, DAG and open cards |
 //! | `GET /api/v1/attention-inbox` | A (Web) | cookie; open cards ranked by ROI, plus Quick Batches |
 //! | `POST /api/v1/attention-inbox/{card_id}/resolve` | A (Web) | cookie + `X-CSRF-Token`; one decision |
 //! | `POST /api/v1/attention-inbox/batch-resolve` | A (Web) | cookie + `X-CSRF-Token`; one Quick Batch |
@@ -77,9 +83,13 @@ pub use auth::{
 pub use db::{Db, DbError};
 pub use mcp_client::{BlindMcpClient, McpCallPolicy, McpJobTicket};
 pub use web_api::{
-    attention_inbox, batch_resolve_route, event_stream, integration_branch, resolve_card_route,
-    AttentionInboxResponse, BatchResolveReply, BatchResolveRequest, EventBus, HubEvent,
-    ResolveCardRequest, ResolveReply, SchedulerConfig, TicketScheduler, WebError, WebRuntime,
+    attention_inbox, batch_resolve_route, brief_detail_route, create_brief_route,
+    create_project_route, event_stream, integration_branch, list_briefs_route, list_projects_route,
+    project_detail_route, resolve_card_route, AttentionInboxResponse, BatchResolveReply,
+    BatchResolveRequest, BriefDetailResponse, BriefSummary, CreateBriefReply, CreateBriefRequest,
+    CreateProjectRequest, EventBus, HubEvent, ProjectDetailResponse, ProjectResponse,
+    ResolveCardRequest, ResolveReply, RoundResponse, SchedulerConfig, TicketResponse,
+    TicketScheduler, WebError, WebRuntime,
     CARD_OPTION_ACCEPT_AND_MERGE, CARD_OPTION_ACCEPT_AND_TAG, CARD_OPTION_TIER2_APPROVE,
     CARD_OPTION_TIER2_DENY, DEFAULT_MAX_VERIFY_RETRIES, DEFAULT_TARGET_BRANCH, EVENT_BUS_CAPACITY,
 };
@@ -148,6 +158,12 @@ pub enum HubError {
         /// The configured budget, in milliseconds.
         budget_ms: u64,
     },
+    /// A request body was rejected before any state was touched.
+    #[error("invalid request: {0}")]
+    InvalidRequest(String),
+    /// No `workers` row carries this identifier.
+    #[error("unknown worker `{0}`")]
+    UnknownWorker(String),
     /// No `projects` row carries this identifier.
     #[error("unknown project `{0}`")]
     UnknownProject(String),
@@ -411,6 +427,16 @@ pub fn router(state: AppState) -> Router {
             "/api/v1/admin/worker-tokens/{worker_id}",
             delete(revoke_worker_token),
         )
+        .route(
+            "/api/v1/projects",
+            post(create_project_route).get(list_projects_route),
+        )
+        .route("/api/v1/projects/{project_id}", get(project_detail_route))
+        .route(
+            "/api/v1/projects/{project_id}/briefs",
+            post(create_brief_route).get(list_briefs_route),
+        )
+        .route("/api/v1/briefs/{brief_id}", get(brief_detail_route))
         .route("/api/v1/attention-inbox", get(attention_inbox))
         .route(
             "/api/v1/attention-inbox/{card_id}/resolve",

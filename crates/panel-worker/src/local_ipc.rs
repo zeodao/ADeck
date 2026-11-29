@@ -669,6 +669,15 @@ impl LocalIpcConfig {
         self
     }
 
+    /// Replaces the sanitizer every submitted artifact is scrubbed and validated with.
+    ///
+    /// The daemon passes the *same* instance `hub_link` and `verify_loop` use, so the process has one
+    /// `<REPO_ROOT>`/`<HOME>` policy rather than one per module.
+    pub fn with_sanitizer(mut self, sanitizer: Sanitizer) -> Self {
+        self.sanitizer = sanitizer;
+        self
+    }
+
     /// Overrides how long a human `ask` waits for the Commander.
     pub fn with_human_ask_timeout(mut self, human_ask_timeout: Duration) -> Self {
         self.human_ask_timeout = human_ask_timeout;

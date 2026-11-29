@@ -34,6 +34,7 @@ use panel_protocol::domain::{
     TicketSpec, VerifyReport,
 };
 use panel_protocol::state::{Stage2SubState, TicketStatus, WorkflowStage};
+use panel_protocol::wire::{WorkerEvent, WorkerEventEnvelope};
 
 use crate::random_hex;
 
@@ -214,6 +215,24 @@ CREATE TABLE IF NOT EXISTS outbox_commands (
 
 CREATE INDEX IF NOT EXISTS idx_outbox_pending
     ON outbox_commands (worker_id, acked_at_ms, created_at_ms);
+
+-- The applied-event ledger: one row per ingested Worker event, written by the *same* transaction
+-- that acknowledges the batch, so an acknowledged event can never be lost before it is applied.
+-- `applied_at_ms` stays NULL until the workflow runtime has consumed the event; a NULL row is
+-- replayed on the next ingest, on reconcile, and at Hub boot.
+CREATE TABLE IF NOT EXISTS worker_event_log (
+    worker_id      TEXT NOT NULL,
+    seq_id         INTEGER NOT NULL,
+    event_kind     TEXT NOT NULL,
+    emitted_at_ms  INTEGER NOT NULL,
+    payload_json   TEXT NOT NULL,
+    ingested_at_ms INTEGER NOT NULL,
+    applied_at_ms  INTEGER,
+    PRIMARY KEY (worker_id, seq_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_worker_event_log_unapplied
+    ON worker_event_log (applied_at_ms, worker_id, seq_id);
 
 CREATE TABLE IF NOT EXISTS attention_cards (
     card_id                  TEXT PRIMARY KEY,
@@ -922,18 +941,19 @@ impl Db {
         Ok(result.rows_affected() > 0)
     }
 
-    /// Apply one Worker batch as a single transaction: retire `ack_cmd_ids`, then advance
-    /// `workers.last_ack_seq_id` past every `seq_ids` entry it has not seen yet.
+    /// Ingest one Worker batch as a single transaction: retire `ack_cmd_ids`, durably record every
+    /// newly applied event in `worker_event_log`, then advance `workers.last_ack_seq_id`.
     ///
-    /// `seq_ids` are the batch's `seq_id`s; they are sorted here so "applied in order" is a
-    /// property of this function rather than of the caller. The deduplication read
-    /// (`last_ack_seq_id`) and the write both happen inside the write transaction, so two
-    /// concurrent retries of the same batch cannot both apply it.
+    /// The batch's envelopes are sorted here so "applied in order" is a property of this function
+    /// rather than of the caller. The deduplication read (`last_ack_seq_id`), the ledger insert and
+    /// the sequence advance all happen inside the write transaction, so two concurrent retries of
+    /// the same batch cannot both apply it — and, because the ledger row commits with the ack, an
+    /// acknowledged event is never lost between ingestion and application.
     pub async fn ingest_event_batch(
         &self,
         worker_id: &str,
         ack_cmd_ids: &[String],
-        seq_ids: &[u64],
+        events: &[WorkerEventEnvelope],
         now_ms: i64,
     ) -> Result<EventIngest> {
         let mut tx = self.pool.begin().await?;
@@ -961,12 +981,20 @@ impl Db {
         let mut applied_seq_ids = Vec::new();
         let mut ignored_seq_ids = Vec::new();
         let mut last_ack_seq_id = previous_last_ack_seq_id;
-        for seq_id in sorted(seq_ids) {
-            if seq_id > last_ack_seq_id {
-                applied_seq_ids.push(seq_id);
-                last_ack_seq_id = seq_id;
+        for envelope in sorted_events(events) {
+            if envelope.seq_id > last_ack_seq_id {
+                let payload_json = serde_json::to_string(&envelope.event).map_err(|source| {
+                    DbError::Json {
+                        column: "worker_event_log.payload_json",
+                        source,
+                    }
+                })?;
+                insert_worker_event_tx(&mut tx, worker_id, envelope, &payload_json, now_ms)
+                    .await?;
+                applied_seq_ids.push(envelope.seq_id);
+                last_ack_seq_id = envelope.seq_id;
             } else {
-                ignored_seq_ids.push(seq_id);
+                ignored_seq_ids.push(envelope.seq_id);
             }
         }
 
@@ -985,6 +1013,92 @@ impl Db {
             applied_seq_ids,
             ignored_seq_ids,
         })
+    }
+
+    /// Every ingested event the workflow runtime has not applied yet, in dispatch order.
+    ///
+    /// `worker_id` filters to one Worker; `None` answers for the whole Hub, which is what a boot
+    /// replay needs. Rows only disappear from this result through
+    /// [`Self::mark_worker_events_applied`], so a Hub that dies between ingestion and application
+    /// replays exactly the events it owed.
+    pub async fn pending_worker_events(
+        &self,
+        worker_id: Option<&str>,
+    ) -> Result<Vec<WorkerEventEnvelope>> {
+        let rows = match worker_id {
+            Some(worker_id) => {
+                sqlx::query(
+                    "SELECT worker_id, seq_id, emitted_at_ms, payload_json \
+                     FROM worker_event_log \
+                     WHERE applied_at_ms IS NULL AND worker_id = ? \
+                     ORDER BY worker_id ASC, seq_id ASC",
+                )
+                .bind(worker_id)
+                .fetch_all(&self.pool)
+                .await?
+            }
+            None => {
+                sqlx::query(
+                    "SELECT worker_id, seq_id, emitted_at_ms, payload_json \
+                     FROM worker_event_log \
+                     WHERE applied_at_ms IS NULL ORDER BY worker_id ASC, seq_id ASC",
+                )
+                .fetch_all(&self.pool)
+                .await?
+            }
+        };
+        rows.iter().map(worker_event_from_row).collect()
+    }
+
+    /// Record that the workflow runtime consumed `seq_ids` of `worker_id`.
+    ///
+    /// Returns how many rows this call closed. The ledger is the only place the Hub records that
+    /// an event's state-machine effect landed, so `applied_at_ms` must be written *after* the effect
+    /// committed — never before.
+    pub async fn mark_worker_events_applied(
+        &self,
+        worker_id: &str,
+        seq_ids: &[u64],
+        now_ms: i64,
+    ) -> Result<u64> {
+        let mut applied = 0;
+        let mut tx = self.pool.begin().await?;
+        for seq_id in seq_ids {
+            let result = sqlx::query(
+                "UPDATE worker_event_log SET applied_at_ms = COALESCE(applied_at_ms, ?) \
+                 WHERE worker_id = ? AND seq_id = ?",
+            )
+            .bind(now_ms)
+            .bind(worker_id)
+            .bind(*seq_id as i64)
+            .execute(&mut *tx)
+            .await?;
+            applied += result.rows_affected();
+        }
+        tx.commit().await?;
+        Ok(applied)
+    }
+
+    /// How many ingested events of `worker_id` are still waiting for their state-machine effect.
+    pub async fn unapplied_worker_event_count(&self, worker_id: &str) -> Result<i64> {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM worker_event_log \
+             WHERE worker_id = ? AND applied_at_ms IS NULL",
+        )
+        .bind(worker_id)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(count)
+    }
+
+    /// The Hub's current `last_ack_seq_id` for `worker_id`, as reconcile reports it back.
+    pub async fn last_ack_seq_id(&self, worker_id: &str) -> Result<Option<u64>> {
+        let last: Option<i64> =
+            sqlx::query_scalar("SELECT last_ack_seq_id FROM workers WHERE worker_id = ?")
+                .bind(worker_id)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(last.map(|value| value.max(0) as u64))
     }
 
     // -- Stage 1 -> Stage 2: projects, briefs, rounds and attention cards --
@@ -1010,6 +1124,25 @@ impl Db {
         Ok(project_id)
     }
 
+    /// Persist a repository that no Worker owns yet, returning its `project_id`.
+    ///
+    /// A project is usually bound to a Worker at creation; this is the path for the console
+    /// registering a repository before the workstation that holds it has been issued a token.
+    pub async fn insert_project_unbound(&self, name: &str) -> Result<String> {
+        let project_id = format!("project_{}", random_hex(8));
+        sqlx::query(
+            "INSERT INTO projects \
+             (project_id, name, worker_id, current_stage, baseline_facts_json, baseline_commit_sha) \
+             VALUES (?, ?, NULL, ?, NULL, NULL)",
+        )
+        .bind(&project_id)
+        .bind(name)
+        .bind(wire(&WorkflowStage::Discuss, "projects.current_stage")?)
+        .execute(&self.pool)
+        .await?;
+        Ok(project_id)
+    }
+
     /// Load one project with its Stage 1 baseline cache.
     pub async fn project(&self, project_id: &str) -> Result<Option<ProjectRow>> {
         let row = sqlx::query(
@@ -1021,6 +1154,18 @@ impl Db {
         .fetch_optional(&self.pool)
         .await?;
         row.as_ref().map(project_from_row).transpose()
+    }
+
+    /// Every bound project, in bind order — the `GET /api/v1/projects` read model.
+    pub async fn projects(&self) -> Result<Vec<ProjectRow>> {
+        let rows = sqlx::query(
+            "SELECT project_id, name, worker_id, current_stage, baseline_facts_json, \
+                    baseline_commit_sha \
+             FROM projects ORDER BY rowid ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(project_from_row).collect()
     }
 
     /// Store freshly scanned [`RepoBaselineFacts`] on an existing project.
@@ -1113,6 +1258,19 @@ impl Db {
         .fetch_optional(&self.pool)
         .await?;
         row.as_ref().map(brief_from_row).transpose()
+    }
+
+    /// Every brief of `project_id`, newest last — the Stage 1 list read model.
+    pub async fn briefs(&self, project_id: &str) -> Result<Vec<BriefRow>> {
+        let rows = sqlx::query(
+            "SELECT brief_id, project_id, requirement_json, fast_track, stage2_substate, \
+                    active_round \
+             FROM briefs WHERE project_id = ? ORDER BY rowid ASC",
+        )
+        .bind(project_id)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(brief_from_row).collect()
     }
 
     /// Claim one `(brief_id, round)` for the uploader of the Stage 2.1 artifacts.
@@ -2119,11 +2277,54 @@ async fn begin_write(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>, worker_id: &s
     Ok(())
 }
 
-/// `seq_ids` in ascending order, so ingestion order is deterministic whatever the batch order.
-fn sorted(seq_ids: &[u64]) -> Vec<u64> {
-    let mut sorted = seq_ids.to_vec();
-    sorted.sort_unstable();
+/// The batch's envelopes in ascending `seq_id` order, so ingestion order is deterministic whatever
+/// order the Worker sent them in.
+fn sorted_events(events: &[WorkerEventEnvelope]) -> Vec<&WorkerEventEnvelope> {
+    let mut sorted: Vec<&WorkerEventEnvelope> = events.iter().collect();
+    sorted.sort_by_key(|envelope| envelope.seq_id);
     sorted
+}
+
+/// One ledger row, inside the caller's transaction.
+async fn insert_worker_event_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    worker_id: &str,
+    envelope: &WorkerEventEnvelope,
+    payload_json: &str,
+    now_ms: i64,
+) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO worker_event_log \
+         (worker_id, seq_id, event_kind, emitted_at_ms, payload_json, ingested_at_ms, \
+          applied_at_ms) \
+         VALUES (?, ?, ?, ?, ?, ?, NULL) \
+         ON CONFLICT (worker_id, seq_id) DO NOTHING",
+    )
+    .bind(worker_id)
+    .bind(envelope.seq_id as i64)
+    .bind(envelope.event.event_kind())
+    .bind(envelope.emitted_at_ms)
+    .bind(payload_json)
+    .bind(now_ms)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// Read one pending ledger row back as the envelope the runtime consumes.
+fn worker_event_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<WorkerEventEnvelope> {
+    let payload_json: String = row.get("payload_json");
+    let event: WorkerEvent =
+        serde_json::from_str(&payload_json).map_err(|source| DbError::Json {
+            column: "worker_event_log.payload_json",
+            source,
+        })?;
+    Ok(WorkerEventEnvelope {
+        seq_id: row.get::<i64, _>("seq_id").max(0) as u64,
+        worker_id: row.get("worker_id"),
+        emitted_at_ms: row.get::<i64, _>("emitted_at_ms"),
+        event,
+    })
 }
 
 /// Storage-invariant tests.

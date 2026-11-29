@@ -73,6 +73,7 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub mod baseline_scanner;
+pub mod daemon;
 pub mod drivers;
 pub mod explore_compare_runner;
 pub mod hub_link;
@@ -82,6 +83,7 @@ pub mod verify_loop;
 pub mod worktree_mgr;
 
 pub use baseline_scanner::{BaselineScanError, BaselineScanner};
+pub use daemon::{Daemon, DaemonConfig, DaemonError, SessionRegistry};
 pub use explore_compare_runner::{
     ExploreCompareRunner, Stage2IpcEndpoint, Stage2RoundKind, Stage2RunError, Stage2RunOutcome,
     Stage2RunRequest, DEFAULT_STAGE2_TIMEOUT,

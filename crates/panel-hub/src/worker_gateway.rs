@@ -63,11 +63,14 @@ use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+// The upload response is the protocol's type, not a Hub-local one: `panel-worker` deserializes the
+// same definition, so the two sides of `POST /api/v1/worker/events` cannot drift apart.
+pub use panel_protocol::wire::EventsAccepted;
 use panel_protocol::wire::{
     ActiveSessionReport, HubCommand, HubCommandEnvelope, ReconcileDirective, ReconcileSnapshot,
     SessionScope, WorkerEventBatch, WorkerEventEnvelope,
 };
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::Notify;
 
@@ -121,24 +124,6 @@ impl IntoResponse for GatewayError {
     fn into_response(self) -> Response {
         ApiError::internal(self).into_response()
     }
-}
-
-/// The Worker's answer to one `POST /api/v1/worker/events` batch.
-///
-/// `applied_seq_ids` and `ignored_seq_ids` make idempotency observable from the wire: an
-/// overlapping retry reports the duplicates it dropped instead of applying them twice.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EventsAccepted {
-    /// The Worker that uploaded the batch.
-    pub worker_id: String,
-    /// Highest `seq_id` the Hub now considers applied; the Worker may prune up to here.
-    pub last_accepted_seq_id: u64,
-    /// The events this batch applied, in ascending `seq_id` order.
-    pub applied_seq_ids: Vec<u64>,
-    /// The events this batch silently dropped because a previous batch already applied them.
-    pub ignored_seq_ids: Vec<u64>,
-    /// The commands this batch retired from the outbox.
-    pub acked_cmd_ids: Vec<String>,
 }
 
 /// The `GET /api/v1/worker/poll` query string.
@@ -288,13 +273,23 @@ impl WorkerGateway {
         Ok(Some(envelopes))
     }
 
-    /// Apply one Worker batch atomically: retire `ack_cmd_ids`, then apply the events whose
-    /// `seq_id` the Hub has not seen yet, in ascending order.
+    /// Durably ingest one Worker batch: retire `ack_cmd_ids`, record every newly applied event in
+    /// the applied-event ledger, and advance `last_ack_seq_id` — all in one SQLite transaction.
+    ///
+    /// The ledger row commits with the ack, so the events this returns in
+    /// [`EventsAccepted::applied_seq_ids`] are readable back through [`Self::pending_events`] until
+    /// the workflow runtime has actually applied them. That is the whole anti-loss guarantee: the
+    /// ack can never overtake the state-machine effect, because the effect is reconstructible from
+    /// the ledger.
     pub async fn ingest(&self, batch: &WorkerEventBatch) -> Result<EventsAccepted, GatewayError> {
-        let seq_ids: Vec<u64> = batch.events.iter().map(|event| event.seq_id).collect();
         let ingest = self
             .db
-            .ingest_event_batch(&batch.worker_id, &batch.ack_cmd_ids, &seq_ids, now_ms())
+            .ingest_event_batch(
+                &batch.worker_id,
+                &batch.ack_cmd_ids,
+                &batch.events,
+                now_ms(),
+            )
             .await?;
         Ok(EventsAccepted {
             worker_id: batch.worker_id.clone(),
@@ -303,6 +298,37 @@ impl WorkerGateway {
             ignored_seq_ids: ingest.ignored_seq_ids,
             acked_cmd_ids: batch.ack_cmd_ids.clone(),
         })
+    }
+
+    /// Every ingested event of `worker_id` whose state-machine effect has not landed yet.
+    ///
+    /// The replay source: called after every batch, on reconnect reconcile, and at Hub boot, so an
+    /// event that was acked while the runtime could not act on it (a brief not yet persisted, a
+    /// `Stage2EngineUnavailable` boot, a crash between the ledger insert and the effect) is applied
+    /// exactly once later rather than lost.
+    pub async fn pending_events(
+        &self,
+        worker_id: &str,
+    ) -> Result<Vec<WorkerEventEnvelope>, GatewayError> {
+        Ok(self.db.pending_worker_events(Some(worker_id)).await?)
+    }
+
+    /// Every ingested event on the whole Hub whose effect has not landed, in
+    /// `(worker_id, seq_id)` order — the boot and reconcile replay source.
+    pub async fn all_pending_events(&self) -> Result<Vec<WorkerEventEnvelope>, GatewayError> {
+        Ok(self.db.pending_worker_events(None).await?)
+    }
+
+    /// Close the ledger rows of the events the runtime has applied.
+    pub async fn mark_events_applied(
+        &self,
+        worker_id: &str,
+        seq_ids: &[u64],
+    ) -> Result<u64, GatewayError> {
+        Ok(self
+            .db
+            .mark_worker_events_applied(worker_id, seq_ids, now_ms())
+            .await?)
     }
 
     /// Resolve a reconnect [`ReconcileSnapshot`] against the outbox.
@@ -315,6 +341,9 @@ impl WorkerGateway {
         snapshot: &ReconcileSnapshot,
     ) -> Result<ReconcileDirective, GatewayError> {
         let worker_id = snapshot.worker_id.as_str();
+        // The Worker's own `reported_seq_id` is only ever diagnostic: what decides whether an event
+        // still owes a state-machine effect is the Hub's ledger, not the Worker's belief.
+        let pending = self.pending_events(worker_id).await?;
         let unacked = self.db.unacked_outbox_commands(worker_id).await?;
         let mut envelopes = Vec::with_capacity(unacked.len());
         for row in &unacked {
@@ -361,6 +390,11 @@ impl WorkerGateway {
             abort_session_ids,
             keep_waiting_cmd_ids,
             reenqueue_commands,
+            last_ack_seq_id: self.db.last_ack_seq_id(worker_id).await?,
+            replayed_seq_ids: pending
+                .iter()
+                .map(|envelope| envelope.seq_id)
+                .collect(),
             decided_at_ms: now_ms(),
         })
     }
@@ -483,52 +517,37 @@ pub async fn submit_events(
     }
     match state.gateway.ingest(&batch).await {
         Ok(accepted) => {
-            dispatch_workflow_events(&state, &batch, &accepted).await;
+            // The batch is durable at this point. Applying it is a *second* step that the ledger
+            // makes recoverable, so a runtime error here is retried by the next replay instead of
+            // being turned into a response status the Worker would answer by re-sending a batch the
+            // Hub must then ignore as duplicate.
+            apply_pending_events(&state).await;
             (StatusCode::OK, Json(accepted)).into_response()
         }
         Err(err) => err.into_response(),
     }
 }
 
-/// Hand every event this batch *applied* to the workflow runtime, in ascending `seq_id` order.
+/// Apply every event the Hub owes a state-machine effect, in `(worker_id, seq_id)` order.
 ///
-/// [`WorkerGateway::ingest`] owns delivery and `(worker_id, seq_id)` idempotency; the runtime owns
-/// what each event means ([`crate::web_api::WebRuntime::apply_event`], which routes Stage 2 events
-/// to the [`crate::workflow_engine::WorkflowEngine`] and Stage 3/4 events to the
-/// [`crate::web_api::TicketScheduler`]). Only the events whose `seq_id` this batch actually applied
-/// are replayed into it, so a retried batch cannot advance a stage twice.
+/// [`WorkerGateway::ingest`] owns delivery, `(worker_id, seq_id)` deduplication *and* the durable
+/// ledger; the runtime owns what each event means ([`crate::web_api::WebRuntime::apply_pending`],
+/// which routes Stage 2 events to the [`crate::workflow_engine::WorkflowEngine`] and Stage 3/4
+/// events to the [`crate::web_api::TicketScheduler`]).
 ///
-/// A workflow error is logged rather than returned as a response status. The batch is already
-/// durably ingested and `workers.last_ack_seq_id` has already moved past these events, so a `4xx`
-/// or `5xx` here would make the Worker retry a batch the Hub must then *ignore* as a duplicate —
-/// the event could never be re-applied. Each stage step is a compare-and-set, so a step that fails
-/// leaves its state unchanged and recoverable by the next event for that brief.
+/// This is the single application path: a fresh batch, a reconnect reconcile and a Hub boot all
+/// call it, so there is exactly one place where an ingested event becomes state and one place where
+/// the ledger row is closed. An event that fails to apply keeps its ledger row (and is logged), so
+/// the next replay retries it; each stage step is a compare-and-set, so a retry cannot double-apply.
 ///
-/// The dispatch is inline, so the Worker's `200` means "ingested *and* acted on": batches apply in
-/// arrival order and no test or operator has to wait for a background task to see a stage move. The
-/// only slow step inside it is Stage 2.2's `solution-mcp` submission, bounded by
+/// The replay is inline, so a Worker's `200` means "ingested *and* acted on" for the normal case:
+/// batches apply in arrival order and no test or operator has to wait for a background task to see a
+/// stage move. The only slow step inside it is Stage 2.2's `solution-mcp` submission, bounded by
 /// [`crate::mcp_client::McpCallPolicy`]; the minutes-long part of that job is driven in the
 /// background by [`crate::workflow_engine::WorkflowEngine::spawn_driver`].
-async fn dispatch_workflow_events(
-    state: &AppState,
-    batch: &WorkerEventBatch,
-    accepted: &EventsAccepted,
-) {
-    let mut applied: Vec<&WorkerEventEnvelope> = batch
-        .events
-        .iter()
-        .filter(|envelope| accepted.applied_seq_ids.contains(&envelope.seq_id))
-        .collect();
-    applied.sort_by_key(|envelope| envelope.seq_id);
-
-    for envelope in applied {
-        if let Err(error) = state.web.apply_event(&envelope.event).await {
-            eprintln!(
-                "panel-hub: ingested worker event `{}` seq {} but could not apply it: {error}",
-                envelope.event.event_kind(),
-                envelope.seq_id
-            );
-        }
+pub(crate) async fn apply_pending_events(state: &AppState) {
+    if let Err(error) = state.web.apply_pending(&state.gateway).await {
+        eprintln!("panel-hub: could not replay the applied-event ledger: {error}");
     }
 }
 
@@ -541,6 +560,11 @@ pub async fn reconcile(
     if let Some(rejection) = worker_mismatch(&node, &snapshot.worker_id) {
         return rejection;
     }
+    // Reconcile is the Worker's "I may have missed something" moment, so it is also the Hub's:
+    // anything still sitting in the applied-event ledger is applied *before* the directive is
+    // computed, so `replayed_seq_ids` answers with what the Hub still owes rather than with what it
+    // owed a moment ago.
+    apply_pending_events(&state).await;
     match state.gateway.reconcile_directive(&snapshot).await {
         Ok(directive) => (StatusCode::OK, Json(directive)).into_response(),
         Err(err) => err.into_response(),

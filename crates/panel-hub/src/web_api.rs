@@ -5,6 +5,12 @@
 //!
 //! | Route | What it answers |
 //! | :--- | :--- |
+//! | `POST /api/v1/projects` | bind a repository to a Worker (Stage 1 entry point) |
+//! | `GET /api/v1/projects` | every bound project with its Stage 1 baseline |
+//! | `GET /api/v1/projects/{project_id}` | one project, its baseline facts and its briefs |
+//! | `POST /api/v1/projects/{project_id}/briefs` | freeze a `RequirementBrief` and open Stage 2 |
+//! | `GET /api/v1/projects/{project_id}/briefs` | the project's briefs |
+//! | `GET /api/v1/briefs/{brief_id}` | one brief: its round, report, DAG and open cards |
 //! | `GET /api/v1/attention-inbox` | the open `AttentionCard`s, ranked by ROI, plus their Quick Batches |
 //! | `POST /api/v1/attention-inbox/{card_id}/resolve` | one Commander decision |
 //! | `POST /api/v1/attention-inbox/batch-resolve` | one Quick Batch decision |
@@ -92,8 +98,8 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use panel_protocol::domain::{
     AcceptanceBundle, AttentionCard, AttentionKind, AttentionOption, AttentionPriorityFactors,
-    AttentionResolution, AttentionResolutionKind, AttentionStatus, AttentionTier, QuestionAnswer,
-    TicketDAGDraft, TicketSpec,
+    AttentionResolution, AttentionResolutionKind, AttentionStatus, AttentionTier, ComparisonReport,
+    QuestionAnswer, RepoBaselineFacts, RequirementBrief, TicketDAGDraft, TicketSpec,
 };
 use panel_protocol::state::{Stage2SubState, TicketStatus, WorkflowStage};
 use panel_protocol::wire::{
@@ -298,6 +304,161 @@ impl Default for SchedulerConfig {
             max_verify_retries: DEFAULT_MAX_VERIFY_RETRIES,
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Stage 1: projects, briefs, and the read models `panel-web` needs
+// ---------------------------------------------------------------------------
+
+/// `POST /api/v1/projects`: bind a repository to the Worker that owns it.
+///
+/// This is the Stage 1 entry point `docs/specs/m2-panel-hub.md` names under `/api/v1/projects/*`.
+/// Without it a `RequirementBrief` could never be frozen from the console: `projects` is what a
+/// brief hangs off, and `WorkflowEngine::register_project` was library-only until now.
+#[derive(Debug, Clone, Deserialize)]
+pub struct CreateProjectRequest {
+    /// Human-facing repository name, e.g. `panel`.
+    pub name: String,
+    /// The Worker that owns the checkout. Absent binds the project to no Worker, which only the
+    /// baseline upload path can fill in later.
+    #[serde(default)]
+    pub worker_id: Option<String>,
+}
+
+/// One project as the console lists it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ProjectResponse {
+    /// Stable project identifier.
+    pub project_id: String,
+    /// Human-facing name.
+    pub name: String,
+    /// The Worker that owns the checkout, when one is bound.
+    pub worker_id: Option<String>,
+    /// The macro stage the project sits in.
+    pub current_stage: WorkflowStage,
+    /// The commit the last baseline scan reported.
+    pub baseline_commit_sha: Option<String>,
+    /// The sanitized baseline facts, once a Worker has uploaded them.
+    pub baseline_facts: Option<RepoBaselineFacts>,
+}
+
+impl From<&crate::db::ProjectRow> for ProjectResponse {
+    fn from(row: &crate::db::ProjectRow) -> Self {
+        Self {
+            project_id: row.project_id.clone(),
+            name: row.name.clone(),
+            worker_id: row.worker_id.clone(),
+            current_stage: row.current_stage,
+            baseline_commit_sha: row.baseline_commit_sha.clone(),
+            baseline_facts: row.baseline_facts.clone(),
+        }
+    }
+}
+
+/// One brief as the console lists it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct BriefSummary {
+    /// Stable brief identifier.
+    pub brief_id: String,
+    /// The project it belongs to.
+    pub project_id: String,
+    /// The frozen Stage 1 requirement.
+    pub requirement: RequirementBrief,
+    /// Whether Stage 2 skips the blind external proposal.
+    pub fast_track: bool,
+    /// Where Stage 2 stands.
+    pub stage2_substate: Stage2SubState,
+    /// The 1-based round in flight.
+    pub active_round: u32,
+}
+
+impl From<&crate::db::BriefRow> for BriefSummary {
+    fn from(row: &crate::db::BriefRow) -> Self {
+        Self {
+            brief_id: row.brief_id.clone(),
+            project_id: row.project_id.clone(),
+            requirement: row.requirement.clone(),
+            fast_track: row.fast_track,
+            stage2_substate: row.stage2_substate,
+            active_round: row.active_round,
+        }
+    }
+}
+
+/// `POST /api/v1/projects/{project_id}/briefs`: freeze the Stage 1 output and open Stage 2.
+///
+/// The body is the requirement the console edited, plus the commit Stage 2's read-only snapshot is
+/// detached at. Freezing is `WorkflowEngine::freeze_brief`: the brief reaches `WorkerExploring` and
+/// `HubCommand::DispatchExplore` is queued for the project's Worker.
+#[derive(Debug, Clone, Deserialize)]
+pub struct CreateBriefRequest {
+    /// The Stage 1 requirement to freeze.
+    pub brief: RequirementBrief,
+    /// The commit the Stage 2 snapshot is detached at.
+    pub head_commit_sha: String,
+}
+
+/// What freezing a brief answered: the brief plus the directive it queued.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CreateBriefReply {
+    /// The brief as persisted.
+    pub brief: BriefSummary,
+    /// The `DispatchExplore` now sitting in the Worker's outbox.
+    pub command: panel_protocol::wire::HubCommandEnvelope,
+}
+
+/// One Stage 2 round, as the Spec Studio renders it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct RoundResponse {
+    /// The 1-based round number.
+    pub round: u32,
+    /// The commit the exploration ran at.
+    pub head_commit_sha: Option<String>,
+    /// Whether Stage 2.1's artifacts have landed.
+    pub has_worker_proposal: bool,
+    /// The `solution-mcp` job solving this round, when one was submitted.
+    pub mcp_task_id: Option<String>,
+    /// Whether the blind external proposal has landed.
+    pub has_mcp_proposal: bool,
+    /// The validated decision package, once Stage 2.3 finished.
+    pub comparison_report: Option<ComparisonReport>,
+}
+
+/// One ticket of the brief's DAG, as the ticket board renders it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TicketResponse {
+    /// Ticket identifier.
+    pub ticket_id: String,
+    /// Where it stands.
+    pub status: TicketStatus,
+    /// Ticket identifiers it waits on.
+    pub depends_on: Vec<String>,
+    /// The frozen work item.
+    pub spec: TicketSpec,
+    /// The commit it landed as, once `Succeeded`.
+    pub integration_commit_sha: Option<String>,
+}
+
+/// `GET /api/v1/projects/{project_id}`: one project plus the briefs frozen against it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ProjectDetailResponse {
+    /// The project and its Stage 1 baseline.
+    pub project: ProjectResponse,
+    /// The briefs frozen against it, oldest first.
+    pub briefs: Vec<BriefSummary>,
+}
+
+/// `GET /api/v1/briefs/{brief_id}`: everything the Spec Studio and the ticket board need.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct BriefDetailResponse {
+    /// The brief itself.
+    pub brief: BriefSummary,
+    /// The round in flight.
+    pub round: Option<RoundResponse>,
+    /// The frozen DAG, in declaration order; empty until the spec is frozen.
+    pub tickets: Vec<TicketResponse>,
+    /// The brief's `Open` attention cards, so the console can link straight to the decision.
+    pub open_cards: Vec<AttentionCard>,
 }
 
 /// The Stage 3 ticket DAG scheduler and the Stage 4 acceptance pipeline.
@@ -1365,6 +1526,54 @@ impl WebRuntime {
         Ok(self.ranker.rank(cards, &graphs, now_ms))
     }
 
+    /// Apply every ingested event the Hub still owes a state-machine effect, in
+    /// `(worker_id, seq_id)` order, closing each ledger row as it lands.
+    ///
+    /// This is the recoverable half of ingestion. [`crate::worker_gateway::WorkerGateway::ingest`]
+    /// commits the ack, the ledger rows and `last_ack_seq_id` in one transaction; this method is
+    /// what turns those ledger rows into state, and it is called after every batch, on reconnect
+    /// reconcile and at Hub boot. An event whose application fails keeps its row — so it is retried
+    /// by the next call instead of being lost — and the failure is reported rather than swallowed,
+    /// because a ledger that never drains is the one condition an operator must see.
+    ///
+    /// Every stage step is a compare-and-set ([`crate::db::Db::claim_stage2_explore`],
+    /// [`crate::db::Db::transition_ticket`], …), so re-applying an event whose first attempt
+    /// partially succeeded is safe: the halves that landed are refused and the rest proceed.
+    pub async fn apply_pending(
+        &self,
+        gateway: &WorkerGateway,
+    ) -> Result<Vec<u64>, HubError> {
+        let pending = gateway.all_pending_events().await?;
+        let mut applied = Vec::new();
+        let mut first_error: Option<HubError> = None;
+        for envelope in pending {
+            match self.apply_event(&envelope.event).await {
+                Ok(()) => {
+                    gateway
+                        .mark_events_applied(&envelope.worker_id, &[envelope.seq_id])
+                        .await?;
+                    applied.push(envelope.seq_id);
+                }
+                Err(error) => {
+                    eprintln!(
+                        "panel-hub: ingested worker event `{}` seq {} of {} but could not apply it: \
+                         {error}",
+                        envelope.event.event_kind(),
+                        envelope.seq_id,
+                        envelope.worker_id
+                    );
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                }
+            }
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(applied),
+        }
+    }
+
     /// Apply one ingested Worker event, publishing the frames the console needs.
     ///
     /// Stage 2 events go to the [`WorkflowEngine`] (which may leave a `solution-mcp` job in flight,
@@ -1393,6 +1602,148 @@ impl WebRuntime {
                 Ok(())
             }
         }
+    }
+
+    // -- Stage 1 surface ---------------------------------------------------
+
+    /// Bind a repository to `worker_id` (or to no Worker) and return the new project row.
+    ///
+    /// # Errors
+    ///
+    /// [`HubError::UnknownWorker`] when the named Worker does not exist: a project pointed at a
+    /// denominator that is not there would have nowhere to dispatch a brief.
+    pub async fn register_project(
+        &self,
+        name: &str,
+        worker_id: Option<&str>,
+    ) -> Result<ProjectResponse, HubError> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(HubError::InvalidRequest(
+                "a project needs a name".to_string(),
+            ));
+        }
+        let worker_id = match worker_id {
+            Some(worker_id) => {
+                if self.db.worker_by_id(worker_id).await?.is_none() {
+                    return Err(HubError::UnknownWorker(worker_id.to_string()));
+                }
+                Some(worker_id)
+            }
+            None => None,
+        };
+        let project_id = match worker_id {
+            Some(worker_id) => self.db.insert_project(name, worker_id).await?,
+            None => self.db.insert_project_unbound(name).await?,
+        };
+        let row = self
+            .db
+            .project(&project_id)
+            .await?
+            .ok_or_else(|| HubError::UnknownProject(project_id.clone()))?;
+        Ok(ProjectResponse::from(&row))
+    }
+
+    /// Every bound project.
+    pub async fn projects(&self) -> Result<Vec<ProjectResponse>, HubError> {
+        Ok(self
+            .db
+            .projects()
+            .await?
+            .iter()
+            .map(ProjectResponse::from)
+            .collect())
+    }
+
+    /// One project with its briefs.
+    pub async fn project_detail(
+        &self,
+        project_id: &str,
+    ) -> Result<(ProjectResponse, Vec<BriefSummary>), HubError> {
+        let row = self
+            .db
+            .project(project_id)
+            .await?
+            .ok_or_else(|| HubError::UnknownProject(project_id.to_string()))?;
+        let briefs = self
+            .db
+            .briefs(project_id)
+            .await?
+            .iter()
+            .map(BriefSummary::from)
+            .collect();
+        Ok((ProjectResponse::from(&row), briefs))
+    }
+
+    /// Freeze a Stage 1 brief and open Stage 2, returning the brief and the queued directive.
+    ///
+    /// Requires the Stage 2 engine ([`Self::attach_stage2_engine`]): freezing is the engine's step,
+    /// and a Hub booted without a `solution-mcp` client must say so instead of half-applying it.
+    pub async fn freeze_brief(
+        &self,
+        brief: &RequirementBrief,
+        head_commit_sha: &str,
+    ) -> Result<CreateBriefReply, HubError> {
+        let engine = self
+            .engine
+            .as_ref()
+            .ok_or(HubError::Stage2EngineUnavailable)?;
+        if self.db.project(&brief.project_id).await?.is_none() {
+            return Err(HubError::UnknownProject(brief.project_id.clone()));
+        }
+        let command = engine.freeze_brief(brief, head_commit_sha).await?;
+        let row = self
+            .db
+            .brief(&brief.brief_id)
+            .await?
+            .ok_or_else(|| HubError::UnknownBrief(brief.brief_id.clone()))?;
+        Ok(CreateBriefReply {
+            brief: BriefSummary::from(&row),
+            command,
+        })
+    }
+
+    /// One brief with its round, its DAG and its open cards — the Spec Studio read model.
+    pub async fn brief_detail(&self, brief_id: &str) -> Result<BriefDetailResponse, HubError> {
+        let row = self
+            .db
+            .brief(brief_id)
+            .await?
+            .ok_or_else(|| HubError::UnknownBrief(brief_id.to_string()))?;
+        let round = self.db.stage2_round(brief_id, row.active_round).await?;
+        let tickets = self
+            .db
+            .tickets(brief_id)
+            .await?
+            .into_iter()
+            .map(|ticket| TicketResponse {
+                ticket_id: ticket.ticket_id,
+                status: ticket.status,
+                depends_on: ticket.depends_on,
+                spec: ticket.spec,
+                integration_commit_sha: ticket.integration_commit_sha,
+            })
+            .collect();
+        let open_cards = self
+            .db
+            .brief_attention_cards(brief_id)
+            .await?
+            .into_iter()
+            .filter(|card| card.status == AttentionStatus::Open)
+            .collect();
+        Ok(BriefDetailResponse {
+            brief: BriefSummary::from(&row),
+            round: round.map(|round| RoundResponse {
+                round: round.round,
+                head_commit_sha: round.head_commit_sha,
+                has_worker_proposal: round.worker_proposal.is_some(),
+                mcp_task_id: round.mcp_task_id,
+                has_mcp_proposal: round.mcp_proposal.is_some(),
+                comparison_report: round.comparison_report,
+            }),
+            tickets,
+            open_cards,
+        })
     }
 
     /// Resolve one card, routing the decision to the service that owns its option.
@@ -1764,6 +2115,77 @@ fn stage2_brief_id(event: &WorkerEvent) -> Option<&str> {
 // Handlers
 // ---------------------------------------------------------------------------
 
+/// `POST /api/v1/projects`: bind a repository to the Worker that owns it.
+pub async fn create_project_route(
+    State(state): State<AppState>,
+    _session: WebSession,
+    Json(request): Json<CreateProjectRequest>,
+) -> Result<(StatusCode, Json<ProjectResponse>), WebError> {
+    let project = state
+        .web
+        .register_project(&request.name, request.worker_id.as_deref())
+        .await?;
+    Ok((StatusCode::CREATED, Json(project)))
+}
+
+/// `GET /api/v1/projects`: every bound project with its Stage 1 baseline.
+pub async fn list_projects_route(
+    State(state): State<AppState>,
+    _session: WebSession,
+) -> Result<Json<Vec<ProjectResponse>>, WebError> {
+    Ok(Json(state.web.projects().await?))
+}
+
+/// `GET /api/v1/projects/{project_id}`: one project, its baseline and its briefs.
+pub async fn project_detail_route(
+    State(state): State<AppState>,
+    Path(project_id): Path<String>,
+    _session: WebSession,
+) -> Result<Json<ProjectDetailResponse>, WebError> {
+    let (project, briefs) = state.web.project_detail(&project_id).await?;
+    Ok(Json(ProjectDetailResponse { project, briefs }))
+}
+
+/// `POST /api/v1/projects/{project_id}/briefs`: freeze the Stage 1 output and open Stage 2.
+pub async fn create_brief_route(
+    State(state): State<AppState>,
+    Path(project_id): Path<String>,
+    _session: WebSession,
+    Json(request): Json<CreateBriefRequest>,
+) -> Result<(StatusCode, Json<CreateBriefReply>), WebError> {
+    if request.brief.project_id != project_id {
+        return Err(WebError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "project_mismatch",
+            "the brief names a different project than the route",
+        ));
+    }
+    let reply = state
+        .web
+        .freeze_brief(&request.brief, &request.head_commit_sha)
+        .await?;
+    Ok((StatusCode::CREATED, Json(reply)))
+}
+
+/// `GET /api/v1/projects/{project_id}/briefs`: the project's briefs.
+pub async fn list_briefs_route(
+    State(state): State<AppState>,
+    Path(project_id): Path<String>,
+    _session: WebSession,
+) -> Result<Json<Vec<BriefSummary>>, WebError> {
+    let (_project, briefs) = state.web.project_detail(&project_id).await?;
+    Ok(Json(briefs))
+}
+
+/// `GET /api/v1/briefs/{brief_id}`: the round, the DAG and the open decisions of one brief.
+pub async fn brief_detail_route(
+    State(state): State<AppState>,
+    Path(brief_id): Path<String>,
+    _session: WebSession,
+) -> Result<Json<BriefDetailResponse>, WebError> {
+    Ok(Json(state.web.brief_detail(&brief_id).await?))
+}
+
 /// `GET /api/v1/attention-inbox`: the open cards, ranked, with their Quick Batches.
 pub async fn attention_inbox(
     State(state): State<AppState>,
@@ -1932,9 +2354,10 @@ mod tests {
     //! Commander's side is `GET /api/v1/attention-inbox`, the two resolve endpoints and
     //! `GET /api/v1/events/stream`, always through the real router over a real SQLite WAL database.
     //!
-    //! Two things are *set up* rather than exercised, because this ticket ships no endpoint for them:
-    //! the Web user and Worker node token (issued through M2-T1's admin routes in production), and
-    //! freezing the Stage 1 brief (`WorkflowEngine::freeze_brief`, Stage 1's own step).
+    //! Stage 1 crosses the same seam: the project is bound through `POST /api/v1/projects` and the
+    //! brief is frozen through `POST /api/v1/projects/{project_id}/briefs`, so a Stage 2 flow runs
+    //! from the console's first click to the `DispatchTicket` poll with no in-process shortcut. Only
+    //! the Web user and the Worker node token are seeded through the admin routes an operator uses.
 
     use super::*;
     use crate::auth::CSRF_HEADER;
@@ -1968,7 +2391,6 @@ mod tests {
 
     struct Harness {
         _dir: tempfile::TempDir,
-        state: AppState,
         app: Router,
         worker_id: String,
         node_token: String,
@@ -2001,7 +2423,6 @@ mod tests {
 
         let mut harness = Harness {
             _dir: dir,
-            state,
             app,
             worker_id: String::new(),
             node_token: String::new(),
@@ -2016,17 +2437,12 @@ mod tests {
         harness.cookie = cookie;
         harness.csrf = csrf;
 
-        // The Worker credential comes from the admin route an operator uses, and the repository is
-        // then bound to it — a Stage 1 step this ticket ships no route for.
+        // The Worker credential and the project binding both come from the admin/Stage 1 routes an
+        // operator and the console use.
         let (worker_id, node_token) = harness.issue_worker_token().await;
         harness.worker_id = worker_id.clone();
         harness.node_token = node_token;
-        harness.project_id = harness
-            .state
-            .db
-            .insert_project("panel", &worker_id)
-            .await
-            .expect("project");
+        harness.project_id = harness.bind_project("panel").await;
         harness.brief.project_id = harness.project_id.clone();
         harness
     }
@@ -2280,6 +2696,28 @@ mod tests {
             parse(&body)
         }
 
+        /// `POST /api/v1/worker/reconcile`: the reconnect alignment the Worker runs on boot.
+        async fn reconcile(&self) -> (StatusCode, Value) {
+            let snapshot = panel_protocol::wire::ReconcileSnapshot {
+                worker_id: self.worker_id.clone(),
+                reported_seq_id: self.seq.get(),
+                last_ack_seq_id: 0,
+                active_sessions: Vec::new(),
+                reported_at_ms: now_ms(),
+            };
+            let request = Request::builder()
+                .method("POST")
+                .uri("/api/v1/worker/reconcile")
+                .header(header::AUTHORIZATION, format!("Bearer {}", self.node_token))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_string(&snapshot).expect("serialize snapshot"),
+                ))
+                .expect("request");
+            let (status, _headers, body) = self.send(request).await;
+            (status, body)
+        }
+
         fn envelope(&self, event: WorkerEvent) -> WorkerEventEnvelope {
             let seq_id = self.seq.get() + 1;
             self.seq.set(seq_id);
@@ -2318,19 +2756,51 @@ mod tests {
 
         // -- Stage 1 setup and the Stage 2 round ----------------------------
 
-        /// Freeze `brief` and open its first Stage 2 round, asserting the exploration is dispatched.
+        /// `POST /api/v1/projects`: bind a repository to this harness's Worker.
+        async fn bind_project(&self, name: &str) -> String {
+            let (status, body) = self
+                .post_json(
+                    "/api/v1/projects",
+                    &json!({ "name": name, "worker_id": self.worker_id }),
+                )
+                .await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            assert_eq!(body["worker_id"], json!(self.worker_id));
+            assert_eq!(body["current_stage"], json!("discuss"));
+            body["project_id"]
+                .as_str()
+                .expect("project id")
+                .to_string()
+        }
+
+        /// Freeze `brief` through `POST /api/v1/projects/{project_id}/briefs`, then take the
+        /// `DispatchExplore` it queued off the Worker long poll.
         ///
-        /// Stage 1's own step: this ticket ships no endpoint for it, so the test calls the engine.
-        /// The `DispatchExplore` it enqueues is picked up and acknowledged here, so every later poll
-        /// only shows what the stage change under test dispatched.
+        /// The `DispatchExplore` is acknowledged here, so every later poll only shows what the stage
+        /// change under test dispatched.
         async fn freeze(&self, brief: &RequirementBrief) {
-            self.state
-                .web
-                .stage2_engine()
-                .expect("a Stage 2 engine is attached")
-                .freeze_brief(brief, HEAD_COMMIT)
-                .await
-                .expect("freeze the brief");
+            let (status, body) = self
+                .post_json(
+                    &format!("/api/v1/projects/{}/briefs", brief.project_id),
+                    &json!({ "brief": brief, "head_commit_sha": HEAD_COMMIT }),
+                )
+                .await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            assert_eq!(body["brief"]["brief_id"], json!(brief.brief_id));
+            assert_eq!(
+                body["brief"]["stage2_substate"],
+                json!("worker_exploring"),
+                "freezing opens Stage 2 in its entry state: {body}"
+            );
+            assert_eq!(body["brief"]["active_round"], json!(1));
+            assert!(
+                matches!(
+                    body["command"]["command"]["type"].as_str(),
+                    Some("dispatch_explore")
+                ),
+                "freezing queues the round-1 exploration: {body}"
+            );
+
             let commands = self.poll().await;
             assert!(
                 commands.iter().any(|command| matches!(
@@ -3272,6 +3742,143 @@ mod tests {
             }
         }
         frames
+    }
+
+    // -- Stage 1: the console's entry points ---------------------------------
+
+    /// `POST /api/v1/projects` … `GET /api/v1/briefs/{brief_id}`: the whole Stage 1 / Stage 2 read
+    /// surface `panel-web` needs, driven only through the router.
+    #[tokio::test]
+    async fn the_stage1_surface_binds_a_project_freezes_a_brief_and_reads_it_back() {
+        let h = harness().await;
+        let project_id = h.bind_project("panel-web").await;
+
+        let (status, projects) = h.get_json("/api/v1/projects").await;
+        assert_eq!(status, StatusCode::OK);
+        let listed = projects
+            .as_array()
+            .expect("projects")
+            .iter()
+            .find(|project| project["project_id"] == json!(project_id))
+            .unwrap_or_else(|| panic!("the new project is listed: {projects}"))
+            .clone();
+        assert_eq!(listed["name"], json!("panel-web"));
+        assert_eq!(listed["worker_id"], json!(h.worker_id));
+        assert_eq!(listed["current_stage"], json!("discuss"));
+        assert!(
+            listed["baseline_facts"].is_null(),
+            "a repository with no uploaded baseline carries none: {listed}"
+        );
+
+        let (status, detail) = h
+            .get_json(&format!("/api/v1/projects/{project_id}"))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(detail["project"]["project_id"], json!(project_id));
+        assert_eq!(detail["briefs"], json!([]), "no brief is frozen yet");
+
+        // Freeze a brief against it; Stage 2 opens in `WorkerExploring` and round 1 is dispatched.
+        let mut brief = sample_brief(true);
+        brief.brief_id = "brief-stage1".to_string();
+        brief.project_id = project_id.clone();
+        h.freeze(&brief).await;
+
+        let (status, briefs) = h
+            .get_json(&format!("/api/v1/projects/{project_id}/briefs"))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(briefs.as_array().expect("briefs").len(), 1, "{briefs}");
+        assert_eq!(briefs[0]["brief_id"], json!("brief-stage1"));
+
+        let (status, brief) = h.get_json("/api/v1/briefs/brief-stage1").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(brief["brief"]["stage2_substate"], json!("worker_exploring"));
+        assert_eq!(brief["round"]["round"], json!(1));
+        assert_eq!(brief["round"]["head_commit_sha"], json!(HEAD_COMMIT));
+        assert_eq!(brief["round"]["has_worker_proposal"], json!(false));
+        assert!(brief["round"]["comparison_report"].is_null());
+        assert_eq!(brief["tickets"], json!([]), "nothing is frozen yet");
+        assert_eq!(brief["open_cards"], json!([]));
+
+        // Freezing advanced the project one Stage 1 step, which the project read model exposes.
+        let (status, detail) = h
+            .get_json(&format!("/api/v1/projects/{project_id}"))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(detail["project"]["current_stage"], json!("specify"));
+    }
+
+    /// The apply ledger closes the ack-before-apply window: an event the Hub acknowledged while it
+    /// could not apply it is replayed until its effect lands, and the reconcile directive reports
+    /// both the Hub's `last_ack_seq_id` and what it still owes.
+    #[tokio::test]
+    async fn an_acked_event_whose_effect_failed_is_replayed_until_it_lands() {
+        let h = harness().await;
+        let project_id = h.bind_project("panel-replay").await;
+
+        // Stage 2.1's completion for a brief nobody has frozen: the ingest transaction commits the
+        // ack, but the engine cannot apply it (`UnknownBrief`).
+        let accepted = h
+            .publish(vec![WorkerEvent::Stage2ExploreCompleted(
+                Stage2ExploreCompletedEvent {
+                    brief_id: "brief-late".to_string(),
+                    proposal_round: 1,
+                    repo_facts: sample_repo_facts(),
+                    worker_proposal: sample_worker_proposal(),
+                },
+            )])
+            .await;
+        assert_eq!(
+            accepted.applied_seq_ids,
+            vec![1],
+            "the batch is ingested and acknowledged"
+        );
+
+        let (status, directive) = h.reconcile().await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            directive["last_ack_seq_id"],
+            json!(1),
+            "the Hub's ingestion position has moved past the event"
+        );
+        assert_eq!(
+            directive["replayed_seq_ids"],
+            json!([1]),
+            "and it is still owed a state-machine effect: {directive}"
+        );
+
+        // Now the brief exists, so the owed effect is applicable.
+        let mut brief = sample_brief(true);
+        brief.brief_id = "brief-late".to_string();
+        brief.project_id = project_id.clone();
+        h.freeze(&brief).await;
+
+        let (status, directive) = h.reconcile().await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            directive["replayed_seq_ids"],
+            json!([]),
+            "the replay applied the owed event: {directive}"
+        );
+
+        // The effect is visible on the wire: fast-track Stage 2.1 answers with the comparison.
+        let commands = h.poll().await;
+        assert!(
+            commands.iter().any(|command| matches!(
+                command,
+                HubCommand::DispatchCompare(command)
+                    if command.brief.brief_id == "brief-late" && command.proposal_round == 1
+            )),
+            "the replayed explore-completed event dispatched Stage 2.3: {commands:?}"
+        );
+
+        let (status, brief_view) = h.get_json("/api/v1/briefs/brief-late").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            brief_view["round"]["has_worker_proposal"],
+            json!(true),
+            "the replayed event recorded the round's artifacts: {brief_view}"
+        );
     }
 
     /// One SSE frame's event name and JSON payload; `None` for a keep-alive comment.

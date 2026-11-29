@@ -31,7 +31,6 @@ use panel_protocol::{
 };
 use reqwest::StatusCode;
 use rusqlite::{params, Connection, OptionalExtension};
-use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
 use crate::{now_unix_millis, panel_home_dir};
@@ -354,15 +353,13 @@ impl HubLinkError {
 // Offline WAL queue
 // ---------------------------------------------------------------------------
 
-/// The Hub's answer to `POST /api/v1/worker/events`.
+/// The Hub's answer to `POST /api/v1/worker/events`, as `panel-protocol` defines it.
 ///
-/// `last_accepted_seq_id` is the Hub's new `last_ack_seq_id`; the Worker retires everything up to
-/// it, so an overlapping retry (`[1, 2, 3]` then `[2, 3, 4]`) never re-applies an event.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WorkerEventsAck {
-    /// The highest `seq_id` the Hub has applied.
-    pub last_accepted_seq_id: u64,
-}
+/// The Worker only reads `last_accepted_seq_id` — the Hub's new `last_ack_seq_id`, up to which the
+/// local WAL queue is retired — but the type is the protocol's single definition rather than a
+/// hand-copied subset, so a change on the Hub side cannot silently leave this crate parsing a
+/// stale envelope.
+pub use panel_protocol::wire::EventsAccepted as WorkerEventsAck;
 
 /// One upload batch the Hub accepted.
 #[derive(Debug, Clone, PartialEq)]
@@ -692,6 +689,14 @@ impl HubLink {
     /// The config this link was built with.
     pub fn config(&self) -> &HubLinkConfig {
         &self.config
+    }
+
+    /// The offline WAL queue, for assertions that need the buffered envelopes themselves.
+    ///
+    /// Durability is the queue's contract, so a test (or a diagnostic) reads what is owed rather
+    /// than inferring it from the link's lifecycle state.
+    pub fn queue(&self) -> std::sync::MutexGuard<'_, OutboundEventQueue> {
+        self.lock_queue()
     }
 
     /// The current lifecycle state.
@@ -1355,6 +1360,8 @@ mod tests {
                     abort_session_ids: Vec::new(),
                     keep_waiting_cmd_ids: Vec::new(),
                     reenqueue_commands: Vec::new(),
+                    last_ack_seq_id: Some(0),
+                    replayed_seq_ids: Vec::new(),
                     decided_at_ms: 1_700_000_000_000,
                 };
                 (HttpStatus::OK, Json(directive)).into_response()
@@ -1375,12 +1382,18 @@ mod tests {
                 ));
                 let highest = batch.highest_seq_id().unwrap_or(0);
                 let ceiling = stub.events_ack_ceiling.load(Ordering::SeqCst);
+                // The stub renders the full protocol envelope the Hub sends, not a subset: that is
+                // what proves the Worker parses the shipped contract rather than a private copy.
                 let ack = WorkerEventsAck {
+                    worker_id: WORKER_ID.to_string(),
                     last_accepted_seq_id: if ceiling == 0 {
                         highest
                     } else {
                         highest.min(ceiling)
                     },
+                    applied_seq_ids: batch.events.iter().map(|event| event.seq_id).collect(),
+                    ignored_seq_ids: Vec::new(),
+                    acked_cmd_ids: batch.ack_cmd_ids.clone(),
                 };
                 (HttpStatus::OK, Json(ack)).into_response()
             }

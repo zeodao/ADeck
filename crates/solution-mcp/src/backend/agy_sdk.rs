@@ -45,6 +45,23 @@ const STDIO_GRACE: Duration = Duration::from_secs(5);
 /// How much of the runner's `stderr` is quoted back in a failure diagnostic.
 const STDERR_EXCERPT_CHARS: usize = 2_000;
 
+/// Where the shipped runner script lives, when `SOLUTION_MCP_RUNNER_PATH` is not set.
+///
+/// The installed layout is the one that matters for a deployed binary: `runners/agy_runner.py`
+/// next to the `solution-mcp` executable. Development and tests fall back to the crate directory,
+/// which is where the script is checked in.
+pub fn default_runner_path() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let candidate = dir.join("runners/agy_runner.py");
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("runners/agy_runner.py")
+}
+
 /// Supervises one `agy_runner.py` child process per [`SolutionBackend::generate_proposal`] call.
 #[derive(Debug, Clone)]
 pub struct AntigravitySdkBackend {
@@ -61,8 +78,24 @@ impl AntigravitySdkBackend {
     pub fn from_python_runner(job_timeout: Duration) -> Self {
         let runner = std::env::var_os(RUNNER_PATH_ENV)
             .map(PathBuf::from)
-            .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("runners/agy_runner.py"));
+            .unwrap_or_else(default_runner_path);
         Self::with_python_runner(runner, job_timeout)
+    }
+
+    /// The program the runner is started with (`python3` for the shipped script).
+    pub fn program(&self) -> &Path {
+        &self.program
+    }
+
+    /// The arguments the runner is started with; the script path is the first one for
+    /// [`Self::from_python_runner`] / [`Self::with_python_runner`].
+    pub fn args(&self) -> &[String] {
+        &self.args
+    }
+
+    /// The runner script this backend executes, when it runs a Python script.
+    pub fn runner_script(&self) -> Option<&str> {
+        self.args.first().map(String::as_str)
     }
 
     /// A specific Python runner script, started as `python3 <runner>`.
