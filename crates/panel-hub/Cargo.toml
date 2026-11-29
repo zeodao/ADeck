@@ -12,6 +12,9 @@ axum = { version = "0.8", default-features = false, features = ["http1", "json",
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite"] }
 
+# M1 contract: the Hub ↔ Worker envelopes, reconcile frames and stage payloads.
+panel-protocol = { path = "../panel-protocol" }
+
 # Domain A (Web user): Argon2id password hashing + session/CSRF tokens.
 argon2 = "0.5"
 # Domain B (Worker node): Node Tokens are stored as bare SHA-256 digests.
