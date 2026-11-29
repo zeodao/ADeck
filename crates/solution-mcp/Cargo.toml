@@ -1,0 +1,22 @@
+[package]
+name = "solution-mcp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "External Domain C MCP server: Bearer-token auth, per-token concurrency quota, async job manager, and the submit/get/refine solution JSON-RPC tools"
+publish = false
+
+[dependencies]
+async-trait = "0.1"
+axum = "0.8"
+panel-protocol = { path = "../panel-protocol" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+
+[dev-dependencies]
+http-body-util = "0.1"
+tower = { version = "0.5", features = ["util"] }
