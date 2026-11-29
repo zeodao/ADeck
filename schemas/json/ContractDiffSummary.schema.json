@@ -1,0 +1,61 @@
+{
+  "$defs": {
+    "ContractChange": {
+      "description": "How a public contract item changed between the target branch and the integration branch.",
+      "oneOf": [
+        {
+          "const": "added",
+          "description": "The item is new.",
+          "type": "string"
+        },
+        {
+          "const": "removed",
+          "description": "The item is gone.",
+          "type": "string"
+        },
+        {
+          "const": "signature_changed",
+          "description": "The item exists on both sides with a different signature.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "A signature-level change to one public contract item.\n\nSignatures are bodiless, so Stage 4 can be rendered on the public console without leaking\nprivate implementation code.",
+  "properties": {
+    "after_signature": {
+      "description": "The signature after the change, when it exists.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "before_signature": {
+      "description": "The signature before the change, when it existed.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "change": {
+      "$ref": "#/$defs/ContractChange",
+      "description": "What kind of change happened."
+    },
+    "item_path": {
+      "description": "Fully qualified item path, e.g. `panel_protocol::state::TicketStatus`.",
+      "type": "string"
+    },
+    "path": {
+      "description": "`<REPO_ROOT>/…` path of the declaring file.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "path",
+    "item_path",
+    "change"
+  ],
+  "title": "ContractDiffSummary",
+  "type": "object"
+}

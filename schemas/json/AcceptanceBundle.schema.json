@@ -1,0 +1,241 @@
+{
+  "$defs": {
+    "ContractChange": {
+      "description": "How a public contract item changed between the target branch and the integration branch.",
+      "oneOf": [
+        {
+          "const": "added",
+          "description": "The item is new.",
+          "type": "string"
+        },
+        {
+          "const": "removed",
+          "description": "The item is gone.",
+          "type": "string"
+        },
+        {
+          "const": "signature_changed",
+          "description": "The item exists on both sides with a different signature.",
+          "type": "string"
+        }
+      ]
+    },
+    "ContractDiffSummary": {
+      "description": "A signature-level change to one public contract item.\n\nSignatures are bodiless, so Stage 4 can be rendered on the public console without leaking\nprivate implementation code.",
+      "properties": {
+        "after_signature": {
+          "description": "The signature after the change, when it exists.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "before_signature": {
+          "description": "The signature before the change, when it existed.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "change": {
+          "$ref": "#/$defs/ContractChange",
+          "description": "What kind of change happened."
+        },
+        "item_path": {
+          "description": "Fully qualified item path, e.g. `panel_protocol::state::TicketStatus`.",
+          "type": "string"
+        },
+        "path": {
+          "description": "`<REPO_ROOT>/…` path of the declaring file.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "item_path",
+        "change"
+      ],
+      "type": "object"
+    },
+    "FileDiffSummary": {
+      "description": "Sanitized statistics for one changed file, taken from `git diff --stat`.",
+      "properties": {
+        "additions": {
+          "description": "Added line count.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "deletions": {
+          "description": "Deleted line count.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "path": {
+          "description": "`<REPO_ROOT>/…` path of the changed file.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "additions",
+        "deletions"
+      ],
+      "type": "object"
+    },
+    "VerifyCmdResult": {
+      "description": "The outcome of one verification command.",
+      "properties": {
+        "command": {
+          "description": "The command that ran.",
+          "type": "string"
+        },
+        "duration_ms": {
+          "description": "Wall-clock duration in milliseconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "exit_code": {
+          "description": "Its process exit code.",
+          "format": "int32",
+          "type": "integer"
+        },
+        "log_tail": {
+          "description": "Sanitized tail of the command's output.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "command",
+        "exit_code",
+        "duration_ms",
+        "log_tail"
+      ],
+      "type": "object"
+    },
+    "VerifyPhase": {
+      "description": "Which verification pass produced a [`VerifyReport`].",
+      "oneOf": [
+        {
+          "const": "phase_a",
+          "description": "Phase A: the ticket's own worktree.",
+          "type": "string"
+        },
+        {
+          "const": "phase_b",
+          "description": "Phase B: the integration branch under `IntegrationMergeLock`.",
+          "type": "string"
+        },
+        {
+          "const": "global_acceptance",
+          "description": "The Stage 4 `global_acceptance_cmds` run.",
+          "type": "string"
+        }
+      ]
+    },
+    "VerifyReport": {
+      "description": "The verification evidence for one ticket phase or for the Stage 4 acceptance run.",
+      "properties": {
+        "passed": {
+          "description": "Whether every command exited `0`.",
+          "type": "boolean"
+        },
+        "phase": {
+          "$ref": "#/$defs/VerifyPhase",
+          "description": "Which pass produced this report."
+        },
+        "ran_at_ms": {
+          "description": "Timestamp of the run in Unix milliseconds.",
+          "format": "int64",
+          "type": "integer"
+        },
+        "results": {
+          "description": "Per-command results, in the order the commands ran.",
+          "items": {
+            "$ref": "#/$defs/VerifyCmdResult"
+          },
+          "type": "array"
+        },
+        "ticket_id": {
+          "description": "The ticket verified; absent for the Stage 4 global acceptance run.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "phase",
+        "results",
+        "passed",
+        "ran_at_ms"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "The sanitized Stage 4 sign-off package.",
+  "properties": {
+    "brief_id": {
+      "description": "The requirement being accepted.",
+      "type": "string"
+    },
+    "contract_diffs": {
+      "description": "Public contract signature diffs.",
+      "items": {
+        "$ref": "#/$defs/ContractDiffSummary"
+      },
+      "type": "array"
+    },
+    "file_diffs": {
+      "description": "Per-file diff statistics against the target branch.",
+      "items": {
+        "$ref": "#/$defs/FileDiffSummary"
+      },
+      "type": "array"
+    },
+    "generated_at_ms": {
+      "description": "Generation timestamp in Unix milliseconds.",
+      "format": "int64",
+      "type": "integer"
+    },
+    "global_verify_report": {
+      "$ref": "#/$defs/VerifyReport",
+      "description": "The Stage 4 `global_acceptance_cmds` evidence."
+    },
+    "head_commit_sha": {
+      "description": "The commit the integration branch reached.",
+      "type": "string"
+    },
+    "integration_branch": {
+      "description": "`panel/<brief_id>/integration`.",
+      "type": "string"
+    },
+    "project_id": {
+      "description": "Owning project identifier.",
+      "type": "string"
+    },
+    "ticket_reports": {
+      "description": "The Phase A/Phase B evidence for every ticket in the brief.",
+      "items": {
+        "$ref": "#/$defs/VerifyReport"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "project_id",
+    "brief_id",
+    "head_commit_sha",
+    "integration_branch",
+    "file_diffs",
+    "contract_diffs",
+    "ticket_reports",
+    "global_verify_report",
+    "generated_at_ms"
+  ],
+  "title": "AcceptanceBundle",
+  "type": "object"
+}

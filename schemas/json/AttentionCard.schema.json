@@ -1,0 +1,236 @@
+{
+  "$defs": {
+    "AttentionKind": {
+      "description": "What kind of human decision an [`AttentionCard`] requests.",
+      "oneOf": [
+        {
+          "const": "stage2_spec_gate",
+          "description": "Approve, reject, or refine the Stage 2 spec and ticket DAG.",
+          "type": "string"
+        },
+        {
+          "const": "stage3_blocked_question",
+          "description": "Answer a Stage 3 blocked question or Tier 2 gate.",
+          "type": "string"
+        },
+        {
+          "const": "tier2_approval_gate",
+          "description": "Approve a Tier 2 high-risk operation.",
+          "type": "string"
+        },
+        {
+          "const": "stage4_sign_off",
+          "description": "Sign off the Stage 4 [`AcceptanceBundle`].",
+          "type": "string"
+        },
+        {
+          "const": "degraded_recovery",
+          "description": "Recover from a degraded external `solution-mcp`.",
+          "type": "string"
+        }
+      ]
+    },
+    "AttentionOption": {
+      "description": "One answer the Commander may choose on an [`AttentionCard`].",
+      "properties": {
+        "description": {
+          "description": "What choosing this option does.",
+          "type": "string"
+        },
+        "label": {
+          "description": "Button label.",
+          "type": "string"
+        },
+        "option_id": {
+          "description": "Stable option identifier echoed back in the resolution.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "option_id",
+        "label",
+        "description"
+      ],
+      "type": "object"
+    },
+    "AttentionPriorityFactors": {
+      "description": "The ranking inputs behind an [`AttentionCard`]'s `priority_score`.",
+      "properties": {
+        "business_priority": {
+          "description": "Weight of the user's business priority.",
+          "format": "float",
+          "type": "number"
+        },
+        "downstream_blocked_count": {
+          "description": "Total transitively downstream tickets this decision unblocks.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "quick_win_speed": {
+          "description": "Weight of how fast this decision is to make.",
+          "format": "float",
+          "type": "number"
+        },
+        "stage_weight": {
+          "description": "Weight of the workflow stage the decision unblocks.",
+          "format": "float",
+          "type": "number"
+        },
+        "wait_age_ms": {
+          "description": "How long the card has been open, in milliseconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "downstream_blocked_count",
+        "stage_weight",
+        "quick_win_speed",
+        "business_priority",
+        "wait_age_ms"
+      ],
+      "type": "object"
+    },
+    "AttentionStatus": {
+      "description": "The lifecycle state of an [`AttentionCard`].",
+      "oneOf": [
+        {
+          "const": "open",
+          "description": "Waiting for the Commander.",
+          "type": "string"
+        },
+        {
+          "const": "resolved",
+          "description": "Decided by the Commander.",
+          "type": "string"
+        },
+        {
+          "const": "superseded",
+          "description": "Obsoleted by a new Stage 2 round.",
+          "type": "string"
+        }
+      ]
+    },
+    "AttentionTier": {
+      "description": "The urgency tier of an [`AttentionCard`].",
+      "oneOf": [
+        {
+          "const": "tier_1",
+          "description": "Binary or enum confirmation; eligible for Quick Batch.",
+          "type": "string"
+        },
+        {
+          "const": "tier_2",
+          "description": "High-risk operation requiring individual review.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "A structured human decision request shown in the Attention Inbox.",
+  "properties": {
+    "batch_group_id": {
+      "description": "Shared group id for Quick Batch resolution, when the card is homogeneous.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "brief_id": {
+      "description": "The requirement this card belongs to.",
+      "type": "string"
+    },
+    "card_id": {
+      "description": "Card identifier.",
+      "type": "string"
+    },
+    "created_at_ms": {
+      "description": "Creation timestamp in Unix milliseconds.",
+      "format": "int64",
+      "type": "integer"
+    },
+    "kind": {
+      "$ref": "#/$defs/AttentionKind",
+      "description": "What kind of decision is requested."
+    },
+    "options": {
+      "description": "The answers offered.",
+      "items": {
+        "$ref": "#/$defs/AttentionOption"
+      },
+      "type": "array"
+    },
+    "priority": {
+      "$ref": "#/$defs/AttentionPriorityFactors",
+      "description": "The ranking inputs behind `priority_score`."
+    },
+    "priority_score": {
+      "description": "The computed ROI score used to sort the inbox.",
+      "format": "double",
+      "type": "number"
+    },
+    "project_id": {
+      "description": "Owning project identifier.",
+      "type": "string"
+    },
+    "proposal_round": {
+      "description": "The Stage 2 round this card belongs to, when stage-scoped.",
+      "format": "uint32",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "question": {
+      "description": "The decision question.",
+      "type": "string"
+    },
+    "resolved_at_ms": {
+      "description": "Resolution timestamp in Unix milliseconds.",
+      "format": "int64",
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "status": {
+      "$ref": "#/$defs/AttentionStatus",
+      "description": "The card's lifecycle state."
+    },
+    "ticket_id": {
+      "description": "The Stage 3 ticket this card belongs to, when ticket-scoped.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "tier": {
+      "$ref": "#/$defs/AttentionTier",
+      "description": "The card's urgency tier."
+    },
+    "title": {
+      "description": "Short human-facing title.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "card_id",
+    "project_id",
+    "brief_id",
+    "kind",
+    "tier",
+    "status",
+    "title",
+    "question",
+    "options",
+    "priority",
+    "priority_score",
+    "created_at_ms"
+  ],
+  "title": "AttentionCard",
+  "type": "object"
+}

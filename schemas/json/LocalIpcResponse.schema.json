@@ -1,0 +1,963 @@
+{
+  "$defs": {
+    "AdoptedIdea": {
+      "description": "A high-value `McpProposal` design point the Worker adopted into the synthesis.",
+      "properties": {
+        "idea": {
+          "description": "The adopted idea.",
+          "type": "string"
+        },
+        "rationale": {
+          "description": "Why it improves the synthesized proposal.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "idea",
+        "rationale"
+      ],
+      "type": "object"
+    },
+    "AssumptionProvenance": {
+      "description": "How a proposal premise was established.",
+      "oneOf": [
+        {
+          "const": "verified_in_repo",
+          "description": "Confirmed against `SanitizedRepoFacts`.",
+          "type": "string"
+        },
+        {
+          "const": "inferred",
+          "description": "Unconfirmed; the Worker must reality-check it in Stage 2.3.",
+          "type": "string"
+        }
+      ]
+    },
+    "AttentionResolution": {
+      "description": "The Commander's decision on an [`AttentionCard`].",
+      "properties": {
+        "card_id": {
+          "description": "The card being resolved.",
+          "type": "string"
+        },
+        "chosen_option_id": {
+          "description": "The option the Commander chose, when the card offered options.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "note": {
+          "description": "Free-form note from the Commander.",
+          "type": "string"
+        },
+        "open_question_answers": {
+          "description": "Answers to the card's mandatory open questions.",
+          "items": {
+            "$ref": "#/$defs/QuestionAnswer"
+          },
+          "type": "array"
+        },
+        "resolution_kind": {
+          "$ref": "#/$defs/AttentionResolutionKind",
+          "description": "How the card left the inbox."
+        },
+        "resolved_at_ms": {
+          "description": "Resolution timestamp in Unix milliseconds.",
+          "format": "int64",
+          "type": "integer"
+        },
+        "resolved_by": {
+          "description": "Who resolved the card.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "card_id",
+        "resolution_kind",
+        "open_question_answers",
+        "note",
+        "resolved_by",
+        "resolved_at_ms"
+      ],
+      "type": "object"
+    },
+    "AttentionResolutionKind": {
+      "description": "How an [`AttentionCard`] left the inbox; the kind of an [`AttentionResolution`].\n\nDistinct from [`AttentionStatus`]: the status is the card's own lifecycle field, while this\nrecords what the resolution did to it.",
+      "oneOf": [
+        {
+          "const": "resolved",
+          "description": "The Commander decided.",
+          "type": "string"
+        },
+        {
+          "const": "superseded",
+          "description": "A new Stage 2 round obsoleted the card.",
+          "type": "string"
+        }
+      ]
+    },
+    "ComparisonReport": {
+      "description": "The complete Stage 2 decision package submitted by the Worker.",
+      "properties": {
+        "adopted_from_mcp": {
+          "description": "External ideas adopted into the synthesis.",
+          "items": {
+            "$ref": "#/$defs/AdoptedIdea"
+          },
+          "type": "array"
+        },
+        "brief_id": {
+          "description": "The requirement this round belongs to.",
+          "type": "string"
+        },
+        "execution_plan": {
+          "$ref": "#/$defs/TicketDAGDraft",
+          "description": "The executable ticket graph proposed alongside the synthesis."
+        },
+        "fast_track": {
+          "description": "Mirrors `RequirementBrief::fast_track`.",
+          "type": "boolean"
+        },
+        "head_commit_sha": {
+          "description": "Commit the round explored.",
+          "type": "string"
+        },
+        "mcp_proposal": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProposalBody"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The blind external proposal; absent in fast-track mode."
+        },
+        "mcp_steelman_strengths": {
+          "description": "Genuine strengths of the external proposal, stated before any criticism.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "open_questions": {
+          "description": "Questions the Commander must answer before approval.",
+          "items": {
+            "$ref": "#/$defs/OpenQuestion"
+          },
+          "type": "array"
+        },
+        "parent_round": {
+          "description": "The round this one supersedes, when the Commander asked for another pass.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "project_id": {
+          "description": "Owning project identifier.",
+          "type": "string"
+        },
+        "proposal_round": {
+          "description": "1-based Stage 2 round this report was produced in.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "reality_checks": {
+          "description": "Reality checks of the external proposal's assumptions.",
+          "items": {
+            "$ref": "#/$defs/RealityCheckItem"
+          },
+          "type": "array"
+        },
+        "rejected_from_mcp": {
+          "description": "External ideas rejected with code evidence.",
+          "items": {
+            "$ref": "#/$defs/RejectedIdea"
+          },
+          "type": "array"
+        },
+        "schema_version": {
+          "description": "Always [`STAGE2_SCHEMA_VERSION`].",
+          "type": "string"
+        },
+        "synthesized_proposal": {
+          "$ref": "#/$defs/ProposalBody",
+          "description": "The unified design combining both proposals."
+        },
+        "worker_proposal": {
+          "$ref": "#/$defs/ProposalBody",
+          "description": "The Worker's own proposal, authored with full access to the source tree."
+        }
+      },
+      "required": [
+        "schema_version",
+        "project_id",
+        "brief_id",
+        "proposal_round",
+        "head_commit_sha",
+        "fast_track",
+        "worker_proposal",
+        "reality_checks",
+        "mcp_steelman_strengths",
+        "adopted_from_mcp",
+        "rejected_from_mcp",
+        "synthesized_proposal",
+        "execution_plan",
+        "open_questions"
+      ],
+      "type": "object"
+    },
+    "ContractItemKind": {
+      "description": "Kinds of public contract items carried by `SanitizedRepoFacts`.",
+      "oneOf": [
+        {
+          "const": "struct",
+          "description": "A struct definition.",
+          "type": "string"
+        },
+        {
+          "const": "enum",
+          "description": "An enum definition.",
+          "type": "string"
+        },
+        {
+          "const": "trait",
+          "description": "A trait definition.",
+          "type": "string"
+        },
+        {
+          "const": "function",
+          "description": "A function signature.",
+          "type": "string"
+        },
+        {
+          "const": "type_alias",
+          "description": "A type alias.",
+          "type": "string"
+        }
+      ]
+    },
+    "EstimatedScope": {
+      "description": "The expected size of a proposed change.",
+      "properties": {
+        "complexity": {
+          "$ref": "#/$defs/ScopeComplexity",
+          "description": "Coarse complexity class."
+        },
+        "estimated_ticket_count": {
+          "description": "Rough number of Stage 3 tickets expected.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "modules_touched": {
+          "description": "`<REPO_ROOT>/…` modules the change would touch.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "complexity",
+        "modules_touched",
+        "estimated_ticket_count"
+      ],
+      "type": "object"
+    },
+    "HeartbeatAcknowledged": {
+      "description": "`200` answer to an unmanaged heartbeat.",
+      "properties": {
+        "acknowledged_seq_id": {
+          "description": "The heartbeat sequence the Worker recorded.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "session_id": {
+          "description": "The session acknowledged.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id",
+        "acknowledged_seq_id"
+      ],
+      "type": "object"
+    },
+    "HumanAskAnswer": {
+      "description": "`200` answer to a human `ask`: the Commander's resolution of the resulting card.",
+      "properties": {
+        "resolution": {
+          "$ref": "#/$defs/AttentionResolution",
+          "description": "The resolution, including the chosen option."
+        }
+      },
+      "required": [
+        "resolution"
+      ],
+      "type": "object"
+    },
+    "IpcValidationErrorResponse": {
+      "description": "The `422 Unprocessable Entity` body: every reason the submission was rejected, at once, so a\nsingle repair round can fix them all instead of failing one rule at a time.",
+      "properties": {
+        "session_id": {
+          "description": "The session whose submission was rejected, when the request carried one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "description": "Always [`LocalIpcProtocol::UNPROCESSABLE_ENTITY`]; restated in the body so a client that\nonly logs payloads still records the status.",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "violations": {
+          "description": "The violations, ordered by validator then by field.",
+          "items": {
+            "$ref": "#/$defs/ViolationEntry"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "status",
+        "violations"
+      ],
+      "type": "object"
+    },
+    "OpenQuestion": {
+      "description": "A question the Commander must answer before the spec can be frozen.",
+      "properties": {
+        "answer": {
+          "description": "The Commander's answer, once given.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "mandatory": {
+          "description": "When true, `Approve & Freeze Spec` stays blocked until answered.",
+          "type": "boolean"
+        },
+        "options": {
+          "description": "The answers offered to the Commander.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "question": {
+          "description": "The question text.",
+          "type": "string"
+        },
+        "question_id": {
+          "description": "Question identifier, stable across rounds for the same brief.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "question_id",
+        "question",
+        "options",
+        "mandatory"
+      ],
+      "type": "object"
+    },
+    "ProposalAssumption": {
+      "description": "A single premise of a proposal, tagged with whether the repository proved it.",
+      "properties": {
+        "provenance": {
+          "$ref": "#/$defs/AssumptionProvenance",
+          "description": "How the premise was established."
+        },
+        "statement": {
+          "description": "The premise itself.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "statement",
+        "provenance"
+      ],
+      "type": "object"
+    },
+    "ProposalBody": {
+      "description": "The homogeneous proposal schema shared by `WorkerProposal`, `McpProposal`, and\n`SynthesizedProposal`.\n\n`solution-mcp` sees only `RequirementBrief` plus `SanitizedRepoFacts`, so every unverified\npremise it states must be tagged `AssumptionProvenance::Inferred`.",
+      "properties": {
+        "architecture_changes": {
+          "description": "Proposed architectural changes.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "assumptions": {
+          "description": "Explicit premises, each tagged with its provenance.",
+          "items": {
+            "$ref": "#/$defs/ProposalAssumption"
+          },
+          "type": "array"
+        },
+        "estimated_scope": {
+          "$ref": "#/$defs/EstimatedScope",
+          "description": "Expected size of the change."
+        },
+        "interface_and_data_flow": {
+          "description": "Interfaces and the data flow between them.",
+          "type": "string"
+        },
+        "risks_and_mitigations": {
+          "description": "Risks with their mitigations.",
+          "items": {
+            "$ref": "#/$defs/RiskMitigation"
+          },
+          "type": "array"
+        },
+        "understanding": {
+          "description": "The author's restatement of the requirement.",
+          "type": "string"
+        },
+        "ux_or_interaction_design": {
+          "description": "UX or interaction consequences of the change.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "understanding",
+        "architecture_changes",
+        "interface_and_data_flow",
+        "ux_or_interaction_design",
+        "assumptions",
+        "risks_and_mitigations",
+        "estimated_scope"
+      ],
+      "type": "object"
+    },
+    "PublicContractFact": {
+      "description": "A single public contract signature in the sanitized facts.",
+      "properties": {
+        "item_kind": {
+          "$ref": "#/$defs/ContractItemKind",
+          "description": "Kind of the declared item."
+        },
+        "path": {
+          "description": "`<REPO_ROOT>/…` path of the declaring file.",
+          "type": "string"
+        },
+        "signature": {
+          "description": "The signature, without any body.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "item_kind",
+        "signature"
+      ],
+      "type": "object"
+    },
+    "QuestionAnswer": {
+      "description": "One answer to an [`OpenQuestion`] recorded by an [`AttentionResolution`].",
+      "properties": {
+        "answer": {
+          "description": "The Commander's answer.",
+          "type": "string"
+        },
+        "question_id": {
+          "description": "The question answered.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "question_id",
+        "answer"
+      ],
+      "type": "object"
+    },
+    "RealityCheckItem": {
+      "description": "One Stage 2.3 verification of an `McpProposal` assumption against real source code.",
+      "properties": {
+        "assumption": {
+          "description": "The external assumption being checked.",
+          "type": "string"
+        },
+        "code_reference": {
+          "description": "`<REPO_ROOT>/path:line` evidence for the verdict.",
+          "type": "string"
+        },
+        "note": {
+          "description": "Optional explanation.",
+          "type": "string"
+        },
+        "verdict": {
+          "$ref": "#/$defs/RealityVerdict",
+          "description": "The verdict the Worker reached."
+        }
+      },
+      "required": [
+        "assumption",
+        "verdict",
+        "code_reference",
+        "note"
+      ],
+      "type": "object"
+    },
+    "RealityVerdict": {
+      "description": "The verdict of a Stage 2.3 reality check.",
+      "oneOf": [
+        {
+          "const": "verified",
+          "description": "The assumption holds in the real repository.",
+          "type": "string"
+        },
+        {
+          "const": "conflict",
+          "description": "The assumption contradicts existing code.",
+          "type": "string"
+        },
+        {
+          "const": "infeasible",
+          "description": "The assumption cannot be implemented in this repository.",
+          "type": "string"
+        },
+        {
+          "const": "missing_dep",
+          "description": "A dependency the assumption relies on is absent.",
+          "type": "string"
+        }
+      ]
+    },
+    "RejectedIdea": {
+      "description": "An `McpProposal` idea the Worker rejected on the evidence of real code.\n\n`code_reference` must be a `<REPO_ROOT>/path:line` citation, so a rejection can never be a\nbare opinion.",
+      "properties": {
+        "code_reference": {
+          "description": "`<REPO_ROOT>/path:line` evidence of the conflict.",
+          "type": "string"
+        },
+        "idea": {
+          "description": "The rejected idea.",
+          "type": "string"
+        },
+        "reason": {
+          "description": "Why the evidence defeats the idea.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "idea",
+        "code_reference",
+        "reason"
+      ],
+      "type": "object"
+    },
+    "RiskMitigation": {
+      "description": "A risk paired with the mitigation the proposal relies on.",
+      "properties": {
+        "mitigation": {
+          "description": "How the proposal mitigates it.",
+          "type": "string"
+        },
+        "risk": {
+          "description": "The risk.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "risk",
+        "mitigation"
+      ],
+      "type": "object"
+    },
+    "SanitizedRepoFacts": {
+      "description": "Requirement-specific objective facts extracted during Stage 2.1, capped at 24 KB.\n\n`public_contracts` carries bodiless type/trait/interface signatures only: the sanitizer\nblocks implementation bodies before these facts leave the work PC.",
+      "properties": {
+        "brief_id": {
+          "description": "The requirement these facts were extracted for.",
+          "type": "string"
+        },
+        "constraints_and_debt": {
+          "description": "Architectural constraints and known debt the solution must accommodate.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "head_commit_sha": {
+          "description": "Commit the facts were extracted at.",
+          "type": "string"
+        },
+        "public_contracts": {
+          "description": "Public contract facts for the targeted modules.",
+          "items": {
+            "$ref": "#/$defs/PublicContractFact"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "brief_id",
+        "head_commit_sha",
+        "public_contracts",
+        "constraints_and_debt"
+      ],
+      "type": "object"
+    },
+    "ScopeComplexity": {
+      "description": "Coarse complexity class of a proposed change.",
+      "oneOf": [
+        {
+          "const": "small",
+          "description": "A single small change.",
+          "type": "string"
+        },
+        {
+          "const": "medium",
+          "description": "A multi-file change within one module.",
+          "type": "string"
+        },
+        {
+          "const": "large",
+          "description": "A cross-module change.",
+          "type": "string"
+        }
+      ]
+    },
+    "Stage2CompareAccepted": {
+      "description": "`200` answer to a Stage 2.3 submission, echoing the scrubbed artifact.",
+      "properties": {
+        "scrubbed_report": {
+          "$ref": "#/$defs/ComparisonReport",
+          "description": "The path-rewritten report the Hub will receive."
+        },
+        "session_id": {
+          "description": "The session that submitted.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id",
+        "scrubbed_report"
+      ],
+      "type": "object"
+    },
+    "Stage2ExploreAccepted": {
+      "description": "`200` answer to a Stage 2.1 submission, echoing the scrubbed artifact.",
+      "properties": {
+        "scrubbed_repo_facts": {
+          "$ref": "#/$defs/SanitizedRepoFacts",
+          "description": "The path-rewritten facts the Hub will receive."
+        },
+        "scrubbed_worker_proposal": {
+          "$ref": "#/$defs/ProposalBody",
+          "description": "The path-rewritten proposal the Hub will receive."
+        },
+        "session_id": {
+          "description": "The session that submitted.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id",
+        "scrubbed_repo_facts",
+        "scrubbed_worker_proposal"
+      ],
+      "type": "object"
+    },
+    "TicketDAGDraft": {
+      "description": "The executable ticket graph produced in Stage 2 and frozen at `SpecFrozen`.",
+      "properties": {
+        "brief_id": {
+          "description": "The requirement this graph implements.",
+          "type": "string"
+        },
+        "tickets": {
+          "description": "The draft tickets.",
+          "items": {
+            "$ref": "#/$defs/TicketDraftItem"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "brief_id",
+        "tickets"
+      ],
+      "type": "object"
+    },
+    "TicketDraftItem": {
+      "description": "One draft ticket in the Stage 2 ticket graph.",
+      "properties": {
+        "acceptance_criteria": {
+          "description": "Observable criteria the ticket must satisfy.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "depends_on": {
+          "description": "Ticket identifiers this ticket waits on.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "objective": {
+          "description": "What the ticket must accomplish.",
+          "type": "string"
+        },
+        "owned_paths": {
+          "description": "Glob patterns this ticket exclusively owns.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "shared_readonly_paths": {
+          "description": "Paths the ticket may read but not write.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "ticket_id": {
+          "description": "Ticket identifier, unique within the draft.",
+          "type": "string"
+        },
+        "title": {
+          "description": "Short human-facing title.",
+          "type": "string"
+        },
+        "verify_cmds": {
+          "description": "Commands that must pass before the ticket may reach `Succeeded`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "ticket_id",
+        "title",
+        "objective",
+        "depends_on",
+        "owned_paths",
+        "shared_readonly_paths",
+        "verify_cmds",
+        "acceptance_criteria"
+      ],
+      "type": "object"
+    },
+    "Tier2Decision": {
+      "description": "The local policy verdict on a high-risk operation.",
+      "oneOf": [
+        {
+          "const": "allow",
+          "description": "The operation is inside the ticket's boundary; run it.",
+          "type": "string"
+        },
+        {
+          "const": "block",
+          "description": "The operation is forbidden by policy; never run it.",
+          "type": "string"
+        },
+        {
+          "const": "await_human_approval",
+          "description": "The operation needs a Commander approval card before it may run.",
+          "type": "string"
+        }
+      ]
+    },
+    "Tier2GateDecision": {
+      "description": "`200` answer to a Tier 2 gate check.",
+      "properties": {
+        "decision": {
+          "$ref": "#/$defs/Tier2Decision",
+          "description": "The verdict."
+        },
+        "reason": {
+          "description": "Why the policy reached it, so the agent can rephrase or stop.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "decision",
+        "reason"
+      ],
+      "type": "object"
+    },
+    "ViolationEntry": {
+      "description": "One field-level violation, phrased so an agent can repair it in-turn.\n\n`field_path` is a JSON path into the submitted artifact (e.g.\n`execution_plan.tickets[0].owned_paths`), `code` is a stable machine-readable rule name, and\n`remediation_hint` states what to change. `pi-panel-bridge` renders\n`[source] field_path: message (Hint: remediation_hint)` into `isError: true`.",
+      "properties": {
+        "code": {
+          "description": "Stable machine-readable rule name, e.g. `dag.cycle_detected`.",
+          "type": "string"
+        },
+        "field_path": {
+          "description": "JSON path of the offending field in the submitted artifact.",
+          "type": "string"
+        },
+        "message": {
+          "description": "What is wrong, in one sentence.",
+          "type": "string"
+        },
+        "remediation_hint": {
+          "description": "What to change so the next submission passes.",
+          "type": "string"
+        },
+        "source": {
+          "$ref": "#/$defs/ViolationSource",
+          "description": "Which validator rejected the field."
+        }
+      },
+      "required": [
+        "source",
+        "field_path",
+        "code",
+        "message",
+        "remediation_hint"
+      ],
+      "type": "object"
+    },
+    "ViolationSource": {
+      "description": "Which validator produced a [`ViolationEntry`].",
+      "oneOf": [
+        {
+          "const": "schema",
+          "description": "Serde/JSON Schema shape violation.",
+          "type": "string"
+        },
+        {
+          "const": "dag",
+          "description": "`TicketDAGDraft::validate` violation.",
+          "type": "string"
+        },
+        {
+          "const": "report",
+          "description": "`ComparisonReport::validate` violation.",
+          "type": "string"
+        },
+        {
+          "const": "sanitizer",
+          "description": "Three-layer sanitizer violation.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "One Worker → L1 IPC response.\n\n[`LocalIpcResponse::Violations`] is the `422` answer for any endpoint; every other variant is\na `200`. See [`LocalIpcResponse::http_status`].",
+  "oneOf": [
+    {
+      "description": "The exploration submission was scrubbed and accepted.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/Stage2ExploreAccepted"
+        },
+        "type": {
+          "const": "stage2_explore_accepted",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "The comparison submission was scrubbed and accepted.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/Stage2CompareAccepted"
+        },
+        "type": {
+          "const": "stage2_compare_accepted",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "The Tier 2 gate check produced a policy decision.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/Tier2GateDecision"
+        },
+        "type": {
+          "const": "tier2_gate_resolved",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "The Commander answered the agent's question.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/HumanAskAnswer"
+        },
+        "type": {
+          "const": "human_answered",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "The heartbeat was recorded.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/HeartbeatAcknowledged"
+        },
+        "type": {
+          "const": "heartbeat_acknowledged",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "The submission was rejected; the agent must repair these fields in-turn.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/IpcValidationErrorResponse"
+        },
+        "type": {
+          "const": "violations",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "type": "object"
+    }
+  ],
+  "title": "LocalIpcResponse"
+}
