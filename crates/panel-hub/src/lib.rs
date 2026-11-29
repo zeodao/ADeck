@@ -7,8 +7,12 @@
 //!   Worker `Node Token`s (SHA-256 digests with instant revocation).
 //! * [`worker_gateway`] — the `25 s` long poll, the persistent `outbox_commands` delivery queue,
 //!   `(worker_id, seq_id)` idempotent ingestion, and reconnect reconciliation.
-//! * `workflow_engine` / `mcp_client` (M2-T3), and `attention_ranker` / `web_api` (M2-T4) build on
-//!   [`router`] and [`AppState`]; [`router`] is the single composition point they extend.
+//! * [`workflow_engine`] — the Stage 1 → Stage 2 state machine: brief freezing, the blind
+//!   dual-proposal round, `FailedDegraded` recovery, and `round + 1` re-exploration.
+//! * [`mcp_client`] — [`BlindMcpClient`], the outbound `solution-mcp` client whose signature
+//!   physically isolates the `WorkerProposal` from the external model.
+//! * `attention_ranker` / `web_api` (M2-T4) build on [`router`] and [`AppState`]; [`router`] is the
+//!   single composition point they extend.
 //!
 //! The HTTP surface is three disjoint islands — public login, the Web-session island, and the
 //! Worker-token island — so a route cannot be added to a domain without naming that domain's
@@ -32,8 +36,12 @@
 //! [`worker_gateway`]'s. The session, logout and worker-token list routes exist because
 //! `panel-web` (M5-T1) owns only `packages/panel-web/**`: without a CSRF re-bootstrap, a logout and
 //! a worker list it cannot implement its Auth/Tokens view. The Attention Inbox
-//! (`/api/v1/attention-inbox`) and the workflow APIs arrive with M2-T3..T4, which extend
+//! (`/api/v1/attention-inbox`) and the Stage 2 workflow APIs arrive with M2-T4, which extends
 //! [`router`].
+//!
+//! [`AppState::workflow_engine`] is how the Stage 2 engine joins that composition: it borrows the
+//! Hub's [`Db`] and the *same* [`WorkerGateway`], so a `DispatchExplore` enqueued by the engine
+//! wakes a suspended Worker long poll exactly like any other directive.
 
 #![forbid(unsafe_code)]
 // The ticket's lint bar, enforced in-source: clippy fails on any new warning whether or not the
@@ -42,7 +50,9 @@
 
 pub mod auth;
 pub mod db;
+pub mod mcp_client;
 pub mod worker_gateway;
+pub mod workflow_engine;
 
 pub use auth::{
     issue_worker_token, list_worker_tokens, login, logout, require_web_session,
@@ -50,14 +60,145 @@ pub use auth::{
     AuthService, ClientAddressSource, LoginRequest, LoginResponse, WebSession, WorkerNode,
 };
 pub use db::{Db, DbError};
+pub use mcp_client::{BlindMcpClient, McpCallPolicy, McpJobTicket};
 pub use worker_gateway::{
     clamp_timeout_secs, poll_commands, reconcile, session_binding, submit_events, EventsAccepted,
     GatewayError, PollQuery, SessionBinding, WorkerGateway, DEFAULT_POLL_TIMEOUT_SECS,
     LONG_POLL_CEILING_SECS,
 };
+pub use workflow_engine::{
+    Stage2Decision, Stage2Reply, Stage2Step, WorkflowEngine, CARD_OPTION_APPROVE_AND_FREEZE,
+    CARD_OPTION_DEGRADE_TO_SINGLE_PROPOSAL, CARD_OPTION_REFINE_MCP_SOLUTION,
+    CARD_OPTION_REJECT_AND_RE_EXPLORE, CARD_OPTION_RETRY_MCP, CARD_OPTION_RETRY_STAGE2_SESSION,
+};
 
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Everything a Hub service layer can fail with.
+///
+/// The workflow engine (`M2-T3`) and the HTTP surface (`M2-T4`) both return this one type, so a
+/// handler never has to unwrap a nested error before rendering a status code. Contract
+/// violations bubble up from `panel-protocol` unchanged ([`HubError::Stage2`],
+/// [`HubError::Report`]) because an illegal Stage 2 transition and a bias-invariant violation are
+/// both caller errors, not Hub faults.
+#[derive(Debug, thiserror::Error)]
+pub enum HubError {
+    /// SQLite rejected a statement.
+    #[error(transparent)]
+    Db(#[from] DbError),
+    /// The Worker gateway could not persist or re-read a directive.
+    #[error(transparent)]
+    Gateway(#[from] worker_gateway::GatewayError),
+    /// The requested `Stage2SubState` change is not in the M1 transition matrix.
+    #[error(transparent)]
+    Stage2(#[from] panel_protocol::state::ProtocolError),
+    /// A `ComparisonReport` failed the anti-anchoring invariants.
+    #[error(transparent)]
+    Report(#[from] panel_protocol::validation::ReportValidationError),
+    /// `solution-mcp` could not be reached, after every configured attempt.
+    #[error("solution-mcp unreachable after {attempts} attempt(s): {detail}")]
+    McpTransport {
+        /// How many HTTP attempts were made.
+        attempts: u32,
+        /// The last transport-level diagnostic.
+        detail: String,
+    },
+    /// `solution-mcp` answered, but refused the call (bad argument, JSON-RPC error, credential).
+    #[error("solution-mcp refused the call: {detail}")]
+    McpRefused {
+        /// The diagnostic the server returned, or the status code when it returned none.
+        detail: String,
+    },
+    /// The external job finished with `failed`.
+    #[error("solution-mcp job {task_id} failed: {error}")]
+    McpJobFailed {
+        /// The job that failed.
+        task_id: String,
+        /// The server's structured diagnostic.
+        error: String,
+    },
+    /// The external job did not leave `queued`/`running` inside the call budget.
+    #[error("solution-mcp job {task_id} did not finish within {budget_ms} ms")]
+    McpTimeout {
+        /// The job that timed out.
+        task_id: String,
+        /// The configured budget, in milliseconds.
+        budget_ms: u64,
+    },
+    /// No `projects` row carries this identifier.
+    #[error("unknown project `{0}`")]
+    UnknownProject(String),
+    /// The project is bound to no Worker, so no directive can be dispatched for it.
+    #[error("project `{0}` is not bound to a Worker")]
+    UnboundProject(String),
+    /// A submitted report describes a different requirement, round, project or mode.
+    #[error("the ComparisonReport does not describe brief `{brief_id}` round {round}")]
+    ReportMismatch {
+        /// The brief the report claims to decide.
+        brief_id: String,
+        /// The round the report claims to decide.
+        round: u32,
+    },
+    /// No `briefs` row carries this identifier.
+    #[error("unknown brief `{0}`")]
+    UnknownBrief(String),
+    /// The event belongs to a round the brief has already left behind.
+    #[error("brief `{brief_id}` round {round} is not the active round {active_round}")]
+    StaleRound {
+        /// The requirement the event claimed.
+        brief_id: String,
+        /// The round the event claimed.
+        round: u32,
+        /// The round the brief is actually on.
+        active_round: u32,
+    },
+    /// A Stage 2 step needs a round artifact that has not been recorded.
+    #[error("brief `{brief_id}` round {round} has no {missing}")]
+    MissingRoundArtifact {
+        /// The requirement whose round is incomplete.
+        brief_id: String,
+        /// The round that is incomplete.
+        round: u32,
+        /// The artifact the step needs, e.g. `worker_proposal`.
+        missing: &'static str,
+    },
+    /// No `attention_cards` row carries this identifier.
+    #[error("unknown attention card `{0}`")]
+    UnknownCard(String),
+    /// The card was already resolved or superseded.
+    #[error("attention card `{card_id}` is already `{status}`")]
+    CardNotOpen {
+        /// The card that was offered twice.
+        card_id: String,
+        /// Its current lifecycle state.
+        status: &'static str,
+    },
+    /// The resolution does not name the option the card offers.
+    #[error("attention card `{card_id}` offers no option `{option_id}`")]
+    UnknownCardOption {
+        /// The card being resolved.
+        card_id: String,
+        /// The option the caller chose.
+        option_id: String,
+    },
+    /// A `Retry Stage 2 Session` decision arrived for a step that has nothing to re-run.
+    #[error("brief `{brief_id}` is in `{substate}`, which has no Stage 2 step to re-dispatch")]
+    Stage2SessionNotRetryable {
+        /// The requirement whose card was decided.
+        brief_id: String,
+        /// The sub-state the brief is actually in.
+        substate: &'static str,
+    },
+    /// The chosen option belongs to a stage this ticket does not own (Stage 3 dispatch, Stage 4).
+    #[error("decision `{option_id}` on card `{card_id}` is owned by another stage")]
+    DecisionNotOwned {
+        /// The card being resolved.
+        card_id: String,
+        /// The option the caller chose.
+        option_id: String,
+    },
+}
 
 use axum::routing::{delete, get, post};
 use axum::{middleware, Router};
@@ -83,6 +224,15 @@ impl AppState {
             db,
             auth: Arc::new(AuthService::new(config)),
         }
+    }
+
+    /// Build the Stage 2 workflow engine over this Hub's database and gateway.
+    ///
+    /// The engine shares the [`Db`] and the [`WorkerGateway`] rather than opening its own, which is
+    /// what makes an engine-enqueued `DispatchExplore`/`DispatchCompare` reach a suspended
+    /// `GET /api/v1/worker/poll` through the gateway's wake channel.
+    pub fn workflow_engine(&self, mcp: BlindMcpClient) -> WorkflowEngine {
+        WorkflowEngine::new(self.db.clone(), Arc::clone(&self.gateway), mcp)
     }
 }
 
@@ -180,6 +330,78 @@ pub fn router(state: AppState) -> Router {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::sha256_hex;
+    use crate::mcp_client::fixtures::sample_brief;
+    use crate::mcp_client::mock::{MockSolutionMcp, Script};
+    use crate::mcp_client::McpCallPolicy;
+    use axum::body::Body;
+    use axum::http::{header, Request, StatusCode};
+    use panel_protocol::wire::{HubCommand, HubCommandEnvelope};
+    use tower::ServiceExt;
+
+    /// The Stage 2 engine composed over the Hub's own state reaches the Worker over HTTP.
+    ///
+    /// This is the composition test for `M2-T3`: it proves [`AppState::workflow_engine`] shares the
+    /// Hub's [`Db`] *and* its [`WorkerGateway`], so a `DispatchExplore` the engine enqueues comes
+    /// back out of the `25 s` long poll instead of sitting in a private outbox.
+    #[tokio::test]
+    async fn an_engine_dispatch_reaches_the_worker_long_poll() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db = Db::open(dir.path().join("panel-hub.sqlite3"))
+            .await
+            .expect("open db");
+        db.init().await.expect("init");
+
+        let node_token = "node_token_for_tests";
+        let worker_id = db
+            .insert_worker("work-wsl-01", &sha256_hex(node_token))
+            .await
+            .expect("register worker");
+        let state = AppState::new(db, AuthConfig::default());
+        let server = MockSolutionMcp::start(Script::NeverCompletes).await;
+        let engine = state.workflow_engine(
+            BlindMcpClient::new(server.endpoint(), "mcp_live_test_token")
+                .with_policy(McpCallPolicy::with_short_budgets()),
+        );
+
+        let project_id = engine
+            .register_project("panel", &worker_id)
+            .await
+            .expect("bind project");
+        let mut brief = sample_brief(false);
+        brief.project_id = project_id;
+        engine
+            .freeze_brief(&brief, "b847ef5")
+            .await
+            .expect("freeze the brief");
+
+        let response = router(state)
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/worker/poll?timeout_s=0")
+                    .header(header::AUTHORIZATION, format!("Bearer {node_token}"))
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("route");
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .expect("body");
+        let envelopes: Vec<HubCommandEnvelope> =
+            serde_json::from_slice(&bytes).expect("the poll answer is an envelope array");
+        assert_eq!(envelopes.len(), 1, "the frozen brief's exploration is owed");
+        match &envelopes[0].command {
+            HubCommand::DispatchExplore(command) => {
+                assert_eq!(command.proposal_round, 1);
+                assert_eq!(command.brief.brief_id, brief.brief_id);
+            }
+            other => panic!("expected DispatchExplore, got {other:?}"),
+        }
+    }
 
     #[tokio::test]
     async fn bootstrapping_the_admin_stores_an_argon2id_hash_and_never_rewrites_it() {
