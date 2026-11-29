@@ -1,0 +1,9 @@
+# The TypeScript half of `panel`. The Rust crates in `crates/` stay a plain Cargo workspace;
+# this file exists so `scripts/test-all.sh` can run every TS package's `typecheck` and `test`
+# after the cargo suite (`pi-panel-bridge`, and later `panel-web`).
+packages:
+  - packages/*
+# `pnpm install` refuses the tree while any dependency build script is unclassified. This must
+# stay true so the lockfile is reproducible without an interactive `pnpm approve-builds`.
+allowBuilds:
+  protobufjs: true

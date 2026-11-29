@@ -1,0 +1,270 @@
+// The `tool_call` hook: the boundary that stops a write before it happens.
+//
+// Two rules, deliberately different in character:
+//
+// * `write`/`edit` in a `stage3_ticket` session are checked **locally and synchronously** against
+//   `PANEL_OWNED_PATHS`. Resolving the path with `path.resolve(cwd, target)` first is what makes
+//   `..` and absolute spellings visible before the glob matcher ever sees them, and the matcher
+//   itself is the same one Phase A uses (`src/owned-paths.ts`).
+// * a high-risk `bash` command is *not* judged here: the hook asks the Worker's
+//   `POST /ipc/v1/tier2/gate-check`, which owns the Tier 2 policy and queues the approval card. The
+//   bridge only knows enough to decide that the command is worth asking about.
+//
+// When the gate cannot be consulted — no client, a stale token, a dead daemon — the hook fails
+// closed. A high-risk command that runs because the policy server was unreachable is exactly the
+// failure this hook exists to prevent.
+
+import { isAbsolute, relative, resolve } from "node:path";
+
+import type { BridgeConfig } from "./config.ts";
+import { isManagedSession } from "./config.ts";
+import type { IpcTransport } from "./ipc-client.ts";
+import { pathIsOwned } from "./owned-paths.ts";
+import type { ToolCallEvent, ToolCallEventResult } from "./pi-api.ts";
+
+/** `POST /ipc/v1/tier2/gate-check`. */
+export const TIER2_GATE_CHECK_ENDPOINT = "/ipc/v1/tier2/gate-check";
+
+/**
+ * Tools that write into the working tree, mirroring `panel-worker`'s `WRITE_TOOLS` so the pre-turn
+ * gate and the post-turn Phase A verifier agree on what counts as a write.
+ */
+export const WRITE_TOOL_NAMES = ["write", "edit", "create", "multiedit", "apply_patch", "insert"] as const;
+
+/** Tools whose input is a shell command line, mirroring `panel-worker`'s `SHELL_TOOLS`. */
+export const SHELL_TOOL_NAMES = ["bash", "shell", "exec", "run_command"] as const;
+
+/**
+ * Commands worth asking the Tier 2 gate about, mirroring `local_ipc::Tier2Policy::default`.
+ *
+ * They are deliberately the same substrings: the bridge decides only *whether to ask*, and the
+ * Worker decides what the answer is, so a drift here would show up as a command that is silently
+ * never gated. Substring matching is what the Worker's policy does, so it is what the bridge does.
+ */
+export const HIGH_RISK_COMMAND_PATTERNS = [
+  // Commander approval required.
+  "git push",
+  "git reset --hard",
+  "git checkout",
+  "git switch",
+  "git worktree",
+  "git remote",
+  "git tag -d",
+  ".git/config",
+  "curl ",
+  "wget ",
+  "ssh ",
+  "scp ",
+  "rsync ",
+  "nc ",
+  "ncat ",
+  // Never allowed, approval or not.
+  "rm -rf /",
+  "rm -rf ~",
+  "sudo ",
+  "mkfs",
+  "chmod 777 /",
+] as const;
+
+/** What the guard needs: the session's config and, for the Tier 2 gate, the IPC client. */
+export interface ToolCallGuardOptions {
+  readonly config: BridgeConfig;
+  readonly client?: IpcTransport;
+}
+
+/** True when `command` matches the Tier 2 pattern list. */
+export function isHighRiskBashCommand(command: string): boolean {
+  return HIGH_RISK_COMMAND_PATTERNS.some((pattern) => command.includes(pattern));
+}
+
+/** The `tool_call` handler `pi.on("tool_call", …)` registers. */
+export function createToolCallGuard(
+  options: ToolCallGuardOptions,
+): (event: ToolCallEvent) => Promise<ToolCallEventResult | undefined> {
+  return async (event) => {
+    if (isWriteToolName(event.toolName)) {
+      return writeCallVerdict(event, options.config);
+    }
+    if (isShellToolName(event.toolName)) {
+      return await shellCallVerdict(event, options);
+    }
+    return undefined;
+  };
+}
+
+/** True when the tool mutates a file. */
+export function isWriteToolName(toolName: string): boolean {
+  return (WRITE_TOOL_NAMES as readonly string[]).includes(toolName.trim().toLowerCase());
+}
+
+/** True when the tool's input is a command line. */
+export function isShellToolName(toolName: string): boolean {
+  return (SHELL_TOOL_NAMES as readonly string[]).includes(toolName.trim().toLowerCase());
+}
+
+/** The target path a write-shaped tool call names, when it names one. */
+export function writeTargetOf(input: unknown): string | undefined {
+  if (typeof input !== "object" || input === null) {
+    return undefined;
+  }
+  const record = input as Record<string, unknown>;
+  for (const key of ["path", "file_path", "filePath"]) {
+    const value = record[key];
+    if (typeof value === "string" && value.trim().length > 0) {
+      return value;
+    }
+  }
+  return undefined;
+}
+
+/** The command line a shell-shaped tool call names, when it names one. */
+export function shellCommandOf(input: unknown): string | undefined {
+  if (typeof input !== "object" || input === null) {
+    return undefined;
+  }
+  const record = input as Record<string, unknown>;
+  const value = record["command"] ?? record["cmd"];
+  return typeof value === "string" && value.trim().length > 0 ? value : undefined;
+}
+
+function writeCallVerdict(event: ToolCallEvent, config: BridgeConfig): ToolCallEventResult | undefined {
+  // Only a ticket-scoped session has a boundary to enforce. Stage 2 sessions have no write tools at
+  // all (`--tools read,grep,find,ls`), so there is nothing to check and nothing to invent.
+  if (config.profile !== "stage3_ticket") {
+    return undefined;
+  }
+
+  const target = writeTargetOf(event.input);
+  if (target === undefined) {
+    return {
+      block: true,
+      reason: `${event.toolName} was blocked: the call names no target path, so it cannot be checked against the ticket's owned_paths (${describeBoundary(config.ownedPaths)}). Name the file explicitly.`,
+    };
+  }
+
+  const relativeTarget = repoRelative(config.cwd, target);
+  if (relativeTarget === undefined) {
+    return {
+      block: true,
+      reason: `File path '${target}' is outside the session worktree (${config.cwd}); a ticket may only write inside its own worktree.`,
+    };
+  }
+
+  if (!pathIsOwned(config.ownedPaths, relativeTarget)) {
+    return {
+      block: true,
+      reason: `File path '${target}' is outside ticket owned_paths boundary: [${describeBoundary(config.ownedPaths)}]. Change only the files this ticket owns, or ask the Commander for a scope change.`,
+    };
+  }
+
+  return undefined;
+}
+
+async function shellCallVerdict(
+  event: ToolCallEvent,
+  options: ToolCallGuardOptions,
+): Promise<ToolCallEventResult | undefined> {
+  const { config, client } = options;
+  const command = shellCommandOf(event.input);
+  if (command === undefined) {
+    return {
+      block: true,
+      reason: `${event.toolName} was blocked: the call carries no command string, so the Tier 2 policy cannot be consulted.`,
+    };
+  }
+  if (!isHighRiskBashCommand(command)) {
+    return undefined;
+  }
+
+  // The Tier 2 gate is a managed-session policy: `local_ipc` identifies the session by
+  // `PANEL_SESSION_ID`, and an unmanaged developer terminal (`GLOSSARY.md` §1) is observed, not
+  // constrained.
+  if (!isManagedSession(config)) {
+    return undefined;
+  }
+
+  if (client === undefined || config.ipcUrl === undefined || config.ipcToken === undefined) {
+    return {
+      block: true,
+      reason: `The command ${JSON.stringify(command)} matches a Tier 2 pattern, but the bridge has no IPC endpoint (PANEL_IPC_URL/PANEL_IPC_TOKEN) to check it against. Refusing rather than running it unchecked.`,
+    };
+  }
+
+  const outcome = await client.post(TIER2_GATE_CHECK_ENDPOINT, "tier2_gate_check", {
+    session_id: config.sessionId,
+    ticket_id: config.ticketId ?? null,
+    tool_name: event.toolName,
+    target: command,
+    owned_paths: [...config.ownedPaths],
+  });
+
+  switch (outcome.kind) {
+    case "accepted": {
+      const verdict = parseGateDecision(outcome.body);
+      if (verdict === undefined) {
+        return {
+          block: true,
+          reason: `The Tier 2 gate answered without a decision for ${JSON.stringify(command)}; refusing rather than running it unchecked.`,
+        };
+      }
+      if (verdict.decision === "allow") {
+        return undefined;
+      }
+      if (verdict.decision === "await_human_approval") {
+        return {
+          block: true,
+          reason: `'${command}' needs Commander approval (${verdict.reason}). A Tier 2 approval card was queued in panel-web; stop this turn and wait for the decision instead of retrying or rephrasing the command.`,
+        };
+      }
+      return { block: true, reason: `Tier 2 policy forbids '${command}': ${verdict.reason}` };
+    }
+    case "violations":
+      return {
+        block: true,
+        reason: `The Tier 2 gate rejected the request for ${JSON.stringify(command)}: ${outcome.violations
+          .map((violation) => `${violation.field_path}: ${violation.message}`)
+          .join("; ")}`,
+      };
+    case "rejected":
+      return {
+        block: true,
+        reason: `The Tier 2 gate could not be consulted for ${JSON.stringify(command)}: ${outcome.message}. Refusing rather than running it unchecked.`,
+      };
+    case "transport_error":
+      return {
+        block: true,
+        reason: `The Tier 2 gate could not be consulted for ${JSON.stringify(command)}: ${outcome.message}. Refusing rather than running it unchecked.`,
+      };
+  }
+}
+
+interface GateDecision {
+  readonly decision: "allow" | "block" | "await_human_approval";
+  readonly reason: string;
+}
+
+function parseGateDecision(body: unknown): GateDecision | undefined {
+  const record = typeof body === "object" && body !== null ? (body as Record<string, unknown>) : undefined;
+  const data = record?.["data"];
+  const dataRecord = typeof data === "object" && data !== null ? (data as Record<string, unknown>) : undefined;
+  const decision = dataRecord?.["decision"];
+  const reason = dataRecord?.["reason"];
+  if (decision !== "allow" && decision !== "block" && decision !== "await_human_approval") {
+    return undefined;
+  }
+  return { decision, reason: typeof reason === "string" ? reason : "(no reason given)" };
+}
+
+/** `target` as a worktree-relative path, or `undefined` when it leaves the worktree. */
+function repoRelative(cwd: string, target: string): string | undefined {
+  const resolved = resolve(cwd, target);
+  const fromRoot = relative(cwd, resolved);
+  if (fromRoot.length === 0 || isAbsolute(fromRoot) || fromRoot === ".." || fromRoot.startsWith(`..${"/"}`)) {
+    return undefined;
+  }
+  return fromRoot;
+}
+
+function describeBoundary(ownedPaths: readonly string[]): string {
+  return ownedPaths.length === 0 ? "no owned_paths declared" : ownedPaths.join(", ");
+}
