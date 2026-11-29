@@ -1,0 +1,274 @@
+# Multi-Agent Control Plane — 宏观架构与模块边界设计文档
+
+> **文档状态**：Stage 1.6（宏观架构、四阶段闭环与六大模块边界冻结版）  
+> **目标**：冻结系统拓扑、六大模块职责边界、跨模块接口契约、鉴权体系、四阶段无缝衔接机制与多 Agent 扩展模型；各模块具体开发计划、接口定义、工票拆解与高价值测试通过标准详见 `docs/specs/` 下的模块 Spec。
+
+---
+
+## 0. 使用人愿景与最初目标（Why We Build This）
+
+### 0.1 使用人痛点与角色定位
+本软件的使用人是一名同时推进多个研发任务、重度依赖 AI 编码 Agent（当前主力为 `pi`）的开发者。在多 Agent 并行工作时，核心痛点并非“AI 写得不够快”，而是**人的注意力被严重割裂**：
+* 多个 Agent 分散在不同终端与项目目录中运行，人需要频繁切换窗口、翻看日志、回答琐碎确认；
+* 缺乏跨项目的“人工介入优先级排序”，真正卡住主线的阻塞项容易被低价值提示淹没；
+* 若缺乏强制流程约束，Agent 容易跳过设计直接动手改代码，导致返工率高、验收标准模糊；
+* 工作电脑处于受限网络（无法直连 Google 及部分外网强模型能力），而个人外网主机拥有更强的算力与方案规划资源，双端能力割裂。
+
+### 0.2 使用人愿景（North Star）
+**把开发者从“同时伺候多个 AI 的终端操作员”，升级为“高杠杆 AI 研发团队的指挥官（Human-on-the-Loop）”。**
+
+无论身处何处，打开一个安全的 Web 面板即可掌控所有项目与 Agent：
+* AI 在工作电脑后台沿着严谨的工程流水线自主拆解、编码、合流与自检纠偏；
+* 人类只把精力集中在**最值得人拍板的少数节点**（需求对齐、方案选型与工票门控、高危拦截与最终验收），并且面板已经替你排好了“当下最该先处理哪一件”。
+
+### 0.3 最初目标（初心与 V1 底线，防止后续迭代偏航）
+一切模块设计必须服务于以下 4 条不可动摇的初始目标：
+1. **最大化减少人工介入**：实现阶段常规报错（编译、单测、Lint、结构校验、脱敏违规、分支合流冲突）优先由本地自检闭环自动消化，不轻易打扰人。
+2. **只为真正需要人的事排序**：建立统一的 **Attention Inbox**，把阻塞待决事项按“解锁价值/紧迫度/决策成本”清晰排序。
+3. **固化可预测的研发工作流**：强制贯彻 `需求讨论 → 探索/双方案对比/工票拆解门控 → 并发实现与集成分支自检 → 验收归档` 四步法；Stage 2 先由工作电脑 Worker 实地探索并出方案，再由外网 `solution-mcp` 基于脱敏事实独立出方案（或对简单需求走 Fast-Track），最后交回 Worker 依据真实代码权威判断、融合高价值设计并直接产出可执行的 `TicketDAGDraft`。
+4. **率先跑通 `pi` 闭环并留出扩展底座**：以 `pi` 作为第一个完整支持的 Agent（通过 L1/L2 插件实时感知状态与结构化交互，绝不靠 Git 猜测运行态），同时在架构上为接入更多 Agent（如 Claude Code、Codex 等）预留标准接口。
+
+---
+
+## 1. 设计目标与核心工程约束
+
+1. **低人为介入 + 决策优先**：将人工从“盯终端”解放为“按 ROI 处理高杠杆决策”（Spec 与工票门控、阻塞卡点、最终签收），局部报错由本地自动验证闭环消化。
+2. **无缝衔接的四阶段工作流**：
+   * **Stage 1 `Discuss`（基于项目基线画像的需求讨论）**：借助 Worker 预先同步的脱敏项目基线缓存（`RepoBaselineFacts`），在 `panel-web` 对齐模块边界与目标，冻结 `RequirementBrief`（可选标记 `fast_track = true/false`）。
+   * **Stage 2 `Specify`（只读快照探索 + 双盲方案对比 + 工票 DAG 拆解）**：Worker 在只读快照 Worktree 中探索代码并提交初稿 → 外网 `solution-mcp` 隔离初稿独立出方案 → Worker 基于证据核查假设、融合优胜设计并一并拆解出带文件独占边界（`owned_paths`）与验证命令（`verify_cmds`）的 `TicketDAGDraft` → 人工一次性批准冻结。
+   * **Stage 3 `Implement`（Worktree 并发实现 + 集成分支两阶段自检）**：围绕需求专属集成分支 `panel/<brief_id>/integration` 派发就绪工票；每张工票在独立 Worktree 内通过 Phase A（工票自检）后，获取集成锁合流至集成分支并通过 Phase B（集成合流自检），再解锁下游工票。
+   * **Stage 4 `Accept`（脱敏证据链验收与本地合流归档）**：Worker 上报全绿验证证据、签名级变更摘要与文件统计（`AcceptanceBundle`），用户在面板批签后触发本地分支合入或打标归档。
+3. **双域物理隔离与三层确定性脱敏**：
+   * **外网区（Hub 侧，可公网访问）**：运行 B/S 管控面板（`panel-hub` + `panel-web`）与方案生成 MCP 服务（`solution-mcp`），具备外网与强模型访问能力，**不接触企业私有业务实现源码**。
+   * **内网/工作电脑区（Worker 侧，Linux / WSL）**：运行本地执行守护进程（`panel-worker`）与编码 Agent（首发 `pi`），持有本地代码库与构建测试环境，**仅主动出站连接外网 Hub**，不开放入站端口；所有出站数据强制经过三层确定性 `sanitizer`（密钥凭证层、路径与内网指纹层、控制流实现源码块拦截层）。
+4. **L1/L2 职责分明的实时状态感知**：
+   * **L2（`PiDriver` via `pi --mode rpc`）**：托管会话的**唯一生命周期与状态流权威通道**（进程管控、`stdin/stdout` JSONL 事件流、单调递增 `seq_id`）。
+   * **L1（`pi-panel-bridge` Extension）**：在托管会话中负责**注入控制面结构化工具**（如 Stage 2 产物提交工具、人工求助工具）与 Tier 2 高危工具同步拦截（不重复推送普通生命周期事件，避免双通道竞态）；在非托管手动终端会话中负责完整状态与心跳上报。
+5. **企业代理友好的标准通信**：
+   * 工作电脑默认采用 `HTTPS POST + HTTPS Long-Polling`（服务端轮询超时固定为 **`25s`**，低于企业代理 30~60s 空闲断连阈值），`WSS` 作为可选加速模式。
+   * TLS 客户端默认加载系统根证书库（`rustls-native-certs`）并支持配置 `custom_ca_cert_path` 与 `HTTPS_PROXY`，兼容企业 TLS 解密网关。
+6. **三域鉴权彻底隔离**：Web 账号登录、Worker 节点通信、MCP 服务调用使用完全独立的凭证体系。
+
+---
+
+## 2. 系统总体拓扑
+
+```mermaid
+flowchart TB
+    subgraph External["外网侧主机（暴露 HTTPS 端口）"]
+        Proxy["TLS 反向代理 (Caddy / Nginx)"]
+        Web["panel-web (M5: TypeScript B/S UI)"]
+        Hub["panel-hub (M2: Rust 主控中心)"]
+        DB[("SQLite 状态库 (WAL)")]
+        MCP["solution-mcp (M3: Rust MCP Server)"]
+        SolBackend["SolutionBackend 抽象层"]
+        AGY["Antigravity Python SDK Runner (首选)"]
+        OtherSol["其他方案后端 (agy CLI / LLM API)"]
+        GitArc[("外部 Git 仓库 (可选脱敏进度归档)")]
+
+        Proxy --> Web
+        Proxy --> Hub
+        Proxy --> MCP
+        Hub <--> DB
+        Hub -->|"Bearer Token / 内部调用"| MCP
+        MCP --> SolBackend
+        SolBackend --> AGY
+        SolBackend -.-> OtherSol
+        Hub -.->|"可选定时镜像脱敏进度"| GitArc
+    end
+
+    subgraph WorkPC["工作电脑（Linux / WSL，仅主动出站）"]
+        Worker["panel-worker (M4: Rust 单二进制守护进程)"]
+        Sanitizer["三层确定性脱敏网关 (Sanitizer)"]
+        Worktree["Worktree & 集成分支管理器 + 两阶段自检闭环"]
+        L2["L2 驱动层 (M6: PiDriver --mode rpc)"]
+        L1["L1 扩展插件 (M6: pi-panel-bridge 工具注入/手动会话探针)"]
+        PiManaged["托管 pi 会话 (只读探索 / 工票实现)"]
+        PiManual["手动终端 pi 会话"]
+
+        Worker --> Sanitizer
+        Worker --> Worktree
+        Worker --> L2
+        L2 <-->|"JSONL stdin/stdout (权威状态流)"| PiManaged
+        PiManaged <-->|"结构化提交工具 / Tier 2 拦截"| L1
+        PiManual -->|"生命周期 Hook + 心跳"| L1
+        L1 <-->|"127.0.0.1 HTTP + ipc.token"| Worker
+    end
+
+    Sanitizer -->|"HTTPS POST + 25s Long-Poll (Node Token + 系统/自定义 CA)"| Proxy
+```
+
+---
+
+## 3. 六大模块边界与职责定义
+
+采用 Monorepo 管理契约与代码：
+
+```text
+/home/zd/panel/
+├── crates/
+│   ├── panel-protocol/      # M1: 跨模块共享契约、状态机枚举与 Schema 定义
+│   ├── panel-hub/           # M2: 外网 B/S 主控服务端
+│   ├── solution-mcp/        # M3: 外网方案生成 MCP 服务
+│   └── panel-worker/        # M4: 工作电脑执行守护进程
+├── packages/
+│   ├── panel-web/           # M5: TypeScript B/S 管控前端
+│   └── pi-panel-bridge/     # M6: pi 原生扩展插件 (TypeScript)
+└── docs/
+    ├── architecture.md      # 宏观架构与模块边界总纲
+    └── specs/               # 各模块详细 Spec、接口定义、工票与测试标准
+```
+
+### M1：`panel-protocol`（Rust Shared Crate + JSON Schema / TypeScript 类型导出）
+* **定位**：全系统的契约单一事实来源（Single Source of Truth），**零 I/O、零网络、零数据库依赖**。
+* **核心职责**：
+  * 定义四阶段工作流状态枚举（含 Stage 2 子状态 `WorkerExploring` / `McpSolving` / `WorkerComparing` / `WaitDecision` / `SpecFrozen` / `FailedDegraded` 与 Stage 3 工票状态 `Pending` / `Ready` / `Running` / `VerifyingTicket` / `MergingIntegration` / `Succeeded` / `Blocked` / `Failed`）。
+  * 定义项目基线与 Stage 2 双方案契约：`RepoBaselineFacts`、`RequirementBrief`、`SanitizedRepoFacts`、`WorkerProposal`、`McpProposal`、`TicketDAGDraft`、`ComparisonReport`。
+  * 定义 Stage 3/4 执行与验收契约：`TicketSpec`、`VerifyReport`、`AcceptanceBundle`。
+  * 定义 Worker 上下行指令帧（`HubCommandEnvelope` / `WorkerEventEnvelope`，含单调 `seq_id`、`ack_seq_id` 与 `ReconcileSnapshot`）。
+  * 定义 `AttentionCard` 及其优先级打分输入结构、`solution-mcp` 工具入参/出参结构，并提供 JSON Schema 导出器供 Rust 与 TypeScript 双端编译期/运行期校验。
+* **详细规范**：参见 [m1-panel-protocol.md](file:///home/zd/panel/docs/specs/m1-panel-protocol.md)。
+
+### M2：`panel-hub`（Rust 主控中心，外网侧）
+* **定位**：全局状态机引擎、认证中心、注意力排序器与 Worker 通信网关。
+* **核心职责**：
+  * `auth`：三域凭证管理（Web 用户 Argon2id + Cookie Session；Worker `Node Token`；MCP 调用端配置）。
+  * `workflow_engine`：驱动项目从 `Discuss` → `Specify`（支持标准双盲对比流与 `fast_track` 单方案快车道）→ `Implement`（基于 `TicketDAGDraft` 的依赖拓扑解锁与派发）→ `Accept` 的状态迁移与持久化。
+  * `attention_ranker`：计算所有待决 `AttentionCard` 的动态优先级分并支持同构 Tier 1 事项的 Quick Batch 批量决策。
+  * `worker_gateway`：提供 `25s` HTTPS Long-Polling 指令下发、事件批量接收（按 `(worker_id, seq_id)` 幂等去重）与断线重连 `ReconcileSnapshot` 状态对齐。
+  * `mcp_client`：调用 `solution-mcp`，**在编译期签名与运行期载荷层面强制隔离 `WorkerProposal`**。
+  * `web_api`：面向 `panel-web` 提供 REST API 与 SSE 实时增量事件流。
+* **详细规范**：参见 [m2-panel-hub.md](file:///home/zd/panel/docs/specs/m2-panel-hub.md)。
+
+### M3：`solution-mcp`（Rust MCP 服务 + 可插拔方案后端，外网侧）
+* **定位**：受独立 Bearer Token 保护的外网高阶方案生成 MCP 服务。
+* **核心职责**：
+  * `mcp_server`：暴露 `submit_solution`、`get_solution_status`、`refine_solution` 三个 MCP 工具。
+  * `token_auth`：独立 Bearer Token 鉴权、配额限流与调用审计。
+  * `job_manager`：异步任务队列与超时管控，防止强推理长耗时拖垮 HTTP 连接。
+  * `solution_backend`：定义 `SolutionBackend` Trait；首发实现 `AntigravitySdkBackend`（通过受控子进程协议调用 Python Antigravity SDK Runner，仅依据 `RequirementBrief` + `SanitizedRepoFacts` 独立生成显式标注 `inferred` 假设的 `McpProposal`），并支持切换 `LlmApiBackend` 或 `MockBackend`。
+* **详细规范**：参见 [m3-solution-mcp.md](file:///home/zd/panel/docs/specs/m3-solution-mcp.md)。
+
+### M4：`panel-worker`（Rust 守护进程，工作电脑 Linux / WSL）
+* **定位**：工作电脑上的本地调度器、Worktree 隔离沙盒、两阶段验证执行器与出站脱敏网关。
+* **核心职责**：
+  * `hub_link`：支持系统 CA / 自定义 CA / `HTTPS_PROXY` 的出站客户端，内置本地 SQLite/WAL 离线事件缓冲队列与 `25s` Long-Polling 循环。
+  * `baseline_scanner`：在项目绑定或 `HEAD` 变更时提取脱敏 `RepoBaselineFacts` 供 Stage 1 与 Stage 2 复用。
+  * `explore_compare_runner`：在**独立只读快照 Worktree** 中启动禁用写工具与 `bash` 的 `pi`（`--tools read,grep,find,ls`），配合 L1 提交工具在 Turn 内完成 Schema 校验与脱敏自修，执行 Stage 2.1 探索与 Stage 2.3 证据化对比融合 + `TicketDAGDraft` 拆解。
+  * `worktree_mgr` & `verify_loop`：管理需求专属集成分支 `panel/<brief_id>/integration` 与每张工票的独立 Worktree；执行 **Phase A（工票内自检）+ Phase B（持锁合流至集成分支并跑集成自检）**，失败时自动将精简日志或冲突回灌给 `pi` 修复。
+  * `sanitizer`：三层确定性脱敏引擎（密钥/高熵 Token 擦除、路径与内网地址规范化、`>15 行` 控制流业务实现代码块拦截）。
+  * `local_ipc`：监听 `127.0.0.1`（校验 `~/.panel/ipc.token`），接收 L1 插件的结构化产物提交、人工求助、Tier 2 拦截审批与手动终端 `pi` 状态。
+* **详细规范**：参见 [m4-panel-worker.md](file:///home/zd/panel/docs/specs/m4-panel-worker.md)。
+
+### M5：`panel-web`（TypeScript B/S 控制台，外网侧）
+* **定位**：面向人类的低认知负荷决策面板与全局态势感知台。
+* **核心职责**：
+  * **Attention Inbox（默认首屏）**：按优先级分排序的待决卡片流、倒计时/阻塞影响提示、Quick Batch 批量审批与一键内联回复。
+  * **Discuss & Spec Studio**：Stage 1 基于 `RepoBaselineFacts` 的需求拟定；Stage 2 “结论优先”双方案对比视图（顶部核查统计、主区融合方案与 `TicketDAGDraft` 工票拆解预览、采纳/有据拒绝列表、按需展开的双方案原文对比抽屉）。
+  * **Pipeline & Ticket DAG Board**：可视化展示 Stage 3 工票拓扑依赖、各工票在 Phase A / Phase B 的实时进度与集成分支状态。
+  * **Stage 4 Acceptance View & Fleet Monitor**：展示 `AcceptanceBundle`（文件统计、契约签名变更、测试证据链）与工作电脑所有托管/手动 Agent 实例的实时状态与干预入口。
+* **详细规范**：参见 [m5-panel-web.md](file:///home/zd/panel/docs/specs/m5-panel-web.md)。
+
+### M6：`agent-plugins`（双层 Agent 接入层：L2 `PiDriver` + L1 `pi-panel-bridge`）
+* **定位**：工作电脑编码 Agent 的标准化控制与探针适配层。
+* **核心职责**：
+  * **L2 `PiDriver`（内置于 `panel-worker`）**：实现通用 `AgentDriver` Trait，通过 `pi --mode rpc` 的 `stdin/stdout` JSONL 协议驱动托管会话，支持角色级工具白名单（如只读探索模式 vs 工票读写模式）、Prompt 注入、优雅中断与僵尸进程回收。
+  * **L1 `pi-panel-bridge`（TypeScript Extension）**：
+    * 向 `pi` 注册控制面专用工具：`submit_stage2_explore`、`submit_stage2_compare`、`ask_human_decision`、`git_ro_query`；在工具 `execute()` 内部同步调用 Worker `local_ipc` 执行 Schema + Sanitizer 校验，违规时直接将错误返回给 `pi` 在当前 Turn 内原地修正。
+    * 在 `tool_call` Hook 中拦截 Tier 2 高危操作（如修改 `owned_paths` 之外受保护文件、执行高危命令），阻塞等待人工或策略引擎放行。
+    * 当检测到无 `PANEL_SESSION_ID`（开发者手动在终端运行 `pi`）时，自动开启生命周期与心跳上报，纳入面板统一观测。
+* **详细规范**：参见 [m6-agent-plugins.md](file:///home/zd/panel/docs/specs/m6-agent-plugins.md)。
+
+---
+
+## 4. 四阶段端到端交互契约
+
+```mermaid
+sequenceDiagram
+    participant U as 用户 (panel-web)
+    participant H as panel-hub
+    participant M as solution-mcp
+    participant W as panel-worker (Work PC)
+    participant A as pi (L2 RPC + L1 Bridge)
+
+    Note over W,H: 前置基线同步 (项目绑定或 HEAD 变更时)
+    W-->>H: 扫描并上报脱敏 RepoBaselineFacts (带 head_commit_sha)
+
+    Note over U,H: Stage 1: 需求讨论 (Discuss)
+    U->>H: 基于 RepoBaselineFacts 拟定并冻结 RequirementBrief (含 fast_track 标志)
+
+    Note over H,A: Stage 2.1: Worker 只读快照探索 (WorkerExploring)
+    H-->>W: 25s Long-Poll 下发 DispatchExplore
+    W->>W: 创建只读快照 Worktree
+    W->>A: 启动 pi --mode rpc --tools read,grep,find,ls (+ L1 git_ro_query/submit_stage2_explore)
+    A->>W: 调用 submit_stage2_explore -> Turn 内 Schema & Sanitizer 校验通过
+    W-->>H: HTTPS POST 回传 SanitizedRepoFacts + WorkerProposal
+
+    alt 标准双方案模式 (fast_track == false)
+        Note over H,M: Stage 2.2: solution-mcp 盲出方案 (McpSolving)
+        H->>M: submit_solution(RequirementBrief, SanitizedRepoFacts) [硬隔离 WorkerProposal]
+        M-->>H: 异步生成显式标注 assumptions 的 McpProposal
+
+        Note over H,A: Stage 2.3: Worker 证据化对比融合与拆票 (WorkerComparing)
+        H-->>W: Long-Poll 下发 DispatchCompare(WorkerProposal, McpProposal)
+        W->>A: 只读快照 Worktree 中核查假设、Steelman 采纳优胜设计、拆解 TicketDAGDraft
+        A->>W: 调用 submit_stage2_compare -> Turn 内 Schema & Sanitizer 校验通过
+        W-->>H: HTTPS POST 回传 ComparisonReport (含 TicketDAGDraft)
+    else 快车道模式 (fast_track == true)
+        Note over H,W: 直接由 Worker 生成含 TicketDAGDraft 的单方案报告
+    end
+
+    H->>U: 推入 Attention Inbox 等待拍板
+    U->>H: 审阅融合方案与工票 DAG -> 批准冻结 (SpecFrozen)
+
+    Note over H,A: Stage 3: 多 Worktree 并发实现与两阶段集成分支自检 (Implement)
+    W->>W: 初始化集成分支 panel/<brief_id>/integration
+    H-->>W: 按 DAG 拓扑下发就绪工票 DispatchTicket(Ti)
+    W->>W: 从集成分支最新头切出 Ti 专属 Worktree
+    W->>A: 启动读写模式 pi 实现工票 Ti
+    A-->>W: 宣称完成
+    W->>W: Phase A: 在 Ti Worktree 内跑 Ti.verify_cmds (失败则回灌自修)
+    W->>W: Phase B: 获取集成锁 -> Merge/Rebase 入 integration 分支并跑自检 (冲突/失败则回灌)
+    W-->>H: 上报 Ti Succeeded + 集成分支 commit -> Hub 解锁下游工票 Tj
+
+    Note over U,W: Stage 4: 脱敏证据链验收归档 (Accept)
+    W->>W: 在 integration 分支跑 global_acceptance_cmds
+    W-->>H: 上报脱敏 AcceptanceBundle (文件统计 + 契约签名 diff + 测试证据)
+    U->>H: 在 panel-web 批签通过
+    H-->>W: 下发 FinalizeAcceptance -> 本地合并或打 Tag 归档
+```
+
+---
+
+## 5. 三域鉴权边界矩阵
+
+| 鉴权域 | 适用交互路径 | 凭证载体 | 生命周期与安全策略 |
+| :--- | :--- | :--- | :--- |
+| **域 A：Web 用户态** | `panel-web` ↔ `panel-hub` | `HttpOnly; Secure; SameSite=Lax` Cookie + CSRF Token | Argon2id 密码哈希、登录失败速率限制、登出即失效 |
+| **域 B：Worker 节点态** | `panel-worker` ↔ `panel-hub` | HTTP Header `Authorization: Bearer <node_token>` | 按工作电脑签发（如 `work-wsl-01`），仅存 SHA-256 哈希，面板可一键吊销 |
+| **域 C：MCP 服务态** | `panel-hub` / 外部 Caller → `solution-mcp` | HTTP Header `Authorization: Bearer <mcp_token>` | 独立签发、支持配额与调用审计，与前两域完全隔离 |
+| **本地附加域：Worker IPC** | `pi-panel-bridge` (L1) ↔ `panel-worker` | `127.0.0.1` + Header `X-Panel-Ipc-Token` | 守护进程启动时生成 `0600` 权限 `~/.panel/ipc.token`，防本地其他进程伪造 |
+
+---
+
+## 6. 测试质量原则（高信噪比行为测试准则）
+
+全系统所有模块的工票验收与自动化测试必须遵守以下准则：
+1. **禁止无意义的形式化测试**：严禁编写“校验目录下有几个文件”、“检查某常量字符串字面量等于自身”、“对纯 Getter/Setter 或未承载逻辑的样板代码刷覆盖率”等低价值测试。
+2. **聚焦契约不变量与状态机行为**：
+   * 协议层（M1）只测**跨语言 Schema 兼容性、非法载荷拒绝、状态机合法/非法迁移不变量**；
+   * 服务端与客户端（M2/M3/M4）重点测**幂等去重、断线重连 Reconcile 恢复、防锚定物理隔离、三层脱敏拦截准确率、只读沙箱零写入保证、两阶段集成分支合并冲突自愈闭环**；
+   * 前端与插件（M5/M6）重点测**核心决策流状态同步、Turn 内工具校验打回自修、高危工具阻塞拦截**。
+
+---
+
+## 7. 模块 Spec 与全局开发计划索引
+
+1. [Stage 2 双方案独立生成与 Worker 权威对比融合 Spec](file:///home/zd/panel/docs/specs/stage2-dual-proposal.md)
+2. [M1 `panel-protocol` 模块开发 Spec 与工票](file:///home/zd/panel/docs/specs/m1-panel-protocol.md)
+3. [M2 `panel-hub` 模块开发 Spec 与工票](file:///home/zd/panel/docs/specs/m2-panel-hub.md)
+4. [M3 `solution-mcp` 模块开发 Spec 与工票](file:///home/zd/panel/docs/specs/m3-solution-mcp.md)
+5. [M4 `panel-worker` 模块开发 Spec 与工票](file:///home/zd/panel/docs/specs/m4-panel-worker.md)
+6. [M5 `panel-web` 模块开发 Spec 与工票](file:///home/zd/panel/docs/specs/m5-panel-web.md)
+7. [M6 `agent-plugins` (`PiDriver` & `pi-panel-bridge`) 模块开发 Spec 与工票](file:///home/zd/panel/docs/specs/m6-agent-plugins.md)
+8. [全局主开发计划与跨模块工票 DAG (Master Execution Plan)](file:///home/zd/panel/docs/specs/master-execution-plan.md)

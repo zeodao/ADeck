@@ -1,0 +1,210 @@
+# M5 `panel-web` 模块实施 Spec、工票拆解与验收标准
+
+> **模块定位**：面向人类的 TypeScript B/S 统一决策面板与全局态势感知台（`packages/panel-web`），严格围绕“低认知负荷、结论优先、按 ROI 决策（Human-on-the-Loop）”设计。  
+> **依赖边界**：直接引用 `panel-protocol`（M1）自动导出的 TypeScript 类型（`.d.ts`）；通过 REST API + SSE 与 `panel-hub`（M2）交互；**不直接连接 `panel-worker` 或 `solution-mcp`**。  
+> **关联文档**：[architecture.md](file:///home/zd/panel/docs/architecture.md) · [GLOSSARY.md](file:///home/zd/panel/GLOSSARY.md) · [m2-panel-hub.md](file:///home/zd/panel/docs/specs/m2-panel-hub.md)
+
+---
+
+## Problem Statement
+
+当开发者同时推进多个项目与多个后台 AI 编码 Agent 时，如果管理界面只是把传统的“终端日志流”和“聊天框”搬到网页上，不仅无法减轻负担，反而会加剧注意力碎片化：
+1. **首屏缺乏跨项目决策优先级**：用户打开面板时，最需要知道的是“现在哪一件事卡住了最多的下游工票、最值得我花 30 秒拍板”，而不是在十几个项目 Tab 和满屏滚动日志里自己找卡点。
+2. **Stage 2 双方案对比阅读负担过重**：如果把 `WorkerProposal` 和 `McpProposal` 两份长篇技术方案直接左右并排平铺在第一屏，人类需要通读数千字自己做 Diff，很快就会产生审美疲劳并退化为“随便盲点批准”。
+3. **打回重跑或状态演进时的旧卡片残留**：当 Stage 2 触发 `round + 1` 重跑，或后台工票在 Phase A / Phase B 自动完成自修时，如果前端状态不能通过 SSE 实时增量同步并移除 `Superseded` 旧卡片，用户极易对已经过期的卡片做出错误操作。
+4. **Stage 3 并发合流与 Stage 4 验收缺乏结构化态势感知**：在不能泄露私有源码的前提下，用户需要清晰看到 Stage 3 各工票在 DAG 中的依赖解锁进度、哪张工票正在持锁合入集成分支（Phase B），以及 Stage 4 的变更文件统计、公共接口契约签名变更（`ContractDiffSummary`）与全套验证命令证据链（`AcceptanceBundle`）。
+
+---
+
+## Solution
+
+构建强类型、SSE 驱动的 TypeScript 前端控制台 `panel-web`，将界面收敛为五大高信噪比核心视图：
+1. **强类型 API & SSE 增量状态层（`api/client.ts` & `api/sse_store.ts`）**：100% 绑定 M1 `panel-protocol` 导出的 `.d.ts` 契约，封装带 CSRF 自动注入的 REST 客户端与自动断线重连的 SSE 状态 Store。
+2. **Attention Inbox 默认首屏（`views/AttentionInbox.tsx`）**：
+   * 严格按 `priority_score` 降序渲染 `Open` 状态卡片；
+   * 直观展示**解锁杠杆徽章**（如 `解锁下游 6 张工票`）、阶段标签、等待时长与推荐选项高亮；
+   * 提供 **Quick Batch 批量审批栏**（支持对同一 `batch_group_id` 的同构 `Tier 1` 卡片一键全批或单条剔除）；
+   * 收到 `Superseded` 或 `Resolved` SSE 事件时，卡片毫秒级平滑移除。
+3. **Discuss & Spec Studio（`views/SpecStudio.tsx`）**：
+   * **Stage 1 区**：加载项目的 `RepoBaselineFacts`（模块目录拓扑树、技术栈、标准构建测试命令），支持点选目标模块并切换 `Fast-Track` 开关，一键冻结 `RequirementBrief`。
+   * **Stage 2 “结论优先、按需下钻”审阅区**：
+     1. 顶部核查仪表条（当前 `round`、MCP 假设核查 `Verified / Conflict / Infeasible` 计数、采纳点数、待决 `open_questions` 计数）；
+     2. 第一屏主区：展示融合方案 `synthesized_proposal`、高亮 **`Adopted from MCP`** 与 **`Rejected from MCP`（带 `<REPO_ROOT>/...` 源码引用）**、必选 `open_questions` 决策单选器，以及交互式 **`TicketDAGDraft` 微调器**（允许用户在冻结前微调工票 `verify_cmds` 或 `owned_paths`）；
+     3. 折叠抽屉（`Side-by-Side Raw Proposals`）：按需展开 `WorkerProposal`、`McpProposal` 原文与 `worker_proposal_issues`；
+     4. 三大拍板动作：`Approve & Freeze Spec`（未答完必选 `open_questions` 时禁用并提示）、`Reject & Re-Explore (Round + 1)`、`Refine MCP Solution (Round + 1)`（以及 `FailedDegraded` 状态下的重试/单方案降级入口）。
+4. **Pipeline DAG Board & Stage 4 Acceptance View（`views/PipelineDagBoard.tsx`）**：
+   * 可视化渲染 Stage 3 工票 DAG 拓扑、各节点实时状态（`Pending` / `Ready` / `Running` / `VerifyingTicket [Phase A]` / `MergingIntegration [Phase B]` / `Succeeded` / `Blocked` / `Failed`）、自检重试计数（`retry_count`）与集成分支锁持有高亮；
+   * 在 Stage 4 展示脱敏 `AcceptanceBundle`（`git diff --stat` 文件统计、`ContractDiffSummary` 契约签名级 diff、全部工票与全局验收命令退出码及耗时）并提供一键 `Sign-off & Merge`。
+5. **Agent Fleet Monitor & Auth/Token Console（`views/FleetMonitor.tsx` & `views/AuthAndTokens.tsx`）**：
+   * 实时区分展示工作电脑上的**托管会话**（带 `PANEL_SESSION_ID`、绑定工票或 Stage 2 轮次）与**手动终端会话**（开发者在本地终端手动开启的 `pi`），支持对托管会话发送实时干预反馈或一键 `AbortSession`；
+   * 提供管理员登录、Worker `Node Token` 签发/一键吊销与 WSL `/mnt/*` 挂载性能告警横幅。
+
+---
+
+## User Stories
+
+1. As a **Commander**, I want `panel-web` to land directly on the **Attention Inbox** sorted strictly descending by `priority_score`, so that the single decision blocking the most downstream work is always at the top of my screen.
+2. As a **Commander**, I want every `AttentionCard` in the inbox to display an explicit unlock-leverage badge (e.g., `Unlocks 5 downstream tickets`), stage badge, waiting age, and highlighted recommended option, so that I can assess impact at a glance.
+3. As a **Commander**, I want homogeneous `Tier 1` confirmation cards sharing a `batch_group_id` to appear in a **Quick Batch** bar where I can uncheck any exception and approve the rest in one click, so that routine low-risk confirmations take seconds rather than repetitive clicking.
+4. As a **Commander**, I want the Attention Inbox to subscribe to `panel-hub`'s SSE stream (`/api/v1/events/stream`) and immediately remove or replace any card whose status changes to `Superseded` (on `round + 1`) or `Resolved`, so that I never make decisions on stale state.
+5. As a **Commander**, I want Stage 1 in `SpecStudio` to render the project's pre-synced `RepoBaselineFacts` (interactive `<REPO_ROOT>` module tree, detected tech stack, and standard build/test commands) and a `Fast-Track` toggle while I draft a `RequirementBrief`, so that I can scope requirements accurately without switching back to a terminal.
+6. As a **Commander**, I want Stage 2 in `SpecStudio` to follow a **conclusion-first layout**: showing the reality-check summary bar (`Verified` / `Conflict` / `Infeasible` counts), `synthesized_proposal`, `adopted_from_mcp`, `rejected_from_mcp` (with `<REPO_ROOT>/path:line` evidence badges), `open_questions`, and the interactive `TicketDAGDraft` on the primary screen while keeping raw `WorkerProposal` and `McpProposal` inside a collapsible side-by-side drawer.
+7. As a **Commander**, I want `SpecStudio` to disable the `Approve & Freeze Spec` button with an inline indicator until I have selected an option for every item in `ComparisonReport.open_questions`, so that I cannot accidentally freeze a spec with unresolved architectural forks.
+8. As a **Commander**, I want to inspect and edit any ticket's `verify_cmds` or `owned_paths` inside `SpecStudio`'s `TicketDAGDraft` preview before clicking `Approve & Freeze Spec`, and have the client validate and submit the modified `TicketDAGDraft` in the approval payload.
+9. As a **Commander**, I want to click `Reject & Re-Explore (Round + 1)` or `Refine MCP Solution (Round + 1)` with structured feedback text when I am unsatisfied with the Stage 2 proposal, and immediately see the UI transition to the new round's `WorkerExploring` or `McpSolving` progress state.
+10. As a **Commander**, I want `SpecStudio` to display a clear recovery banner when Stage 2 enters `FailedDegraded` (e.g., external `solution-mcp` timeout), giving me one-click buttons to either `Retry External MCP` or `Degrade to Local Worker Proposal & Decompose Tickets`.
+11. As a **Commander**, I want `PipelineDagBoard` to render the Stage 3 ticket dependency graph with live status badges (`Pending`, `Ready`, `Running`, `VerifyingTicket (Phase A)`, `MergingIntegration (Phase B)`, `Succeeded`, `Blocked`, `Failed`), auto-repair retry counters (`retry_count / 3`), and an active lock indicator on whichever ticket currently holds `IntegrationMergeLock`.
+12. As a **Commander**, I want `PipelineDagBoard` in Stage 4 (`Accept`) to render the sanitized `AcceptanceBundle`—showing per-file `git diff --stat` additions/deletions, `ContractDiffSummary` public trait/interface signature changes, and expandable `VerifyReport` command outputs—with a one-click `Sign-off & Finalize Merge` button.
+13. As a **Commander**, I want `FleetMonitor` to display all active agents on my workstation, clearly distinguishing **Managed Sessions** (bound to a Stage 2 round or Stage 3 worktree ticket, with `Abort Session` and `Inject Feedback` controls) from **Unmanaged Terminal Sessions** (manual `pi` runs reported via L1 heartbeats), and alerting me if a repository is mounted on a slow WSL `/mnt/*` path.
+14. As a **Commander**, I want `AuthAndTokens` to handle password login (with CSRF protection and session expiry handling) and allow me to generate new Worker `Node Token` strings (copied once on creation) and revoke existing Worker tokens with a single click.
+15. As a **Frontend Engineer**, I want `packages/panel-web` to import all wire and domain types directly from `panel-protocol`'s generated TypeScript definitions (`schemas/`), so that any contract mismatch between Rust and TypeScript fails `pnpm --filter panel-web typecheck` at compile time.
+
+---
+
+## Implementation Decisions
+
+### 1. Architecture & State Management
+* **Zero Duplicate Type Definitions**: `packages/panel-web/src/api/client.ts` re-exports and consumes the TypeScript interfaces generated by `M1-T3` (`export_schemas`). Hand-writing duplicate interfaces for `ComparisonReport`, `TicketDAGDraft`, `AttentionCard`, or `AcceptanceBundle` is prohibited.
+* **Centralized SSE Store (`api/sse_store.ts`)**:
+  * Maintains normalized state maps: `attentionCardsById`, `projectsById`, `briefsById`, `ticketsByBriefId`, and `agentFleetById`.
+  * Handles SSE event types: `attention_card_upserted`, `attention_card_superseded`, `attention_card_resolved`, `stage2_state_changed`, `ticket_state_changed`, `acceptance_bundle_ready`, `agent_telemetry_updated`, and `worker_warning`.
+  * Automatically reconnects with exponential backoff and fetches a full state snapshot upon reconnection to heal any missed events.
+* **CSRF & Credentials**: All `fetch` calls include `credentials: "same-origin"` and attach the session's `X-CSRF-Token` header on `POST` / `PUT` / `DELETE` requests.
+
+### 2. View Component Contracts
+* **`AttentionInbox.tsx`**:
+  * Selector derives `openCards` filtered by `status === "open"` and sorted by `(b.priority_score - a.priority_score)`.
+  * Groups cards where `card.tier === "tier1" && card.batch_group_id != null` into `QuickBatchGroup` panels supporting individual checkbox deselection and batch resolution (`POST /api/v1/attention-inbox/batch-resolve`).
+* **`SpecStudio.tsx`**:
+  * Enforces mandatory `open_questions` resolution: `const canApprove = report.open_questions.every(q => selectedAnswers[q.id] != null) && localDagValidationResult.valid`.
+  * Performs instant client-side DAG sanity checks when the user edits `verify_cmds` or `owned_paths` in the `TicketDAGDraft` table before sending `POST /api/v1/attention-inbox/:card_id/resolve`.
+* **`PipelineDagBoard.tsx` & `FleetMonitor.tsx`**:
+  * Renders DAG layers topologically by depth level (Level 0 root tickets → Level $k$ dependent tickets).
+  * Displays managed session tag (`Managed · Worktree <ticket_id>`) vs unmanaged session tag (`Unmanaged · Terminal <cwd>`) based on `session.managed: boolean`.
+
+---
+
+## Testing Decisions
+
+### 1. Highest-Level Testing Seam
+* **Primary Seam**: **Full View Integration Seam** (rendering `AttentionInbox`, `SpecStudio`, `PipelineDagBoard`, `FleetMonitor`, and `AuthAndTokens` connected to the real `sse_store` and `client.ts` backed by a deterministic Mock REST + SSE transport harness).
+* Tests drive views through user interactions (clicking buttons, editing `verify_cmds`, selecting `open_questions`, receiving live SSE events) and assert DOM state and outbound HTTP request payloads against M1's generated schemas.
+
+### 2. What Makes a Good Test
+* **Test real decision workflows, SSE state convergence, and form guards**:
+  * **Good test (Inbox & Superseding)**: Push three `AttentionCard` items with priority scores `45`, `92`, `60` into `sse_store`; verify `AttentionInbox` renders them in order `92 → 60 → 45`; emit an SSE event marking card `92` (`round = 1`) as `Superseded` and inserting a new `round = 2` card with score `95`; verify card `92` disappears immediately and card `95` renders at the top.
+  * **Good test (Quick Batch)**: Render three `Tier 1` cards sharing `batch_group_id = "bg-1"`; uncheck the second card and click `Approve Batch (2)`; assert `POST /api/v1/attention-inbox/batch-resolve` is called with only the 2 checked card IDs.
+  * **Good test (SpecStudio Open Questions & DAG Micro-Edit)**: Render a `ComparisonReport` with 2 `open_questions`; verify `Approve & Freeze Spec` is disabled until both questions are answered; edit ticket `T1`'s `verify_cmds` to add `"cargo test --all-targets"`, click `Approve & Freeze Spec`, and assert the outbound POST body includes both the selected answers and the updated `TicketDAGDraft`.
+  * **Good test (Stage 3/4 & Fleet Live Telemetry)**: Stream SSE transitions `Running → VerifyingTicket → MergingIntegration → Succeeded` and `AcceptanceBundleReady`; verify `PipelineDagBoard` updates Phase A/B badges and unlocks the `Sign-off & Merge` action, and verify `FleetMonitor` distinguishes managed worktree sessions from unmanaged terminal sessions.
+
+### 3. Modules to Be Tested
+* `api/client.ts` & `api/sse_store.ts`: Type safety with M1 `.d.ts`, CSRF header injection, SSE incremental reducers, and reconnect snapshot sync.
+* `views/AuthAndTokens.tsx`: Login flow, error handling, Worker `Node Token` creation (one-time copy display) and revocation.
+* `views/AttentionInbox.tsx`: Priority ordering, unlock-leverage badges, Quick Batch partial/full approval, and SSE `Superseded`/`Resolved` removal.
+* `views/SpecStudio.tsx`: Stage 1 `RepoBaselineFacts` module picker + `Fast-Track` toggle; Stage 2 conclusion-first layout, raw proposals drawer, `open_questions` gate, `TicketDAGDraft` inline editor, and approve/re-explore/refine/degraded actions.
+* `views/PipelineDagBoard.tsx` & `views/FleetMonitor.tsx`: Topological DAG visualization, Phase A/B & `IntegrationMergeLock` indicators, Stage 4 `AcceptanceBundle` review & sign-off, and managed vs unmanaged agent fleet table.
+
+---
+
+## Out of Scope
+
+* Embedded web code editor / WebIDE for editing private source files directly in the browser (by design, the public Hub and Web console never store or display raw business implementation source code).
+
+---
+
+## Further Notes
+
+* **Zero Source Code Guarantee in UI**: Even in Stage 2 (`rejected_from_mcp` / `public_contracts`) and Stage 4 (`AcceptanceBundle`), `panel-web` only renders `<REPO_ROOT>`-normalized file paths, line ranges, diff statistics, and public trait/interface signature summaries.
+
+---
+
+## Tracer-Bullet Tickets (`/to-tickets`)
+
+### Ticket `M5-T1` (Global `#16`): Strongly-Typed REST/SSE State Layer, Login Authentication & Token Management View
+
+**What to build:**  
+Deliver the `packages/panel-web` project foundation importing M1's generated TypeScript types, the CSRF-aware REST client (`api/client.ts`), the real-time incremental SSE state store (`api/sse_store.ts`), and the `AuthAndTokens` view supporting Web login/logout and Worker `Node Token` issuance and instant revocation.
+
+**Blocked by:** `M1-T3`, `M2-T1`  
+**Blocks:** `M5-T2`, `M5-T3`, `M5-T4`  
+**Status:** `ready-for-agent`
+
+**Scope & Verification Metadata:**
+* `owned_paths`: `["packages/panel-web/package.json", "packages/panel-web/tsconfig.json", "packages/panel-web/src/index.tsx", "packages/panel-web/src/App.tsx", "packages/panel-web/src/api/**", "packages/panel-web/src/views/AuthAndTokens.tsx"]`
+* `verify_cmds`:
+  * `pnpm --filter panel-web typecheck`
+  * `pnpm --filter panel-web test AuthAndTokens`
+
+**Acceptance Criteria (验收标准):**
+- [ ] `packages/panel-web/src/api/client.ts` imports all domain and wire types directly from M1's generated TypeScript declarations without redefining duplicate interfaces, and `pnpm --filter panel-web typecheck` passes with zero errors.
+- [ ] Mutating requests (`POST`, `PUT`, `DELETE`) automatically include session credentials and the `X-CSRF-Token` header; `401 Unauthorized` responses redirect cleanly to the login screen.
+- [ ] `sse_store.ts` subscribes to `/api/v1/events/stream`, applies incremental updates for cards, briefs, tickets, and fleet sessions, and re-fetches state on reconnect.
+- [ ] `AuthAndTokens.tsx` supports administrator login, displays newly issued Worker `Node Token` plaintext once with a copy action, lists active Workers with `last_seen_at_ms` status, and revokes a Worker token upon confirmation.
+
+---
+
+### Ticket `M5-T2` (Global `#17`): Attention Inbox Landing View & Quick Batch Resolution Flow
+
+**What to build:**  
+Deliver the default landing screen `AttentionInbox.tsx`, rendering open `AttentionCard` items strictly ordered by `priority_score`, displaying unlock-leverage badges ($N_{\text{downstream}}$ blocked tickets), grouping homogeneous `Tier 1` items into a Quick Batch approval bar with per-item exclusion toggles, and reacting instantaneously to SSE `Superseded` and `Resolved` events.
+
+**Blocked by:** `M5-T1`, `M2-T4`  
+**Blocks:** `INT-T1`  
+**Status:** `ready-for-agent`
+
+**Scope & Verification Metadata:**
+* `owned_paths`: `["packages/panel-web/src/views/AttentionInbox.tsx"]`
+* `verify_cmds`:
+  * `pnpm --filter panel-web test AttentionInbox`
+  * `pnpm --filter panel-web typecheck`
+
+**Acceptance Criteria (验收标准):**
+- [ ] `AttentionInbox` renders `Open` cards sorted strictly by descending `priority_score` and displays each card's unlock-leverage badge (`Unlocks N downstream tickets`), stage tag, wait duration, and highlighted recommended option.
+- [ ] Homogeneous `Tier 1` cards sharing a `batch_group_id` are surfaced in a Quick Batch banner; deselecting one card in the batch and clicking batch approve submits only the remaining selected card IDs to `POST /api/v1/attention-inbox/batch-resolve`.
+- [ ] When an SSE event marks a card as `Superseded` (e.g., when a Stage 2 brief enters `round + 1`) or `Resolved`, the card is immediately removed from the active inbox DOM without page reload.
+
+---
+
+### Ticket `M5-T3` (Global `#18`): Discuss & Spec Studio (Stage 1 Baseline Picker + Stage 2 Dual-Proposal Synthesis & Ticket DAG Editor)
+
+**What to build:**  
+Deliver `SpecStudio.tsx` covering Stage 1 (`RepoBaselineFacts`-assisted `RequirementBrief` authoring with `Fast-Track` toggle) and Stage 2 (conclusion-first `ComparisonReport` review: reality-check stats bar, synthesized proposal, adopted vs `<REPO_ROOT>/...` evidence-backed rejected items, collapsible raw proposals drawer, mandatory `open_questions` decision selectors, inline `TicketDAGDraft` editor, and Approve / Re-Explore / Refine MCP / Degraded Recovery actions).
+
+**Blocked by:** `M5-T1`, `M2-T3`  
+**Blocks:** `INT-T1`  
+**Status:** `ready-for-agent`
+
+**Scope & Verification Metadata:**
+* `owned_paths`: `["packages/panel-web/src/views/SpecStudio.tsx"]`
+* `verify_cmds`:
+  * `pnpm --filter panel-web test SpecStudio`
+  * `pnpm --filter panel-web typecheck`
+
+**Acceptance Criteria (验收标准):**
+- [ ] Stage 1 view loads and displays the project's `RepoBaselineFacts` (`module_topology`, `tech_stack`, `build_and_test_cmds`), allows selecting target modules and toggling `fast_track`, and submits `RequirementBrief` to start Stage 2.
+- [ ] Stage 2 primary screen displays the reality-check summary bar (`Verified` / `Conflict` / `Infeasible` counts), `synthesized_proposal`, `adopted_from_mcp`, `rejected_from_mcp` (with `<REPO_ROOT>/...` code references), `open_questions`, and `execution_plan: TicketDAGDraft`, while keeping raw `WorkerProposal` and `McpProposal` inside an on-demand collapsible drawer.
+- [ ] When `ComparisonReport.open_questions` is non-empty, the `Approve & Freeze Spec` button remains disabled until the user selects an option for every question.
+- [ ] Editing a ticket's `verify_cmds` or `owned_paths` in the `TicketDAGDraft` preview and clicking `Approve & Freeze Spec` sends the modified `TicketDAGDraft` and selected `open_questions` answers in the resolution request payload.
+- [ ] Clicking `Reject & Re-Explore (Round + 1)` or `Refine MCP Solution (Round + 1)` with feedback text calls the corresponding endpoint and transitions the view to the `round + 1` in-progress state; when in `FailedDegraded` state, the view exposes both `Retry MCP` and `Degrade to Single Proposal` recovery actions.
+
+---
+
+### Ticket `M5-T4` (Global `#19`): Stage 3 Ticket DAG Board, Stage 4 Acceptance Sign-Off Console & Agent Fleet Monitor
+
+**What to build:**  
+Deliver `PipelineDagBoard.tsx` (visualizing the Stage 3 Ticket DAG dependency topology, live Phase A / Phase B verification states, auto-repair retry counts, `IntegrationMergeLock` holder indicator, and the Stage 4 sanitized `AcceptanceBundle` sign-off view) and `FleetMonitor.tsx` (displaying managed worktree agents alongside unmanaged manual terminal `pi` sessions, WSL `/mnt/*` warnings, and session feedback/abort controls).
+
+**Blocked by:** `M5-T1`, `M2-T4`  
+**Blocks:** `INT-T1`  
+**Status:** `ready-for-agent`
+
+**Scope & Verification Metadata:**
+* `owned_paths`: `["packages/panel-web/src/views/PipelineDagBoard.tsx", "packages/panel-web/src/views/FleetMonitor.tsx"]`
+* `verify_cmds`:
+  * `pnpm --filter panel-web test PipelineDagBoard FleetMonitor`
+  * `pnpm --filter panel-web typecheck`
+
+**Acceptance Criteria (验收标准):**
+- [ ] `PipelineDagBoard` renders tickets arranged by topological dependency layers and updates node states in real time across `Pending → Ready → Running → VerifyingTicket (Phase A) → MergingIntegration (Phase B) → Succeeded` (plus `Blocked` / `Failed`), highlighting the current `IntegrationMergeLock` holder and `retry_count`.
+- [ ] In Stage 4 (`Accept`), `PipelineDagBoard` renders `AcceptanceBundle` (`git diff --stat` file table, `ContractDiffSummary` public signature diffs, and all ticket + global `VerifyReport` command exit codes) and triggers `FinalizeAcceptance` upon clicking `Sign-off & Merge`.
+- [ ] `FleetMonitor` renders both Managed sessions (with `PANEL_SESSION_ID`, bound ticket/round ID, and `Inject Feedback` / `Abort Session` actions) and Unmanaged terminal sessions (reported via L1 `/ipc/v1/unmanaged/heartbeat`), and displays a prominent warning banner if the Worker reports a WSL `/mnt/*` mount path.
