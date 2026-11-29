@@ -274,7 +274,7 @@ export interface HumanAskRequest {
 }
 
 export interface HumanDecisionRequestedEvent {
-  ask_id: string;
+  ask_id?: string;
   context: string;
   options: Array<string>;
   question: string;

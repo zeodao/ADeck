@@ -1870,6 +1870,10 @@ mod tests {
         assert_eq!(card.kind, AttentionKind::DegradedRecovery);
         assert_eq!(card.status, AttentionStatus::Open);
         assert_eq!(card.proposal_round, Some(1));
+        assert_eq!(
+            card.priority.quick_win_speed, 1.0,
+            "the documented recovery constant (docs/adr/0005-…): retry or degrade, nothing to read"
+        );
         let options: Vec<&str> = card
             .options
             .iter()
@@ -2070,6 +2074,10 @@ mod tests {
             card.priority.downstream_blocked_count as usize,
             report.execution_plan.tickets.len(),
             "the gate blocks exactly the tickets the DAG declares"
+        );
+        assert_eq!(
+            card.priority.quick_win_speed, 0.5,
+            "the documented Stage 2 gate constant (docs/adr/0005-…)"
         );
         assert_eq!(
             card.options
@@ -2494,6 +2502,10 @@ mod tests {
 
         let card = reply.card.expect("the failure opens a card");
         assert_eq!(card.kind, AttentionKind::DegradedRecovery);
+        assert_eq!(
+            card.priority.quick_win_speed, 1.0,
+            "the documented recovery constant (docs/adr/0005-…)"
+        );
         assert!(
             card.question.contains("the read-only worktree vanished"),
             "the Commander sees the failure: {}",

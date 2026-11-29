@@ -414,6 +414,13 @@ pub struct HumanDecisionRequestedEvent {
     pub session_id: String,
     /// The Worker's local ask id for that session's `/ipc/v1/human/ask`, echoed back in the
     /// `AttentionResolution` so the answer reaches the ask that is waiting.
+    ///
+    /// `#[serde(default)]` for the deploy order: a Worker built before this field existed omits it,
+    /// and one missing correlation key must not make the whole `WorkerEventBatch` undeserialisable
+    /// (its WAL queue would retry a poison batch forever). An absent id deserialises as `""`, which
+    /// the Hub reads as "no ask id" — the same session-only identity a `Tier2ApprovalGate` carries
+    /// (`docs/adr/0006-decisions-are-delivered-by-the-ask-identity.md`).
+    #[serde(default)]
     pub ask_id: String,
     /// The ticket the session is implementing.
     pub ticket_id: String,
@@ -1184,6 +1191,34 @@ mod tests {
         });
         let json = round_trip(&envelope(3, fast_track));
         assert!(json["command"]["data"]["mcp_proposal"].is_null());
+    }
+
+    /// The deploy order of ADR 0006: a Worker built before `ask_id` existed still uploads a batch
+    /// that deserialises. The missing key becomes an empty id, which the Hub reads as the
+    /// session-only identity a Tier 2 gate carries.
+    #[test]
+    fn a_human_decision_request_without_an_ask_id_still_deserialises() {
+        let json = serde_json::json!({
+            "type": "human_decision_requested",
+            "data": {
+                "session_id": "sess-9",
+                "ticket_id": "T1",
+                "question": "Should T2 reuse the existing glob helper?",
+                "options": ["reuse", "extract"],
+                "recommended_option": "reuse",
+                "context": "the helper already normalises both patterns"
+            }
+        });
+
+        let event: WorkerEvent = serde_json::from_value(json).expect("a pre-upgrade event");
+
+        let WorkerEvent::HumanDecisionRequested(decision) = event else {
+            panic!("the tag selects the variant");
+        };
+        assert!(
+            decision.ask_id.is_empty(),
+            "an absent ask id is the empty id, not a deserialisation failure"
+        );
     }
 
     #[test]

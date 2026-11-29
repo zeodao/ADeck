@@ -454,7 +454,8 @@
       "description": "A Stage 3 agent asks a structured question that only the Commander can answer.",
       "properties": {
         "ask_id": {
-          "description": "The Worker's local ask id for that session's `/ipc/v1/human/ask`, echoed back in the\n`AttentionResolution` so the answer reaches the ask that is waiting.",
+          "default": "",
+          "description": "The Worker's local ask id for that session's `/ipc/v1/human/ask`, echoed back in the\n`AttentionResolution` so the answer reaches the ask that is waiting.\n\n`#[serde(default)]` for the deploy order: a Worker built before this field existed omits it,\nand one missing correlation key must not make the whole `WorkerEventBatch` undeserialisable\n(its WAL queue would retry a poison batch forever). An absent id deserialises as `\"\"`, which\nthe Hub reads as \"no ask id\" — the same session-only identity a `Tier2ApprovalGate` carries\n(`docs/adr/0006-decisions-are-delivered-by-the-ask-identity.md`).",
           "type": "string"
         },
         "context": {
@@ -487,7 +488,6 @@
       },
       "required": [
         "session_id",
-        "ask_id",
         "ticket_id",
         "question",
         "options",

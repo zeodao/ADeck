@@ -125,6 +125,13 @@ pub const DEFAULT_AGENT_TURN_TIMEOUT: Duration = Duration::from_secs(1800);
 /// How long one `verify_cmds` entry may run before it is killed and reported as a failure.
 pub const DEFAULT_VERIFY_CMD_TIMEOUT: Duration = Duration::from_secs(900);
 
+/// The file name of the durable "this requirement's Stage 4 offer was made" marker.
+///
+/// It sits beside the requirement's ledger directories (`expected/`, `tickets/`), never inside them:
+/// the expected set's file *names* are ticket ids, so a marker there would be read back as a ticket
+/// the brief owes and Stage 4 would wait on it forever.
+const STAGE4_OFFER_MARKER: &str = "stage4-offered";
+
 /// How many trailing lines of a command's output travel in a [`VerifyReport::results`] tail.
 pub const DEFAULT_LOG_TAIL_LINES: usize = 30;
 
@@ -376,24 +383,15 @@ pub struct TicketRunRequest {
     pub project_id: String,
     /// The frozen work item.
     pub ticket: TicketSpec,
-    /// Override the structured prompt derived by [`stage3_prompt`].
-    pub prompt: Option<String>,
 }
 
 impl TicketRunRequest {
-    /// A request for `ticket` in `project_id`, using the derived Stage 3 prompt.
+    /// A request for `ticket` in `project_id`.
     pub fn new(project_id: impl Into<String>, ticket: TicketSpec) -> Self {
         Self {
             project_id: project_id.into(),
             ticket,
-            prompt: None,
         }
-    }
-
-    /// Replace the derived prompt with `prompt`.
-    pub fn with_prompt(mut self, prompt: impl Into<String>) -> Self {
-        self.prompt = Some(prompt.into());
-        self
     }
 
     fn validate(&self) -> Result<(), VerifyLoopError> {
@@ -1016,11 +1014,63 @@ impl VerifyLoop {
         expected
     }
 
+    /// The durable marker of "this requirement's Stage 4 offer was already made".
+    ///
+    /// Sibling of the expected-ticket set and for the opposite direction: the expectation is what
+    /// makes Stage 4 reachable, and this marker is what keeps a completed requirement from being
+    /// offered *again*. The body is the offered integration head, so an operator reading the
+    /// directory by hand sees which commit was signed off.
+    pub fn stage4_offer_path(&self, project_id: &str, brief_id: &str) -> PathBuf {
+        self.worktrees
+            .worktrees_dir()
+            .join(project_id)
+            .join(brief_id)
+            .join(STAGE4_OFFER_MARKER)
+    }
+
+    /// Record that the Stage 4 offer for `brief_id` was made, durably and idempotently.
+    ///
+    /// Written *after* the `AcceptanceBundleReady` event is in the outbound WAL queue, so the marker
+    /// can only ever say "an offer exists", never "an offer was attempted". That is the whole
+    /// point: a daemon reboot must not rebuild the bundle (which re-runs the brief's
+    /// `global_acceptance_cmds`) for a requirement whose offer is already durable, and it must not
+    /// queue a second one that the Hub has to absorb.
+    pub fn record_stage4_offer(
+        &self,
+        project_id: &str,
+        brief_id: &str,
+        head_commit_sha: &str,
+    ) -> Result<PathBuf, VerifyLoopError> {
+        let path = self.stage4_offer_path(project_id, brief_id);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|source| VerifyLoopError::io(parent, source))?;
+        }
+        std::fs::write(&path, head_commit_sha)
+            .map_err(|source| VerifyLoopError::io(&path, source))?;
+        Ok(path)
+    }
+
+    /// Whether this requirement's Stage 4 sign-off has already been offered.
+    pub fn stage4_offered(&self, project_id: &str, brief_id: &str) -> bool {
+        self.stage4_offer_path(project_id, brief_id).is_file()
+    }
+
+    /// Forget the offer marker, so a deliberate fresh Stage 3 run can offer its own sign-off.
+    pub fn clear_stage4_offer(&self, project_id: &str, brief_id: &str) -> std::io::Result<()> {
+        match std::fs::remove_file(self.stage4_offer_path(project_id, brief_id)) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Every requirement of `project_id` that has a durable record of expected tickets.
     ///
     /// This is the startup-reconcile seam: a daemon that restarts after the last ticket landed has no
     /// pending directive to react to, so it enumerates what it was told to expect and re-offers the
-    /// sign-off.
+    /// sign-off — subject to [`Self::stage4_offered`], which keeps an offer that is already queued
+    /// from being rebuilt.
     pub fn briefs_with_expectations(&self, project_id: &str) -> Vec<String> {
         let root = self.worktrees.worktrees_dir().join(project_id);
         let Ok(entries) = std::fs::read_dir(&root) else {
@@ -1155,6 +1205,14 @@ impl VerifyLoop {
                     "the expected-ticket ledger could not be cleared: {error}"
                 ))
             })?;
+        // And so does the Stage 4 offer: the new run's bundle describes a different integration
+        // head, so keeping the marker would leave the fresh run unable to offer its own sign-off.
+        self.clear_stage4_offer(&request.project_id, &request.brief_id)
+            .map_err(|error| {
+                VerifyLoopError::InvalidRequest(format!(
+                    "the Stage 4 offer marker could not be cleared: {error}"
+                ))
+            })?;
         self.progress
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1270,10 +1328,7 @@ impl VerifyLoop {
         let ticket = &request.ticket;
         let integration_branch = self.worktrees.integration_branch(&ticket.brief_id)?;
         let budget = retry_budget(ticket);
-        let prompt = request
-            .prompt
-            .clone()
-            .unwrap_or_else(|| stage3_prompt(ticket));
+        let prompt = stage3_prompt(ticket);
 
         let mut repairs: u32 = 0;
         let mut status = TicketStatus::Running;
@@ -1844,6 +1899,9 @@ impl VerifyLoop {
     /// Refuses to run until every ticket in `request.expected_ticket_ids` has reported `Succeeded`
     /// through [`Self::run_ticket`]: the sign-off package is the Commander's evidence that the whole
     /// brief landed, so a bundle built from a partial integration branch would be worse than none.
+    ///
+    /// A successful call also records the offer ([`Self::record_stage4_offer`]), which is what keeps
+    /// [`Self::accept_when_complete`] from rebuilding the same bundle after a daemon restart.
     pub async fn stage4_accept(
         &self,
         request: Stage4Request,
@@ -1904,6 +1962,21 @@ impl VerifyLoop {
                 bundle: bundle.clone(),
             },
         ))?;
+        // The offer is now durable twice over: the event is in the outbound WAL queue (`hub_link`
+        // retires it only once the Hub has acked it), and this marker says "do not build it again".
+        // A marker that cannot be written is reported rather than fatal — the bundle is already
+        // queued, and the Hub absorbs a duplicate offer — but it is the difference between one
+        // `global_acceptance_cmds` run per completed requirement and one per daemon boot.
+        if let Err(error) = self.record_stage4_offer(
+            &request.project_id,
+            &request.brief_id,
+            &bundle.head_commit_sha,
+        ) {
+            eprintln!(
+                "panel-worker: could not record the Stage 4 offer for {}: {error}",
+                request.brief_id
+            );
+        }
         Ok(Stage4Acceptance { bundle, envelope })
     }
 
@@ -1916,6 +1989,12 @@ impl VerifyLoop {
     ///
     /// `Ok(None)` is the normal answer and means "not complete yet" — no tickets expected, or at
     /// least one still owed — so callers do not have to interpret a refusal.
+    ///
+    /// A requirement whose sign-off was already offered also answers `Ok(None)`, from a durable
+    /// marker ([`Self::stage4_offered`]) rather than from memory: the `AcceptanceBundleReady` event is
+    /// in the outbound queue and the Hub's applied-event ledger is its retry path
+    /// (`docs/adr/0001-…`), so re-building the bundle would re-run the brief's
+    /// `global_acceptance_cmds` on every boot and re-deliver an offer the Hub has already closed.
     pub async fn accept_when_complete(
         &self,
         project_id: &str,
@@ -1923,6 +2002,9 @@ impl VerifyLoop {
         target_branch: &str,
         global_acceptance_cmds: &[String],
     ) -> Result<Option<Stage4Acceptance>, VerifyLoopError> {
+        if self.stage4_offered(project_id, brief_id) {
+            return Ok(None);
+        }
         let expected_ticket_ids = self.expected_ticket_ids(project_id, brief_id);
         if expected_ticket_ids.is_empty() {
             return Ok(None);
@@ -2042,11 +2124,12 @@ impl VerifyLoop {
 
     /// The Phase A and Phase B evidence of every expected ticket, in ticket-id order.
     ///
-    /// Two sources, and the durable one wins: the in-memory progress map covers the tickets this
-    /// process landed, and the per-brief ledger covers the ones an earlier process landed before it
-    /// restarted ([`Self::persisted_tickets`]). Reading only the map — as this method used to — made
-    /// Stage 4 answer `TicketsIncomplete` forever after a restart while the Hub's own DB-driven gate
-    /// believed the brief was acceptable.
+    /// Two sources, and the in-memory map wins: it holds the tickets this process landed *and*
+    /// repaired, while the per-brief ledger ([`Self::persisted_tickets`]) holds only the state Phase B
+    /// recorded, so a ticket still in repair here must not be described by its older ledger row. The
+    /// ledger is the fallback that makes a restarted process answerable at all: reading only the map
+    /// — as this method used to — made Stage 4 answer `TicketsIncomplete` forever after a restart
+    /// while the Hub's own DB-driven gate believed the brief was acceptable.
     fn completed_ticket_reports(
         &self,
         request: &Stage4Request,
@@ -2970,34 +3053,8 @@ mod tests {
 
     // -- pure helpers ------------------------------------------------------
 
-    #[test]
-    fn owned_paths_bound_the_ticket_like_the_dag_validator_does() {
-        let owned = vec!["src/auth/**".to_string()];
-        assert!(path_is_owned(&owned, "src/auth/mod.rs"));
-        assert!(path_is_owned(&owned, "src/auth/deep/nested/file.rs"));
-        assert!(!path_is_owned(&owned, "src/billing/pay.rs"));
-        assert!(!path_is_owned(&owned, "src/authx/mod.rs"));
-
-        // Segments, not string prefixes: `*` stays inside one segment, `**` crosses them.
-        let single = vec!["src/auth/*.rs".to_string()];
-        assert!(path_is_owned(&single, "src/auth/mod.rs"));
-        assert!(!path_is_owned(&single, "src/auth/deep/mod.rs"));
-
-        // A hand-written `./` prefix and an exact path both work.
-        assert!(path_is_owned(
-            &["./src/auth/mod.rs".to_string()],
-            "src/auth/mod.rs"
-        ));
-        assert!(path_is_owned(
-            &["crates/panel-worker/src/verify_loop.rs".to_string()],
-            "crates/panel-worker/src/verify_loop.rs"
-        ));
-
-        // Nothing owned admits nothing: an empty boundary is not a wildcard.
-        assert!(!path_is_owned(&[], "src/auth/mod.rs"));
-        assert!(!path_is_owned(&["  ".to_string()], "src/auth/mod.rs"));
-        assert!(!path_is_owned(&owned, "   "));
-    }
+    // The `owned_paths` boundary cases live in `owned_paths::tests` and are deliberately not
+    // repeated here: one matcher, one set of cases (`crate::owned_paths`).
 
     #[test]
     fn a_ticket_that_states_no_retry_budget_gets_the_module_default() {
@@ -4086,13 +4143,117 @@ mod tests {
             sink.events()
         );
 
-        // Offering it again is safe: the Hub's `enter_accept_stage` is a compare-and-set, so a
-        // reconcilled re-offer is absorbed rather than opening a second sign-off card.
+        // Offering it again is not: the offer is now durable, so the same requirement is not
+        // re-bundled — that is what stops a reboot from re-running `global_acceptance_cmds` and
+        // delivering a second bundle the Hub would only have to absorb.
         assert!(restarted
             .accept_when_complete(PROJECT_ID, BRIEF_ID, "main", &[])
             .await
             .expect("a re-offer is not a failure")
-            .is_some());
+            .is_none());
+    }
+
+    /// P1: a daemon reboot must not re-bundle a completed requirement. The offer marker is the only
+    /// thing that can carry that across a process boundary — the in-memory map and the outbound queue
+    /// both start again — and it must be cleared by a deliberate re-run, which re-plans the tickets.
+    #[tokio::test]
+    async fn a_restarted_daemon_does_not_re_offer_an_accepted_requirement() {
+        let repo = TempRepo::init();
+        let sink = Arc::new(RecordingSink::default());
+        let driver = ScriptedDriver::new(Arc::new(Diary::default())).with_steps(
+            "T1",
+            vec![Step::write(vec![(
+                "crates/demo/src/lib.rs",
+                "pub fn base() -> u64 {\n    1\n}\n\npub fn extra() -> u32 {\n    2\n}\n",
+            )])],
+        );
+        let first = verify_loop(&repo, driver, Arc::clone(&sink));
+        first
+            .start_stage3(&stage3_request(&repo))
+            .await
+            .expect("start");
+        first
+            .record_expected_ticket(PROJECT_ID, BRIEF_ID, "T1")
+            .expect("T1 is expected");
+        first
+            .run_ticket(TicketRunRequest::new(
+                PROJECT_ID,
+                ticket(
+                    "T1",
+                    &["crates/demo/**"],
+                    &["grep -q 'pub fn extra' crates/demo/src/lib.rs"],
+                ),
+            ))
+            .await
+            .expect("T1 lands");
+
+        let acceptance = first
+            .accept_when_complete(
+                PROJECT_ID,
+                BRIEF_ID,
+                "main",
+                &["grep -q 'pub fn extra' crates/demo/src/lib.rs".to_string()],
+            )
+            .await
+            .expect("the requirement is complete")
+            .expect("a bundle is offered");
+        assert!(
+            first.stage4_offered(PROJECT_ID, BRIEF_ID),
+            "the offer is recorded durably"
+        );
+        let offered_path = first.stage4_offer_path(PROJECT_ID, BRIEF_ID);
+        assert_eq!(
+            std::fs::read_to_string(&offered_path).expect("the marker is readable"),
+            acceptance.bundle.head_commit_sha,
+            "the marker names the head that was offered"
+        );
+        assert!(
+            first
+                .expected_ticket_ids(PROJECT_ID, BRIEF_ID)
+                .contains(&"T1".to_string()),
+            "the marker never lands inside `expected/`: those file names are ticket ids"
+        );
+
+        // A reboot: same worktrees, same ledgers, a brand-new process with an empty queue.
+        let rebooted_sink = Arc::new(RecordingSink::default());
+        let rebooted = verify_loop(
+            &repo,
+            ScriptedDriver::new(Arc::new(Diary::default())),
+            Arc::clone(&rebooted_sink),
+        );
+        assert!(
+            rebooted
+                .accept_when_complete(
+                    PROJECT_ID,
+                    BRIEF_ID,
+                    "main",
+                    // The commands would fail if they ran: a re-offer that still built a bundle
+                    // could not hide behind them.
+                    &["false".to_string()],
+                )
+                .await
+                .expect("a completed requirement is not a failure")
+                .is_none(),
+            "the rebooted daemon does not rebuild the bundle"
+        );
+        assert!(
+            rebooted_sink
+                .events()
+                .iter()
+                .all(|event| !matches!(event, WorkerEvent::AcceptanceBundleReady(_))),
+            "and queues no second offer: {:?}",
+            rebooted_sink.events()
+        );
+
+        // A deliberate fresh Stage 3 run re-plans the tickets, so the marker goes with the ledger.
+        rebooted
+            .restart_stage3(&stage3_request(&repo))
+            .await
+            .expect("restart");
+        assert!(
+            !rebooted.stage4_offered(PROJECT_ID, BRIEF_ID),
+            "a fresh run may offer its own sign-off"
+        );
     }
 
     /// AC 1 says Stage 3 "creates **or resets**" the integration branch: a deliberate re-run starts

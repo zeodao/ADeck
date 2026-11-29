@@ -953,6 +953,14 @@ impl TicketScheduler {
     /// Every ticket must already be `Succeeded`: acceptance is a sign-off on finished work, and a
     /// bundle that arrives early is a Worker bug worth naming rather than a project that silently
     /// skips a ticket.
+    ///
+    /// A bundle for a project that already reached `Accept` is **absorbed**, not an error. Two
+    /// legitimate sources produce one: a Worker whose outbound queue retries a batch it never saw
+    /// acked, and a Worker that re-bundles a completed requirement after a restart. `Accept` is
+    /// terminal (`WorkflowStage::can_transition_to` refuses `Accept → Accept`), so refusing here would
+    /// leave the event's ledger row permanently unappliable — the one condition `docs/adr/0001-…`
+    /// tells operators to watch. The sign-off card already exists, open or decided; nothing is
+    /// duplicated and nothing is re-opened.
     async fn on_acceptance_bundle(
         &self,
         bundle: &AcceptanceBundle,
@@ -987,11 +995,26 @@ impl TicketScheduler {
             .project(&bundle.project_id)
             .await?
             .ok_or_else(|| HubError::UnknownProject(bundle.project_id.clone()))?;
+        if project.current_stage == WorkflowStage::Accept {
+            // Already accepted: this is a re-delivery, so absorb it. A bundle naming a different
+            // integration head than the one the Commander signed off is still absorbed — the stage
+            // machine has no edge back out of `Accept` — but it is worth a line, because the Worker
+            // and the Hub disagree about what was signed.
+            if let Some(accepted) = self.db.acceptance_bundle(&bundle.brief_id).await? {
+                if accepted.head_commit_sha != bundle.head_commit_sha {
+                    eprintln!(
+                        "panel-hub: absorbed a re-offered acceptance bundle for {} naming {}; the \
+                         signed-off head is {}",
+                        bundle.brief_id, bundle.head_commit_sha, accepted.head_commit_sha
+                    );
+                }
+            }
+            return Ok(Vec::new());
+        }
         project
             .current_stage
             .can_transition_to(WorkflowStage::Accept)
             .map_err(HubError::Transition)?;
-
         let card = stage4_sign_off_card(bundle);
         let entered = self
             .db
@@ -1005,7 +1028,9 @@ impl TicketScheduler {
             })
             .await?;
         if !entered {
-            // A re-delivered bundle: the project already reached `Accept`.
+            // A concurrent writer moved the project between the read above and this compare-and-set.
+            // Same verdict as the `Accept` branch: the sign-off already exists, so this bundle adds
+            // nothing.
             return Ok(Vec::new());
         }
 
@@ -1198,10 +1223,12 @@ fn stage3_question_card(
         card_id: format!("card_{}", random_hex(8)),
         // The agent is blocked inside `/ipc/v1/human/ask`, so the card carries the ask's identity:
         // the `DecisionReply` that resolves it echoes both halves back and the Worker's
-        // `DecisionInbox` delivers the answer to exactly this waiter.
+        // `DecisionInbox` delivers the answer to exactly this waiter. An empty id is a Worker built
+        // before `ask_id` existed (it has a serde default), which leaves the session-only identity a
+        // Tier 2 gate carries rather than an ask id that names nothing.
         answer_to: Some(HumanAskIdentity {
             session_id: event.session_id.clone(),
-            ask_id: Some(event.ask_id.clone()),
+            ask_id: (!event.ask_id.is_empty()).then(|| event.ask_id.clone()),
         }),
         project_id: project_id.to_string(),
         brief_id: row.brief_id.clone(),
@@ -1240,7 +1267,10 @@ fn tier2_approval_card(
     AttentionCard {
         card_id: format!("card_{}", random_hex(8)),
         // A Tier 2 gate blocks a tool call rather than a registered `/ipc/v1/human/ask`, so the card
-        // names the session only; the Worker delivers the decision to that session's oldest open ask.
+        // names the session only (`docs/adr/0006-…`: the session-only rule is the Tier 2 rule). The
+        // gate itself is answered synchronously by `/ipc/v1/tier2/gate-check`, so this card is the
+        // Commander's record of the decision; the L1 bridge (m6 US8, ticket 15) is the consumer that
+        // will hold the gated tool call open.
         answer_to: Some(HumanAskIdentity {
             session_id: event.session_id.clone(),
             ask_id: None,
@@ -1524,11 +1554,6 @@ impl WebRuntime {
     pub fn with_scheduler_config(mut self, config: SchedulerConfig) -> Self {
         self.scheduler = self.scheduler.with_config(config);
         self
-    }
-
-    /// The Stage 3/4 scheduler.
-    pub fn scheduler(&self) -> &TicketScheduler {
-        &self.scheduler
     }
 
     /// The Stage 2 engine, when one is attached.
@@ -3238,6 +3263,92 @@ mod tests {
         );
     }
 
+    /// The Stage 4 re-offer, from the Hub's side: a Worker that retries its batch, or that re-bundles
+    /// a completed requirement after a reboot, must not open a second sign-off card and must not be
+    /// refused. `Accept` is terminal, so a refusal would leave the ingest row permanently unappliable
+    /// — the poisoned applied-event ledger of `docs/adr/0001-…`.
+    #[tokio::test]
+    async fn a_re_offered_bundle_for_an_accepted_brief_is_absorbed() {
+        let h = harness().await;
+        h.approve_diamond(&h.brief).await;
+        let _ = h.poll().await;
+        for (ticket_id, commit) in [
+            ("T1", "land-t1"),
+            ("T2", "land-t2"),
+            ("T3", "land-t3"),
+            ("T4", "land-t4"),
+        ] {
+            h.run_ticket(ticket_id, TicketStatus::Ready, commit).await;
+        }
+        let offer = || {
+            WorkerEvent::AcceptanceBundleReady(AcceptanceBundleReadyEvent {
+                bundle: h.bundle(&h.brief, "land-t4"),
+            })
+        };
+        h.publish(vec![offer()]).await;
+        let card_id = h.open_card(&h.brief.brief_id, "stage4_sign_off").await;
+
+        // The same bundle arrives twice while the card is still open: one card, no error.
+        let re_offered = h.publish(vec![offer()]).await;
+        assert_eq!(
+            re_offered.applied_seq_ids.len(),
+            1,
+            "the re-offer is ingested like any other event: {re_offered:?}"
+        );
+        let (status, directive) = h.reconcile().await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            directive["replayed_seq_ids"],
+            json!([]),
+            "the re-offer is applied, not left owed: {directive}"
+        );
+        let inbox = h.inbox().await;
+        let open_sign_offs: Vec<&Value> = inbox["cards"]
+            .as_array()
+            .expect("cards")
+            .iter()
+            .filter(|card| card["kind"] == "stage4_sign_off")
+            .collect();
+        assert_eq!(
+            open_sign_offs.len(),
+            1,
+            "a re-offered bundle opens no second sign-off card: {open_sign_offs:?}"
+        );
+        assert_eq!(open_sign_offs[0]["card_id"], json!(card_id));
+
+        // The Commander signs off, and the rebooted Worker offers the bundle once more.
+        let (status, body) = h
+            .resolve(
+                &card_id,
+                json!({ "chosen_option_id": CARD_OPTION_ACCEPT_AND_MERGE }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let _ = h.poll().await;
+
+        let after_sign_off = h.publish(vec![offer()]).await;
+        assert_eq!(
+            after_sign_off.applied_seq_ids.len(),
+            1,
+            "{after_sign_off:?}"
+        );
+        let (status, directive) = h.reconcile().await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            directive["replayed_seq_ids"],
+            json!([]),
+            "a bundle for an already signed-off brief is absorbed: {directive}"
+        );
+        assert!(
+            !h.inbox().await["cards"]
+                .as_array()
+                .expect("cards")
+                .iter()
+                .any(|card| card["kind"] == "stage4_sign_off"),
+            "a signed-off brief never returns to the inbox"
+        );
+    }
+
     #[tokio::test]
     async fn a_sign_off_can_target_a_named_branch_and_archive_a_tag_instead_of_merging() {
         let h = harness().await;
@@ -3288,6 +3399,105 @@ mod tests {
     }
 
     // -- criterion 4: the ranked inbox -------------------------------------
+
+    /// The `quick_win_speed` the Hub documents is the one the card builders actually store.
+    ///
+    /// The term has no formula behind it — nothing estimates a `T_est_sec` — so the mapping in
+    /// `docs/adr/0005-attention-score-is-an-additive-weighted-sum.md`, `docs/specs/m2-panel-hub.md`
+    /// and the `attention_ranker` banner *is* the contract. This test is what keeps the three
+    /// documents and the three builders below from drifting apart again; the Stage 2 half of the
+    /// table is pinned in the `workflow_engine` card tests.
+    #[tokio::test]
+    async fn the_documented_quick_win_speed_mapping_is_what_the_card_builders_store() {
+        let h = harness().await;
+        let spec_gate = h.reach_spec_gate(&h.brief).await;
+        assert_eq!(
+            quick_win_speed_of(&h.inbox().await, &spec_gate),
+            json!(0.5),
+            "a Stage2SpecGate is a 0.5 constant"
+        );
+
+        let (status, body) = h
+            .resolve(
+                &spec_gate,
+                json!({
+                    "chosen_option_id": CARD_OPTION_APPROVE_AND_FREEZE,
+                    "open_question_answers": [{ "question_id": "q1", "answer": "yes" }],
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let _ = h.poll().await;
+
+        // A Stage 3 agent's question. Its own harness, because the card builder under test also
+        // blocks the ticket (`Running -> Blocked`), which would hide the next card behind it.
+        let question_card = h.t1_asks(&AGENT_OPTIONS).await;
+        assert_eq!(
+            quick_win_speed_of(&h.inbox().await, &question_card),
+            json!(0.5),
+            "a Stage3BlockedQuestion is a 0.5 constant"
+        );
+
+        // And the Tier 2 gate the same session may need.
+        let h = harness().await;
+        h.approve_diamond(&h.brief).await;
+        let _ = h.poll().await;
+        h.publish(vec![
+            ticket_moved("T1", TicketStatus::Ready, TicketStatus::Running),
+            WorkerEvent::Tier2ApprovalRequested(Tier2ApprovalRequestedEvent {
+                session_id: "sess-T1".to_string(),
+                ticket_id: "T1".to_string(),
+                tool_name: "bash".to_string(),
+                target: "git push origin main".to_string(),
+                reason: "Tier 2 high-risk command".to_string(),
+            }),
+        ])
+        .await;
+        let tier2_card = h.open_card(&h.brief.brief_id, "tier2_approval_gate").await;
+        assert_eq!(
+            quick_win_speed_of(&h.inbox().await, &tier2_card),
+            json!(1.0),
+            "a Tier2ApprovalGate is a 1.0 constant: allow or refuse, nothing to read"
+        );
+
+        // A Stage 4 sign-off is the slowest decision on the board, hence 0.2.
+        let h = harness().await;
+        h.approve_diamond(&h.brief).await;
+        let _ = h.poll().await;
+        for (ticket_id, commit) in [
+            ("T1", "land-t1"),
+            ("T2", "land-t2"),
+            ("T3", "land-t3"),
+            ("T4", "land-t4"),
+        ] {
+            h.run_ticket(ticket_id, TicketStatus::Ready, commit).await;
+        }
+        h.publish(vec![WorkerEvent::AcceptanceBundleReady(
+            AcceptanceBundleReadyEvent {
+                bundle: h.bundle(&h.brief, "land-t4"),
+            },
+        )])
+        .await;
+        let inbox = h.inbox().await;
+        let sign_off = h.open_card(&h.brief.brief_id, "stage4_sign_off").await;
+        assert_eq!(
+            quick_win_speed_of(&inbox, &sign_off),
+            json!(0.2),
+            "a Stage4SignOff is a 0.2 constant"
+        );
+    }
+
+    /// The `quick_win_speed` of one open card in `inbox`.
+    fn quick_win_speed_of(inbox: &Value, card_id: &str) -> Value {
+        inbox["cards"]
+            .as_array()
+            .expect("cards")
+            .iter()
+            .find(|card| card["card_id"] == json!(card_id))
+            .unwrap_or_else(|| panic!("no card {card_id} in {inbox}"))["priority"]
+            ["quick_win_speed"]
+            .clone()
+    }
 
     #[tokio::test]
     async fn the_inbox_lists_only_open_cards_in_strict_priority_order() {

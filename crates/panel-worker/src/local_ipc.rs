@@ -423,8 +423,11 @@ impl DecisionInbox {
     /// Delivers `resolution` to the ask `identity` names.
     ///
     /// An exact `ask_id` wins: that is the ask that is waiting. Without one, the resolution goes to
-    /// the oldest open ask of `session_id`. A resolution with no identity at all matches nothing,
-    /// because guessing would deliver one Commander's answer to another agent's question.
+    /// the oldest open ask of `session_id` — the **Tier 2 rule**, for a `Tier2ApprovalGate` card whose
+    /// gate blocks a tool call and registers no ask, not a fallback for a Stage 3 card that lost its
+    /// id (`docs/adr/0006-decisions-are-delivered-by-the-ask-identity.md`). A resolution with no
+    /// identity at all matches nothing, because guessing would deliver one Commander's answer to
+    /// another agent's question.
     fn resolve(
         &self,
         identity: Option<&HumanAskIdentity>,

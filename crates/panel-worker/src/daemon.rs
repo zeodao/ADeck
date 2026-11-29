@@ -26,6 +26,8 @@
 //!    brief's expected tickets, and [`Daemon::accept_when_complete`] builds and queues the bundle as
 //!    soon as all of them have landed — after each landing, and again for every recorded requirement
 //!    at startup (a restart is often the only thing between a complete requirement and its card).
+//!    A successful offer is recorded too (`VerifyLoop::record_stage4_offer`), so the startup pass
+//!    skips requirements whose bundle is already queued instead of rebuilding it every boot.
 //!
 //! # What the daemon reports on its own
 //!
@@ -608,17 +610,27 @@ impl Daemon {
         Ok(acceptance)
     }
 
-    /// Re-offer the sign-off for every requirement with a durable expectation.
+    /// Re-offer the sign-off for every requirement with a durable expectation that has not been
+    /// offered yet.
     ///
     /// The startup half of the Stage 4 trigger: a daemon that restarted after the last ticket landed
     /// has nothing left to react to, and the Hub would otherwise wait on `AcceptanceBundleReady`
-    /// forever. Run in the background, because building a bundle executes the brief's
-    /// `global_acceptance_cmds` and the poll loop must keep draining the Hub meanwhile.
+    /// forever. A requirement whose offer is already durable is skipped rather than re-bundled
+    /// ([`VerifyLoop::stage4_offered`]): its event is in the outbound queue and the Hub's applied-event
+    /// ledger is the retry path, so a second offer would only re-run the brief's
+    /// `global_acceptance_cmds`. Run in the background, because building a bundle executes those
+    /// commands and the poll loop must keep draining the Hub meanwhile.
     pub fn reconcile_stage4(&self) {
         for brief_id in self
             .verify
             .briefs_with_expectations(&self.config.project_id)
         {
+            if self
+                .verify
+                .stage4_offered(&self.config.project_id, &brief_id)
+            {
+                continue;
+            }
             let verify = Arc::clone(&self.verify);
             let project_id = self.config.project_id.clone();
             let target_branch = self.config.target_branch.clone();

@@ -32,7 +32,7 @@ Score = W_block · N_downstream
 | :--- | :--- | :--- |
 | `N_downstream` | `TicketGraph::transitive_downstream` over the frozen DAG | the ROI of a decision is the work it unblocks, transitively, so this is the dominant term |
 | `stage_weight` | the card (set by the stage that opened it) | a Stage 2 gate or Stage 4 sign-off is worth more than one blocked ticket at equal leverage |
-| `quick_win_speed` | the card | a one-second binary confirmation beats a ten-minute review of the same leverage |
+| `quick_win_speed` | the card (a per-kind constant its builder writes) | a one-second binary confirmation beats a ten-minute review of the same leverage |
 | `business_priority` | the card | the Commander's own ordering |
 | wait age | `now - created_at_ms`, **not** a stored column | starvation control: an ignored card climbs, then stops climbing |
 
@@ -42,9 +42,28 @@ weights are chosen so no term can silently trade places with another: one blocke
 outweighs the heaviest stage (`10 × 3.0`), and the age term saturates at `20`, so it can never
 overtake a single unit of unlock leverage.
 
-`quick_win_speed` is stored already inverted — the opening stage writes
-`W_quick / max(1, T_est_sec)` into it (`1.0` for a one-second confirmation, `0.2` for a Stage 4
-review) — so the ranker needs no per-kind duration table.
+`quick_win_speed` is a **stored heuristic owned by the card builder**, not a measurement: each
+builder writes a constant for its card kind, and no `T_est_sec` is estimated anywhere — the card has
+no duration field and `W_quick / max(1, T_est_sec)` is not computed by any code. The constants are
+chosen so that the term orders the decision *kinds* the way the Commander's attention should be
+spent, and `W_quick · quick_win_speed` turns them into `5.0` (a recovery, or a Tier 2 allow/refuse),
+`2.5` (a spec gate or an agent's question) and `1.0` (a Stage 4 sign-off review):
+
+| Card kind | Builder | `quick_win_speed` |
+| :--- | :--- | :--- |
+| `DegradedRecovery` (Stage 2 session lost, or `solution-mcp` degraded) | `workflow_engine::stage2_session_failure_card`, `workflow_engine::degraded_recovery_card` | `1.0` |
+| `Tier2ApprovalGate` | `web_api::tier2_approval_card` | `1.0` |
+| `Stage2SpecGate` | `workflow_engine::stage2_spec_gate_card` | `0.5` |
+| `Stage3BlockedQuestion` | `web_api::stage3_question_card` | `0.5` |
+| `Stage4SignOff` | `web_api::stage4_sign_off_card` | `0.2` |
+
+The mapping is the whole provenance of the term, so it is pinned by tests on both sides:
+`web_api::tests::the_documented_quick_win_speed_mapping_is_what_the_card_builders_store` and the
+assertions in the `workflow_engine` card tests. It is a tie-breaker, never a rank mover: at equal
+leverage it separates a one-click recovery from a sign-off review, and the whole spread of the term is
+`1.0` to `5.0` — four points, less than one unit of `stage_weight` (`10`) and far less than one
+blocked ticket (`100`). If a real duration estimate is ever wanted, it belongs on the card as a
+`T_est_sec`-style field first; the ranker needs no per-kind table either way.
 
 ## Consequences
 
@@ -52,8 +71,9 @@ review) — so the ranker needs no per-kind duration table.
   and `one_blocked_ticket_outweighs_the_heaviest_stage` is asserted in the module's own tests.
 - The wait-age term is recomputed per request, so the inbox stays a pure read: no background writer,
   no lock contention, and an old card is never buried forever.
-- `priority_score` persisted on the card is the score at creation time; the inbox response is the
-  authoritative ordering. Persisting the recomputed score would need exactly one writer.
+- `priority_score` persisted on the card is `0.0` at creation — no builder computes a score — so the
+  inbox response, recomputed per request, is the authoritative ordering. Filling the column would
+  mean a second writer for a value the reader already derives.
 - The multiplicative card-scoped variant recorded in ADR 0003 is rejected, not pending: it made the
   blocked count a non-factor while claiming it as the ranking's justification, it let a zero factor
   erase the tie-breaks, and it had no starvation control.

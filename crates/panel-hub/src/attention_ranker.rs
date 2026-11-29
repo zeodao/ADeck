@@ -33,10 +33,13 @@
 //! * `AttentionPriorityFactors` carries a `stage_weight`, a `quick_win_speed` and a
 //!   `business_priority`, so a constant-only `+ W_stage` would not satisfy ticket 07's AC4, which
 //!   requires the order to react to cards having different stage weights.
-//! * `quick_win_speed` is the already-inverted decision-speed term: the stage that opens a card
-//!   estimates how long the decision takes and stores `W_quick / max(1, T_est_sec)` there, so the
-//!   ranker needs no per-kind duration table. The value is 1.0 for a one-second confirmation and
-//!   0.2 for a Stage 4 review.
+//! * `quick_win_speed` is a stored per-kind constant the card builder writes, not a measurement: no
+//!   `T_est_sec` is estimated anywhere, and `W_quick / max(1, T_est_sec)` is computed by nobody. The
+//!   builders write `1.0` for a `DegradedRecovery` or `Tier2ApprovalGate`, `0.5` for a
+//!   `Stage2SpecGate` or `Stage3BlockedQuestion`, and `0.2` for a `Stage4SignOff`, so
+//!   `W_quick · quick_win_speed` separates a one-click recovery from a sign-off review without the
+//!   ranker needing a per-kind duration table. `docs/adr/0005-attention-score-is-an-additive-weighted-sum.md`
+//!   carries the mapping; the `web_api` card builders and the `workflow_engine` ones are what pin it.
 //!
 //! `docs/adr/0005-attention-score-is-an-additive-weighted-sum.md` records the shipped form and why
 //! each term is additive; `docs/specs/m2-panel-hub.md` and `GLOSSARY.md` §5 describe the same score.

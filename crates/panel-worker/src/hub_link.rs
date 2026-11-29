@@ -373,13 +373,14 @@ impl HubLinkError {
 // Offline WAL queue
 // ---------------------------------------------------------------------------
 
-/// The Hub's answer to `POST /api/v1/worker/events`, as `panel-protocol` defines it.
+/// The Hub's answer to `POST /api/v1/worker/events`, re-exported under its protocol name.
 ///
 /// The Worker only reads `last_accepted_seq_id` — the Hub's new `last_ack_seq_id`, up to which the
 /// local WAL queue is retired — but the type is the protocol's single definition rather than a
-/// hand-copied subset, so a change on the Hub side cannot silently leave this crate parsing a
-/// stale envelope.
-pub use panel_protocol::wire::EventsAccepted as WorkerEventsAck;
+/// hand-copied subset, so a change on the Hub side cannot silently leave this crate parsing a stale
+/// envelope. There is deliberately no crate-local alias: one wire type, one name
+/// (`GLOSSARY.md` §5).
+pub use panel_protocol::wire::EventsAccepted;
 
 /// One upload batch the Hub accepted.
 #[derive(Debug, Clone, PartialEq)]
@@ -1000,7 +1001,7 @@ impl HubLink {
             .text()
             .await
             .map_err(|source| HubLinkError::transport(endpoint, source))?;
-        let ack: WorkerEventsAck =
+        let ack: EventsAccepted =
             serde_json::from_str(&body).map_err(|source| HubLinkError::json(endpoint, source))?;
 
         let worker_id = self.config.worker_id.clone();
@@ -1454,7 +1455,7 @@ mod tests {
                 let ceiling = stub.events_ack_ceiling.load(Ordering::SeqCst);
                 // The stub renders the full protocol envelope the Hub sends, not a subset: that is
                 // what proves the Worker parses the shipped contract rather than a private copy.
-                let ack = WorkerEventsAck {
+                let ack = EventsAccepted {
                     worker_id: WORKER_ID.to_string(),
                     last_accepted_seq_id: if ceiling == 0 {
                         highest
