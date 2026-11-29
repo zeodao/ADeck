@@ -8,8 +8,12 @@
 
 #![forbid(unsafe_code)]
 
+pub mod dag;
 pub mod domain;
 pub mod state;
+pub mod validation;
 
+pub use dag::*;
 pub use domain::*;
 pub use state::*;
+pub use validation::*;
