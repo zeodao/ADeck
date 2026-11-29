@@ -217,9 +217,13 @@ async function shellCallVerdict(
         return undefined;
       }
       if (verdict.decision === "await_human_approval") {
+        // No waiter exists on this side: the Tier 2 gate answers synchronously and the card is what
+        // the Commander decides. Stating the resumption as fact is what round 3 caught — the ticket
+        // resumes in a **fresh** Hub-dispatched session (`panel_hub::web_api::TicketScheduler::
+        // dispatch_resumes`), not in this turn, so the model must stop rather than retry.
         return {
           block: true,
-          reason: `'${command}' needs Commander approval (${verdict.reason}). A Tier 2 approval card was queued in panel-web; stop this turn and wait for the decision instead of retrying or rephrasing the command.`,
+          reason: `'${command}' needs Commander approval (${verdict.reason}). A Tier 2 approval card was queued in panel-web for the Commander, and the call is refused for this turn: this bridge does not hold it open. Do not retry or rephrase the command in this turn.`,
         };
       }
       return { block: true, reason: `Tier 2 policy forbids '${command}': ${verdict.reason}` };

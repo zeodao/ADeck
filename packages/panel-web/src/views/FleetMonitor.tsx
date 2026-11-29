@@ -28,7 +28,9 @@
  *   surface (`/api/v1/worker/*`) is where `HubCommand::AbortSession` leaves from, and `panel-hub`
  *   currently enqueues it from a `ReconcileSnapshot`, never from the console. The view therefore
  *   takes `onInjectFeedback` / `onAbortSession` as its seams, and says so in the UI when the shell
- *   has no transport to give them rather than pretending a click went somewhere.
+ *   has no transport to give them rather than pretending a click went somewhere. Ticket 19 AC3 asks
+ *   for both controls, so they stay on screen disabled; `docs/adr/0008` decision 4 is the record of
+ *   the missing M2 route.
  * * **The WSL `/mnt/*` warning.** `worktree_mgr::WslMountWarning` is a Worker-local struct with no
  *   `WorkerEvent` variant (`crates/panel-worker/src/worktree_mgr.rs`), so nothing carries it to the
  *   console: the daemon writes it as a JSON log line, and this view takes it as the `warnings` input

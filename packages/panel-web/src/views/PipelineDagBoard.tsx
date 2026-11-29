@@ -49,6 +49,7 @@ import type { AcceptanceBundle, AttentionCard, VerifyReport } from "../api/clien
 import type { PanelClient } from "../api/client";
 import type { TicketResponse } from "../api/hub_rest";
 import type { PanelState } from "../api/sse_store";
+import { messageOf } from "../lib/format";
 
 /**
  * The option `panel-hub` maps to `FinalizeAcceptanceMode::LocalMerge`
@@ -216,7 +217,7 @@ function Stage4Review({
         `Signed off ${signOffCard.title.split(": ")[1] ?? signOffCard.title} — the Hub is landing the integration branch.`,
       );
     } catch (failure) {
-      setError(failure instanceof Error ? failure.message : "The Hub could not be reached.");
+      setError(messageOf(failure));
     } finally {
       setSigningOff(false);
     }
@@ -328,7 +329,14 @@ function BundleReview({ bundle }: { bundle: AcceptanceBundle }): ReactElement {
   );
 }
 
-/** One `VerifyReport`: the commands that ran and what each of them exited with. */
+/**
+ * One `VerifyReport`: the commands that ran and what each of them exited with.
+ *
+ * The `log_tail` column is a single cell on purpose for now: `docs/specs/m5-panel-web.md` US#12 asks
+ * for expandable command output, and this is the shortfall `docs/adr/0008` decision 6 records — the
+ * command, its exit code and its duration are the evidence a sign-off needs, and the tail is context.
+ * Making it a `<details>` is the follow-up that closes it.
+ */
 function VerifyReportTable({ report }: { report: VerifyReport }): ReactElement {
   const key = report.ticket_id ?? "global";
   return (

@@ -215,7 +215,7 @@ test("a forbidden command is blocked with the gate's reason", async () => {
   }
 });
 
-test("a command needing approval is blocked so the agent waits for the Commander", async () => {
+test("a command needing approval is blocked and the turn is not held open", async () => {
   const server = await FakeIpcServer.start(() => ({
     status: 200,
     body: {
@@ -236,7 +236,11 @@ test("a command needing approval is blocked so the agent waits for the Commander
     const result = await guard(bashEvent("git push origin ticket-15"));
     assert.equal(result?.block, true);
     assert.match(result?.reason ?? "", /needs Commander approval/);
-    assert.match(result?.reason ?? "", /wait for the decision/);
+    assert.match(result?.reason ?? "", /queued in panel-web/);
+    // The refusal must not promise a waiter this side never registered (ADR-0006): the answer
+    // resumes the ticket in a Hub-dispatched session, not inside this turn.
+    assert.doesNotMatch(result?.reason ?? "", /wait for the decision/);
+    assert.match(result?.reason ?? "", /refused for this turn/);
   } finally {
     await server.stop();
   }

@@ -68,6 +68,14 @@ The four facts the board and the monitor need, and where each one actually comes
    — which is M2's surface, not the console's. Until it lands, `api/sse_store.ts` says so instead of
    claiming a whole-projection heal.
 
+   The fleet's two per-session actions are in the same position, and this is their record. Ticket 19
+   AC3 asks `FleetMonitor` to render `Inject Feedback` and `Abort Session` for managed sessions; both
+   controls render **disabled**, with the reason on screen, because the Hub's web island has no
+   session route at all — `HubCommand::AbortSession` leaves only from a reconcile
+   (`crates/panel-hub/src/lib.rs`). Deleting the controls would hide a ticket requirement; faking
+   them would be worse. The route is M2's to add over the commands that already exist, and until it
+   does, these two buttons are the console's honest shortfall rather than a rendering bug.
+
 5. **`Unmanaged · Terminal <cwd>` cannot be spelled yet.** `docs/specs/m5-panel-web.md` §Implementation
    Decisions §2 asks for the session's working directory in the unmanaged tag; `AgentHeartbeatEvent`
    carries `active_tool`, `managed`, `reported_at_ms`, `session_id` and `state` and nothing else. The
@@ -76,6 +84,15 @@ The four facts the board and the monitor need, and where each one actually comes
    should land together, because both are "the daemon knows something the protocol has no slot for",
    and the fleet heal in (4) is the third: all three are Hub- or protocol-side facts the console
    cannot reach.
+
+6. **The `VerifyReport` log tail stays one line, for now.** `docs/specs/m5-panel-web.md` US#12 asks
+   for "expandable VerifyReport command outputs"; `PipelineDagBoard` renders each command's
+   `log_tail` inside its `<td>` and it is never expandable. **Deferred, not forgotten.** It is a
+   usability gap, not a correctness one — every command, exit code, duration, owned path, the
+   `ContractDiffSummary` and the file statistics are rendered, so the chain of evidence is readable
+   without it — and the fix is a view change inside ticket 19's own owned path
+   (`packages/panel-web/src/views/PipelineDagBoard.tsx`): a `<details>` around the tail. Recording it
+   here is what keeps it from being re-found as a surprise in a later review.
 
 ## Consequences
 
@@ -93,6 +110,9 @@ The four facts the board and the monitor need, and where each one actually comes
   promise the banner and the frame.
 - The console's snapshot heal is described for what it is: everything the Hub can be re-read for,
   minus the agent fleet, which has no read route to heal from (decision 4).
+- Ticket 19 AC3's two fleet actions and m5 US#12's expandable command output are the console's two
+  remaining shortfalls, and each is now recorded with the reason it is deferred (decisions 4 and 6)
+  rather than left to be rediscovered.
 - A rejected alternative was to have the console poll the inbox and the brief detail for the bundle
   too: it would show the bundle for *any* brief with one, including a brief whose sign-off was already
   resolved, which is exactly the stale-card problem `docs/specs/m5-panel-web.md` §Problem Statement §3

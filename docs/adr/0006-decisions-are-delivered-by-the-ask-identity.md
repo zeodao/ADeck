@@ -46,14 +46,24 @@ local_ipc  ───────────────────────
   nothing more precise to name. A resolution with no identity at all (`answer_to: None`) matches
   nothing, and a resolution whose identity matches no waiter is answered `false` and logged —
   guessing is how one Commander's answer reached the wrong agent's question.
-- Tier 2 approvals have a card but **no consumer yet**, and pretending otherwise is what made the
-  earlier revision of this paragraph read as a contradiction. `POST /ipc/v1/tier2/gate-check`
-  answers synchronously with `Tier2GateResolved` and registers no waiter, so an agent's Tier 2 gate
-  is decided by that response, never by a `DecisionReply`. The card exists so the Commander can
-  record the decision, and the only thing a `DecisionReply` for it can reach today is an unrelated
-  `/ipc/v1/human/ask` the same session happens to hold open. The consumer is the L1
-  `pi-panel-bridge` (m6 US8, ticket 15), which will hold the gated `tool_call` open instead of
-  answering inline; until it lands, a Tier 2 answer that reaches no waiter is logged, not guessed.
+- Tier 2 approvals block the **turn**, not a waiter, and the answer reaches the ticket as a fresh
+  session rather than as a `DecisionReply`. `POST /ipc/v1/tier2/gate-check` answers synchronously
+  with `Tier2GateResolved` and registers no waiter, so an agent's Tier 2 gate is decided by that
+  response; the L1 `pi-panel-bridge` refuses the gated `tool_call` for the turn and its block message
+  says exactly that (`packages/pi-panel-bridge/src/tool-call-guard.ts`). The card exists so the
+  Commander records the decision, and the **Hub** is what resumes the ticket: resolving it takes the
+  Hub's own `Blocked → Running` edge and re-dispatches the ticket in the same gesture
+  (`panel_hub::web_api::TicketScheduler::dispatch_resumes`), so a Worker whose session ended starts a
+  fresh one and reports `Ready → Running → VerifyingTicket → MergingIntegration → Succeeded` from a
+  lifecycle the Hub can follow. Idempotence is the Worker's: a `DispatchTicket` for a ticket it is
+  already running is ignored (the answer reaches that session through the ask identity below) and
+  one for a ticket it already landed is re-reported from the landed-ticket ledger.
+
+  What this ADR does **not** deliver is m6 US8's original shape: holding the gated `tool_call` open
+  and answering it from the `DecisionReply`. No ticket on this branch owns that seam — the L1 bridge
+  refuses the call and the daemon's `DecisionReply` path has the resume above to fall back on — so it
+  stays a named follow-up, not an assumed waiter. The earlier revision of this bullet claimed the
+  bridge (m6 US8, ticket 15) would deliver it; ticket 15 is resolved and does not.
 
 `answer_to` is `#[serde(default)]`, so a card stored before this field existed still deserialises;
 `HumanDecisionRequestedEvent::ask_id` is `#[serde(default)]` for the same reason, so that **deploy
@@ -72,6 +82,14 @@ undeserialisable (its WAL queue would retry a poison batch forever). An absent `
 - A `DecisionReply` whose ask already timed out is answered `false` and logged with the session and
   ask ids it named, so "the Commander's answer arrived too late" is now observable rather than
   indistinguishable from "the answer was misaddressed".
-- A Tier 2 decision is recorded for the Commander but not yet delivered to the gated tool call: the
-  card is a record, and the delivery seam is ticket 15's. Stating that here is deliberate — the
+- An escalation answered after its agent's run ended resumes the requirement instead of stalling it:
+  the answer takes the Hub's `Blocked → Running` edge and re-dispatches the ticket, the Worker starts
+  a fresh session if the old one is gone, and a success report the abandoned session had already
+  emitted is coalesced through the legal edges instead of being refused and retried for ever
+  (`panel_hub::web_api` §`on_ticket_succeeded`). Both halves are tested end to end at the wire: the
+  Hub's `an_escalation_answered_after_its_session_ended_redispatches_the_ticket` and
+  `panel-worker`'s `a_ticket_whose_previous_session_ended_runs_again_from_a_fresh_session`.
+- A Tier 2 decision is recorded for the Commander and resumes its ticket in a fresh session; it is
+  still not delivered to the gated `tool_call` itself, because that seam (hold the call open, answer
+  it from the `DecisionReply`) has no owner on this branch. Stating that here is deliberate — the
   alternative was an ADR that forbade guessing in one bullet and legitimised it in the next.

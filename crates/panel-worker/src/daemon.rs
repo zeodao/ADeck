@@ -17,7 +17,11 @@
 //! 3. **Dispatch** — [`Daemon::dispatch`] maps one [`HubCommand`] onto the executor that owns it.
 //!    This is what makes the protocol's directives real: before this module existed nothing matched
 //!    a `HubCommand` variant outside tests, so `DispatchExplore`, `DispatchTicket`, `ScanBaseline`,
-//!    `DecisionReply` and `FinalizeAcceptance` were never acted on.
+//!    `DecisionReply` and `FinalizeAcceptance` were never acted on. A `DispatchTicket` for a ticket
+//!    whose session is already live here is the one directive answered with nothing: the Hub
+//!    re-sends it after an answered escalation, because it cannot know whether the run ended
+//!    (`docs/adr/0006-…`), and replacing a live session would kill an agent mid-ticket
+//!    ([`SessionRegistry::is_running`]).
 //! 4. **Lifecycle** — [`Daemon::run`] drives [`HubLink::run`] (reconcile → 25 s long poll → flush →
 //!    backoff) and applies every directive it delivers, tracking in-flight sessions so
 //!    `AbortSession` can actually stop one.
@@ -302,6 +306,19 @@ impl SessionRegistry {
         }
     }
 
+    /// Whether a live task serves `session_id`.
+    ///
+    /// A tracked handle whose task has already finished is not a session: it only means the registry
+    /// was not told (a task forgets itself on its own paths, and one that panicked never does).
+    /// This is the question a re-dispatched `DispatchTicket` asks — a ticket whose previous session
+    /// ended must run again, and one that is still running must not be replaced.
+    pub fn is_running(&self, session_id: &str) -> bool {
+        self.lock()
+            .get(session_id)
+            .map(|handle| !handle.is_finished())
+            .unwrap_or(false)
+    }
+
     /// Every session id currently running, in ascending order.
     pub fn running(&self) -> Vec<String> {
         let mut ids: Vec<String> = self.lock().keys().cloned().collect();
@@ -523,6 +540,25 @@ impl Daemon {
                     brief_id: command.ticket.brief_id.clone(),
                     base_commit_sha: command.integration_head_sha.clone(),
                 };
+                // The Hub re-sends a ticket it resumed after an answered escalation, because it
+                // cannot know whether the session that asked is still here (a Tier 2 gate registers
+                // no waiter; `/ipc/v1/human/ask` can time out). When that session is alive, its
+                // answer travels as `DecisionReply` and this directive is a duplicate — replacing
+                // the session would kill an agent mid-ticket, which `SessionRegistry::track` would
+                // happily do.
+                let session_id = crate::verify_loop::stage3_session_id(
+                    &request.brief_id,
+                    &command.ticket.ticket_id,
+                );
+                if self.sessions.is_running(&session_id) {
+                    eprintln!(
+                        "panel-worker: ticket {} is already running here (session `{session_id}`); \
+                         the resumed dispatch is ignored and the Commander's answer reaches that \
+                         session as a `DecisionReply`",
+                        command.ticket.ticket_id
+                    );
+                    return;
+                }
                 // The expectation is durable before the agent runs, so a crash mid-ticket leaves a
                 // requirement that still owes a ticket rather than one that silently completes.
                 if let Err(error) = self.verify.record_expected_ticket(
@@ -728,7 +764,7 @@ impl Daemon {
 
     /// Open the requirement's integration branch and run one ticket in the background.
     async fn spawn_ticket(&self, stage3: Stage3Request, ticket: panel_protocol::TicketSpec) {
-        let session_id = format!("stage3-{}-{}", ticket.brief_id, ticket.ticket_id);
+        let session_id = crate::verify_loop::stage3_session_id(&ticket.brief_id, &ticket.ticket_id);
         let verify = Arc::clone(&self.verify);
         let sessions = Arc::clone(&self.sessions);
         let project_id = self.config.project_id.clone();
@@ -994,6 +1030,38 @@ mod tests {
         assert!(registry.running().is_empty());
     }
 
+    /// A finished task is not a session: the difference is what lets a re-dispatched ticket run again
+    /// while a live one keeps its agent.
+    #[tokio::test]
+    async fn only_a_live_task_counts_as_a_running_session() {
+        let registry = SessionRegistry::default();
+        assert!(!registry.is_running("stage3-brief-7-T1"));
+
+        let (release, held) = tokio::sync::oneshot::channel::<()>();
+        let live = tokio::spawn(async move {
+            let _ = held.await;
+        });
+        registry.track("stage3-brief-7-T1", live);
+        assert!(
+            registry.is_running("stage3-brief-7-T1"),
+            "a task still holding its session is running"
+        );
+
+        let ended = tokio::spawn(async {});
+        for _ in 0..1_000 {
+            if ended.is_finished() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        registry.track("stage3-brief-7-T2", ended);
+        assert!(
+            !registry.is_running("stage3-brief-7-T2"),
+            "a handle whose task ended is a leftover entry, not a session"
+        );
+        drop(release);
+    }
+
     // -- the dispatch surface, against a real WAL queue ---------------------
 
     /// A daemon whose only live dependency is the WAL queue: every executor would spawn `pi`, so the
@@ -1064,6 +1132,32 @@ mod tests {
             .status()
             .expect("git runs");
         assert!(status.success(), "git {args:?} failed");
+    }
+
+    /// The trimmed stdout of one `git` command in `repo`.
+    fn git_stdout(repo: &Path, args: &[&str]) -> String {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(repo)
+            .output()
+            .expect("git runs");
+        assert!(output.status.success(), "git {args:?} failed");
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    /// Whether `repo` has the local branch `branch`.
+    fn branch_exists(repo: &Path, branch: &str) -> bool {
+        std::process::Command::new("git")
+            .args([
+                "show-ref",
+                "--verify",
+                "--quiet",
+                &format!("refs/heads/{branch}"),
+            ])
+            .current_dir(repo)
+            .status()
+            .expect("git runs")
+            .success()
     }
 
     #[tokio::test]
@@ -1285,6 +1379,87 @@ mod tests {
         assert_eq!(
             daemon.hub_link().pending_acks(),
             vec!["cmd_ticket".to_string()]
+        );
+    }
+
+    /// An answered escalation re-dispatches its ticket (`panel_hub::web_api::TicketScheduler::
+    /// dispatch_resumes`), because the Hub cannot know whether the session that asked is still here.
+    /// The directive must therefore start a session when the previous one ended and change nothing
+    /// while one is still alive — a second `track` aborts the first task, which would kill an agent
+    /// in the middle of a ticket.
+    #[tokio::test]
+    async fn a_redispatched_ticket_runs_when_its_session_ended_and_is_ignored_while_one_is_live() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (daemon, _link) = queued_daemon(dir.path()).await;
+        let repo = daemon.config().repo_root.clone();
+        let head_sha = git_stdout(&repo, &["rev-parse", "HEAD"]);
+        let session_id = crate::verify_loop::stage3_session_id("brief-7", "T1");
+        let ticket = panel_protocol::TicketSpec {
+            brief_id: "brief-7".to_string(),
+            ticket_id: "T1".to_string(),
+            title: "T1".to_string(),
+            objective: "T1".to_string(),
+            depends_on: vec![],
+            owned_paths: vec![],
+            shared_readonly_paths: vec![],
+            verify_cmds: vec!["true".to_string()],
+            acceptance_criteria: vec!["T1 is done".to_string()],
+            integration_branch: "panel/brief-7/integration".to_string(),
+            max_verify_retries: 1,
+        };
+        let directive = |cmd_id: &str, seq_id: u64| HubCommandEnvelope {
+            cmd_id: cmd_id.to_string(),
+            worker_id: "work-wsl-01".to_string(),
+            seq_id,
+            issued_at_ms: 1_732_000_000_000,
+            command: HubCommand::DispatchTicket(panel_protocol::DispatchTicketCommand {
+                ticket: ticket.clone(),
+                integration_head_sha: head_sha.clone(),
+            }),
+        };
+
+        // A live session for the ticket: the Commander's answer reaches it as a `DecisionReply`, so
+        // the resume is a duplicate and must not replace it.
+        let (release, held) = tokio::sync::oneshot::channel::<()>();
+        let live = tokio::spawn(async move {
+            let _ = held.await;
+        });
+        daemon.sessions.track(session_id.clone(), live);
+        daemon.dispatch(directive("cmd_duplicate", 1)).await;
+        // A bypassed duplicate would replace the tracked handle (aborting the live task) and run
+        // `start_stage3`, which opens the requirement's integration branch. Give it every chance to
+        // show itself before asserting it did not.
+        let quiet = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        while std::time::Instant::now() < quiet {
+            assert!(
+                !branch_exists(&repo, "panel/brief-7/integration"),
+                "the duplicate dispatch started a second session for a live ticket"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(
+            release.send(()).is_ok(),
+            "the duplicate dispatch aborted the live session"
+        );
+
+        // The session ends while the card is still open (a Tier 2 gate registers no waiter, so the
+        // run returns and the session is gone). The same directive now starts a fresh one.
+        daemon.sessions.abort(&session_id);
+        assert!(!daemon.sessions.is_running(&session_id));
+        daemon.dispatch(directive("cmd_resume", 2)).await;
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while !branch_exists(&repo, "panel/brief-7/integration") {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the resumed ticket never opened its integration branch: {:?}",
+                daemon.running_sessions()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(
+            daemon.hub_link().pending_acks().len() >= 2,
+            "both directives are acked once the work they name is under way"
         );
     }
 

@@ -69,7 +69,7 @@ import {
   SSE_EVENT_NAMES,
   type PanelData,
 } from "./events";
-import type { BriefSummary, QuickBatch, TicketResponse } from "./hub_rest";
+import type { BriefSummary, TicketResponse } from "./hub_rest";
 
 /** Where the subscription stands. */
 export type ConnectionState = "idle" | "connecting" | "live" | "reconnecting";
@@ -373,19 +373,9 @@ export function selectOpenCards(state: PanelState): AttentionCard[] {
   );
 }
 
-/** One brief's tickets, in the order the DAG froze them. */
-export function selectTickets(state: PanelState, briefId: string): TicketResponse[] {
-  return Object.values(state.ticketsByBriefId[briefId] ?? {});
-}
-
 /** The live agent sessions — managed worktree sessions and unmanaged terminals — newest first. */
 export function selectAgentFleet(state: PanelState): AgentHeartbeatEvent[] {
   return Object.values(state.agentFleetById).sort((a, b) => b.reported_at_ms - a.reported_at_ms);
-}
-
-/** The Quick Batches the Hub grouped, as the inbox shows them. */
-export function selectQuickBatches(state: PanelState): QuickBatch[] {
-  return state.quickBatches;
 }
 
 function keyById<T>(items: readonly T[], key: (item: T) => string): Record<string, T> {

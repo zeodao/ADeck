@@ -75,14 +75,14 @@
 ### 2. View Component Contracts
 * **`AttentionInbox.tsx`**:
   * Selector derives `openCards` filtered by `status === "open"` and sorted by `(b.priority_score - a.priority_score)`.
-  * Groups cards where `card.tier === "tier1" && card.batch_group_id != null` into `QuickBatchGroup` panels supporting individual checkbox deselection and batch resolution (`POST /api/v1/attention-inbox/batch-resolve`).
+  * Groups cards where `card.tier === "tier_1" && card.batch_group_id != null` into `QuickBatchGroup` panels supporting individual checkbox deselection and batch resolution (`POST /api/v1/attention-inbox/batch-resolve`). **勘误（已核对实现）**：`AttentionTier` 在线上是 snake_case 的 `tier_1` / `tier_2`（`panel-protocol::domain::AttentionTier`，`AttentionInbox.tsx` 也按 `tier_1` 比较）；早期草稿写作 `tier1`，照它实现会永远分不出一个 Quick Batch。
 * **`SpecStudio.tsx`**:
   * Enforces mandatory `open_questions` resolution: `const canApprove = report.open_questions.every(q => selectedAnswers[q.id] != null) && localDagValidationResult.valid`.
   * Performs instant client-side DAG sanity checks when the user edits `verify_cmds` or `owned_paths` in the `TicketDAGDraft` table before sending `POST /api/v1/attention-inbox/:card_id/resolve`.
 * **`PipelineDagBoard.tsx` & `FleetMonitor.tsx`**:
   * Renders DAG layers topologically by depth level (Level 0 root tickets → Level $k$ dependent tickets).
   * Displays managed session tag (`Managed · Worktree <ticket_id>`) vs unmanaged session tag (`Unmanaged · Terminal <cwd>`) based on `session.managed: boolean`.
-  * **勘误（已核对实现）**：`AgentHeartbeatEvent` 只携带 `session_id` / `managed` / `state` / `active_tool` / `reported_at_ms`，没有 `cwd` 字段，因此手动终端会话的标签当前渲染为 `Unmanaged · Terminal`。补齐 `cwd` 与补齐 `worker_warning` 帧属于同一个协议缺口（`docs/adr/0008-…` §4）。
+  * **勘误（已核对实现）**：`AgentHeartbeatEvent` 只携带 `session_id` / `managed` / `state` / `active_tool` / `reported_at_ms`，没有 `cwd` 字段，因此手动终端会话的标签当前渲染为 `Unmanaged · Terminal`。补齐 `cwd` 与补齐 `worker_warning` 帧属于同一个协议缺口（`docs/adr/0008-…` §5，即 `0008` 决策 5）。
 
 ---
 
@@ -97,7 +97,7 @@
   * **Good test (Inbox & Superseding)**: Push three `AttentionCard` items with priority scores `45`, `92`, `60` into `sse_store`; verify `AttentionInbox` renders them in order `92 → 60 → 45`; emit an SSE event marking card `92` (`round = 1`) as `Superseded` and inserting a new `round = 2` card with score `95`; verify card `92` disappears immediately and card `95` renders at the top.
   * **Good test (Quick Batch)**: Render three `Tier 1` cards sharing `batch_group_id = "bg-1"`; uncheck the second card and click `Approve Batch (2)`; assert `POST /api/v1/attention-inbox/batch-resolve` is called with only the 2 checked card IDs.
   * **Good test (SpecStudio Open Questions & DAG Micro-Edit)**: Render a `ComparisonReport` with 2 `open_questions`; verify `Approve & Freeze Spec` is disabled until both questions are answered; edit ticket `T1`'s `verify_cmds` to add `"cargo test --all-targets"`, click `Approve & Freeze Spec`, and assert the outbound POST body includes both the selected answers and the updated `TicketDAGDraft`.
-  * **Good test (Stage 3/4 & Fleet Live Telemetry)**: Stream SSE transitions `Ready → Running → VerifyingTicket → MergingIntegration → Succeeded`; verify `PipelineDagBoard` updates Phase A/B badges, and verify `FleetMonitor` distinguishes managed worktree sessions from unmanaged terminal sessions. **勘误（已核对实现）**：原稿此处还要求流式断言 `AcceptanceBundleReady`，但该帧没有任何 `HubEvent` 变体（`docs/adr/0008-…` §1）——`AcceptanceBundle` 是 `GET /api/v1/briefs/{brief_id}/acceptance-bundle` 的一次 REST 读取，`Sign-off & Merge` 的解锁由"存在 `Open` 的 `stage4_sign_off` 卡片 + 该读取返回非空包"驱动。`Ready → Running` 同样不在 Hub 侧产生：它由 Worker 在工票 worktree 的会话起来时上报（`panel-worker::verify_loop::run_ticket`）。
+  * **Good test (Stage 3/4 & Fleet Live Telemetry)**: Stream SSE transitions `Ready → Running → VerifyingTicket → MergingIntegration → Succeeded`; verify `PipelineDagBoard` updates Phase A/B badges, and verify `FleetMonitor` distinguishes managed worktree sessions from unmanaged terminal sessions. **勘误（已核对实现）**：原稿此处还要求流式断言 `AcceptanceBundleReady`，但该帧没有任何 `HubEvent` 变体（`docs/adr/0008-…` §1）——`AcceptanceBundle` 是 `GET /api/v1/briefs/{brief_id}/acceptance-bundle` 的一次 REST 读取，`Sign-off & Merge` 的解锁由"存在 `Open` 的 `stage4_sign_off` 卡片 + 该读取返回非空包"驱动。`Ready → Running` 同样不在 Hub 侧产生：它由 Worker 在工票 worktree 的会话起来时上报（`panel-worker::verify_loop::run_ticket`）；Hub 自己只写 `Pending → Ready`（派工）、`Blocked → Running`（回答一次升级，并在同一步重派一张 `DispatchTicket`，见 `docs/adr/0006-…`）与终态收敛。
 
 ### 3. Modules to Be Tested
 * `api/client.ts` & `api/sse_store.ts`: Type safety with M1 `.d.ts`, CSRF header injection, SSE incremental reducers, and reconnect snapshot sync.

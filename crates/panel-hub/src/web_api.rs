@@ -42,6 +42,25 @@
 //! once. (The Hub has no outbox idempotency key yet; the Worker-side ledger is what makes the
 //! duplicate harmless.)
 //!
+//! # Resuming an answered escalation
+//!
+//! `Blocked → Running` is the Hub's own edge and no Worker report ever carries it, so resolving a
+//! card bound to a `Blocked` ticket writes it inside the resolution transaction. That is only half
+//! the answer: the Hub cannot know whether the session that asked is still there. A Tier 2 gate
+//! blocks a *tool call* and returns without registering a waiter, and `/ipc/v1/human/ask` gives up
+//! as `superseded` after its own timeout — in both the agent's run can be over before the Commander
+//! clicks. So [`TicketScheduler::dispatch_resumes`] re-sends `DispatchTicket` for every ticket the
+//! resolution actually resumed: a live session is left alone (the `DecisionReply` reaches it through
+//! its ask identity) and an ended one is replaced, which is the same directive the unlock path
+//! already relies on being duplicate-safe.
+//!
+//! The ordering has one more consequence, and [`TicketScheduler::on_ticket_succeeded`] owns it: the
+//! abandoned session may have finished both phases and reported `TicketSucceeded` while the row was
+//! `Blocked` or a resumed `Running`. Those two rows are coalesced through the edges the Worker really
+//! walked instead of being refused, because a refused report keeps its applied-event ledger row for
+//! ever — dependents never unlock and Stage 4 is refused for the whole requirement
+//! (`docs/adr/0001-…`).
+//!
 //! # Stage 4
 //!
 //! When the last ticket succeeds and the Worker uploads its `AcceptanceBundle`,
@@ -58,8 +77,8 @@
 //!   `degrade_to_single_proposal`, `retry_stage2_session`) → [`WorkflowEngine::decide`];
 //! * the Stage 4 options (`accept_and_merge`, `accept_and_tag`) →
 //!   [`TicketScheduler::finalize_acceptance`];
-//! * everything else (Tier 2 approvals, Stage 3 blocked questions) → the Hub records the answer and
-//!   hands it to the Worker as `HubCommand::DecisionReply`.
+//! * everything else (Tier 2 approvals, Stage 3 blocked questions) → the Hub records the answer, hands
+//!   it to the Worker as `HubCommand::DecisionReply` and re-dispatches the ticket it resumed.
 //!
 //! [`WebRuntime::resolve_card`] is that router. It never half-applies a decision: the owning
 //! service performs it, and the runtime publishes the resulting [`HubEvent`]s.
@@ -75,9 +94,9 @@
 //!
 //! Not here. Every statement is a typed method on [`crate::db::Db`] — `freeze_stage2_spec`,
 //! `tickets`, `transition_ticket`, `mark_tickets_ready`, `enter_accept_stage`,
-//! `open_attention_cards`, `brief_attention_cards`, `resolve_attention_cards` — so this module
-//! owns the DAG, the decisions and the wire shapes while `db` keeps its role as the only module that
-//! speaks SQL.
+//! `open_attention_cards`, `brief_attention_cards`, `resolve_attention_cards_resuming_tickets` — so
+//! this module owns the DAG, the decisions and the wire shapes while `db` keeps its role as the only
+//! module that speaks SQL.
 //!
 //! # The Worker event stream
 //!
@@ -124,7 +143,7 @@ use tokio_stream::StreamExt;
 
 use crate::attention_ranker::{AttentionInbox, AttentionRanker, QuickBatch, TicketGraph};
 use crate::auth::WebSession;
-use crate::db::{Db, EnterAcceptStage, Stage2Freeze, TicketRow, TicketTransition};
+use crate::db::{Db, EnterAcceptStage, ResumedTicket, Stage2Freeze, TicketRow, TicketTransition};
 use crate::worker_gateway::WorkerGateway;
 use crate::workflow_engine::{Stage2Decision, WorkflowEngine, CARD_OPTION_APPROVE_AND_FREEZE};
 use crate::{now_ms, random_hex, AppState, HubError};
@@ -712,41 +731,114 @@ impl TicketScheduler {
     }
 
     /// Phase B is green: the integration branch advanced past this ticket.
+    ///
+    /// The report is coalesced, not refused, when the row it describes can no longer take the single
+    /// `MergingIntegration → Succeeded` edge: an escalation answered after its agent's run ended
+    /// leaves the ticket `Blocked` (no waiter existed to continue it) or `Running` (the Hub resumed
+    /// it and re-dispatched the session) behind a Worker that has already run both phases. Refusing
+    /// those kept the applied-event ledger row for ever (`docs/adr/0001-…`), so dependents never
+    /// unlocked and Stage 4 was refused for the whole requirement; [`Self::success_edges`] documents
+    /// which rows are coalesced and why. Every edge written is still one the M1 state machine allows,
+    /// and the last one carries the report's own evidence.
     async fn on_ticket_succeeded(
         &self,
         event: &TicketSucceededEvent,
     ) -> Result<Vec<HubEvent>, HubError> {
-        let Some(row) = self
-            .row_that_reaches(&event.ticket_id, TicketStatus::Succeeded)
-            .await?
-        else {
+        let Some((row, edges)) = self.success_edges(&event.ticket_id).await? else {
             return Ok(Vec::new());
         };
 
-        let moved = self
-            .db
-            .transition_ticket(TicketTransition {
-                brief_id: &row.brief_id,
-                ticket_id: &row.ticket_id,
-                expected: row.status,
-                next: TicketStatus::Succeeded,
-                verify_report: Some(&event.verify_report),
-                integration_commit_sha: Some(&event.integration_commit_sha),
-                retry_count: None,
-            })
-            .await?;
-        if !moved {
-            return Ok(Vec::new());
+        let mut events = Vec::new();
+        let mut from = row.status;
+        for to in edges {
+            let landed = to == TicketStatus::Succeeded;
+            let moved = self
+                .db
+                .transition_ticket(TicketTransition {
+                    brief_id: &row.brief_id,
+                    ticket_id: &row.ticket_id,
+                    expected: from,
+                    next: to,
+                    verify_report: landed.then_some(&event.verify_report),
+                    integration_commit_sha: landed.then_some(event.integration_commit_sha.as_str()),
+                    retry_count: None,
+                })
+                .await?;
+            if !moved {
+                // Another writer moved the row between the read and this hop: publish the hops that
+                // did land and let its own frames stand, exactly as a single-hop replay does.
+                return Ok(events);
+            }
+            events.push(HubEvent::TicketStatusChanged {
+                brief_id: row.brief_id.clone(),
+                ticket_id: row.ticket_id.clone(),
+                from,
+                to,
+            });
+            from = to;
         }
 
-        let mut events = vec![HubEvent::TicketStatusChanged {
-            brief_id: row.brief_id.clone(),
-            ticket_id: row.ticket_id.clone(),
-            from: row.status,
-            to: TicketStatus::Succeeded,
-        }];
         events.extend(self.unlock(&row.brief_id).await?);
         Ok(events)
+    }
+
+    /// The stored row a success report describes, and the edges that take it to `Succeeded`.
+    ///
+    /// `Ok(None)` means "nothing to do": no such ticket, or a replay whose row is already
+    /// `Succeeded`. The ordinary row is `MergingIntegration`, one edge away. The two rows a Hub
+    /// resume can leave behind are coalesced through the edges the Worker actually walked, because a
+    /// `TicketSucceeded` is only ever emitted after Phase A *and* Phase B passed (`panel-worker::
+    /// verify_loop::drive_ticket`, or its landed-ticket ledger re-reporting what it already did):
+    ///
+    /// * `Running` — the Hub resumed the row and re-dispatched it, and the report belongs to the
+    ///   abandoned session that had already merged;
+    /// * `Blocked` — the same, before the Commander's answer arrived, so the card stays open with a
+    ///   landed ticket behind it (`blocked_ticket_of` then resumes nothing, which is correct: there
+    ///   is nothing left to resume).
+    ///
+    /// Anything else (`Pending`, `Ready`, `VerifyingTicket`, `Failed`) is still a stage-machine
+    /// violation and is reported as one.
+    async fn success_edges(
+        &self,
+        ticket_id: &str,
+    ) -> Result<Option<(TicketRow, Vec<TicketStatus>)>, HubError> {
+        let rows = self.rows_of(ticket_id).await?;
+        if let Some(row) = rows.iter().find(|row| {
+            row.status
+                .can_transition_to(TicketStatus::Succeeded)
+                .is_ok()
+        }) {
+            return Ok(Some((row.clone(), vec![TicketStatus::Succeeded])));
+        }
+        let resumed = rows
+            .iter()
+            .find(|row| matches!(row.status, TicketStatus::Running | TicketStatus::Blocked));
+        let Some(row) = resumed else {
+            return match rows.first() {
+                None => Ok(None),
+                Some(row) if row.status == TicketStatus::Succeeded => Ok(None),
+                Some(row) => Err(HubError::Transition(
+                    panel_protocol::state::ProtocolError::InvalidStateTransition {
+                        from: row.status.as_str(),
+                        to: TicketStatus::Succeeded.as_str(),
+                    },
+                )),
+            };
+        };
+        let mut edges = if row.status == TicketStatus::Running {
+            vec![TicketStatus::VerifyingTicket]
+        } else {
+            vec![TicketStatus::Running, TicketStatus::VerifyingTicket]
+        };
+        edges.extend([TicketStatus::MergingIntegration, TicketStatus::Succeeded]);
+        // The M1 guard, applied by the module that owns the transition: the coalesced path is only
+        // honest while every hop is one the state machine allows.
+        let mut from = row.status;
+        for to in &edges {
+            from.can_transition_to(*to).map_err(HubError::Transition)?;
+            from = *to;
+        }
+        Ok(Some((row.clone(), edges)))
     }
 
     /// A ticket exhausted its self-repair budget.
@@ -1154,17 +1246,17 @@ impl TicketScheduler {
         Ok(TicketGraph::from_tickets(&self.db.tickets(brief_id).await?))
     }
 
-    /// Record `resolution` on `card`, resume the ticket it un-blocked, or report that the card was no
-    /// longer open.
+    /// Record `resolution` on `card` and resume the ticket it un-blocked, or report that the card
+    /// was no longer open.
     ///
-    /// `Blocked → Running` is the Hub's own edge and no report will ever bring it: the Worker's
-    /// session that asked is still alive, waiting inside its `/ipc/v1/human/ask`, and simply
-    /// continues once the answer arrives — it does not re-announce itself as running. So resolving a
-    /// card bound to a `Blocked` ticket resumes the row here, in the same transaction as the
-    /// resolution, and the frame it publishes is what the board and the inbox see. Without it an
-    /// answered escalation would leave the ticket `Blocked` for good (every later report of it would
-    /// be dropped against a status the Worker had already left), which is the second half of the
-    /// escalation path's `Ready → Running → Blocked → Running` lifecycle.
+    /// `Blocked → Running` is the Hub's own edge and no Worker report will ever bring it: the asking
+    /// session either continues in place once the answer arrives, or has already ended. So resolving
+    /// a card bound to a `Blocked` ticket resumes the row here, in the same transaction as the
+    /// resolution ([`TicketTransition::resume`]), re-dispatches it ([`Self::dispatch_resumes`]) and
+    /// publishes the frame the board and the inbox see. Without the resume an answered escalation
+    /// would leave the ticket `Blocked` for good — every later report of it would be dropped against
+    /// a status the Worker had already left — which is the second half of the escalation path's
+    /// `Ready → Running → Blocked → Running` lifecycle.
     ///
     /// A card that is not bound to a `Blocked` ticket (a Stage 2 gate, a sign-off, a question about a
     /// ticket already past it) resolves exactly as before and returns no frames.
@@ -1179,15 +1271,7 @@ impl TicketScheduler {
                 row.status
                     .can_transition_to(TicketStatus::Running)
                     .map_err(HubError::Transition)?;
-                vec![TicketTransition {
-                    brief_id: &row.brief_id,
-                    ticket_id: &row.ticket_id,
-                    expected: TicketStatus::Blocked,
-                    next: TicketStatus::Running,
-                    verify_report: None,
-                    integration_commit_sha: None,
-                    retry_count: None,
-                }]
+                vec![TicketTransition::resume(row)]
             }
             None => Vec::new(),
         };
@@ -1205,27 +1289,58 @@ impl TicketScheduler {
                 status: status_name(card.status),
             });
         }
-        Ok(resumed
-            .into_iter()
-            .map(|(brief_id, ticket_id)| HubEvent::TicketStatusChanged {
-                brief_id,
-                ticket_id,
-                from: TicketStatus::Blocked,
-                to: TicketStatus::Running,
-            })
-            .collect())
+        self.dispatch_resumes(&resumed).await?;
+        Ok(resumed_frames(&resumed))
+    }
+
+    /// Re-dispatch every ticket an answered card just resumed.
+    ///
+    /// The Hub cannot know whether the session that asked is still there: a Tier 2 gate blocks a
+    /// tool call and returns without registering a waiter
+    /// (`docs/adr/0006-decisions-are-delivered-by-the-ask-identity.md`), and
+    /// `/ipc/v1/human/ask` gives up as `superseded` after its own timeout. `Blocked → Running` alone
+    /// would then leave a row that no agent is working on, and no later report would ever land it.
+    /// `DispatchTicket` is that resume directive, and it is idempotent at the other end: the Worker
+    /// ignores it while a session for that ticket is live here — the answer reaches that session as
+    /// a `DecisionReply` — and starts a fresh one when the previous session ended, which re-reports
+    /// from its landed-ticket ledger instead of implementing the ticket twice. That is the same
+    /// arrangement the unlock path relies on for a duplicate `DispatchTicket` this module
+    /// deliberately sends before its compare-and-set.
+    async fn dispatch_resumes(&self, resumed: &[ResumedTicket]) -> Result<(), HubError> {
+        for ticket in resumed {
+            let brief = self
+                .db
+                .brief(&ticket.brief_id)
+                .await?
+                .ok_or_else(|| HubError::UnknownBrief(ticket.brief_id.clone()))?;
+            let worker_id = self.project_worker(&brief.project_id).await?;
+            let tickets = self.db.tickets(&ticket.brief_id).await?;
+            let spec = tickets
+                .iter()
+                .find(|row| row.ticket_id == ticket.ticket_id)
+                .map(|row| row.spec.clone())
+                .ok_or_else(|| HubError::UnknownTicket(ticket.ticket_id.clone()))?;
+            let integration_head_sha = self.integration_head_sha(&brief, &tickets).await?;
+            self.gateway
+                .enqueue_command(
+                    &worker_id,
+                    Some(&brief.project_id),
+                    HubCommand::DispatchTicket(DispatchTicketCommand {
+                        ticket: spec,
+                        integration_head_sha,
+                    }),
+                )
+                .await?;
+        }
+        Ok(())
     }
 
     /// The stored ticket `card` blocks, i.e. its own ticket when that row is `Blocked`.
     ///
     /// A card names a ticket only when a Stage 3 agent asked (`GLOSSARY.md` §5 Agent Ask Identity),
     /// and the row is `Blocked` only while that question is the one holding it. Anything else — a
-    /// resolved-out row, a ticket that moved on — is not resumed by this resolution. Public to the
-    /// crate because the single-card route and the Quick Batch route both need the answer.
-    pub(crate) async fn blocked_ticket_of(
-        &self,
-        card: &AttentionCard,
-    ) -> Result<Option<TicketRow>, HubError> {
+    /// resolved-out row, a ticket that moved on — is not resumed by this resolution.
+    async fn blocked_ticket_of(&self, card: &AttentionCard) -> Result<Option<TicketRow>, HubError> {
         let Some(ticket_id) = card.ticket_id.as_deref() else {
             return Ok(None);
         };
@@ -2048,22 +2163,13 @@ impl WebRuntime {
                     blocked.push(row);
                 }
             }
-            let resumes: Vec<TicketTransition<'_>> = blocked
-                .iter()
-                .map(|row| TicketTransition {
-                    brief_id: &row.brief_id,
-                    ticket_id: &row.ticket_id,
-                    expected: TicketStatus::Blocked,
-                    next: TicketStatus::Running,
-                    verify_report: None,
-                    integration_commit_sha: None,
-                    retry_count: None,
-                })
-                .collect();
+            let resumes: Vec<TicketTransition<'_>> =
+                blocked.iter().map(TicketTransition::resume).collect();
             let (_, resumed) = self
                 .db
                 .resolve_attention_cards_resuming_tickets(&resolutions, now_ms(), &resumes)
                 .await?;
+            self.scheduler.dispatch_resumes(&resumed).await?;
 
             let mut events = Vec::new();
             for (card, resolution) in &resolved {
@@ -2074,14 +2180,7 @@ impl WebRuntime {
                     resolution: resolution.clone(),
                 });
             }
-            events.extend(resumed.into_iter().map(|(brief_id, ticket_id)| {
-                HubEvent::TicketStatusChanged {
-                    brief_id,
-                    ticket_id,
-                    from: TicketStatus::Blocked,
-                    to: TicketStatus::Running,
-                }
-            }));
+            events.extend(resumed_frames(&resumed));
             self.publish(events);
         }
 
@@ -2290,6 +2389,22 @@ fn superseded_frames(before: &[AttentionCard], after: &[AttentionCard]) -> Vec<H
                 proposal_round: card.proposal_round,
                 superseded_at_ms: now.resolved_at_ms.unwrap_or_default(),
             })
+        })
+        .collect()
+}
+
+/// The `Blocked → Running` frame of every ticket an answered card resumed.
+///
+/// One mapping for both resolve routes: the single-card reply and a Quick Batch resume the same edge
+/// and the board reads the same frame either way.
+fn resumed_frames(resumed: &[ResumedTicket]) -> Vec<HubEvent> {
+    resumed
+        .iter()
+        .map(|ticket| HubEvent::TicketStatusChanged {
+            brief_id: ticket.brief_id.clone(),
+            ticket_id: ticket.ticket_id.clone(),
+            from: TicketStatus::Blocked,
+            to: TicketStatus::Running,
         })
         .collect()
 }
@@ -2721,6 +2836,18 @@ mod tests {
             ticket_id: ticket_id.to_string(),
             integration_commit_sha: commit.to_string(),
             verify_report: verify_report(ticket_id, VerifyPhase::PhaseB),
+        })
+    }
+
+    /// The Tier 2 gate a Stage 3 agent's high-risk tool call raises. It blocks a *tool call* rather
+    /// than a registered ask, so it registers no waiter at all on the Worker side.
+    fn tier2_ask(ticket_id: &str) -> WorkerEvent {
+        WorkerEvent::Tier2ApprovalRequested(Tier2ApprovalRequestedEvent {
+            session_id: format!("sess-{ticket_id}"),
+            ticket_id: ticket_id.to_string(),
+            tool_name: "bash".to_string(),
+            target: "git push origin main".to_string(),
+            reason: "Tier 2 high-risk command".to_string(),
         })
     }
 
@@ -4096,6 +4223,160 @@ mod tests {
         ])
         .await;
         assert_eq!(h.ticket_status("T1").await, "succeeded");
+    }
+
+    /// An escalation answered after its agent's run ended resumes the requirement instead of stalling
+    /// it: the Hub's `Blocked -> Running` edge carries a re-dispatch, and the fresh session reports the
+    /// whole lifecycle from its own start report.
+    ///
+    /// This is the ordering the round-3 review found broken (`docs/adr/0006-…`): a Tier 2 gate
+    /// registers no waiter, so the answer reached nobody and the ticket stayed `Blocked` while the
+    /// Worker moved on — and every later report of it was dropped, `TicketSucceeded` included. The
+    /// Hub cannot know whether the asking session is still there, so it always re-dispatches and the
+    /// Worker absorbs the duplicate when it is (see `a_dispatched_ticket_...` in `panel-worker`'s
+    /// daemon tests).
+    #[tokio::test]
+    async fn an_escalation_answered_after_its_session_ended_redispatches_the_ticket() {
+        let h = harness().await;
+        h.approve_diamond(&h.brief).await;
+        assert_eq!(
+            h.polled_tickets().await,
+            vec![("T1".to_string(), HEAD_COMMIT.to_string())]
+        );
+
+        // The ticket's session comes up, a Tier 2 gate blocks it, and the run then ends: the guard
+        // refuses the call and returns, so nothing is waiting when the Commander answers.
+        h.publish(vec![
+            ticket_moved("T1", TicketStatus::Ready, TicketStatus::Running),
+            tier2_ask("T1"),
+        ])
+        .await;
+        assert_eq!(h.ticket_status("T1").await, "blocked");
+        let card_id = h.open_card(&h.brief.brief_id, "tier2_approval_gate").await;
+
+        h.resolve_option(&card_id, CARD_OPTION_TIER2_APPROVE).await;
+        assert_eq!(h.ticket_status("T1").await, "running");
+        assert_eq!(
+            h.polled_tickets().await,
+            vec![("T1".to_string(), HEAD_COMMIT.to_string())],
+            "the answered escalation re-dispatches the ticket, so a session that already ended is \
+             replaced instead of leaving the row `Running` with no agent behind it"
+        );
+
+        // The resumed session reports the whole lifecycle. Its own `Ready -> Running` start report is
+        // a no-op replay against the row the Hub already resumed — applied and retired, not retried.
+        let accepted = h
+            .publish(vec![
+                ticket_moved("T1", TicketStatus::Ready, TicketStatus::Running),
+                ticket_moved("T1", TicketStatus::Running, TicketStatus::VerifyingTicket),
+                ticket_moved(
+                    "T1",
+                    TicketStatus::VerifyingTicket,
+                    TicketStatus::MergingIntegration,
+                ),
+            ])
+            .await;
+        assert_eq!(
+            accepted.applied_seq_ids.len(),
+            3,
+            "every report of the resumed session lands: {accepted:?}"
+        );
+        assert_eq!(h.ticket_status("T1").await, "merging_integration");
+
+        h.publish(vec![ticket_succeeded("T1", "land-t1")]).await;
+        assert_eq!(h.ticket_status("T1").await, "succeeded");
+        assert_eq!(
+            h.polled_tickets().await,
+            vec![
+                ("T2".to_string(), "land-t1".to_string()),
+                ("T3".to_string(), "land-t1".to_string()),
+            ],
+            "the resumed ticket lands and the diamond unlocks: the requirement is not stalled"
+        );
+    }
+
+    /// A success report from a session the Hub has already left behind is coalesced through the edges
+    /// the Worker actually walked, not refused: refusing kept the applied-event ledger row for ever
+    /// (`docs/adr/0001-…`), so dependents never unlocked and Stage 4 was refused for the requirement.
+    #[tokio::test]
+    async fn a_late_success_from_an_abandoned_session_lands_instead_of_poisoning_the_ledger() {
+        let h = harness().await;
+        h.approve_diamond(&h.brief).await;
+        let _ = h.poll().await;
+
+        h.publish(vec![
+            ticket_moved("T1", TicketStatus::Ready, TicketStatus::Running),
+            tier2_ask("T1"),
+        ])
+        .await;
+        assert_eq!(h.ticket_status("T1").await, "blocked");
+        let card_id = h.open_card(&h.brief.brief_id, "tier2_approval_gate").await;
+
+        // The abandoned session's tail arrives against a row that has left `Running`: phase A, then
+        // phase B, then the landing — the first two are dropped against `Blocked`, and the landing
+        // has no `MergingIntegration -> Succeeded` row to land on.
+        let accepted = h
+            .publish(vec![
+                ticket_moved("T1", TicketStatus::Running, TicketStatus::VerifyingTicket),
+                ticket_moved(
+                    "T1",
+                    TicketStatus::VerifyingTicket,
+                    TicketStatus::MergingIntegration,
+                ),
+                ticket_succeeded("T1", "land-t1"),
+            ])
+            .await;
+        assert_eq!(
+            accepted.applied_seq_ids.len(),
+            3,
+            "the late reports are applied and retired rather than retried for ever: {accepted:?}"
+        );
+        assert_eq!(
+            h.ticket_status("T1").await,
+            "succeeded",
+            "the report that the ticket landed is honoured through the legal edges"
+        );
+        assert_eq!(
+            h.polled_tickets().await,
+            vec![
+                ("T2".to_string(), "land-t1".to_string()),
+                ("T3".to_string(), "land-t1".to_string()),
+            ],
+            "a landed ticket still unlocks its dependents"
+        );
+
+        // The card the escalation opened outlives the ticket by design: there is nothing left to
+        // resume, so answering it resolves the card and dispatches nothing. (The empty batch is the
+        // Worker acking the two unlocks above, so the next poll shows only something new.)
+        let _ = h.post_batch(Vec::new()).await;
+        h.resolve_option(&card_id, CARD_OPTION_TIER2_APPROVE).await;
+        assert!(
+            h.polled_tickets().await.is_empty(),
+            "a card whose ticket already landed resumes nothing"
+        );
+
+        // Nothing above is left owed to the applied-event ledger: the abandoned session's tail was
+        // applied (or coalesced) instead of being refused and retried for ever.
+        let (status, directive) = h.reconcile().await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            directive["replayed_seq_ids"],
+            json!([]),
+            "every ingested report has an effect: {directive}"
+        );
+
+        // The coalescing is confined to the two rows a Hub resume leaves behind: a success report for
+        // a ticket that never ran is still a stage-machine violation, and it stays owed rather than
+        // landing.
+        h.publish(vec![ticket_succeeded("T4", "land-t4")]).await;
+        assert_eq!(h.ticket_status("T4").await, "pending");
+        let (status, directive) = h.reconcile().await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            directive["replayed_seq_ids"],
+            json!([h.seq.get()]),
+            "a `Pending` ticket cannot be reported as landed: {directive}"
+        );
     }
 
     /// A Tier 2 gate blocks a tool call rather than a registered ask, so its card names the session

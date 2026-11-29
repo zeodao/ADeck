@@ -485,6 +485,35 @@ pub struct TicketTransition<'a> {
     pub retry_count: Option<u32>,
 }
 
+impl<'a> TicketTransition<'a> {
+    /// The `Blocked → Running` edge an answered escalation resumes `row` with.
+    ///
+    /// The Hub's own edge, and the only one it writes without a Worker report behind it: the
+    /// session that asked is inside `/ipc/v1/human/ask` and simply continues, or it is already gone
+    /// and a re-dispatched session takes over. It carries no evidence, so every optional column is
+    /// left alone — in particular `retry_count`, which only a repair report may advance.
+    pub fn resume(row: &'a TicketRow) -> Self {
+        Self {
+            brief_id: &row.brief_id,
+            ticket_id: &row.ticket_id,
+            expected: TicketStatus::Blocked,
+            next: TicketStatus::Running,
+            verify_report: None,
+            integration_commit_sha: None,
+            retry_count: None,
+        }
+    }
+}
+
+/// One ticket an answered `AttentionCard` resumed, named so the pair cannot be swapped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResumedTicket {
+    /// The requirement the ticket belongs to.
+    pub brief_id: String,
+    /// The ticket that moved `Blocked → Running`.
+    pub ticket_id: String,
+}
+
 /// One Stage 4 acceptance to apply as a single transaction by [`Db::enter_accept_stage`].
 #[derive(Debug)]
 pub struct EnterAcceptStage<'a> {
@@ -1765,13 +1794,13 @@ impl Db {
     /// does. One card is the same code path with one element, which is why the single-card route and
     /// the batch share it. A card another driver resolved first is simply not counted.
     ///
-    /// `resumes` are the `Blocked → Running` transitions those answers imply. That edge is the Hub's
-    /// own: the Worker's agent session never reports it — it is the same session, waiting inside its
-    /// `/ipc/v1/human/ask`, and it simply continues once the answer arrives — so a Hub that only
-    /// recorded the answer would leave the row `Blocked` for good, and every later report of that
-    /// ticket would be dropped against a status the Worker had already left. The transition is a
-    /// compare-and-set, so a ticket another driver already resumed (or one that moved on) is simply
-    /// not reported as resumed.
+    /// `resumes` are the `Blocked → Running` transitions those answers imply
+    /// ([`TicketTransition::resume`]). That edge is the Hub's own: no Worker report ever carries it,
+    /// because the asking session either continues in place or has already ended — so a Hub that
+    /// only recorded the answer would leave the row `Blocked` for good, and every later report of
+    /// that ticket would be dropped against a status the Worker had already left. The transition is
+    /// a compare-and-set, so a ticket another driver already resumed (or one that moved on) is
+    /// simply not reported as resumed — and the caller re-dispatches only what actually moved.
     ///
     /// Returns how many cards were still `Open`, and which tickets actually moved back to `Running`.
     pub async fn resolve_attention_cards_resuming_tickets(
@@ -1779,7 +1808,7 @@ impl Db {
         resolutions: &[AttentionResolution],
         resolved_at_ms: i64,
         resumes: &[TicketTransition<'_>],
-    ) -> Result<(u64, Vec<(String, String)>)> {
+    ) -> Result<(u64, Vec<ResumedTicket>)> {
         let mut tx = self.pool.begin().await?;
         let mut resolved = 0;
         for resolution in resolutions {
@@ -1790,7 +1819,10 @@ impl Db {
         let mut resumed = Vec::with_capacity(resumes.len());
         for resume in resumes {
             if transition_ticket_tx(&mut tx, resume).await? {
-                resumed.push((resume.brief_id.to_string(), resume.ticket_id.to_string()));
+                resumed.push(ResumedTicket {
+                    brief_id: resume.brief_id.to_string(),
+                    ticket_id: resume.ticket_id.to_string(),
+                });
             }
         }
         tx.commit().await?;

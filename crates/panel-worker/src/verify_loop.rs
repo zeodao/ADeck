@@ -521,6 +521,16 @@ pub fn acceptance_tag(brief_id: &str) -> String {
     format!("{PANEL_BRANCH_PREFIX}/{brief_id}/accepted")
 }
 
+/// The managed session id one ticket runs under, for its whole life.
+///
+/// One owner, because three places have to agree on it: `PANEL_SESSION_ID` is injected from it
+/// ([`VerifyLoop::run_ticket`]), a `HubCommand::AbortSession` names it, and the daemon's resume guard
+/// keys on it — a `DispatchTicket` the Hub re-sends after an answered escalation must not spin a
+/// second session while the first is still alive (`panel_worker::daemon::Daemon::execute`).
+pub fn stage3_session_id(brief_id: &str, ticket_id: &str) -> String {
+    format!("stage3-{brief_id}-{ticket_id}")
+}
+
 /// The structured Stage 3 prompt for `ticket`.
 ///
 /// The prompt restates the contract the agent is *verified* against — the owned-path boundary and
@@ -1241,6 +1251,15 @@ impl VerifyLoop {
     /// `DispatchTicket` and `Blocked → Running` when it answers an escalation — nothing else — so a
     /// Hub that guessed `Running` would claim an agent is working on a directive that may still be
     /// sitting in an outbox.
+    ///
+    /// The same entry point is the **resume**: an escalation answered after this run ended leaves the
+    /// Hub row `Blocked`, and the Hub re-dispatches the ticket rather than leaving a `Running` row
+    /// with no session behind it (`panel_hub::web_api::TicketScheduler::dispatch_resumes`). Nothing
+    /// local has to be undone for that: the landed-ticket ledger above short-circuits a ticket that
+    /// really did land, the ticket worktree is reclaimed and its branch reused
+    /// (`WorktreeManager::create_ticket_worktree`), and `Ready → Running` is re-reported — a no-op
+    /// against the row the Hub already resumed, which is exactly why the Hub drops a report whose
+    /// `from` it has left rather than refusing it.
     pub async fn run_ticket(
         &self,
         request: TicketRunRequest,
@@ -1287,7 +1306,7 @@ impl VerifyLoop {
         let worktree_path = guard.path().to_path_buf();
         let mut worktree = Some(guard);
 
-        let session_id = format!("stage3-{}-{}", ticket.brief_id, ticket.ticket_id);
+        let session_id = stage3_session_id(&ticket.brief_id, &ticket.ticket_id);
         let spawn_config = SpawnConfig {
             session_id: session_id.clone(),
             cwd: worktree_path.clone(),
@@ -3918,6 +3937,98 @@ mod tests {
             2,
             "the duplicate re-reports TicketSucceeded, which the Hub's CAS absorbs"
         );
+    }
+
+    /// The resume half of the same directive: a ticket whose **previous session ended** (it failed,
+    /// or its escalation outlived its run) runs again from a fresh session, on the ticket branch the
+    /// old session left behind, and reports the whole lifecycle a Hub that resumed the row can
+    /// follow (`Ready → Running → VerifyingTicket → MergingIntegration → Succeeded`).
+    ///
+    /// The Hub sends this `DispatchTicket` when it answers an escalation, because it cannot know
+    /// whether the session that asked is still there (`panel_hub::web_api::TicketScheduler::
+    /// dispatch_resumes`); this test is the Worker's half of that contract.
+    #[tokio::test]
+    async fn a_ticket_whose_previous_session_ended_runs_again_from_a_fresh_session() {
+        let repo = TempRepo::init();
+        let diary = Arc::new(Diary::default());
+        let sink = Arc::new(RecordingSink::default());
+        let driver = ScriptedDriver::new(Arc::clone(&diary)).with_steps(
+            "T1",
+            vec![
+                // 1. The abandoned session left the work half done: it wrote, then could not make
+                //    the check pass within its budget.
+                Step::write(vec![(
+                    "src/auth/mod.rs",
+                    "pub fn auth() -> &'static str { \"bad\" }\n",
+                )]),
+                Step::Idle,
+                // 2. The re-dispatched session finishes what it started.
+                Step::write(vec![(
+                    "src/auth/mod.rs",
+                    "pub fn auth() -> &'static str { \"good\" }\n",
+                )]),
+            ],
+        );
+        let loop_ = verify_loop(&repo, driver, Arc::clone(&sink));
+        loop_
+            .start_stage3(&stage3_request(&repo))
+            .await
+            .expect("start");
+
+        let mut spec = ticket("T1", &["src/auth/**"], &[AUTH_VERIFY]);
+        spec.max_verify_retries = 1;
+        let _ = loop_
+            .run_ticket(TicketRunRequest::new(PROJECT_ID, spec.clone()))
+            .await
+            .expect_err("the first session runs out of budget");
+        let worktree = ticket_worktree(&repo, "T1");
+        assert!(worktree.exists(), "the failed session's worktree is kept");
+
+        // The resume: a fresh session, the same ticket branch, and the whole lifecycle on the wire.
+        let resumed = loop_
+            .run_ticket(TicketRunRequest::new(PROJECT_ID, spec))
+            .await
+            .expect("the resumed session lands the ticket");
+
+        assert_eq!(
+            diary.spawns.lock().unwrap().len(),
+            2,
+            "the resume is a second managed session for the same ticket"
+        );
+        let reported: Vec<(TicketStatus, TicketStatus)> = sink
+            .transitions()
+            .into_iter()
+            .filter(|(ticket_id, _, _)| ticket_id == "T1")
+            .map(|(_, from, to)| (from, to))
+            .collect();
+        let resumed_report = &reported[reported.len() - 4..];
+        assert_eq!(
+            resumed_report,
+            [
+                (TicketStatus::Ready, TicketStatus::Running),
+                (TicketStatus::Running, TicketStatus::VerifyingTicket),
+                (
+                    TicketStatus::VerifyingTicket,
+                    TicketStatus::MergingIntegration
+                ),
+                (TicketStatus::MergingIntegration, TicketStatus::Succeeded),
+            ],
+            "the resumed session reports the lifecycle a resumed Hub row can follow: {reported:?}"
+        );
+        assert_eq!(
+            repo.git(&["rev-parse", "refs/heads/panel/b1/integration"]),
+            resumed.integration_commit_sha,
+            "the resumed ticket landed on the requirement's integration branch"
+        );
+        assert_eq!(
+            repo.git(&["show", "panel/b1/integration:src/auth/mod.rs"]),
+            "pub fn auth() -> &'static str { \"good\" }"
+        );
+        assert!(
+            !worktree.exists(),
+            "the resumed session tears its worktree down"
+        );
+        assert_eq!(sink.succeeded().len(), 1);
     }
 
     /// A verify command that exceeds its timeout must be killed *as a tree*: `cargo test` (or the
