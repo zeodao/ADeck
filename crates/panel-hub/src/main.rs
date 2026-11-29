@@ -7,14 +7,23 @@
 //! | Variable | Default | Meaning |
 //! | :--- | :--- | :--- |
 //! | `PANEL_HUB_DB` | `panel-hub.sqlite3` | SQLite database file (WAL mode is applied here) |
-//! | `PANEL_HUB_BIND` | `127.0.0.1:8080` | Listen address; put Caddy/Nginx in front for TLS |
+//! | `PANEL_HUB_BIND` | `127.0.0.1:8080` | Listen address; put TLS-terminating Caddy/Nginx in front |
 //! | `PANEL_HUB_ADMIN_USERNAME` | — | Commander login seeded on first boot |
 //! | `PANEL_HUB_ADMIN_PASSWORD` | — | Argon2id-hashed at first boot, never rewritten |
-//! | `PANEL_HUB_INSECURE_COOKIES` | `0` | `1` drops the `Secure` cookie attribute (plain-HTTP dev) |
+//! | `PANEL_HUB_TRUST_FORWARDED_FOR` | `0` | `1` only when the proxy *rewrites* `X-Forwarded-For` |
+//!
+//! Session cookies are always `HttpOnly; Secure; SameSite=Lax`; there is no setting that relaxes
+//! that. The Hub therefore has to be reached over HTTPS (Chromium and Firefox also treat
+//! `http://localhost` as a secure context, so a local front-end can still log in).
+//!
+//! `PANEL_HUB_TRUST_FORWARDED_FOR=1` selects the login limiter's address source: by default the
+//! limiter uses the TCP peer address and cannot be spoofed; behind a proxy that overwrites
+//! `X-Forwarded-For`, turn it on so each real client gets its own bucket.
 
 use std::error::Error;
+use std::net::SocketAddr;
 
-use panel_hub::{bootstrap_admin_user, router, AppState, AuthConfig, Db};
+use panel_hub::{bootstrap_admin_user, router, AppState, AuthConfig, ClientAddressSource, Db};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
@@ -41,14 +50,19 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
 
     let mut config = AuthConfig::default();
-    if std::env::var("PANEL_HUB_INSECURE_COOKIES").as_deref() == Ok("1") {
-        eprintln!("panel-hub: WARNING insecure session cookies are enabled");
-        config.secure_cookie = false;
+    if std::env::var("PANEL_HUB_TRUST_FORWARDED_FOR").as_deref() == Ok("1") {
+        println!("panel-hub: login limiter trusts X-Forwarded-For from the reverse proxy");
+        config.client_address_source = ClientAddressSource::TrustedProxy;
     }
 
     let state = AppState::new(db, config);
     let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
     println!("panel-hub: listening on http://{}", listener.local_addr()?);
-    axum::serve(listener, router(state)).await?;
+    // Connect info gives the login limiter the real peer address.
+    axum::serve(
+        listener,
+        router(state).into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await?;
     Ok(())
 }

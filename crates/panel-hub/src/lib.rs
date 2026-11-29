@@ -6,27 +6,38 @@
 //! * [`auth`] — the three credential domains: Web sessions (Argon2id + CSRF + rate limiting) and
 //!   Worker `Node Token`s (SHA-256 digests with instant revocation).
 //! * `worker_gateway` (M2-T2), `workflow_engine` / `mcp_client` (M2-T3), and `attention_ranker` /
-//!   `web_api` (M2-T4) build on [`router`] and [`AppState`].
+//!   `web_api` (M2-T4) build on [`router`] and [`AppState`]; [`router`] is the single composition
+//!   point they extend.
 //!
-//! The HTTP surface is composed in [`router`] as three disjoint islands — public login, the
-//! Web-session island, and the Worker-token island — so a route cannot be added to a domain
-//! without naming that domain's guard:
+//! The HTTP surface is three disjoint islands — public login, the Web-session island, and the
+//! Worker-token island — so a route cannot be added to a domain without naming that domain's
+//! guard:
 //!
 //! | Route | Domain | Guard |
 //! | :--- | :--- | :--- |
 //! | `POST /api/v1/auth/login` | public | Argon2id + sliding-window failure limiter |
-//! | `GET /api/v1/auth/session` | A (Web) | cookie; re-exposes the CSRF token after reload |
+//! | `GET /api/v1/auth/session` | A (Web) | cookie; re-exposes the CSRF token after a reload |
 //! | `POST /api/v1/auth/logout` | A (Web) | cookie + `X-CSRF-Token` |
 //! | `POST /api/v1/admin/worker-tokens` | A (Web) | cookie + `X-CSRF-Token`; returns the token once |
 //! | `GET /api/v1/admin/worker-tokens` | A (Web) | cookie; liveness for the token console |
 //! | `DELETE /api/v1/admin/worker-tokens/{worker_id}` | A (Web) | cookie + `X-CSRF-Token`; instant revocation |
-//! | `GET /api/v1/attention-inbox` | A (Web) | cookie |
 //! | `GET /api/v1/worker/identity` | B (Worker) | `Authorization: Bearer <node_token>` |
 //!
-//! `panel-protocol` wire payloads (`HubCommandEnvelope`, `WorkerEventBatch`, `AttentionCard`, …)
-//! arrive with M2-T2..M2-T4; this ticket's seam is the credential boundary and the schema.
+//! Two notes on that surface. `GET /api/v1/worker/identity` is the Domain B probe the
+//! cross-domain boundary is tested against, and the one route M2-T2's gateway supersedes. The
+//! session, logout and worker-token list routes exist because `panel-web` (M5-T1) owns only
+//! `packages/panel-web/**`: without a CSRF re-bootstrap, a logout and a worker list it cannot
+//! implement its Auth/Tokens view. No business endpoint is stubbed here — the Attention Inbox
+//! (`/api/v1/attention-inbox`) and the workflow APIs arrive with M2-T2..T4, which extend
+//! [`router`].
+//!
+//! `panel-protocol` wire payloads arrive with those same tickets; this ticket's seam is the
+//! credential boundary and the schema.
 
 #![forbid(unsafe_code)]
+// The ticket's lint bar, enforced in-source: clippy fails on any new warning whether or not the
+// caller passes `-D warnings`.
+#![deny(clippy::all)]
 
 pub mod auth;
 pub mod db;
@@ -34,7 +45,7 @@ pub mod db;
 pub use auth::{
     issue_worker_token, list_worker_tokens, login, logout, require_web_session,
     require_worker_node, revoke_worker_token, session_info, worker_identity, AuthConfig,
-    AuthService, LoginRequest, LoginResponse, WebSession, WorkerNode,
+    AuthService, ClientAddressSource, LoginRequest, LoginResponse, WebSession, WorkerNode,
 };
 pub use db::{Db, DbError};
 
@@ -42,8 +53,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::routing::{delete, get, post};
-use axum::{middleware, Json, Router};
-use serde_json::json;
+use axum::{middleware, Router};
 
 /// Shared state handed to every handler: the database and the authentication service.
 #[derive(Clone)]
@@ -118,11 +128,11 @@ pub async fn bootstrap_admin_user(
 ///
 /// Three disjoint islands:
 ///
-/// * `/api/v1/auth/login` and `/healthz` are public.
-/// * The Web-session island (`/api/v1/auth/*`, `/api/v1/admin/*`, `/api/v1/attention-inbox`)
-///   is guarded by [`require_web_session`], which also enforces `X-CSRF-Token` on mutations.
-/// * The Worker island (`/api/v1/worker/*`) is guarded by [`require_worker_node`] and never looks
-///   at cookies.
+/// * `/api/v1/auth/login` is public.
+/// * The Web-session island (`/api/v1/auth/*`, `/api/v1/admin/*`) is guarded by
+///   [`auth::require_web_session`], which also enforces `X-CSRF-Token` on mutations.
+/// * The Worker island (`/api/v1/worker/*`) is guarded by [`auth::require_worker_node`] and never
+///   looks at cookies.
 pub fn router(state: AppState) -> Router {
     let web = Router::new()
         .route("/api/v1/auth/session", get(session_info))
@@ -135,7 +145,6 @@ pub fn router(state: AppState) -> Router {
             "/api/v1/admin/worker-tokens/{worker_id}",
             delete(revoke_worker_token),
         )
-        .route("/api/v1/attention-inbox", get(attention_inbox))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             require_web_session,
@@ -148,24 +157,9 @@ pub fn router(state: AppState) -> Router {
             require_worker_node,
         ));
 
-    let public = Router::new()
-        .route("/api/v1/auth/login", post(login))
-        .route("/healthz", get(healthz));
+    let public = Router::new().route("/api/v1/auth/login", post(login));
 
     public.merge(web).merge(worker).with_state(state)
-}
-
-/// Liveness probe; deliberately free of state so it can never fail on a slow database.
-async fn healthz() -> Json<serde_json::Value> {
-    Json(json!({ "status": "ok" }))
-}
-
-/// Placeholder Attention Inbox.
-///
-/// The Web-session island needs a real Web-domain route to prove domain separation today; M2-T4
-/// replaces this body with the ROI-ranked `AttentionCard` query.
-async fn attention_inbox() -> Json<serde_json::Value> {
-    Json(json!({ "cards": [] }))
 }
 
 #[cfg(test)]

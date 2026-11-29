@@ -1,6 +1,7 @@
 //! Three-domain authentication and authorization for `panel-hub`.
 //!
-//! The Hub fronts three physically separate credential domains (`docs/architecture.md` §5):
+//! The Hub fronts three physically separate credential domains, per the matrix in
+//! `docs/architecture.md` §5:
 //!
 //! * **Domain A — Web user.** Argon2id password verification, a sliding-window login failure
 //!   limiter, an `HttpOnly; Secure; SameSite=Lax` session cookie whose token is persisted only as
@@ -13,14 +14,16 @@
 //!   never issues those tokens.
 //!
 //! Domains A and B are mutually exclusive *by construction*: [`require_web_session`] never reads
-//! an `Authorization` header and [`require_worker_node`] never reads a cookie, so a valid
-//! credential from one domain can never satisfy the other (`GLOSSARY.md` §5).
+//! an `Authorization` header and [`require_worker_node`] never reads a cookie, so a credential
+//! issued by one domain can never satisfy a route in the other.
 
 use std::collections::{HashMap, VecDeque};
+use std::net::SocketAddr;
 use std::sync::{Mutex, OnceLock};
 
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use argon2::{Algorithm, Argon2, Params, Version};
+use axum::extract::connect_info::ConnectInfo;
 use axum::extract::{FromRequestParts, Path, Request, State};
 use axum::http::request::Parts;
 use axum::http::{header, HeaderMap, Method, StatusCode};
@@ -42,23 +45,48 @@ const NODE_TOKEN_PREFIX: &str = "node_";
 /// Bytes of entropy behind a session token, a CSRF token or a `Node Token`.
 const CREDENTIAL_ENTROPY_BYTES: usize = 32;
 
+/// The session cookie's attributes.
+///
+/// `Secure` is unconditional: the ticket's criterion is that a Web session cookie is always
+/// `HttpOnly; Secure; SameSite=Lax`, and the Hub is deployed behind TLS termination
+/// (Caddy/Nginx), so there is no configuration that can weaken it.
+const COOKIE_ATTRIBUTES: &str = "Path=/; HttpOnly; SameSite=Lax; Secure";
+
 // ---------------------------------------------------------------------------
 // Policy
 // ---------------------------------------------------------------------------
 
-/// Domain A policy: cookie shape, session lifetime and brute-force limits.
+/// Where the login limiter takes its per-client address from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ClientAddressSource {
+    /// Use the TCP peer address only and ignore client-supplied headers (the default).
+    ///
+    /// Safe by construction: a client cannot claim someone else's address, and an address that
+    /// cannot be observed simply contributes no per-address key.
+    #[default]
+    Peer,
+    /// Behind a reverse proxy that *rewrites* `X-Forwarded-For`: trust its first hop, falling
+    /// back to the peer address when the header is absent.
+    ///
+    /// Only correct when the proxy overwrites (not appends to) the header; otherwise a client can
+    /// choose its own limiter bucket.
+    TrustedProxy,
+}
+
+/// Domain A policy: cookie shape, session lifetime, brute-force limits and the address source the
+/// limiter reads.
 #[derive(Debug, Clone)]
 pub struct AuthConfig {
     /// Name of the session cookie.
     pub session_cookie_name: String,
     /// Absolute session lifetime in milliseconds.
     pub session_ttl_ms: i64,
-    /// Failed logins tolerated per `(username, client ip)` inside one window before `429`.
+    /// Failed logins tolerated per `(username, client address)` inside one window before `429`.
     pub login_failure_threshold: u32,
     /// Sliding window the failure counter is measured over, in milliseconds.
     pub login_failure_window_ms: i64,
-    /// Emit the `Secure` cookie attribute. Off only for a plain-HTTP local development Hub.
-    pub secure_cookie: bool,
+    /// Where the per-client limiter key comes from.
+    pub client_address_source: ClientAddressSource,
 }
 
 impl Default for AuthConfig {
@@ -68,7 +96,7 @@ impl Default for AuthConfig {
             session_ttl_ms: 12 * 60 * 60 * 1_000,
             login_failure_threshold: 5,
             login_failure_window_ms: 15 * 60 * 1_000,
-            secure_cookie: true,
+            client_address_source: ClientAddressSource::Peer,
         }
     }
 }
@@ -175,27 +203,18 @@ impl AuthService {
     }
 
     /// The `Set-Cookie` value that installs a session token for `max_age_seconds`.
-    fn session_cookie(&self, token: &str, max_age_seconds: i64) -> String {
-        let mut value = format!(
-            "{}={token}; Path=/; Max-Age={max_age_seconds}; HttpOnly; SameSite=Lax",
+    fn set_cookie(&self, token: &str, max_age_seconds: i64) -> String {
+        format!(
+            "{}={token}; Max-Age={max_age_seconds}; {COOKIE_ATTRIBUTES}",
             self.config.session_cookie_name
-        );
-        if self.config.secure_cookie {
-            value.push_str("; Secure");
-        }
-        value
+        )
     }
 
     /// The `Set-Cookie` value that removes the session cookie from the browser.
-    fn cleared_session_cookie(&self) -> String {
+    fn cleared_cookie(&self) -> String {
         format!(
-            "{}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax{}",
-            self.config.session_cookie_name,
-            if self.config.secure_cookie {
-                "; Secure"
-            } else {
-                ""
-            }
+            "{}=; Max-Age=0; {COOKIE_ATTRIBUTES}",
+            self.config.session_cookie_name
         )
     }
 }
@@ -331,138 +350,158 @@ impl FromRequestParts<AppState> for WorkerNode {
     }
 }
 
+/// The TCP peer address of the request, when the server was started with connect-info support.
+///
+/// Absent in unit tests and when the router is mounted without connect info; the limiter then
+/// simply has no per-address key and falls back to the username axis alone.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PeerAddress(pub Option<SocketAddr>);
+
+impl FromRequestParts<AppState> for PeerAddress {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        _state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        Ok(Self(
+            parts
+                .extensions
+                .get::<ConnectInfo<SocketAddr>>()
+                .map(|connect_info| connect_info.0),
+        ))
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Error responses
 // ---------------------------------------------------------------------------
 
 /// A JSON error with a stable machine-readable `error` code.
+///
+/// Internal detail never reaches the client: [`ApiError::internal`] keeps the storage/crypto
+/// message server-side (logged) and answers with a fixed `internal server error`, so SQLite
+/// constraint, table and column text cannot leak out of an internet-facing service.
 #[derive(Debug)]
-pub enum ApiError {
-    /// `401`: no session, no bearer token, or an expired/revoked credential.
-    Unauthorized {
-        /// Stable error code.
-        code: &'static str,
-        /// Human explanation.
-        message: &'static str,
-    },
-    /// `403`: the credential is valid but this request may not use it.
-    Forbidden {
-        /// Stable error code.
-        code: &'static str,
-        /// Human explanation.
-        message: &'static str,
-    },
-    /// `404`: the addressed resource does not exist.
-    NotFound {
-        /// Stable error code.
-        code: &'static str,
-        /// Human explanation.
-        message: &'static str,
-    },
-    /// `429`: the login failure window is saturated.
-    TooManyRequests {
-        /// Whole seconds the client should wait.
-        retry_after_seconds: i64,
-    },
-    /// `400`: the request body is unusable.
-    BadRequest {
-        /// Stable error code.
-        code: &'static str,
-        /// Human explanation.
-        message: &'static str,
-    },
-    /// `500`: storage or crypto failure.
-    Internal(String),
+pub struct ApiError {
+    status: StatusCode,
+    code: &'static str,
+    message: String,
+    /// Extra context for the server log only; never serialized.
+    detail: Option<String>,
+    retry_after_seconds: Option<i64>,
 }
 
 impl ApiError {
-    /// `401 unauthenticated`.
-    pub fn unauthenticated() -> Self {
-        Self::Unauthorized {
-            code: "unauthenticated",
-            message: "a valid Web session or Worker Node Token is required",
+    fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            code,
+            message: message.into(),
+            detail: None,
+            retry_after_seconds: None,
         }
+    }
+
+    /// `401 unauthenticated`: no session, no bearer token, or an expired/revoked credential.
+    pub fn unauthenticated() -> Self {
+        Self::new(
+            StatusCode::UNAUTHORIZED,
+            "unauthenticated",
+            "a valid Web session or Worker Node Token is required",
+        )
     }
 
     /// `401 invalid_credentials`.
     pub fn invalid_credentials() -> Self {
-        Self::Unauthorized {
-            code: "invalid_credentials",
-            message: "username or password is incorrect",
-        }
+        Self::new(
+            StatusCode::UNAUTHORIZED,
+            "invalid_credentials",
+            "username or password is incorrect",
+        )
     }
 
     /// `403` for a mutating request whose CSRF token is missing or wrong.
     pub fn csrf_rejected() -> Self {
-        Self::Forbidden {
-            code: "csrf_token_invalid",
-            message: "missing or mismatched X-CSRF-Token header",
-        }
+        Self::new(
+            StatusCode::FORBIDDEN,
+            "csrf_token_invalid",
+            "missing or mismatched X-CSRF-Token header",
+        )
     }
 
     /// `404` for an unknown `worker_id`.
     pub fn unknown_worker() -> Self {
-        Self::NotFound {
-            code: "worker_not_found",
-            message: "no worker is registered under that id",
-        }
+        Self::new(
+            StatusCode::NOT_FOUND,
+            "worker_not_found",
+            "no worker is registered under that id",
+        )
+    }
+
+    /// `409` when a live Worker already holds the requested name.
+    pub fn worker_name_taken() -> Self {
+        Self::new(
+            StatusCode::CONFLICT,
+            "worker_name_taken",
+            "an active worker already uses that name; revoke it first to rotate its token",
+        )
     }
 
     /// `400` for an unusable worker name.
     pub fn invalid_worker_name() -> Self {
-        Self::BadRequest {
-            code: "invalid_worker_name",
-            message: "worker name must be 1-128 non-blank characters",
+        Self::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_worker_name",
+            "worker name must be 1-128 non-blank characters",
+        )
+    }
+
+    /// `429` while the login failure window is saturated.
+    pub fn too_many_requests(retry_after_seconds: i64) -> Self {
+        Self {
+            retry_after_seconds: Some(retry_after_seconds.max(1)),
+            ..Self::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too_many_requests",
+                "too many failed login attempts; retry later",
+            )
         }
     }
 
-    /// `500` wrapping a storage error.
+    /// `500` with the detail kept server-side.
     pub fn internal(err: impl std::fmt::Display) -> Self {
-        Self::Internal(err.to_string())
-    }
-
-    fn parts(&self) -> (StatusCode, &'static str, String) {
-        match self {
-            Self::Unauthorized { code, message } => {
-                (StatusCode::UNAUTHORIZED, code, (*message).to_string())
-            }
-            Self::Forbidden { code, message } => {
-                (StatusCode::FORBIDDEN, code, (*message).to_string())
-            }
-            Self::NotFound { code, message } => {
-                (StatusCode::NOT_FOUND, code, (*message).to_string())
-            }
-            Self::TooManyRequests { .. } => (
-                StatusCode::TOO_MANY_REQUESTS,
-                "too_many_requests",
-                "too many failed login attempts; retry later".to_string(),
-            ),
-            Self::BadRequest { code, message } => {
-                (StatusCode::BAD_REQUEST, code, (*message).to_string())
-            }
-            Self::Internal(message) => (
+        Self {
+            detail: Some(err.to_string()),
+            ..Self::new(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "internal_error",
-                message.clone(),
-            ),
+                "internal server error",
+            )
         }
     }
 }
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let (status, code, message) = self.parts();
-        let mut response =
-            (status, Json(json!({ "error": code, "message": message }))).into_response();
-        if let Self::TooManyRequests {
-            retry_after_seconds,
-        } = self
-        {
-            if let Ok(value) = header::HeaderValue::from_str(&retry_after_seconds.to_string()) {
+        if let Some(detail) = &self.detail {
+            eprintln!(
+                "panel-hub: {} {} failed: {detail}",
+                self.status.as_u16(),
+                self.code
+            );
+        }
+        let mut response = (
+            self.status,
+            Json(json!({ "error": self.code, "message": self.message })),
+        )
+            .into_response();
+        if let Some(seconds) = self.retry_after_seconds {
+            if let Ok(value) = header::HeaderValue::from_str(&seconds.to_string()) {
                 response.headers_mut().insert(header::RETRY_AFTER, value);
             }
         }
-        if status == StatusCode::UNAUTHORIZED {
+        if self.status == StatusCode::UNAUTHORIZED {
             response.headers_mut().insert(
                 header::WWW_AUTHENTICATE,
                 header::HeaderValue::from_static("Bearer"),
@@ -487,7 +526,7 @@ pub async fn require_web_session(
     next: Next,
 ) -> Response {
     let config = state.auth.config();
-    let Some(token) = session_cookie(request.headers(), &config.session_cookie_name) else {
+    let Some(token) = cookie_value(request.headers(), &config.session_cookie_name) else {
         return ApiError::unauthenticated().into_response();
     };
 
@@ -568,7 +607,7 @@ fn is_mutating(method: &Method) -> bool {
 }
 
 /// Pull `name`'s value out of the `Cookie` header.
-fn session_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
+fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
     let raw = headers.get(header::COOKIE)?.to_str().ok()?;
     raw.split(';')
         .filter_map(|pair| pair.trim().split_once('='))
@@ -591,18 +630,36 @@ fn bearer_token(headers: &HeaderMap) -> Option<String> {
     }
 }
 
-/// Best-effort client IP for the login limiter: the proxy's `X-Forwarded-For` first hop when
-/// present, otherwise a constant bucket.
+/// The client address the login limiter should count against, when one is known.
+fn client_address(
+    headers: &HeaderMap,
+    peer: PeerAddress,
+    source: ClientAddressSource,
+) -> Option<String> {
+    let peer_ip = peer.0.map(|addr| addr.ip().to_string());
+    match source {
+        ClientAddressSource::TrustedProxy => headers
+            .get("x-forwarded-for")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(',').next())
+            .map(|hop| hop.trim().to_string())
+            .filter(|hop| !hop.is_empty())
+            .or(peer_ip),
+        ClientAddressSource::Peer => peer_ip,
+    }
+}
+
+/// The limiter keys a login attempt counts against: the username, plus the client address when it
+/// can be observed.
 ///
-/// A deployment behind Caddy/Nginx must rewrite `X-Forwarded-For` so this cannot be spoofed.
-fn client_ip(headers: &HeaderMap) -> String {
-    headers
-        .get("x-forwarded-for")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(',').next())
-        .map(|hop| hop.trim().to_string())
-        .filter(|hop| !hop.is_empty())
-        .unwrap_or_else(|| "unknown".to_string())
+/// Both axes are recorded, so saturating one username cannot lock out a different user, and a
+/// single address cannot spray many usernames.
+fn login_keys(username: &str, client: Option<&str>) -> Vec<String> {
+    let mut keys = vec![format!("username:{}", username.to_lowercase())];
+    if let Some(client) = client {
+        keys.push(format!("ip:{client}"));
+    }
+    keys
 }
 
 // ---------------------------------------------------------------------------
@@ -636,20 +693,16 @@ pub struct LoginResponse {
 pub async fn login(
     State(state): State<AppState>,
     headers: HeaderMap,
+    peer: PeerAddress,
     Json(body): Json<LoginRequest>,
 ) -> Response {
     let config = state.auth.config().clone();
     let now = now_ms();
-    let keys = vec![
-        format!("username:{}", body.username.to_lowercase()),
-        format!("ip:{}", client_ip(&headers)),
-    ];
+    let client = client_address(&headers, peer, config.client_address_source);
+    let keys = login_keys(&body.username, client.as_deref());
 
     if let Some(retry_after_ms) = state.auth.lockout_ms(&keys, now) {
-        return ApiError::TooManyRequests {
-            retry_after_seconds: (retry_after_ms + 999) / 1_000,
-        }
-        .into_response();
+        return ApiError::too_many_requests((retry_after_ms + 999) / 1_000).into_response();
     }
 
     let user = match state.db.user_by_username(&body.username).await {
@@ -698,7 +751,7 @@ pub async fn login(
     };
     let cookie = state
         .auth
-        .session_cookie(&session_token, config.session_ttl_ms / 1_000);
+        .set_cookie(&session_token, config.session_ttl_ms / 1_000);
     with_cookie((StatusCode::OK, Json(body)).into_response(), cookie)
 }
 
@@ -716,6 +769,9 @@ pub struct SessionResponse {
 }
 
 /// `GET /api/v1/auth/session`: re-expose the CSRF token to a reloaded browser tab.
+///
+/// The CSRF token lives in the login response and in this endpoint only; it is never placed in a
+/// script-readable cookie, which would defeat its purpose.
 pub async fn session_info(session: WebSession) -> Json<SessionResponse> {
     Json(SessionResponse {
         user_id: session.user_id,
@@ -732,7 +788,7 @@ pub async fn logout(State(state): State<AppState>, session: WebSession) -> Respo
     }
     with_cookie(
         (StatusCode::OK, Json(json!({ "status": "logged_out" }))).into_response(),
-        state.auth.cleared_session_cookie(),
+        state.auth.cleared_cookie(),
     )
 }
 
@@ -758,6 +814,10 @@ pub struct IssueWorkerTokenResponse {
 
 /// `POST /api/v1/admin/worker-tokens`: mint a `Node Token`, persist only its SHA-256, and return
 /// the plaintext exactly once.
+///
+/// A name may be re-used freely once its previous worker is revoked, which is the token-rotation
+/// flow for a decommissioned or reimaged workstation; while a live worker holds the name the
+/// request is a `409` rather than a storage error.
 pub async fn issue_worker_token(
     State(state): State<AppState>,
     _session: WebSession,
@@ -768,16 +828,30 @@ pub async fn issue_worker_token(
         return Err(ApiError::invalid_worker_name());
     }
 
+    if state
+        .db
+        .active_worker_by_name(name)
+        .await
+        .map_err(ApiError::internal)?
+        .is_some()
+    {
+        return Err(ApiError::worker_name_taken());
+    }
+
     let issued_at_ms = now_ms();
     let node_token = format!(
         "{NODE_TOKEN_PREFIX}{}",
         random_hex(CREDENTIAL_ENTROPY_BYTES)
     );
-    let worker_id = state
+    let worker_id = match state
         .db
-        .insert_worker(name, &db::sha256_hex(&node_token), issued_at_ms)
+        .insert_worker(name, &db::sha256_hex(&node_token))
         .await
-        .map_err(ApiError::internal)?;
+    {
+        Ok(worker_id) => worker_id,
+        Err(err) if err.is_worker_name_conflict() => return Err(ApiError::worker_name_taken()),
+        Err(err) => return Err(ApiError::internal(err)),
+    };
 
     Ok((
         StatusCode::CREATED,
@@ -798,7 +872,7 @@ pub struct WorkerTokenSummary {
     pub worker_id: String,
     /// Human label.
     pub name: String,
-    /// Last authenticated request, in Unix milliseconds.
+    /// Last authenticated request, in Unix milliseconds; `null` until the worker connects.
     pub last_seen_at_ms: Option<i64>,
     /// Highest acknowledged `seq_id`.
     pub last_ack_seq_id: i64,
@@ -868,14 +942,13 @@ pub async fn revoke_worker_token(
         }));
     }
 
-    let existing = state
+    match state
         .db
-        .workers()
+        .worker_by_id(&worker_id)
         .await
         .map_err(ApiError::internal)?
-        .into_iter()
-        .find(|worker| worker.worker_id == worker_id);
-    match existing.and_then(|worker| worker.revoked_at_ms) {
+        .and_then(|worker| worker.revoked_at_ms)
+    {
         Some(revoked_at_ms) => Ok(Json(RevokedWorkerToken {
             worker_id,
             revoked_at_ms,
@@ -918,14 +991,22 @@ fn with_cookie(mut response: Response, cookie: String) -> Response {
     }
 }
 
+/// Authentication behaviour is exercised through the Axum router seam
+/// (`docs/specs/m2-panel-hub.md` Testing Decisions §1), not by calling internal helpers.
+///
+/// Two tests deliberately step behind that seam, and only for invariants no endpoint can expose:
+/// `the_plaintext_session_token_is_never_persisted` and `only_the_node_token_hash_is_persisted`
+/// assert what reached disk, which is the whole point of hashing credentials.
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{router, AppState, Db};
     use axum::body::Body;
+    use axum::extract::connect_info::ConnectInfo;
     use axum::http::{header, HeaderMap, Request, StatusCode};
     use axum::Router;
     use serde_json::{json, Value};
+    use std::net::SocketAddr;
     use tower::ServiceExt;
 
     const USERNAME: &str = "commander";
@@ -937,7 +1018,7 @@ mod tests {
         app: Router,
     }
 
-    async fn harness() -> Harness {
+    async fn harness_with(config: AuthConfig) -> Harness {
         let dir = tempfile::tempdir().expect("temp dir");
         let db = Db::open(dir.path().join("panel-hub.sqlite3"))
             .await
@@ -950,13 +1031,17 @@ mod tests {
         )
         .await
         .expect("create user");
-        let state = AppState::new(db, AuthConfig::default());
+        let state = AppState::new(db, config);
         let app = router(state.clone());
         Harness {
             _dir: dir,
             state,
             app,
         }
+    }
+
+    async fn harness() -> Harness {
+        harness_with(AuthConfig::default()).await
     }
 
     async fn send(app: &Router, request: Request<Body>) -> (StatusCode, HeaderMap, Value) {
@@ -983,16 +1068,51 @@ mod tests {
             .expect("request")
     }
 
+    fn empty_request(method: &str, uri: &str) -> Request<Body> {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .body(Body::empty())
+            .expect("request")
+    }
+
+    fn with_session(mut request: Request<Body>, cookie: &str) -> Request<Body> {
+        request.headers_mut().insert(
+            header::COOKIE,
+            header::HeaderValue::from_str(cookie).expect("cookie"),
+        );
+        request
+    }
+
+    fn with_csrf(mut request: Request<Body>, csrf: &str) -> Request<Body> {
+        request.headers_mut().insert(
+            header::HeaderName::from_static(CSRF_HEADER),
+            header::HeaderValue::from_str(csrf).expect("csrf"),
+        );
+        request
+    }
+
+    async fn login_from(
+        h: &Harness,
+        username: &str,
+        password: &str,
+        peer: Option<&str>,
+    ) -> (StatusCode, HeaderMap, Value) {
+        let mut request = json_request(
+            "POST",
+            "/api/v1/auth/login",
+            &json!({ "username": username, "password": password }),
+        );
+        if let Some(peer) = peer {
+            request.extensions_mut().insert(ConnectInfo(
+                peer.parse::<SocketAddr>().expect("socket address"),
+            ));
+        }
+        send(&h.app, request).await
+    }
+
     async fn login(h: &Harness, password: &str) -> (StatusCode, HeaderMap, Value) {
-        send(
-            &h.app,
-            json_request(
-                "POST",
-                "/api/v1/auth/login",
-                &json!({ "username": USERNAME, "password": password }),
-            ),
-        )
-        .await
+        login_from(h, USERNAME, password, None).await
     }
 
     /// Extract `panel_session=<token>` from a `Set-Cookie` header.
@@ -1017,29 +1137,28 @@ mod tests {
         (format!("panel_session={token}"), csrf)
     }
 
-    fn bearer(token: &str) -> String {
-        format!("Bearer {token}")
-    }
-
     fn worker_request(uri: &str, token: &str) -> Request<Body> {
-        Request::builder()
-            .method("GET")
-            .uri(uri)
-            .header(header::AUTHORIZATION, bearer(token))
-            .body(Body::empty())
-            .expect("request")
+        let mut request = empty_request("GET", uri);
+        request.headers_mut().insert(
+            header::AUTHORIZATION,
+            header::HeaderValue::from_str(&format!("Bearer {token}")).expect("bearer"),
+        );
+        request
     }
 
     async fn issue_worker_token(h: &Harness, name: &str) -> (String, String) {
         let (cookie, csrf) = authenticated(h).await;
-        let request = Request::builder()
-            .method("POST")
-            .uri("/api/v1/admin/worker-tokens")
-            .header(header::COOKIE, &cookie)
-            .header("x-csrf-token", &csrf)
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(json!({ "name": name }).to_string()))
-            .expect("request");
+        let request = with_csrf(
+            with_session(
+                json_request(
+                    "POST",
+                    "/api/v1/admin/worker-tokens",
+                    &json!({ "name": name }),
+                ),
+                &cookie,
+            ),
+            &csrf,
+        );
         let (status, _headers, body) = send(&h.app, request).await;
         assert_eq!(status, StatusCode::CREATED, "{body}");
         (
@@ -1069,22 +1188,41 @@ mod tests {
         assert_eq!(csrf.len(), 64, "csrf token is 32 random bytes as hex");
         assert_eq!(body["username"], json!(USERNAME));
 
-        // Only the SHA-256 of the cookie token is durable; the plaintext is never a row key.
+        // The cookie round-trips into the session description.
+        let cookie = format!("panel_session={}", session_token(&headers));
+        let (status, _headers, session) = send(
+            &h.app,
+            with_session(empty_request("GET", "/api/v1/auth/session"), &cookie),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{session}");
+        assert_eq!(session["csrf_token"], json!(csrf));
+    }
+
+    #[tokio::test]
+    async fn the_plaintext_session_token_is_never_persisted() {
+        let h = harness().await;
+        let (status, headers, _body) = login(&h, PASSWORD).await;
+        assert_eq!(status, StatusCode::OK);
         let token = session_token(&headers);
-        let db = &h.state.db;
+
         assert!(
-            db.session_by_hash(&crate::db::sha256_hex(&token), crate::now_ms())
+            h.state
+                .db
+                .session_by_hash(&db::sha256_hex(&token), crate::now_ms())
                 .await
                 .expect("lookup")
                 .is_some(),
-            "session must be persisted under the token hash"
+            "the session must be persisted under the token hash"
         );
         assert!(
-            db.session_by_hash(&token, crate::now_ms())
+            h.state
+                .db
+                .session_by_hash(&token, crate::now_ms())
                 .await
                 .expect("lookup")
                 .is_none(),
-            "the plaintext session token must never be stored"
+            "the plaintext session token must never be a row key"
         );
     }
 
@@ -1124,48 +1262,84 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_rate_limited_username_does_not_lock_out_another_user() {
+        let h = harness().await;
+        h.state
+            .db
+            .create_user("observer", &hash_password(PASSWORD).expect("hash"), 0)
+            .await
+            .expect("second user");
+        let threshold = AuthConfig::default().login_failure_threshold;
+
+        for _ in 0..threshold {
+            let (status, _headers, _body) = login(&h, "bad-password").await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+        }
+        let (status, _headers, _body) = login(&h, PASSWORD).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+
+        // A different account, with no failures of its own, still logs in.
+        let (status, _headers, body) = login_from(&h, "observer", PASSWORD, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    #[tokio::test]
+    async fn the_limiter_counts_each_peer_address_separately() {
+        let h = harness().await;
+        let threshold = AuthConfig::default().login_failure_threshold;
+        let (sprayer, victim) = ("203.0.113.7:5000", "198.51.100.9:5000");
+
+        // One address sprays distinct usernames, saturating the address axis only.
+        for attempt in 0..threshold {
+            let (status, _headers, _body) = login_from(
+                &h,
+                &format!("ghost-{attempt}"),
+                "bad-password",
+                Some(sprayer),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+        }
+
+        let (status, _headers, body) = login_from(&h, USERNAME, PASSWORD, Some(sprayer)).await;
+        assert_eq!(
+            status,
+            StatusCode::TOO_MANY_REQUESTS,
+            "the spraying address must be locked out: {body}"
+        );
+
+        let (status, _headers, body) = login_from(&h, USERNAME, PASSWORD, Some(victim)).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "another address must still log in: {body}"
+        );
+    }
+
+    #[tokio::test]
     async fn a_request_without_a_session_cookie_is_unauthorized() {
         let h = harness().await;
-        let request = Request::builder()
-            .method("GET")
-            .uri("/api/v1/attention-inbox")
-            .body(Body::empty())
-            .expect("request");
-        let (status, _headers, body) = send(&h.app, request).await;
+        let (status, _headers, body) =
+            send(&h.app, empty_request("GET", "/api/v1/auth/session")).await;
 
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
         assert_eq!(body["error"], json!("unauthenticated"));
     }
 
     #[tokio::test]
-    async fn an_expired_session_is_unauthorized() {
-        let h = harness().await;
-        let user = h
-            .state
-            .db
-            .user_by_username(USERNAME)
-            .await
-            .expect("user lookup")
-            .expect("user exists");
-        h.state
-            .db
-            .insert_session(crate::db::NewSession {
-                session_id_sha256: &crate::db::sha256_hex("expired-token"),
-                user_id: &user.user_id,
-                csrf_token: "csrf",
-                expires_at_ms: crate::now_ms() - 1_000,
-                created_at_ms: crate::now_ms() - 10_000,
-            })
-            .await
-            .expect("insert session");
+    async fn a_session_that_expired_is_unauthorized() {
+        let h = harness_with(AuthConfig {
+            session_ttl_ms: 0,
+            ..AuthConfig::default()
+        })
+        .await;
+        let (cookie, _csrf) = authenticated(&h).await;
 
-        let request = Request::builder()
-            .method("GET")
-            .uri("/api/v1/attention-inbox")
-            .header(header::COOKIE, "panel_session=expired-token")
-            .body(Body::empty())
-            .expect("request");
-        let (status, _headers, _body) = send(&h.app, request).await;
+        let (status, _headers, _body) = send(
+            &h.app,
+            with_session(empty_request("GET", "/api/v1/auth/session"), &cookie),
+        )
+        .await;
 
         assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
@@ -1174,98 +1348,180 @@ mod tests {
     async fn mutating_web_requests_require_the_matching_csrf_token() {
         let h = harness().await;
         let (cookie, csrf) = authenticated(&h).await;
+        let body = json!({ "name": "work-wsl-01" });
 
-        let without = Request::builder()
-            .method("POST")
-            .uri("/api/v1/admin/worker-tokens")
-            .header(header::COOKIE, &cookie)
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(json!({ "name": "work-wsl-01" }).to_string()))
-            .expect("request");
-        let (status, _headers, body) = send(&h.app, without).await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "missing CSRF: {body}");
+        let without = with_session(
+            json_request("POST", "/api/v1/admin/worker-tokens", &body),
+            &cookie,
+        );
+        let (status, _headers, response) = send(&h.app, without).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "missing CSRF: {response}");
 
-        let wrong = Request::builder()
-            .method("POST")
-            .uri("/api/v1/admin/worker-tokens")
-            .header(header::COOKIE, &cookie)
-            .header("x-csrf-token", "not-the-token")
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(json!({ "name": "work-wsl-01" }).to_string()))
-            .expect("request");
-        let (status, _headers, body) = send(&h.app, wrong).await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "wrong CSRF: {body}");
+        let wrong = with_csrf(
+            with_session(
+                json_request("POST", "/api/v1/admin/worker-tokens", &body),
+                &cookie,
+            ),
+            "not-the-token",
+        );
+        let (status, _headers, response) = send(&h.app, wrong).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "wrong CSRF: {response}");
 
-        let with = Request::builder()
-            .method("POST")
-            .uri("/api/v1/admin/worker-tokens")
-            .header(header::COOKIE, &cookie)
-            .header("x-csrf-token", &csrf)
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(json!({ "name": "work-wsl-01" }).to_string()))
-            .expect("request");
-        let (status, _headers, body) = send(&h.app, with).await;
-        assert_eq!(status, StatusCode::CREATED, "correct CSRF: {body}");
+        let correct = with_csrf(
+            with_session(
+                json_request("POST", "/api/v1/admin/worker-tokens", &body),
+                &cookie,
+            ),
+            &csrf,
+        );
+        let (status, _headers, response) = send(&h.app, correct).await;
+        assert_eq!(status, StatusCode::CREATED, "correct CSRF: {response}");
     }
 
     #[tokio::test]
-    async fn issuing_a_worker_token_returns_the_plaintext_once_and_stores_only_its_sha256() {
+    async fn issuing_a_worker_token_returns_the_plaintext_once() {
+        let h = harness().await;
+        let (worker_id, node_token) = issue_worker_token(&h, "work-wsl-01").await;
+        assert!(
+            node_token.starts_with("node_") && node_token.len() >= 64,
+            "node token must carry real entropy: {node_token}"
+        );
+
+        // A freshly issued token must not claim the workstation is already connected.
+        let (cookie, _csrf) = authenticated(&h).await;
+        let (status, _headers, list) = send(
+            &h.app,
+            with_session(empty_request("GET", "/api/v1/admin/worker-tokens"), &cookie),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{list}");
+        assert_eq!(list["workers"][0]["worker_id"], json!(worker_id));
+        assert_eq!(list["workers"][0]["status"], json!("active"));
+        assert!(
+            list["workers"][0]["last_seen_at_ms"].is_null(),
+            "an unconnected worker must report no liveness: {list}"
+        );
+
+        let (status, _headers, identity) = send(
+            &h.app,
+            worker_request("/api/v1/worker/identity", &node_token),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{identity}");
+        assert_eq!(identity["worker_id"], json!(worker_id));
+
+        let (status, _headers, list) = send(
+            &h.app,
+            with_session(empty_request("GET", "/api/v1/admin/worker-tokens"), &cookie),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{list}");
+        assert!(
+            list["workers"][0]["last_seen_at_ms"].is_number(),
+            "an authenticated worker must report liveness: {list}"
+        );
+    }
+
+    #[tokio::test]
+    async fn only_the_node_token_hash_is_persisted() {
         let h = harness().await;
         let (worker_id, node_token) = issue_worker_token(&h, "work-wsl-01").await;
 
-        assert!(
-            node_token.len() >= 64,
-            "node token must carry real entropy: {node_token}"
-        );
         let workers = h.state.db.workers().await.expect("list workers");
-        assert_eq!(workers.len(), 1);
-        let stored = &workers[0];
-        assert_eq!(stored.worker_id, worker_id);
-        assert_eq!(stored.name, "work-wsl-01");
-        assert_eq!(stored.status, "active");
-        assert_eq!(stored.token_sha256, crate::db::sha256_hex(&node_token));
+        let stored = workers
+            .iter()
+            .find(|worker| worker.worker_id == worker_id)
+            .expect("stored worker");
+        assert_eq!(stored.token_sha256, db::sha256_hex(&node_token));
         assert_ne!(stored.token_sha256, node_token);
         assert!(
             !format!("{stored:?}").contains(&node_token),
-            "the plaintext token must not appear anywhere in the stored worker row"
+            "the plaintext token must not appear in the stored worker row"
         );
-
-        let (status, _headers, body) = send(
-            &h.app,
-            worker_request("/api/v1/worker/identity", &node_token),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body["worker_id"], json!(worker_id));
-
-        // A worker authentication records the liveness the token console shows.
-        let touched = h.state.db.workers().await.expect("list workers");
-        assert!(touched[0].last_seen_at_ms.is_some());
     }
 
     #[tokio::test]
-    async fn revoking_a_worker_token_blocks_the_very_next_request() {
+    async fn a_revoked_token_is_rejected_and_the_name_can_be_issued_again() {
         let h = harness().await;
-        let (worker_id, node_token) = issue_worker_token(&h, "work-wsl-01").await;
+        let (first_worker, first_token) = issue_worker_token(&h, "work-wsl-01").await;
         let (cookie, csrf) = authenticated(&h).await;
 
-        let revoke = Request::builder()
-            .method("DELETE")
-            .uri(format!("/api/v1/admin/worker-tokens/{worker_id}"))
-            .header(header::COOKIE, &cookie)
-            .header("x-csrf-token", &csrf)
-            .body(Body::empty())
-            .expect("request");
+        let revoke = with_csrf(
+            with_session(
+                empty_request(
+                    "DELETE",
+                    &format!("/api/v1/admin/worker-tokens/{first_worker}"),
+                ),
+                &cookie,
+            ),
+            &csrf,
+        );
         let (status, _headers, body) = send(&h.app, revoke).await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body["worker_id"], json!(worker_id));
+        assert_eq!(body["worker_id"], json!(first_worker));
 
         let (status, _headers, body) = send(
             &h.app,
-            worker_request("/api/v1/worker/identity", &node_token),
+            worker_request("/api/v1/worker/identity", &first_token),
         )
         .await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+
+        // Rotation: the same workstation name gets a fresh token after revocation.
+        let (second_worker, second_token) = issue_worker_token(&h, "work-wsl-01").await;
+        assert_ne!(second_worker, first_worker);
+        assert_ne!(second_token, first_token);
+        let (status, _headers, body) = send(
+            &h.app,
+            worker_request("/api/v1/worker/identity", &second_token),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["worker_id"], json!(second_worker));
+
+        // Both rows stay visible to the console: one revoked, one active.
+        let (status, _headers, list) = send(
+            &h.app,
+            with_session(empty_request("GET", "/api/v1/admin/worker-tokens"), &cookie),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{list}");
+        let named: Vec<&Value> = list["workers"]
+            .as_array()
+            .expect("workers array")
+            .iter()
+            .filter(|worker| worker["name"] == json!("work-wsl-01"))
+            .collect();
+        assert_eq!(named.len(), 2, "{list}");
+        assert!(named
+            .iter()
+            .any(|worker| worker["status"] == json!("active")));
+        assert!(named
+            .iter()
+            .any(|worker| worker["status"] == json!("revoked")));
+    }
+
+    #[tokio::test]
+    async fn issuing_a_second_token_for_a_live_worker_name_conflicts() {
+        let h = harness().await;
+        let (cookie, csrf) = authenticated(&h).await;
+        let _ = issue_worker_token(&h, "work-wsl-01").await;
+
+        let request = with_csrf(
+            with_session(
+                json_request(
+                    "POST",
+                    "/api/v1/admin/worker-tokens",
+                    &json!({ "name": "work-wsl-01" }),
+                ),
+                &cookie,
+            ),
+            &csrf,
+        );
+        let (status, _headers, body) = send(&h.app, request).await;
+
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"], json!("worker_name_taken"));
     }
 
     #[tokio::test]
@@ -1273,16 +1529,33 @@ mod tests {
         let h = harness().await;
         let (cookie, csrf) = authenticated(&h).await;
 
-        let revoke = Request::builder()
-            .method("DELETE")
-            .uri("/api/v1/admin/worker-tokens/worker_missing")
-            .header(header::COOKIE, &cookie)
-            .header("x-csrf-token", &csrf)
-            .body(Body::empty())
-            .expect("request");
+        let revoke = with_csrf(
+            with_session(
+                empty_request("DELETE", "/api/v1/admin/worker-tokens/worker_missing"),
+                &cookie,
+            ),
+            &csrf,
+        );
         let (status, _headers, _body) = send(&h.app, revoke).await;
 
         assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn revoking_twice_is_idempotent() {
+        let h = harness().await;
+        let (worker_id, _token) = issue_worker_token(&h, "work-wsl-01").await;
+        let (cookie, csrf) = authenticated(&h).await;
+        let uri = format!("/api/v1/admin/worker-tokens/{worker_id}");
+
+        let first = with_csrf(with_session(empty_request("DELETE", &uri), &cookie), &csrf);
+        let (status, _headers, first_body) = send(&h.app, first).await;
+        assert_eq!(status, StatusCode::OK, "{first_body}");
+
+        let second = with_csrf(with_session(empty_request("DELETE", &uri), &cookie), &csrf);
+        let (status, _headers, second_body) = send(&h.app, second).await;
+        assert_eq!(status, StatusCode::OK, "{second_body}");
+        assert_eq!(second_body["revoked_at_ms"], first_body["revoked_at_ms"]);
     }
 
     #[tokio::test]
@@ -1290,13 +1563,11 @@ mod tests {
         let h = harness().await;
         let (cookie, _csrf) = authenticated(&h).await;
 
-        let request = Request::builder()
-            .method("GET")
-            .uri("/api/v1/worker/identity")
-            .header(header::COOKIE, &cookie)
-            .body(Body::empty())
-            .expect("request");
-        let (status, _headers, body) = send(&h.app, request).await;
+        let (status, _headers, body) = send(
+            &h.app,
+            with_session(empty_request("GET", "/api/v1/worker/identity"), &cookie),
+        )
+        .await;
 
         assert_eq!(
             status,
@@ -1306,11 +1577,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_worker_node_token_is_rejected_on_web_admin_and_inbox_routes() {
+    async fn a_worker_node_token_is_rejected_on_web_routes() {
         let h = harness().await;
         let (_worker_id, node_token) = issue_worker_token(&h, "work-wsl-01").await;
 
-        for uri in ["/api/v1/attention-inbox", "/api/v1/admin/worker-tokens"] {
+        for uri in ["/api/v1/admin/worker-tokens", "/api/v1/auth/session"] {
             let (status, _headers, body) = send(&h.app, worker_request(uri, &node_token)).await;
             assert_eq!(
                 status,
@@ -1337,23 +1608,41 @@ mod tests {
         let h = harness().await;
         let (cookie, csrf) = authenticated(&h).await;
 
-        let logout = Request::builder()
-            .method("POST")
-            .uri("/api/v1/auth/logout")
-            .header(header::COOKIE, &cookie)
-            .header("x-csrf-token", &csrf)
-            .body(Body::empty())
-            .expect("request");
-        let (status, _headers, body) = send(&h.app, logout).await;
+        let logout = with_csrf(
+            with_session(empty_request("POST", "/api/v1/auth/logout"), &cookie),
+            &csrf,
+        );
+        let (status, headers, body) = send(&h.app, logout).await;
         assert_eq!(status, StatusCode::OK, "{body}");
+        let cleared = headers
+            .get(header::SET_COOKIE)
+            .expect("set-cookie")
+            .to_str()
+            .expect("ascii");
+        assert!(cleared.contains("Max-Age=0"), "{cleared}");
 
-        let after = Request::builder()
-            .method("GET")
-            .uri("/api/v1/auth/session")
-            .header(header::COOKIE, &cookie)
-            .body(Body::empty())
-            .expect("request");
-        let (status, _headers, _body) = send(&h.app, after).await;
+        let (status, _headers, _body) = send(
+            &h.app,
+            with_session(empty_request("GET", "/api/v1/auth/session"), &cookie),
+        )
+        .await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn internal_errors_do_not_leak_storage_details() {
+        let response = ApiError::internal("UNIQUE constraint failed: workers.name").into_response();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .expect("body");
+        let body = String::from_utf8(bytes.to_vec()).expect("utf8");
+
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(body.contains("internal server error"), "{body}");
+        assert!(
+            !body.contains("workers.name") && !body.contains("UNIQUE"),
+            "storage detail must stay server-side: {body}"
+        );
     }
 }

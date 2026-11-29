@@ -15,6 +15,11 @@
 //! This module is the only place that speaks SQL. Callers get typed rows and never see a
 //! connection, so the WAL pragmas and the idempotent [`Db::init`] migration are impossible to
 //! bypass by accident.
+//!
+//! # Schema evolution
+//!
+//! [`Db::init`] is `CREATE … IF NOT EXISTS`, with no migration ledger yet: while the control plane
+//! is pre-release, a schema change means deleting the database file and booting again.
 
 use std::path::Path;
 use std::time::Duration;
@@ -34,6 +39,21 @@ pub enum DbError {
     /// The database file could not be opened.
     #[error("database io error: {0}")]
     Io(#[from] std::io::Error),
+}
+
+impl DbError {
+    /// Whether this error is the active-worker-name uniqueness guard firing.
+    ///
+    /// Callers translate it into a `409` instead of a `500`: re-using a name is a legitimate
+    /// operator mistake, not a storage fault.
+    pub fn is_worker_name_conflict(&self) -> bool {
+        match self {
+            Self::Sql(err) => err
+                .as_database_error()
+                .is_some_and(|db_err| db_err.message().contains("workers.name")),
+            Self::Io(_) => false,
+        }
+    }
 }
 
 /// Result alias for [`Db`] operations.
@@ -74,6 +94,15 @@ pub fn hex(bytes: &[u8]) -> String {
 ///
 /// `IF NOT EXISTS` everywhere means a Hub restart on an existing database is a no-op, and
 /// [`Db::init`] can run on every boot without a migration ledger.
+///
+/// Two deliberate departures from a literal reading of the spec's column list:
+///
+/// * `workers.name` is unique only while the worker is active (a partial index), so a
+///   decommissioned or reimaged workstation can be issued a fresh `Node Token` under the same name
+///   while its revoked row stays in the token console.
+/// * `outbox_commands.seq_id` exists because the M1 contract's `HubCommandEnvelope` carries the
+///   per-worker dispatch sequence the Worker echoes back in `ack_cmd_ids`; it is nullable so
+///   M2-T2's enqueue path decides when to assign it.
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS users (
     user_id           TEXT PRIMARY KEY,
@@ -92,7 +121,7 @@ CREATE TABLE IF NOT EXISTS web_sessions (
 
 CREATE TABLE IF NOT EXISTS workers (
     worker_id       TEXT PRIMARY KEY,
-    name            TEXT NOT NULL UNIQUE,
+    name            TEXT NOT NULL,
     token_sha256    TEXT NOT NULL UNIQUE,
     last_seen_at_ms INTEGER,
     last_ack_seq_id INTEGER NOT NULL DEFAULT 0,
@@ -100,26 +129,28 @@ CREATE TABLE IF NOT EXISTS workers (
     revoked_at_ms   INTEGER
 );
 
+-- One live token per workstation name; revoked rows are exempt so a name can be re-issued.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_workers_active_name
+    ON workers (name) WHERE revoked_at_ms IS NULL;
+
 CREATE TABLE IF NOT EXISTS projects (
     project_id          TEXT PRIMARY KEY,
     name                TEXT NOT NULL,
     worker_id           TEXT REFERENCES workers(worker_id),
     current_stage       TEXT NOT NULL,
     baseline_facts_json TEXT,
-    baseline_commit_sha TEXT,
-    created_at_ms       INTEGER NOT NULL
+    baseline_commit_sha TEXT
 );
 
 CREATE TABLE IF NOT EXISTS briefs (
-    brief_id              TEXT PRIMARY KEY,
-    project_id            TEXT NOT NULL REFERENCES projects(project_id),
-    requirement_json      TEXT NOT NULL,
-    fast_track            INTEGER NOT NULL,
-    stage2_substate       TEXT NOT NULL,
-    active_round          INTEGER NOT NULL,
-    frozen_spec_json      TEXT,
-    acceptance_bundle_json TEXT,
-    created_at_ms         INTEGER NOT NULL
+    brief_id               TEXT PRIMARY KEY,
+    project_id             TEXT NOT NULL REFERENCES projects(project_id),
+    requirement_json       TEXT NOT NULL,
+    fast_track             INTEGER NOT NULL,
+    stage2_substate        TEXT NOT NULL,
+    active_round           INTEGER NOT NULL,
+    frozen_spec_json       TEXT,
+    acceptance_bundle_json TEXT
 );
 
 CREATE TABLE IF NOT EXISTS stage2_rounds (
@@ -131,31 +162,30 @@ CREATE TABLE IF NOT EXISTS stage2_rounds (
     mcp_task_id            TEXT,
     mcp_proposal_json      TEXT,
     comparison_report_json TEXT,
-    created_at_ms          INTEGER NOT NULL,
     PRIMARY KEY (brief_id, round)
 );
 
 CREATE TABLE IF NOT EXISTS tickets (
-    ticket_id             TEXT NOT NULL,
-    brief_id              TEXT NOT NULL REFERENCES briefs(brief_id) ON DELETE CASCADE,
-    depends_on_json       TEXT NOT NULL,
-    spec_json             TEXT NOT NULL,
-    status                TEXT NOT NULL,
-    retry_count           INTEGER NOT NULL DEFAULT 0,
-    verify_report_json    TEXT,
+    ticket_id              TEXT NOT NULL,
+    brief_id               TEXT NOT NULL REFERENCES briefs(brief_id) ON DELETE CASCADE,
+    depends_on_json        TEXT NOT NULL,
+    spec_json              TEXT NOT NULL,
+    status                 TEXT NOT NULL,
+    retry_count            INTEGER NOT NULL DEFAULT 0,
+    verify_report_json     TEXT,
     integration_commit_sha TEXT,
     PRIMARY KEY (brief_id, ticket_id)
 );
 
 CREATE TABLE IF NOT EXISTS outbox_commands (
-    cmd_id          TEXT PRIMARY KEY,
-    worker_id       TEXT NOT NULL REFERENCES workers(worker_id) ON DELETE CASCADE,
-    project_id      TEXT,
-    seq_id          INTEGER NOT NULL,
-    payload_json    TEXT NOT NULL,
-    created_at_ms   INTEGER NOT NULL,
+    cmd_id           TEXT PRIMARY KEY,
+    worker_id        TEXT NOT NULL REFERENCES workers(worker_id) ON DELETE CASCADE,
+    project_id       TEXT,
+    seq_id           INTEGER,
+    payload_json     TEXT NOT NULL,
+    created_at_ms    INTEGER NOT NULL,
     dispatched_at_ms INTEGER,
-    acked_at_ms     INTEGER
+    acked_at_ms      INTEGER
 );
 
 CREATE INDEX IF NOT EXISTS idx_outbox_pending
@@ -178,9 +208,6 @@ CREATE TABLE IF NOT EXISTS attention_cards (
     created_at_ms            INTEGER NOT NULL,
     resolved_at_ms           INTEGER
 );
-
-CREATE INDEX IF NOT EXISTS idx_attention_open
-    ON attention_cards (status, priority_score DESC);
 "#;
 
 /// One stored Web user (Domain A).
@@ -231,11 +258,11 @@ pub struct NewSession<'a> {
 pub struct WorkerRow {
     /// Stable worker identifier.
     pub worker_id: String,
-    /// Human label, e.g. `work-wsl-01`.
+    /// Human label, e.g. `work-wsl-01`. Unique among *active* workers only.
     pub name: String,
     /// SHA-256 of the `Node Token`; the plaintext is never stored.
     pub token_sha256: String,
-    /// Last authenticated request, in Unix milliseconds.
+    /// Last authenticated request, in Unix milliseconds; `None` until the worker connects.
     pub last_seen_at_ms: Option<i64>,
     /// Highest `seq_id` the worker acknowledged.
     pub last_ack_seq_id: i64,
@@ -267,16 +294,6 @@ impl Db {
             .connect_with(options)
             .await?;
         Ok(Self { pool })
-    }
-
-    /// Wrap an existing pool (used by callers that manage their own connection).
-    pub fn from_pool(pool: SqlitePool) -> Self {
-        Self { pool }
-    }
-
-    /// The underlying connection pool.
-    pub fn pool(&self) -> &SqlitePool {
-        &self.pool
     }
 
     /// Create every core table if it does not exist. Safe to call on every boot.
@@ -426,22 +443,19 @@ impl Db {
     // -- Domain B: worker nodes ---------------------------------------------
 
     /// Register a Worker node with the SHA-256 of its `Node Token`.
-    pub async fn insert_worker(
-        &self,
-        name: &str,
-        token_sha256: &str,
-        now_ms: i64,
-    ) -> Result<String> {
+    ///
+    /// `last_seen_at_ms` starts `NULL`: liveness is only ever set by an authenticated request, so
+    /// the token console can tell a freshly issued token from a connected workstation.
+    pub async fn insert_worker(&self, name: &str, token_sha256: &str) -> Result<String> {
         let worker_id = format!("worker_{}", random_hex(8));
         sqlx::query(
             "INSERT INTO workers \
              (worker_id, name, token_sha256, last_seen_at_ms, last_ack_seq_id, status, revoked_at_ms) \
-             VALUES (?, ?, ?, ?, 0, 'active', NULL)",
+             VALUES (?, ?, ?, NULL, 0, 'active', NULL)",
         )
         .bind(&worker_id)
         .bind(name)
         .bind(token_sha256)
-        .bind(now_ms)
         .execute(&self.pool)
         .await?;
         Ok(worker_id)
@@ -452,11 +466,37 @@ impl Db {
         let rows = sqlx::query(
             "SELECT worker_id, name, token_sha256, last_seen_at_ms, last_ack_seq_id, \
                     status, revoked_at_ms \
-             FROM workers ORDER BY name ASC",
+             FROM workers ORDER BY name ASC, revoked_at_ms IS NOT NULL ASC",
         )
         .fetch_all(&self.pool)
         .await?;
         Ok(rows.iter().map(worker_from_row).collect())
+    }
+
+    /// Look up one Worker by identifier.
+    pub async fn worker_by_id(&self, worker_id: &str) -> Result<Option<WorkerRow>> {
+        let row = sqlx::query(
+            "SELECT worker_id, name, token_sha256, last_seen_at_ms, last_ack_seq_id, \
+                    status, revoked_at_ms \
+             FROM workers WHERE worker_id = ?",
+        )
+        .bind(worker_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.as_ref().map(worker_from_row))
+    }
+
+    /// The live (non-revoked) Worker currently holding `name`.
+    pub async fn active_worker_by_name(&self, name: &str) -> Result<Option<WorkerRow>> {
+        let row = sqlx::query(
+            "SELECT worker_id, name, token_sha256, last_seen_at_ms, last_ack_seq_id, \
+                    status, revoked_at_ms \
+             FROM workers WHERE name = ? AND revoked_at_ms IS NULL",
+        )
+        .bind(name)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.as_ref().map(worker_from_row))
     }
 
     /// Authenticate a `Node Token` by its SHA-256 digest against non-revoked workers.
@@ -511,6 +551,13 @@ fn worker_from_row(row: &sqlx::sqlite::SqliteRow) -> WorkerRow {
     }
 }
 
+/// Storage-invariant tests.
+///
+/// `docs/specs/m2-panel-hub.md` Testing Decisions §1 routes every Hub test through the HTTP seam.
+/// The WAL pragmas, the schema itself and foreign-key enforcement are the one exception that
+/// *cannot* be expressed through that seam: they are properties of the connection and of the
+/// database file, and no endpoint reveals them. Everything else (login, cookies, CSRF, token
+/// issuance, revocation, domain separation) is covered in `auth::tests` over HTTP only.
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -525,33 +572,45 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn opening_a_database_turns_on_wal_normal_synchronous_and_foreign_keys() {
+    async fn opening_a_database_turns_on_wal_and_normal_synchronous() {
         let (_dir, db) = temp_db().await;
 
         assert_eq!(db.journal_mode().await.expect("journal_mode"), "wal");
         assert_eq!(db.synchronous().await.expect("synchronous"), 1);
-        assert_eq!(db.foreign_keys().await.expect("foreign_keys"), 1);
     }
 
     #[tokio::test]
-    async fn init_creates_every_core_table_and_is_idempotent() {
+    async fn every_core_table_exists_after_init_and_a_second_init_keeps_the_data() {
         let (_dir, db) = temp_db().await;
-        // A second boot on an existing database must not fail or drop data.
+        let user = db
+            .create_user("commander", "$argon2id$placeholder", 0)
+            .await
+            .expect("create user");
+
+        // A restart runs `init` again on the existing file: no failure, no data loss.
         db.init().await.expect("init is idempotent");
 
         let tables = db.table_names().await.expect("table names");
         for expected in CORE_TABLES {
             assert!(
-                tables.iter().any(|name| name == expected),
+                tables.iter().any(|table| table == expected),
                 "missing core table `{expected}` in {tables:?}"
             );
         }
+        assert!(
+            db.user_by_username("commander")
+                .await
+                .expect("lookup")
+                .is_some_and(|row| row.user_id == user),
+            "re-running init must not drop rows"
+        );
     }
 
     #[tokio::test]
-    async fn foreign_keys_reject_a_session_for_an_unknown_user() {
+    async fn foreign_keys_are_enforced_so_a_session_cannot_dangle() {
         let (_dir, db) = temp_db().await;
 
+        assert_eq!(db.foreign_keys().await.expect("foreign_keys"), 1);
         let err = db
             .insert_session(NewSession {
                 session_id_sha256: "deadbeef",
@@ -566,59 +625,5 @@ mod tests {
             matches!(err, DbError::Sql(_)),
             "expected a constraint violation, got {err:?}"
         );
-    }
-
-    #[tokio::test]
-    async fn worker_token_hashes_are_unique_so_one_token_maps_to_one_worker() {
-        let (_dir, db) = temp_db().await;
-        let hash = sha256_hex("node-token-plaintext");
-
-        db.insert_worker("work-wsl-01", &hash, 0)
-            .await
-            .expect("first worker");
-        let err = db
-            .insert_worker("work-wsl-02", &hash, 0)
-            .await
-            .expect_err("duplicate token hash must be rejected");
-        assert!(matches!(err, DbError::Sql(_)), "{err:?}");
-    }
-
-    #[tokio::test]
-    async fn a_revoked_worker_is_invisible_to_token_lookup_but_still_listed() {
-        let (_dir, db) = temp_db().await;
-        let hash = sha256_hex("node-token-plaintext");
-        let worker_id = db
-            .insert_worker("work-wsl-01", &hash, 0)
-            .await
-            .expect("insert worker");
-
-        assert!(db
-            .active_worker_by_token_sha256(&hash)
-            .await
-            .expect("lookup")
-            .is_some());
-
-        assert!(db.revoke_worker(&worker_id, 500).await.expect("revoke"));
-        assert!(
-            db.active_worker_by_token_sha256(&hash)
-                .await
-                .expect("lookup")
-                .is_none(),
-            "a revoked token must never authenticate again"
-        );
-
-        let listed = db.workers().await.expect("list workers");
-        let revoked = listed
-            .iter()
-            .find(|worker| worker.worker_id == worker_id)
-            .expect("revoked worker stays listed for the token console");
-        assert_eq!(revoked.revoked_at_ms, Some(500));
-        assert_eq!(revoked.status, "revoked");
-    }
-
-    #[tokio::test]
-    async fn unknown_worker_cannot_be_revoked() {
-        let (_dir, db) = temp_db().await;
-        assert!(!db.revoke_worker("nope", 500).await.expect("revoke"));
     }
 }
