@@ -1,0 +1,554 @@
+/**
+ * The landing-view seam: `docs/specs/m5-panel-web.md` ticket M5-T2 (global #17)'s three acceptance
+ * criteria —
+ *
+ * 1. `AttentionInbox` renders `Open` cards strictly by descending `priority_score`, each with its
+ *    unlock-leverage badge, stage tag, wait duration and highlighted recommended option;
+ * 2. homogeneous `Tier 1` cards sharing a `batch_group_id` are surfaced in a Quick Batch banner
+ *    whose per-item exclusion toggles decide which card ids `POST …/batch-resolve` resolves;
+ * 3. a `Superseded` or `Resolved` SSE frame removes the card from the live DOM, with no reload.
+ *
+ * The third criterion is driven the way the browser drives it: a real [`SseStore`] over the scripted
+ * Mock REST + SSE transport (`docs/specs/m5-panel-web.md` §Testing Decisions §1), a real frame on the
+ * stream, and a DOM assertion afterwards.
+ */
+import { useCallback, useSyncExternalStore } from "react";
+import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, describe, expect, test } from "vitest";
+
+import { CSRF_HEADER, PanelClient } from "../src/api/client";
+import type { AttentionCard } from "../src/api/client";
+import { emptyPanelData } from "../src/api/events";
+import type { PanelState } from "../src/api/sse_store";
+import { SseStore } from "../src/api/sse_store";
+import {
+  AttentionInbox,
+  formatWaitAge,
+  quickBatchGroups,
+  recommendedOption,
+  stageTag,
+  unlockBadge,
+} from "../src/views/AttentionInbox";
+import { attentionCard, quickBatch } from "./support/fixtures";
+import { FakeTimers, MockEventSourceFactory, MockHub } from "./support/mock_transport";
+import type { MockEventSource } from "./support/mock_transport";
+
+afterEach(cleanup);
+
+const INBOX_PATH = "/api/v1/attention-inbox";
+const PROJECTS_PATH = "/api/v1/projects";
+const BATCH_PATH = "/api/v1/attention-inbox/batch-resolve";
+
+/** A fixed "now" for the wait durations, so the ages are readable in a failure message. */
+const NOW = 1_700_000_100_000;
+
+/** One state snapshot holding `cards`, with the live connection the shell would have. */
+function stateWith(cards: AttentionCard[], overrides: Partial<PanelState> = {}): PanelState {
+  const attentionCardsById: Record<string, AttentionCard> = {};
+  for (const card of cards) attentionCardsById[card.card_id] = card;
+  return { ...emptyPanelData(), connection: "live", snapshotAtMs: NOW, attentionCardsById, ...overrides };
+}
+
+/** A client that answers nothing: for the tests that never mutate. */
+function silentClient(): PanelClient {
+  return new PanelClient({ fetch: new MockHub().fetch });
+}
+
+/** A signed-in client over `hub`, so a mutation carries the CSRF token the Hub requires. */
+function signedInClient(hub: MockHub): PanelClient {
+  const client = new PanelClient({ fetch: hub.fetch });
+  client.setCsrfToken("csrf-1");
+  return client;
+}
+
+/** Render the inbox over one fixed snapshot. */
+function renderState(state: PanelState, client: PanelClient = silentClient()): void {
+  render(<AttentionInbox state={state} client={client} now={() => NOW} />);
+}
+
+/** The ranked card feed, which every card assertion is scoped to. */
+function feed(): HTMLElement {
+  return screen.getByTestId("inbox-cards");
+}
+
+/** The card titles in the rendered order of the feed. */
+function feedTitles(): (string | null)[] {
+  return within(feed())
+    .getAllByRole("heading", { level: 3 })
+    .map((heading) => heading.textContent);
+}
+
+/** One card's `<li>`, addressed by its card id. */
+function cardElement(cardId: string): HTMLElement {
+  const element = document.querySelector<HTMLElement>(`[data-testid="card-${cardId}"]`);
+  if (element === null) throw new Error(`card ${cardId} is not rendered`);
+  return element;
+}
+
+/** The `option_id` the inbox highlighted on `cardId`, read off the rendered option list. */
+function highlightedOptionId(cardId: string): string | null | undefined {
+  const recommended = within(cardElement(cardId)).getByText("Recommended");
+  return recommended.closest("[data-option-id]")?.getAttribute("data-option-id");
+}
+
+/**
+ * A live inbox: the shell's own wiring (`useSyncExternalStore` over the store) in miniature, so the
+ * view under test is the one the Commander sees and not a mock of it.
+ */
+function LiveInbox({ store, client }: { store: SseStore; client: PanelClient }) {
+  const subscribe = useCallback(
+    (onChange: () => void) => store.subscribe(onChange),
+    [store],
+  );
+  const getSnapshot = useCallback(() => store.getState(), [store]);
+  const state = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+  return <AttentionInbox state={state} client={client} now={() => NOW} />;
+}
+
+/** A Hub whose inbox read reflects `cards` as the test mutates them. */
+function liveHub(cards: AttentionCard[]): {
+  hub: MockHub;
+  setCards: (next: AttentionCard[]) => void;
+} {
+  const hub = new MockHub();
+  hub.route("GET", INBOX_PATH, () => ({
+    body: { cards, batches: [], generated_at_ms: NOW },
+  }));
+  // The snapshot walks the read routes in order (`api/sse_store.ts`), so an unscripted project list
+  // would fail the whole snapshot and leave the store with nothing.
+  hub.reply("GET", PROJECTS_PATH, []);
+  return {
+    hub,
+    setCards: (next) => {
+      cards = next;
+    },
+  };
+}
+
+/** Connect a real store over `hub`, so a test can push frames at the live view. */
+async function liveInbox(hub: MockHub): Promise<{
+  store: SseStore;
+  client: PanelClient;
+  stream: () => MockEventSource;
+}> {
+  const client = signedInClient(hub);
+  const streams = new MockEventSourceFactory();
+  const timers = new FakeTimers();
+  const store = new SseStore({
+    client,
+    createEventSource: (url) => streams.create(url),
+    setTimeout: timers.setTimeout,
+    clearTimeout: timers.clearTimeout,
+    now: () => NOW,
+  });
+  await store.connect();
+  render(<LiveInbox store={store} client={client} />);
+  return {
+    store,
+    client,
+    stream: () => {
+      const latest = streams.latest;
+      if (latest === undefined) throw new Error("no stream was opened");
+      return latest;
+    },
+  };
+}
+
+describe("AttentionInbox", () => {
+  describe("ranking and per-card leverage", () => {
+    test("renders open cards strictly by descending priority_score", () => {
+      renderState(
+        stateWith([
+          attentionCard({
+            card_id: "card-45",
+            title: "Low leverage",
+            priority_score: 45,
+            created_at_ms: NOW - 300_000,
+          }),
+          attentionCard({
+            card_id: "card-92",
+            title: "Highest leverage",
+            priority_score: 92,
+            created_at_ms: NOW - 60_000,
+          }),
+          attentionCard({
+            card_id: "card-60",
+            title: "Mid leverage",
+            priority_score: 60,
+            created_at_ms: NOW - 30_000,
+          }),
+        ]),
+      );
+
+      expect(feedTitles()).toEqual(["Highest leverage", "Mid leverage", "Low leverage"]);
+      // The snapshot order is not the render order: priority_score decides, not the map's insertion.
+      expect(feed()).toHaveTextContent("Highest leverage");
+    });
+
+    test("a card whose status is not open never reaches the feed", () => {
+      renderState(
+        stateWith([
+          attentionCard({ card_id: "card-open", title: "Still open", priority_score: 50 }),
+          attentionCard({
+            card_id: "card-done",
+            title: "Already decided",
+            priority_score: 99,
+            status: "resolved",
+            resolved_at_ms: NOW,
+          }),
+          attentionCard({
+            card_id: "card-old",
+            title: "Round 1 leftover",
+            priority_score: 98,
+            status: "superseded",
+          }),
+        ]),
+      );
+
+      expect(feedTitles()).toEqual(["Still open"]);
+    });
+
+    test("a card carries its unlock-leverage badge, stage tag, wait age and recommended option", () => {
+      renderState(
+        stateWith([
+          attentionCard({
+            card_id: "card-1",
+            title: "Stage 2 spec gate: strong console",
+            priority_score: 92,
+            kind: "stage2_spec_gate",
+            tier: "tier_2",
+            created_at_ms: NOW - 5 * 60_000,
+            priority: {
+              business_priority: 0,
+              downstream_blocked_count: 6,
+              quick_win_speed: 0.5,
+              stage_weight: 2,
+              wait_age_ms: 0,
+            },
+          }),
+        ]),
+      );
+
+      const card = cardElement("card-1");
+      expect(card).toHaveTextContent("Unlocks 6 downstream tickets");
+      expect(card).toHaveTextContent("Stage 2 · Spec gate");
+      expect(card).toHaveTextContent("Tier 2");
+      expect(card).toHaveTextContent("waiting 5 min");
+      // The Hub's card builders put the recommended/affirmative option first.
+      expect(highlightedOptionId("card-1")).toBe("approve");
+      expect(within(card).getByText("Reject").closest("[data-option-id]")).toHaveAttribute(
+        "data-recommended",
+        "false",
+      );
+    });
+
+    test("an agent's own recommendation is the highlighted option, not simply the first one", () => {
+      renderState(
+        stateWith([
+          attentionCard({
+            card_id: "card-ask",
+            title: "Ticket 3 is blocked on a decision",
+            priority_score: 88,
+            kind: "stage3_blocked_question",
+            tier: "tier_1",
+            // `panel-hub::web_api::stage3_question_card` folds `recommended_option` into the question.
+            question:
+              "Which insert path? (agent recommends `Bulk insert`; context: 12k rows in the fixture)",
+            options: [
+              { option_id: "single_insert", label: "Single insert", description: "one row at a time" },
+              { option_id: "bulk_insert", label: "Bulk insert", description: "one statement" },
+            ],
+          }),
+        ]),
+      );
+
+      expect(highlightedOptionId("card-ask")).toBe("bulk_insert");
+      expect(within(cardElement("card-ask")).getAllByText("Recommended")).toHaveLength(1);
+    });
+
+    test("an empty inbox says so instead of rendering an empty list", () => {
+      renderState(stateWith([]));
+
+      expect(screen.queryByTestId("inbox-cards")).toBeNull();
+      expect(screen.getByText(/nothing is waiting on you/i)).toBeTruthy();
+    });
+  });
+
+  describe("Quick Batch", () => {
+    /** Three homogeneous Tier 1 cards the Hub grouped into one batch. */
+    function batchedCards(): AttentionCard[] {
+      return ["card-a", "card-b", "card-c"].map((cardId, index) =>
+        attentionCard({
+          card_id: cardId,
+          title: `Confirm ${cardId}`,
+          kind: "stage3_blocked_question",
+          tier: "tier_1",
+          batch_group_id: "bg-1",
+          priority_score: 90 - index,
+          created_at_ms: NOW - 60_000,
+        }),
+      );
+    }
+
+    function batchedState(): PanelState {
+      return stateWith(batchedCards(), {
+        quickBatches: [
+          quickBatch({
+            batch_group_id: "bg-1",
+            kind: "stage3_blocked_question",
+            card_ids: ["card-a", "card-b", "card-c"],
+          }),
+        ],
+      });
+    }
+
+    /** A Hub that resolves whatever the console sends. */
+    function batchHub(): MockHub {
+      return new MockHub().reply("POST", BATCH_PATH, {
+        batch_group_id: "bg-1",
+        resolved_card_ids: ["card-a", "card-c"],
+        excluded_card_ids: ["card-b"],
+      });
+    }
+
+    test("the hub's batch is surfaced in a banner with one toggle per member", () => {
+      renderState(batchedState(), signedInClient(batchHub()));
+
+      const banner = screen.getByTestId("quick-batch-bg-1");
+      expect(within(banner).getAllByRole("checkbox")).toHaveLength(3);
+      for (const label of ["Confirm card-a", "Confirm card-b", "Confirm card-c"]) {
+        expect(within(banner).getByRole("checkbox", { name: new RegExp(label) })).toBeChecked();
+      }
+      expect(within(banner).getByRole("button", { name: "Approve Batch (3)" })).toBeEnabled();
+    });
+
+    test("deselecting one card approves only the remaining members", async () => {
+      const user = userEvent.setup();
+      const hub = batchHub();
+      renderState(batchedState(), signedInClient(hub));
+
+      const banner = screen.getByTestId("quick-batch-bg-1");
+      await user.click(within(banner).getByRole("checkbox", { name: /Confirm card-b/ }));
+      expect(within(banner).getByRole("checkbox", { name: /Confirm card-b/ })).not.toBeChecked();
+      await user.click(within(banner).getByRole("button", { name: "Approve Batch (2)" }));
+
+      await waitFor(() => expect(hub.requestsTo("POST", BATCH_PATH)).toHaveLength(1));
+      const [request] = hub.requestsTo("POST", BATCH_PATH);
+      expect(request?.credentials).toBe("same-origin");
+      expect(request?.headers[CSRF_HEADER.toLowerCase()]).toBe("csrf-1");
+      // The Hub's batch route resolves `card_ids` minus `exclude_card_ids`
+      // (`panel-hub::web_api::resolve_batch`), so the deselected card is the one that is sent.
+      expect(request?.body).toEqual({
+        batch_group_id: "bg-1",
+        chosen_option_id: "approve",
+        exclude_card_ids: ["card-b"],
+      });
+      const excluded = (request?.body as { exclude_card_ids: string[] }).exclude_card_ids;
+      expect(["card-a", "card-b", "card-c"].filter((id) => !excluded.includes(id))).toEqual([
+        "card-a",
+        "card-c",
+      ]);
+      expect(await screen.findByRole("status")).toHaveTextContent("Approved 2 cards");
+    });
+
+    test("a refused batch reports the Hub's reason and leaves every card open", async () => {
+      const user = userEvent.setup();
+      const hub = batchHub().fail(
+        "POST",
+        BATCH_PATH,
+        409,
+        "unknown_batch",
+        "no open batch holds that group id",
+      );
+      renderState(batchedState(), signedInClient(hub));
+
+      await user.click(screen.getByRole("button", { name: "Approve Batch (3)" }));
+
+      expect(await screen.findByRole("alert")).toHaveTextContent("no open batch holds that group id");
+      expect(feedTitles()).toEqual(["Confirm card-a", "Confirm card-b", "Confirm card-c"]);
+      expect(screen.getByRole("button", { name: "Approve Batch (3)" })).toBeEnabled();
+    });
+
+    test("a group the Hub did not name is not batched, and a stale grouping says so", () => {
+      const cards = batchedCards();
+      renderState(
+        stateWith(cards, {
+          // `card-batch_group_id` is set on the cards, but membership is the Hub's answer.
+          quickBatches: [],
+          quickBatchesStale: true,
+        }),
+      );
+
+      expect(screen.queryByTestId("quick-batch-bg-1")).toBeNull();
+      expect(screen.getByRole("status")).toHaveTextContent(/may be out of date/i);
+    });
+  });
+
+  describe("live Superseded and Resolved frames", () => {
+    test("a superseded card leaves the feed at once and the new round's card takes the top", async () => {
+      const round1 = attentionCard({
+        card_id: "card-92",
+        title: "Stage 2 spec gate: round 1",
+        priority_score: 92,
+        tier: "tier_2",
+        proposal_round: 1,
+      });
+      const mid = attentionCard({
+        card_id: "card-60",
+        title: "Ticket 2 is blocked",
+        priority_score: 60,
+        kind: "stage3_blocked_question",
+      });
+      const round2 = attentionCard({
+        card_id: "card-95",
+        title: "Stage 2 spec gate: round 2",
+        priority_score: 95,
+        tier: "tier_2",
+        proposal_round: 2,
+      });
+      const { hub, setCards } = liveHub([round1, mid]);
+      const { stream } = await liveInbox(hub);
+
+      expect(feedTitles()).toEqual([
+        "Stage 2 spec gate: round 1",
+        "Ticket 2 is blocked",
+      ]);
+
+      // The Hub's post-supersede inbox, which the store re-reads for Quick Batch membership.
+      setCards([round2, mid]);
+      stream().emit("attention_card_superseded", {
+        type: "attention_card_superseded",
+        data: {
+          card_id: "card-92",
+          brief_id: "brief-1",
+          proposal_round: 1,
+          superseded_at_ms: NOW,
+        },
+      });
+      stream().emit("attention_card_created", {
+        type: "attention_card_created",
+        data: { card: round2 },
+      });
+
+      await waitFor(() => expect(screen.queryByText("Stage 2 spec gate: round 1")).toBeNull());
+      expect(feedTitles()).toEqual(["Stage 2 spec gate: round 2", "Ticket 2 is blocked"]);
+      // No reload happened: the frame did it, and the store's healing read is what confirms it.
+      expect(hub.requestsTo("GET", INBOX_PATH).length).toBeGreaterThanOrEqual(2);
+    });
+
+    test("a resolved card leaves the feed at once, and an emptied inbox says so", async () => {
+      const card = attentionCard({
+        card_id: "card-tier2",
+        title: "Tier 2 approval: bash on Ticket 1",
+        priority_score: 70,
+        kind: "tier2_approval_gate",
+        tier: "tier_2",
+      });
+      const { hub, setCards } = liveHub([card]);
+      const { stream } = await liveInbox(hub);
+
+      expect(feedTitles()).toEqual(["Tier 2 approval: bash on Ticket 1"]);
+
+      setCards([]);
+      stream().emit("attention_card_resolved", {
+        type: "attention_card_resolved",
+        data: {
+          card_id: "card-tier2",
+          card_kind: "tier2_approval_gate",
+          resolution: {
+            card_id: "card-tier2",
+            chosen_option_id: "tier2_approve",
+            note: "allow once",
+            open_question_answers: [],
+            resolution_kind: "resolved",
+            resolved_at_ms: NOW,
+            resolved_by: "commander",
+          },
+        },
+      });
+
+      await waitFor(() => expect(screen.queryByText(/Tier 2 approval/)).toBeNull());
+      expect(screen.getByText(/nothing is waiting on you/i)).toBeTruthy();
+    });
+  });
+
+  describe("the pure derivations", () => {
+    test("formatWaitAge reads a card's age the way the console reads liveness", () => {
+      expect(formatWaitAge(NOW, NOW)).toBe("waiting just now");
+      expect(formatWaitAge(NOW - 20_000, NOW)).toBe("waiting 20 s");
+      expect(formatWaitAge(NOW - 5 * 60_000, NOW)).toBe("waiting 5 min");
+      expect(formatWaitAge(NOW - 3 * 3_600_000, NOW)).toBe("waiting 3 h");
+      expect(formatWaitAge(NOW - 2 * 86_400_000, NOW)).toBe("waiting 2 d");
+      // A clock skew must not render a negative age.
+      expect(formatWaitAge(NOW + 60_000, NOW)).toBe("waiting just now");
+    });
+
+    test("unlockBadge pluralises the leverage a card carries", () => {
+      expect(
+        unlockBadge(
+          attentionCard({
+            priority: {
+              business_priority: 0,
+              downstream_blocked_count: 6,
+              quick_win_speed: 1,
+              stage_weight: 1,
+              wait_age_ms: 0,
+            },
+          }),
+        ),
+      ).toBe("Unlocks 6 downstream tickets");
+      expect(
+        unlockBadge(
+          attentionCard({
+            priority: {
+              business_priority: 0,
+              downstream_blocked_count: 1,
+              quick_win_speed: 1,
+              stage_weight: 1,
+              wait_age_ms: 0,
+            },
+          }),
+        ),
+      ).toBe("Unlocks 1 downstream ticket");
+    });
+
+    test("stageTag names every card kind the protocol offers", () => {
+      expect(stageTag("stage2_spec_gate")).toBe("Stage 2 · Spec gate");
+      expect(stageTag("stage3_blocked_question")).toBe("Stage 3 · Blocked question");
+      expect(stageTag("tier2_approval_gate")).toBe("Tier 2 · Approval gate");
+      expect(stageTag("stage4_sign_off")).toBe("Stage 4 · Sign-off");
+      expect(stageTag("degraded_recovery")).toBe("Recovery · Degraded");
+    });
+
+    test("recommendedOption falls back to the Hub's order when the question names no option", () => {
+      expect(recommendedOption(attentionCard())?.option_id).toBe("approve");
+      expect(recommendedOption(attentionCard({ options: [] }))).toBeNull();
+      // A named recommendation that matches no option is not a highlight.
+      expect(
+        recommendedOption(
+          attentionCard({
+            question: "Which one? (agent recommends `not an option`; context: none)",
+          }),
+        )?.option_id,
+      ).toBe("approve");
+    });
+
+    test("quickBatchGroups joins the Hub's batch to the open cards it names", () => {
+      const state = stateWith(
+        [attentionCard({ card_id: "card-a" }), attentionCard({ card_id: "card-done", status: "resolved" })],
+        {
+          quickBatches: [
+            quickBatch({ batch_group_id: "bg-1", card_ids: ["card-a", "card-done"] }),
+            quickBatch({ batch_group_id: "bg-empty", card_ids: ["card-gone"] }),
+          ],
+        },
+      );
+
+      const groups = quickBatchGroups(state);
+      expect(groups).toHaveLength(1);
+      expect(groups[0]?.batchGroupId).toBe("bg-1");
+      expect(groups[0]?.cards.map((card) => card.card_id)).toEqual(["card-a"]);
+    });
+  });
+});
