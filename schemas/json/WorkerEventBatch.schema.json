@@ -453,6 +453,10 @@
     "HumanDecisionRequestedEvent": {
       "description": "A Stage 3 agent asks a structured question that only the Commander can answer.",
       "properties": {
+        "ask_id": {
+          "description": "The Worker's local ask id for that session's `/ipc/v1/human/ask`, echoed back in the\n`AttentionResolution` so the answer reaches the ask that is waiting.",
+          "type": "string"
+        },
         "context": {
           "description": "Repository context the Commander needs to decide.",
           "type": "string"
@@ -483,6 +487,7 @@
       },
       "required": [
         "session_id",
+        "ask_id",
         "ticket_id",
         "question",
         "options",

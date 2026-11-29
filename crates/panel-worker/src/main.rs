@@ -67,29 +67,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
     );
     println!("panel-worker: connecting to the Hub; events are buffered until it answers");
 
-    daemon.run(shutdown_signal()).await;
+    // The signal itself is `panel-process`'s: `Ctrl-C` and `SIGTERM` both stop the link, the IPC
+    // server and every managed session together. What stops is this binary's business.
+    daemon.run(panel_process::shutdown_signal()).await;
     println!("panel-worker: stopped");
     Ok(())
-}
-
-/// Resolves on `Ctrl-C` or `SIGTERM`, so the link, the IPC server and every session stop together.
-async fn shutdown_signal() {
-    let ctrl_c = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
-    #[cfg(unix)]
-    let terminate = async {
-        if let Ok(mut signal) =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        {
-            signal.recv().await;
-        }
-    };
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-
-    tokio::select! {
-        () = ctrl_c => {},
-        () = terminate => {},
-    }
 }

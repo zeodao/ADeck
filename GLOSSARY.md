@@ -68,6 +68,8 @@
 | **Phase A Verification** | `VerifyingTicket` / `PhaseA` | Ticket-local self-check inside the ticket's own worktree: validates `owned_paths` boundary compliance and runs `ticket.verify_cmds`, feeding sanitized failure logs back to `pi` for up to `max_verify_retries` auto-repairs. |
 | **Phase B Verification** | `MergingIntegration` / `PhaseB` | Integration-branch merge check under `IntegrationMergeLock`: rebases/merges the ticket into `panel/<brief_id>/integration` and re-runs `ticket.verify_cmds`. Merge conflicts or semantic breakage are fed back to `pi` to self-heal before advancing the integration branch pointer. |
 | **Acceptance Bundle** | `AcceptanceBundle` | The sanitized Stage 4 sign-off package containing `git diff --stat` file summaries, public contract signature diffs (`ContractDiffSummary`), and all ticket + global verification command results (`VerifyReport`). |
+| **Expected Ticket Set** | `expected/<ticket_id>` | The Worker's durable record of the tickets one requirement must land, written under `~/.panel/worktrees/<project_id>/<brief_id>/expected/` when the Hub dispatches each `DispatchTicket`. Stage 4 is offered by the Worker when every expected ticket has landed, so the set survives a restart and a requirement that still owes a ticket is never signed off (`docs/adr/0007-…`). |
+| **Landed Ticket Ledger** | `tickets/<ticket_id>.json` | The Worker's durable `TicketVerification` record per landed ticket (integration commit, Phase A/Phase B reports, repair count), written the moment Phase B moves the integration pointer. It is what lets a restarted process reconstruct Stage 3/4 progress without the in-memory map. |
 
 ---
 
@@ -75,7 +77,7 @@
 
 | Term | Canonical Code / Wire Symbol | Definition |
 | :--- | :--- | :--- |
-| **Attention Inbox** | `AttentionInbox` | The default landing view of `panel-web` displaying open `AttentionCard` items sorted descending by dynamic `priority_score`, a *card-scoped multiplicative* score over stage weight, quick-win speed and business priority (`docs/adr/0003-…`). Transitive `N_downstream` is computed for Stage 3 unlocking and shown on the card, not summed into the score. |
+| **Attention Inbox** | `AttentionInbox` | The default landing view of `panel-web` displaying open `AttentionCard` items sorted descending by dynamic `priority_score`: an *additive weighted sum* of the transitive `N_downstream` the card unblocks, the card's stage weight, its quick-win speed, its business priority, and a **saturating** wait-age term (`docs/adr/0005-…`). The score is recomputed per request and never cached as an ordering. |
 | **Attention Card** | `AttentionCard` | A structured human decision request (`Stage2SpecGate`, `Stage3BlockedQuestion`, `Tier2ApprovalGate`, `Stage4SignOff`, or `DegradedRecovery`) with lifecycle `Open` → `Resolved` or `Superseded`. |
 | **Quick Batch** | `QuickBatch` | An automatic grouping of homogeneous `Tier 1` binary/enum `AttentionCard` items sharing a `batch_group_id` for single-click batch approval. |
 | **Three-Layer Deterministic Sanitizer** | `Sanitizer` | The outbound security gateway in `panel-worker` enforcing: **L1** credential/high-entropy token blocking, **L2** `<REPO_ROOT>`/`<HOME>` path normalization & private IP/hostname blocking, and **L3** blocking of `>15` contiguous lines of implementation code (control flow plus the `?`, `let mut ` and `const ` statement markers, inside `{...}`) while permitting pure type/trait contract signatures. |

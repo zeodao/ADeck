@@ -39,11 +39,12 @@ use axum::routing::post;
 use axum::{Json, Router};
 use panel_protocol::{
     AgentHeartbeatEvent, AttentionResolution, AttentionResolutionKind, HeartbeatAcknowledged,
-    HumanAskAnswer, HumanAskRequest, HumanDecisionRequestedEvent, IpcValidationErrorResponse,
-    LocalIpcProtocol, LocalIpcRequest, LocalIpcResponse, SanitizedRepoFacts, Stage2CompareAccepted,
-    Stage2CompareSubmitRequest, Stage2ExploreAccepted, Stage2ExploreSubmitRequest,
-    Tier2ApprovalRequestedEvent, Tier2GateCheckRequest, Tier2GateDecision,
-    UnmanagedHeartbeatRequest, ViolationEntry, ViolationSource, WorkerEvent, WorkerEventEnvelope,
+    HumanAskAnswer, HumanAskIdentity, HumanAskRequest, HumanDecisionRequestedEvent,
+    IpcValidationErrorResponse, LocalIpcProtocol, LocalIpcRequest, LocalIpcResponse,
+    SanitizedRepoFacts, Stage2CompareAccepted, Stage2CompareSubmitRequest, Stage2ExploreAccepted,
+    Stage2ExploreSubmitRequest, Tier2ApprovalRequestedEvent, Tier2GateCheckRequest,
+    Tier2GateDecision, UnmanagedHeartbeatRequest, ViolationEntry, ViolationSource, WorkerEvent,
+    WorkerEventEnvelope,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use tokio::net::TcpListener;
@@ -54,7 +55,7 @@ pub use panel_protocol::Tier2Decision;
 pub use panel_protocol::IPC_TOKEN_HEADER;
 
 use crate::hub_link::{HubLinkError, OutboundEventSink};
-use crate::sanitizer::{Sanitizer, SanitizerError, HOME_PLACEHOLDER, REPO_ROOT_PLACEHOLDER};
+use crate::sanitizer::{Sanitizer, SanitizerError};
 use crate::{now_unix_millis, panel_home_dir};
 
 /// The file name of the IPC token inside `~/.panel`.
@@ -316,7 +317,7 @@ impl Tier2Policy {
                     "{tool} would write {target:?} but the session declared no owned_paths"
                 ));
             }
-            if !path_is_owned(target, &request.owned_paths) {
+            if !crate::owned_paths::path_is_owned(&request.owned_paths, target) {
                 return Tier2Verdict::blocked(format!(
                     "{target:?} is outside the ticket's owned_paths ({}); Phase A would reject it",
                     request.owned_paths.join(", ")
@@ -366,87 +367,6 @@ impl Tier2Verdict {
     }
 }
 
-/// True when `target` matches at least one `owned_paths` glob.
-///
-/// `*` and `?` match inside one path segment, `**` matches zero or more whole segments, and an
-/// absolute path or a `..` escape is never owned.
-///
-/// A sanitizer-normalized target is accepted: `GLOSSARY.md` §5 says repository paths travel as
-/// `<REPO_ROOT>/…`, so the placeholder is stripped before the match instead of being treated as an
-/// escape out of the repository. That keeps an in-bounds absolute write path (which the sanitizer
-/// rewrites to `<REPO_ROOT>/crates/...`) allowed rather than falsely blocked.
-pub fn path_is_owned(target: &str, owned_paths: &[String]) -> bool {
-    let trimmed = target.trim();
-    if trimmed.starts_with(HOME_PLACEHOLDER) {
-        // A `<HOME>`-normalized path is outside the repository by construction.
-        return false;
-    }
-    let normalized = match trimmed.strip_prefix(REPO_ROOT_PLACEHOLDER) {
-        // `<REPO_ROOT>/crates/x` is the normalized spelling of the in-repo path `crates/x`.
-        Some(rest) => rest.trim_start_matches('/').trim_start_matches("./"),
-        None => trimmed.trim_start_matches("./"),
-    };
-    if normalized.is_empty()
-        || normalized.starts_with('/')
-        || normalized.split('/').any(|segment| segment == "..")
-    {
-        return false;
-    }
-
-    let target_segments: Vec<&str> = normalized.split('/').filter(|s| !s.is_empty()).collect();
-    owned_paths.iter().any(|pattern| {
-        let pattern = pattern.trim().trim_start_matches("./");
-        let pattern_segments: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty()).collect();
-        !pattern_segments.is_empty() && segments_match(&target_segments, &pattern_segments)
-    })
-}
-
-fn segments_match(target: &[&str], pattern: &[&str]) -> bool {
-    match pattern.split_first() {
-        None => target.is_empty(),
-        Some((head, rest)) => {
-            if *head == "**" {
-                (0..=target.len()).any(|skip| segments_match(&target[skip..], rest))
-            } else {
-                match target.split_first() {
-                    Some((segment, target_rest)) => {
-                        segment_matches(segment, head) && segments_match(target_rest, rest)
-                    }
-                    None => false,
-                }
-            }
-        }
-    }
-}
-
-fn segment_matches(segment: &str, pattern: &str) -> bool {
-    let segment: Vec<char> = segment.chars().collect();
-    let pattern: Vec<char> = pattern.chars().collect();
-    let (mut s, mut p) = (0usize, 0usize);
-    let (mut star, mut marker) = (None, 0usize);
-
-    while s < segment.len() {
-        if p < pattern.len() && (pattern[p] == '?' || pattern[p] == segment[s]) {
-            s += 1;
-            p += 1;
-        } else if p < pattern.len() && pattern[p] == '*' {
-            star = Some(p);
-            marker = s;
-            p += 1;
-        } else if let Some(star_index) = star {
-            p = star_index + 1;
-            marker += 1;
-            s = marker;
-        } else {
-            return false;
-        }
-    }
-    while p < pattern.len() && pattern[p] == '*' {
-        p += 1;
-    }
-    p == pattern.len()
-}
-
 // ---------------------------------------------------------------------------
 // Decisions
 // ---------------------------------------------------------------------------
@@ -455,18 +375,23 @@ fn segment_matches(segment: &str, pattern: &str) -> bool {
 /// `DecisionReply`.
 ///
 /// Waiters are keyed by an ask id, not by session, so a second ask from one session cannot
-/// silently replace the first waiter. A resolution for a session goes to that session's oldest
-/// open ask (FIFO); the ask-id channel lets a caller observe registration without polling.
+/// silently replace the first waiter. The ask id travels to the Hub on the card
+/// ([`HumanAskIdentity`]) and comes back on the `AttentionResolution`, which is what makes an
+/// answer deliverable: the Hub's own `card_id` is generated there and the Worker has never seen it.
+///
+/// A resolution that names only its session (a Tier 2 gate has no registered ask) goes to that
+/// session's oldest open ask, which keeps the FIFO behaviour for the gates that cannot identify
+/// themselves precisely. Ask ids are zero-padded, so `BTreeMap` order *is* registration order.
 #[derive(Debug)]
 struct DecisionInbox {
     pending: Mutex<DecisionPending>,
-    ask_events: broadcast::Sender<u64>,
+    ask_events: broadcast::Sender<String>,
 }
 
 #[derive(Debug, Default)]
 struct DecisionPending {
     next_ask_id: u64,
-    waiters: std::collections::BTreeMap<u64, (String, oneshot::Sender<AttentionResolution>)>,
+    waiters: std::collections::BTreeMap<String, (String, oneshot::Sender<AttentionResolution>)>,
 }
 
 impl Default for DecisionInbox {
@@ -479,31 +404,51 @@ impl Default for DecisionInbox {
 }
 
 impl DecisionInbox {
-    fn register(&self, session_id: &str) -> (u64, oneshot::Receiver<AttentionResolution>) {
+    fn register(&self, session_id: &str) -> (String, oneshot::Receiver<AttentionResolution>) {
         let (sender, receiver) = oneshot::channel();
         let ask_id = {
             let mut pending = self.lock();
             pending.next_ask_id += 1;
-            let ask_id = pending.next_ask_id;
+            let ask_id = format!("ask-{:06}", pending.next_ask_id);
             pending
                 .waiters
-                .insert(ask_id, (session_id.to_string(), sender));
+                .insert(ask_id.clone(), (session_id.to_string(), sender));
             ask_id
         };
         // Announced outside the lock: a receiver must never be able to re-enter this type.
-        let _ = self.ask_events.send(ask_id);
+        let _ = self.ask_events.send(ask_id.clone());
         (ask_id, receiver)
     }
 
-    /// Delivers `resolution` to the oldest open ask of `session_id`.
-    fn resolve(&self, session_id: &str, resolution: AttentionResolution) -> bool {
+    /// Delivers `resolution` to the ask `identity` names.
+    ///
+    /// An exact `ask_id` wins: that is the ask that is waiting. Without one, the resolution goes to
+    /// the oldest open ask of `session_id`. A resolution with no identity at all matches nothing,
+    /// because guessing would deliver one Commander's answer to another agent's question.
+    fn resolve(
+        &self,
+        identity: Option<&HumanAskIdentity>,
+        resolution: AttentionResolution,
+    ) -> bool {
+        let Some(identity) = identity else {
+            return false;
+        };
         let waiter = {
             let mut pending = self.lock();
-            let ask_id = pending
-                .waiters
-                .iter()
-                .find(|(_, (owner, _))| owner == session_id)
-                .map(|(ask_id, _)| *ask_id);
+            let ask_id = match &identity.ask_id {
+                // Both halves must agree: an ask id is process-unique, so a mismatched session means
+                // the card and this inbox are talking about different asks.
+                Some(ask_id) => pending
+                    .waiters
+                    .get(ask_id)
+                    .is_some_and(|(owner, _)| owner == &identity.session_id)
+                    .then(|| ask_id.clone()),
+                None => pending
+                    .waiters
+                    .iter()
+                    .find(|(_, (owner, _))| owner == &identity.session_id)
+                    .map(|(ask_id, _)| ask_id.clone()),
+            };
             ask_id.and_then(|ask_id| pending.waiters.remove(&ask_id))
         };
         match waiter {
@@ -512,15 +457,15 @@ impl DecisionInbox {
         }
     }
 
-    fn forget(&self, ask_id: u64) {
-        self.lock().waiters.remove(&ask_id);
+    fn forget(&self, ask_id: &str) {
+        self.lock().waiters.remove(ask_id);
     }
 
     fn waiting(&self) -> usize {
         self.lock().waiters.len()
     }
 
-    fn subscribe(&self) -> broadcast::Receiver<u64> {
+    fn subscribe(&self) -> broadcast::Receiver<String> {
         self.ask_events.subscribe()
     }
 
@@ -752,12 +697,18 @@ impl RunningLocalIpc {
         format!("http://{}", self.addr)
     }
 
-    /// Delivers the Commander's resolution to a waiting `/ipc/v1/human/ask`, if one is waiting.
+    /// Delivers the Commander's resolution to the `/ipc/v1/human/ask` it names.
     ///
-    /// Returns `false` when the ask already timed out, so the caller can record that the decision
-    /// arrived too late instead of assuming it was applied.
-    pub fn resolve_human_ask(&self, session_id: &str, resolution: AttentionResolution) -> bool {
-        self.decisions.resolve(session_id, resolution)
+    /// The identity comes from the resolution itself ([`AttentionResolution::answer_to`]): the Hub
+    /// echoed back what the card carried, so the answer lands on the ask that is actually waiting
+    /// rather than on a session id the daemon guessed.
+    ///
+    /// Returns `false` when nothing is waiting on that identity (an ask that already timed out, or a
+    /// resolution for a session this process is not running), so the caller can record that the
+    /// decision arrived too late instead of assuming it was applied.
+    pub fn resolve_human_ask(&self, resolution: AttentionResolution) -> bool {
+        let identity = resolution.answer_to.clone();
+        self.decisions.resolve(identity.as_ref(), resolution)
     }
 
     /// How many `/ipc/v1/human/ask` requests are currently waiting for a Commander.
@@ -780,7 +731,7 @@ impl RunningLocalIpc {
     ///
     /// The daemon uses it to log an incoming ask; a test uses it to wait for registration
     /// deterministically instead of polling `pending_human_asks`.
-    pub fn subscribe_human_asks(&self) -> broadcast::Receiver<u64> {
+    pub fn subscribe_human_asks(&self) -> broadcast::Receiver<String> {
         self.decisions.subscribe()
     }
 
@@ -1286,9 +1237,9 @@ async fn handle_gate_check(state: IpcState, request: Tier2GateCheckRequest) -> R
 
     // The gate check is a policy *decision*, not a submission, so a command that carries a
     // credential or a private-network fingerprint is blocked outright (it must never become an
-    // outbound event). Paths are still scrubbed first: `path_is_owned` strips the `<REPO_ROOT>`
-    // placeholder again, so an in-repo absolute path keeps matching the ticket's globs instead of
-    // being reported as out of bounds.
+    // outbound event). Paths are still scrubbed first: `owned_paths::path_is_owned` strips the
+    // `<REPO_ROOT>` placeholder again, so an in-repo absolute path keeps matching the ticket's
+    // globs instead of being reported as out of bounds.
     let mut scrubbed = request.clone();
     let leaks = scrub_artifact(&state.sanitizer, "", &mut scrubbed);
     if !leaks.is_empty() {
@@ -1438,6 +1389,7 @@ async fn handle_human_ask(state: IpcState, request: HumanAskRequest) -> Response
     let (ask_id, receiver) = state.decisions.register(&scrubbed.session_id);
     let event = WorkerEvent::HumanDecisionRequested(HumanDecisionRequestedEvent {
         session_id: scrubbed.session_id.clone(),
+        ask_id: ask_id.clone(),
         ticket_id: scrubbed
             .ticket_id
             .clone()
@@ -1448,15 +1400,15 @@ async fn handle_human_ask(state: IpcState, request: HumanAskRequest) -> Response
         context: scrubbed.context.clone(),
     });
     if let Err(response) = enqueue_sanitized(&state, event) {
-        state.decisions.forget(ask_id);
+        state.decisions.forget(&ask_id);
         return *response;
     }
 
     let resolution = match tokio::time::timeout(state.human_ask_timeout, receiver).await {
         Ok(Ok(resolution)) => resolution,
         Ok(Err(_)) | Err(_) => {
-            state.decisions.forget(ask_id);
-            unanswered_resolution(&scrubbed.session_id, state.human_ask_timeout)
+            state.decisions.forget(&ask_id);
+            unanswered_resolution(&scrubbed.session_id, Some(&ask_id), state.human_ask_timeout)
         }
     };
 
@@ -1469,9 +1421,19 @@ async fn handle_human_ask(state: IpcState, request: HumanAskRequest) -> Response
 ///
 /// `Superseded` is the honest wire value: the card left the inbox without a decision, so the agent
 /// must not proceed as if one had been made.
-fn unanswered_resolution(session_id: &str, budget: Duration) -> AttentionResolution {
+fn unanswered_resolution(
+    session_id: &str,
+    ask_id: Option<&str>,
+    budget: Duration,
+) -> AttentionResolution {
     AttentionResolution {
         card_id: format!("ipc-ask-{session_id}"),
+        // The ask's own identity, so a late `DecisionReply` is recognisable as *this* ask's answer
+        // and an operator can correlate the two logs.
+        answer_to: Some(HumanAskIdentity {
+            session_id: session_id.to_string(),
+            ask_id: ask_id.map(str::to_string),
+        }),
         resolution_kind: AttentionResolutionKind::Superseded,
         chosen_option_id: None,
         open_question_answers: Vec::new(),
@@ -2390,6 +2352,30 @@ mod tests {
 
     // -- human ask ---------------------------------------------------------
 
+    /// The identity a waiting ask registers, in the shape the Hub echoes back.
+    fn ask_identity(session_id: &str, ask_id: &str) -> HumanAskIdentity {
+        HumanAskIdentity {
+            session_id: session_id.to_string(),
+            ask_id: Some(ask_id.to_string()),
+        }
+    }
+
+    fn commander_resolution(
+        answer_to: Option<HumanAskIdentity>,
+        option: &str,
+    ) -> AttentionResolution {
+        AttentionResolution {
+            card_id: "card_9f3a1c2b".to_string(),
+            answer_to,
+            resolution_kind: AttentionResolutionKind::Resolved,
+            chosen_option_id: Some(option.to_string()),
+            open_question_answers: Vec::new(),
+            note: "extract it".to_string(),
+            resolved_by: "commander".to_string(),
+            resolved_at_ms: 1_732_000_100_000,
+        }
+    }
+
     #[tokio::test]
     async fn human_ask_returns_the_commanders_resolution() {
         let ipc = TestIpc::start().await;
@@ -2401,41 +2387,87 @@ mod tests {
 
         let call = spawn_post(&ipc, &request);
         // Deterministic sync: the inbox announces the ask id, so the test never polls.
-        asks.recv().await.expect("the ask is registered");
+        let ask_id = asks.recv().await.expect("the ask is registered");
         assert_eq!(ipc.server.pending_human_asks(), 1);
         assert_eq!(
             ipc.sink.events().len(),
             1,
             "the ask is forwarded to the Hub before the Worker waits"
         );
-        assert!(matches!(
-            ipc.sink.events()[0],
-            WorkerEvent::HumanDecisionRequested(_)
-        ));
-
-        let resolution = AttentionResolution {
-            card_id: "card-9".to_string(),
-            resolution_kind: AttentionResolutionKind::Resolved,
-            chosen_option_id: Some("extract".to_string()),
-            open_question_answers: Vec::new(),
-            note: "extract it".to_string(),
-            resolved_by: "commander".to_string(),
-            resolved_at_ms: 1_732_000_100_000,
+        let WorkerEvent::HumanDecisionRequested(event) = &ipc.sink.events()[0] else {
+            panic!("expected HumanDecisionRequested");
         };
+        assert_eq!(
+            event.ask_id, ask_id,
+            "the card the Hub opens carries the identity this process can resolve"
+        );
+        assert_eq!(event.session_id, SESSION_ID);
+
+        let resolution = commander_resolution(Some(ask_identity(SESSION_ID, &ask_id)), "extract");
         assert!(
-            ipc.server.resolve_human_ask(SESSION_ID, resolution.clone()),
-            "the waiting ask is resolved"
+            ipc.server.resolve_human_ask(resolution.clone()),
+            "the waiting ask is resolved by the identity the card carried"
         );
 
         let (status, body) = call.await.expect("the ask returns");
         assert_eq!(status, 200);
         assert_eq!(body["type"], "human_answered");
         assert_eq!(body["data"]["resolution"]["chosen_option_id"], "extract");
+        assert_eq!(
+            body["data"]["resolution"]["answer_to"]["ask_id"], ask_id,
+            "the answer names the ask it answers, so a late reply is recognisable"
+        );
         assert_eq!(ipc.server.pending_human_asks(), 0);
         assert!(
-            !ipc.server.resolve_human_ask(SESSION_ID, resolution),
+            !ipc.server.resolve_human_ask(resolution),
             "a decision that arrives twice is not applied twice"
         );
+    }
+
+    /// The bug this fixes: a `DecisionReply` whose only identity is the Hub's `card_id` reached no
+    /// waiter, so every ask ran out its timeout as `superseded`.
+    #[tokio::test]
+    async fn a_resolution_without_the_waiting_identity_is_not_applied() {
+        let ipc = TestIpc::start().await;
+        let mut asks = ipc.server.subscribe_human_asks();
+        let call = spawn_post(&ipc, &human_ask("Reuse the helper?", "the helper exists"));
+        let ask_id = asks.recv().await.expect("the ask is registered");
+
+        assert!(
+            !ipc.server
+                .resolve_human_ask(commander_resolution(None, "reuse")),
+            "a decision with no agent ask on it must not be delivered to a guess"
+        );
+        assert!(
+            !ipc.server.resolve_human_ask(commander_resolution(
+                Some(ask_identity("sess-someone-else", &ask_id)),
+                "reuse",
+            )),
+            "another session's identity is not this ask"
+        );
+        assert!(
+            !ipc.server.resolve_human_ask(commander_resolution(
+                Some(ask_identity(SESSION_ID, "ask-999999")),
+                "reuse",
+            )),
+            "a stale ask id names no waiter"
+        );
+        assert_eq!(
+            ipc.server.pending_human_asks(),
+            1,
+            "the ask is still waiting after three unmatched decisions"
+        );
+
+        assert!(
+            ipc.server.resolve_human_ask(commander_resolution(
+                Some(ask_identity(SESSION_ID, &ask_id)),
+                "reuse"
+            )),
+            "the ask's own identity resolves it"
+        );
+        let (status, _body) = call.await.expect("the ask returns");
+        assert_eq!(status, 200);
+        assert_eq!(ipc.server.pending_human_asks(), 0);
     }
 
     #[tokio::test]
@@ -2446,28 +2478,27 @@ mod tests {
         let first = spawn_post(&ipc, &human_ask("Reuse the helper?", "the helper exists"));
         asks.recv().await.expect("the first ask is registered");
         let second = spawn_post(&ipc, &human_ask("Extract instead?", "the helper is narrow"));
-        asks.recv().await.expect("the second ask is registered");
+        let second_ask_id = asks.recv().await.expect("the second ask is registered");
         assert_eq!(
             ipc.server.pending_human_asks(),
             2,
             "the second ask must not overwrite the first waiter"
         );
 
-        let resolution = |option: &str| AttentionResolution {
-            card_id: format!("card-{option}"),
-            resolution_kind: AttentionResolutionKind::Resolved,
-            chosen_option_id: Some(option.to_string()),
-            open_question_answers: Vec::new(),
-            note: String::new(),
-            resolved_by: "commander".to_string(),
-            resolved_at_ms: 1_732_000_100_000,
-        };
-        assert!(ipc
-            .server
-            .resolve_human_ask(SESSION_ID, resolution("reuse")));
-        assert!(ipc
-            .server
-            .resolve_human_ask(SESSION_ID, resolution("extract")));
+        // The first answer names only the session (the shape a Tier 2 gate produces) and reaches the
+        // session's oldest open ask; the second names its own ask id and reaches that exact waiter.
+        let session_only = commander_resolution(
+            Some(HumanAskIdentity {
+                session_id: SESSION_ID.to_string(),
+                ask_id: None,
+            }),
+            "reuse",
+        );
+        assert!(ipc.server.resolve_human_ask(session_only));
+        assert!(ipc.server.resolve_human_ask(commander_resolution(
+            Some(ask_identity(SESSION_ID, &second_ask_id)),
+            "extract"
+        )));
 
         let mut answered = Vec::new();
         for call in [first, second] {
@@ -2761,71 +2792,42 @@ mod tests {
 
     // -- the pure pieces ---------------------------------------------------
 
+    /// The L1 gate answers from the one shared matcher: a write inside the boundary is allowed, a
+    /// write outside it (or into a session that declared no boundary) is blocked before it happens.
     #[test]
-    fn owned_path_globs_match_repository_boundaries() {
-        let cases: Vec<(&str, Vec<&str>, bool)> = vec![
-            (
-                "crates/panel-worker/src/local_ipc.rs",
-                vec!["crates/panel-worker/src/**"],
-                true,
-            ),
-            (
-                "crates/panel-worker/src/local_ipc.rs",
-                vec!["crates/panel-worker/src/local_ipc.rs"],
-                true,
-            ),
-            (
-                "crates/panel-hub/src/worker_gateway.rs",
-                vec!["crates/panel-worker/src/**"],
-                false,
-            ),
-            (
-                "crates/panel-worker/src/a/b.rs",
-                vec!["crates/*/src/*.rs"],
-                false,
-            ),
-            (
-                "crates/panel-worker/src/a.rs",
-                vec!["crates/*/src/*.rs"],
-                true,
-            ),
-            (
-                "./crates/panel-worker/src/lib.rs",
-                vec!["crates/panel-worker/**"],
-                true,
-            ),
-            ("src/auth/mod.rs", vec!["**"], true),
-            ("src/auth/mod.rs", vec!["src/auth/*"], true),
-            ("src/auth/deep/mod.rs", vec!["src/auth/*"], false),
-            ("src/auth/deep/mod.rs", vec!["src/auth/**"], true),
-            ("../etc/passwd", vec!["**"], false),
-            ("/etc/passwd", vec!["**"], false),
-            ("", vec!["**"], false),
-            ("src/lib.rs", vec![], false),
-            // A sanitizer-normalized target stays in bounds; GLOSSARY.md §5 makes the placeholder
-            // the canonical form of a repository path.
-            (
-                "<REPO_ROOT>/crates/panel-worker/src/lib.rs",
-                vec!["crates/panel-worker/**"],
-                true,
-            ),
-            (
-                "<REPO_ROOT>/crates/panel-hub/src/lib.rs",
-                vec!["crates/panel-worker/**"],
-                false,
-            ),
-            ("<REPO_ROOT>", vec!["**"], false),
-            ("<HOME>/.cargo/config.toml", vec!["**"], false),
-        ];
+    fn the_tier2_gate_enforces_the_shared_owned_paths_boundary() {
+        let policy = Tier2Policy::default();
+        let check = |target: &str, owned_paths: Vec<String>| {
+            policy.evaluate(&Tier2GateCheckRequest {
+                session_id: SESSION_ID.to_string(),
+                ticket_id: None,
+                tool_name: "edit".to_string(),
+                target: target.to_string(),
+                owned_paths,
+            })
+        };
+        let boundary = vec!["crates/panel-worker/src/**".to_string()];
 
-        for (target, patterns, expected) in cases {
-            let patterns: Vec<String> = patterns.into_iter().map(str::to_string).collect();
-            assert_eq!(
-                path_is_owned(target, &patterns),
-                expected,
-                "path_is_owned({target:?}, {patterns:?})"
-            );
-        }
+        assert_eq!(
+            check(
+                "<REPO_ROOT>/crates/panel-worker/src/lib.rs",
+                boundary.clone()
+            )
+            .decision,
+            Tier2Decision::Allow,
+            "the sanitizer's spelling of an in-bounds path is still in bounds"
+        );
+        let outside = check("crates/panel-hub/src/lib.rs", boundary.clone());
+        assert_eq!(outside.decision, Tier2Decision::Block);
+        assert!(
+            outside.reason.contains("outside the ticket's owned_paths"),
+            "{outside:?}"
+        );
+        assert_eq!(
+            check("crates/panel-worker/src/lib.rs", Vec::new()).decision,
+            Tier2Decision::Block,
+            "a session that declared no boundary may write nothing"
+        );
     }
 
     #[test]

@@ -83,6 +83,9 @@ async fn handle_mcp(State(server): State<McpServer>, headers: HeaderMap, body: B
     let grant = match server.tokens.authenticate(authorization) {
         Ok(grant) => grant,
         Err(error) => {
+            // ADR-0004's compensating observability: an authentication failure is one `stderr`
+            // line, because this service owns no audit store to write it to.
+            eprintln!("{}", crate::diagnostics::auth_rejection(&error, None));
             return (
                 StatusCode::UNAUTHORIZED,
                 [(WWW_AUTHENTICATE, "Bearer")],
@@ -91,7 +94,7 @@ async fn handle_mcp(State(server): State<McpServer>, headers: HeaderMap, body: B
                     "detail": error.to_string(),
                 })),
             )
-                .into_response()
+                .into_response();
         }
     };
 
@@ -240,6 +243,9 @@ fn error_response(id: &Value, code: i64, message: impl Into<String>) -> Response
 
 /// The token is authenticated but already at its `max_concurrent_jobs`.
 fn over_quota(exceeded: &QuotaExceeded) -> Response {
+    // A quota rejection is the second class of line ADR-0004 promises: it names the saturated token
+    // so an operator can tell abuse from a client that under-sized its budget.
+    eprintln!("{}", crate::diagnostics::quota_rejection(exceeded));
     (
         StatusCode::TOO_MANY_REQUESTS,
         [(RETRY_AFTER, "1")],

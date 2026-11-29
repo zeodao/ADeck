@@ -134,31 +134,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         job_timeout.as_secs()
     );
     axum::serve(listener, server.router())
-        .with_graceful_shutdown(shutdown_signal())
+        // The signal itself is `panel-process`'s: both binaries stop on `Ctrl-C` and on
+        // `SIGTERM`, which is what `systemctl stop` sends.
+        .with_graceful_shutdown(panel_process::shutdown_signal())
         .await?;
     Ok(())
-}
-
-/// Stops accepting connections on Ctrl-C or `SIGTERM`.
-async fn shutdown_signal() {
-    let ctrl_c = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
-    #[cfg(unix)]
-    let terminate = async {
-        if let Ok(mut signal) =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        {
-            signal.recv().await;
-        }
-    };
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-
-    tokio::select! {
-        () = ctrl_c => {},
-        () = terminate => {},
-    }
 }
 
 #[cfg(test)]

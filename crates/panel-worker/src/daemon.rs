@@ -21,6 +21,11 @@
 //! 4. **Lifecycle** — [`Daemon::run`] drives [`HubLink::run`] (reconcile → 25 s long poll → flush →
 //!    backoff) and applies every directive it delivers, tracking in-flight sessions so
 //!    `AbortSession` can actually stop one.
+//! 5. **Stage 4 triggering** — no `HubCommand` asks for an `AcceptanceBundle`, so the daemon decides
+//!    when a requirement is complete: every `DispatchTicket` is recorded durably as one of the
+//!    brief's expected tickets, and [`Daemon::accept_when_complete`] builds and queues the bundle as
+//!    soon as all of them have landed — after each landing, and again for every recorded requirement
+//!    at startup (a restart is often the only thing between a complete requirement and its card).
 //!
 //! # What the daemon reports on its own
 //!
@@ -29,7 +34,8 @@
 //!   and uploads sanitized `RepoBaselineFacts`".
 //! * `Stage2Failed` from the runner when a Stage 2 session dies or times out, so the Hub's
 //!   `FailedDegraded` / `DegradedRecovery` path is reachable.
-//! * `TicketSucceeded` / `TicketFailed` / `AcceptanceBundleReady` from [`VerifyLoop`].
+//! * `TicketSucceeded` / `TicketFailed` from [`VerifyLoop`], and `AcceptanceBundleReady` from the
+//!   Stage 4 trigger above.
 //!
 //! Everything is queued through the WAL, so a dead Hub only delays a report — it never loses one.
 
@@ -51,8 +57,8 @@ use crate::local_ipc::{LocalIpcConfig, LocalIpcError, RunningLocalIpc};
 use crate::panel_home_dir;
 use crate::sanitizer::{Sanitizer, SanitizerConfig};
 use crate::verify_loop::{
-    AgentSpawnDefaults, Stage3Request, Stage4Acceptance, Stage4Request, TicketRunRequest,
-    VerifyLoop, VerifyLoopError,
+    AgentSpawnDefaults, Stage3Request, Stage4Acceptance, TicketRunRequest, VerifyLoop,
+    VerifyLoopError,
 };
 use crate::worktree_mgr::{WorktreeError, WorktreeManager};
 use panel_protocol::FinalizeAcceptanceCommand;
@@ -420,6 +426,12 @@ impl Daemon {
         &self.ipc
     }
 
+    /// The outbound link, for the daemon's own diagnostics: its lifecycle state, its queue depth and
+    /// what it is about to acknowledge.
+    pub fn hub_link(&self) -> &HubLink {
+        &self.link
+    }
+
     /// The sessions this daemon is running right now.
     pub fn running_sessions(&self) -> Vec<String> {
         self.sessions.running()
@@ -449,19 +461,33 @@ impl Daemon {
     /// has an event for it (`Stage2Failed`, `TicketFailed`): the daemon never silently drops work,
     /// and it never turns a local failure into a panic that would take the whole Work PC down.
     pub async fn dispatch(&self, envelope: HubCommandEnvelope) {
-        // The Hub retires a command by `cmd_id` on the next upload; acknowledging it here means a
-        // directive is never re-delivered once this process has accepted responsibility for it.
-        self.link.ack_command(envelope.cmd_id.clone());
-        match envelope.command {
+        let cmd_id = envelope.cmd_id.clone();
+        self.execute(envelope.command).await;
+        // The Hub retires a command by `cmd_id` on the next upload, so the ack is the Worker's
+        // promise that it did the work — and it is queued *after* the work, never before. Acking
+        // first left a crash mid-execution with a retired command and a ticket stuck in `Running`,
+        // because reconcile only re-delivers unacked commands. What makes the promise safe even for
+        // work that outlives this call (a Stage 3 ticket session) is that the durable progress it
+        // rests on — the landed-ticket ledger and the expected-ticket record — is written first.
+        self.link.ack_command(cmd_id);
+    }
+
+    /// Apply one directive, without acknowledging it.
+    ///
+    /// Split out of [`Self::dispatch`] so "the ack comes after the work" is an assertable property
+    /// rather than a comment: this half never acks, and the only caller acks unconditionally after
+    /// it returns.
+    pub async fn execute(&self, command: HubCommand) {
+        match command {
             HubCommand::ScanBaseline(command) => {
                 if command.project_id != self.config.project_id {
+                    // Answered rather than retried forever: the caller acks it either way, because a
+                    // directive for a project this Worker does not own is not work it owes anyone.
                     eprintln!(
                         "panel-worker: ignoring ScanBaseline for project `{}` (this Worker owns `{}`)",
                         command.project_id, self.config.project_id
                     );
-                    return;
-                }
-                if let Err(error) = self.report_baseline().await {
+                } else if let Err(error) = self.report_baseline().await {
                     eprintln!("panel-worker: baseline scan failed: {error}");
                 }
             }
@@ -495,16 +521,39 @@ impl Daemon {
                     brief_id: command.ticket.brief_id.clone(),
                     base_commit_sha: command.integration_head_sha.clone(),
                 };
+                // The expectation is durable before the agent runs, so a crash mid-ticket leaves a
+                // requirement that still owes a ticket rather than one that silently completes.
+                if let Err(error) = self.verify.record_expected_ticket(
+                    &request.project_id,
+                    &request.brief_id,
+                    &command.ticket.ticket_id,
+                ) {
+                    eprintln!(
+                        "panel-worker: could not record ticket {} as expected: {error}",
+                        command.ticket.ticket_id
+                    );
+                }
                 self.spawn_ticket(request, command.ticket).await;
             }
             HubCommand::DecisionReply(command) => {
                 for resolution in command.resolutions {
-                    let session_id = resolution.card_id.clone();
-                    if !self.ipc.resolve_human_ask(&session_id, resolution.clone()) {
+                    // The resolution carries the identity the card was opened with — the asking
+                    // session and its local ask id — which is the only thing the waiting
+                    // `/ipc/v1/human/ask` can be matched by. `card_id` is Hub-generated and this
+                    // process has never seen it.
+                    if !self.ipc.resolve_human_ask(resolution.clone()) {
                         eprintln!(
                             "panel-worker: Commander decision for card `{}` arrived with no waiting \
-                             `human/ask`",
-                            resolution.card_id
+                             `human/ask` ({})",
+                            resolution.card_id,
+                            match &resolution.answer_to {
+                                Some(identity) => format!(
+                                    "session `{}`, ask `{}`",
+                                    identity.session_id,
+                                    identity.ask_id.as_deref().unwrap_or("<none>")
+                                ),
+                                None => "the card carried no agent ask".to_string(),
+                            }
                         );
                     }
                 }
@@ -531,25 +580,65 @@ impl Daemon {
         Ok(())
     }
 
-    /// Build, sanitize and queue the requirement's `AcceptanceBundle`.
+    /// Offer the requirement's Stage 4 sign-off if every ticket it must land has landed.
     ///
-    /// The expected ticket set comes from the Hub (it owns the frozen DAG); the loop refuses until
-    /// every one of them has landed on the integration branch.
-    pub async fn accept(
+    /// The expected set is the daemon's own durable record of the tickets the Hub dispatched
+    /// ([`VerifyLoop::expected_ticket_ids`]), not a list handed in by a caller: no `HubCommand` asks
+    /// for a bundle, so the worker has to decide for itself when a brief is complete — after each
+    /// landing and once at startup. `Ok(None)` means "not complete yet".
+    pub async fn accept_when_complete(
         &self,
         brief_id: &str,
-        expected_ticket_ids: Vec<String>,
-    ) -> Result<Stage4Acceptance, DaemonError> {
-        Ok(self
+    ) -> Result<Option<Stage4Acceptance>, DaemonError> {
+        let acceptance = self
             .verify
-            .stage4_accept(Stage4Request {
-                project_id: self.config.project_id.clone(),
-                brief_id: brief_id.to_string(),
-                target_branch: self.config.target_branch.clone(),
-                global_acceptance_cmds: self.config.global_acceptance_cmds.clone(),
-                expected_ticket_ids,
-            })
-            .await?)
+            .accept_when_complete(
+                &self.config.project_id,
+                brief_id,
+                &self.config.target_branch,
+                &self.config.global_acceptance_cmds,
+            )
+            .await?;
+        if let Some(acceptance) = &acceptance {
+            println!(
+                "panel-worker: queued the acceptance bundle for {} at {}",
+                acceptance.bundle.brief_id, acceptance.bundle.head_commit_sha
+            );
+        }
+        Ok(acceptance)
+    }
+
+    /// Re-offer the sign-off for every requirement with a durable expectation.
+    ///
+    /// The startup half of the Stage 4 trigger: a daemon that restarted after the last ticket landed
+    /// has nothing left to react to, and the Hub would otherwise wait on `AcceptanceBundleReady`
+    /// forever. Run in the background, because building a bundle executes the brief's
+    /// `global_acceptance_cmds` and the poll loop must keep draining the Hub meanwhile.
+    pub fn reconcile_stage4(&self) {
+        for brief_id in self
+            .verify
+            .briefs_with_expectations(&self.config.project_id)
+        {
+            let verify = Arc::clone(&self.verify);
+            let project_id = self.config.project_id.clone();
+            let target_branch = self.config.target_branch.clone();
+            let acceptance_cmds = self.config.global_acceptance_cmds.clone();
+            tokio::spawn(async move {
+                match verify
+                    .accept_when_complete(&project_id, &brief_id, &target_branch, &acceptance_cmds)
+                    .await
+                {
+                    Ok(Some(acceptance)) => println!(
+                        "panel-worker: re-offered the acceptance bundle for {} at {}",
+                        acceptance.bundle.brief_id, acceptance.bundle.head_commit_sha
+                    ),
+                    Ok(None) => {}
+                    Err(error) => eprintln!(
+                        "panel-worker: the startup Stage 4 reconcile for {brief_id} failed: {error}"
+                    ),
+                }
+            });
+        }
     }
 
     /// Drive the link: reconcile, long poll, flush, back off — applying every directive it delivers.
@@ -560,6 +649,9 @@ impl Daemon {
         if let Err(error) = self.report_baseline().await {
             eprintln!("panel-worker: the startup baseline scan failed: {error}");
         }
+        // A restart may be the only thing standing between a complete requirement and its sign-off
+        // card, because no directive asks for a bundle. This is that second chance.
+        self.reconcile_stage4();
 
         let (commands_tx, mut commands_rx) = mpsc::channel(COMMAND_CHANNEL_CAPACITY);
         let link = Arc::clone(&self.link);
@@ -628,6 +720,9 @@ impl Daemon {
         let verify = Arc::clone(&self.verify);
         let sessions = Arc::clone(&self.sessions);
         let project_id = self.config.project_id.clone();
+        let landed_brief_id = ticket.brief_id.clone();
+        let target_branch = self.config.target_branch.clone();
+        let acceptance_cmds = self.config.global_acceptance_cmds.clone();
         let tracked = session_id.clone();
         let handle = tokio::spawn(async move {
             if let Err(error) = verify.start_stage3(&stage3).await {
@@ -639,7 +734,7 @@ impl Daemon {
                 return;
             }
             match verify
-                .run_ticket(TicketRunRequest::new(project_id, ticket))
+                .run_ticket(TicketRunRequest::new(project_id.clone(), ticket))
                 .await
             {
                 Ok(landed) => {
@@ -648,6 +743,26 @@ impl Daemon {
                             "panel-worker: ticket {} landed but its worktree leaked: {failure}",
                             landed.ticket_id
                         );
+                    }
+                    // The Stage 4 trigger: a landing may be the last one, and nothing in the
+                    // protocol asks for the bundle, so the Worker offers it here.
+                    match verify
+                        .accept_when_complete(
+                            &project_id,
+                            &landed_brief_id,
+                            &target_branch,
+                            &acceptance_cmds,
+                        )
+                        .await
+                    {
+                        Ok(Some(acceptance)) => println!(
+                            "panel-worker: queued the acceptance bundle for {} at {}",
+                            acceptance.bundle.brief_id, acceptance.bundle.head_commit_sha
+                        ),
+                        Ok(None) => {}
+                        Err(error) => eprintln!(
+                            "panel-worker: the Stage 4 sign-off for {landed_brief_id} failed: {error}"
+                        ),
                     }
                 }
                 // `run_ticket` already queued `TicketFailed` when the budget ran out.
@@ -1035,6 +1150,129 @@ mod tests {
                 .iter()
                 .any(|envelope| matches!(envelope.event, WorkerEvent::BaselineScanned(_))),
             "the startup baseline scan is queued: {queued:?}"
+        );
+    }
+
+    /// The ack is the Worker's promise that a directive was executed, so it is queued after the
+    /// work and never before: a crash with a retired command but no durable progress would leave the
+    /// Hub believing a ticket is running forever, because reconcile only re-delivers unacked ones.
+    #[tokio::test]
+    async fn a_directive_is_acked_only_after_its_work_is_done() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (daemon, link) = queued_daemon(dir.path()).await;
+
+        daemon
+            .execute(HubCommand::ScanBaseline(
+                panel_protocol::ScanBaselineCommand {
+                    project_id: "project-7".to_string(),
+                },
+            ))
+            .await;
+        assert!(
+            daemon.hub_link().pending_acks().is_empty(),
+            "the work alone promises nothing to the Hub"
+        );
+        assert_eq!(
+            queued_events(&link).len(),
+            1,
+            "the work's own durable effect is the queued event"
+        );
+
+        daemon
+            .dispatch(HubCommandEnvelope {
+                cmd_id: "cmd_scan".to_string(),
+                worker_id: "work-wsl-01".to_string(),
+                seq_id: 1,
+                issued_at_ms: 1_732_000_000_000,
+                command: HubCommand::ScanBaseline(panel_protocol::ScanBaselineCommand {
+                    project_id: "project-7".to_string(),
+                }),
+            })
+            .await;
+        assert_eq!(
+            daemon.hub_link().pending_acks(),
+            vec!["cmd_scan".to_string()],
+            "the full dispatch acks exactly the directive it executed"
+        );
+
+        // A directive for another project is answered rather than retried forever.
+        daemon
+            .dispatch(HubCommandEnvelope {
+                cmd_id: "cmd_other".to_string(),
+                worker_id: "work-wsl-01".to_string(),
+                seq_id: 2,
+                issued_at_ms: 1_732_000_001_000,
+                command: HubCommand::ScanBaseline(panel_protocol::ScanBaselineCommand {
+                    project_id: "project-other".to_string(),
+                }),
+            })
+            .await;
+        assert_eq!(
+            daemon.hub_link().pending_acks(),
+            vec!["cmd_scan".to_string(), "cmd_other".to_string()]
+        );
+    }
+
+    /// The Stage 4 trigger's first half: a dispatched ticket is recorded as *expected* durably, so a
+    /// crash mid-ticket leaves a requirement that still owes it instead of one that silently
+    /// completes and never produces a sign-off card.
+    #[tokio::test]
+    async fn a_dispatched_ticket_is_persisted_as_expected_before_the_agent_runs() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (daemon, link) = queued_daemon(dir.path()).await;
+
+        // The ticket itself is deliberately unrunnable (no `owned_paths`), so the background session
+        // fails immediately instead of spawning an agent; what this test is about happened before it.
+        let ticket = panel_protocol::TicketSpec {
+            brief_id: "brief-7".to_string(),
+            ticket_id: "T1".to_string(),
+            title: "T1".to_string(),
+            objective: "T1".to_string(),
+            depends_on: vec![],
+            owned_paths: vec![],
+            shared_readonly_paths: vec![],
+            verify_cmds: vec!["true".to_string()],
+            acceptance_criteria: vec!["T1 is done".to_string()],
+            integration_branch: "panel/brief-7/integration".to_string(),
+            max_verify_retries: 1,
+        };
+        daemon
+            .dispatch(HubCommandEnvelope {
+                cmd_id: "cmd_ticket".to_string(),
+                worker_id: "work-wsl-01".to_string(),
+                seq_id: 1,
+                issued_at_ms: 1_732_000_000_000,
+                command: HubCommand::DispatchTicket(panel_protocol::DispatchTicketCommand {
+                    ticket,
+                    integration_head_sha: "0".repeat(40),
+                }),
+            })
+            .await;
+
+        // Read the expectation from a *fresh* loop over the same worktrees: it is on disk, not in
+        // the dispatching process's memory.
+        let fresh = crate::verify_loop::VerifyLoop::new(
+            crate::worktree_mgr::WorktreeManager::with_worktrees_dir(
+                &daemon.config().repo_root,
+                daemon.config().worktrees_dir(),
+            ),
+            Arc::new(PiDriver::new()),
+            Arc::clone(&link) as Arc<dyn OutboundEventSink>,
+            daemon.config().sanitizer(),
+            AgentSpawnDefaults {
+                ipc_url: daemon.ipc().base_url(),
+                ipc_token: daemon.ipc().token().to_string(),
+                pi_binary_path: daemon.config().pi_binary_path.clone(),
+            },
+        );
+        assert_eq!(
+            fresh.expected_ticket_ids("project-7", "brief-7"),
+            vec!["T1".to_string()],
+            "the dispatched ticket is expected by a process that never saw the directive"
+        );
+        assert_eq!(
+            daemon.hub_link().pending_acks(),
+            vec!["cmd_ticket".to_string()]
         );
     }
 

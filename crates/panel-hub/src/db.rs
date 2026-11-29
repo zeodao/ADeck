@@ -2405,6 +2405,7 @@ mod tests {
     fn card_fixture(brief_id: &str, round: u32, card_id: &str) -> AttentionCard {
         AttentionCard {
             card_id: card_id.to_string(),
+            answer_to: None,
             project_id: "project-1".to_string(),
             brief_id: brief_id.to_string(),
             proposal_round: Some(round),
@@ -2779,6 +2780,7 @@ mod tests {
 
         let resolution = AttentionResolution {
             card_id: "card_a".to_string(),
+            answer_to: None,
             resolution_kind: panel_protocol::domain::AttentionResolutionKind::Resolved,
             chosen_option_id: Some("approve_and_freeze".to_string()),
             open_question_answers: vec![],

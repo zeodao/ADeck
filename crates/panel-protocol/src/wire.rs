@@ -412,6 +412,9 @@ pub struct Tier2ApprovalRequestedEvent {
 pub struct HumanDecisionRequestedEvent {
     /// The session asking.
     pub session_id: String,
+    /// The Worker's local ask id for that session's `/ipc/v1/human/ask`, echoed back in the
+    /// `AttentionResolution` so the answer reaches the ask that is waiting.
+    pub ask_id: String,
     /// The ticket the session is implementing.
     pub ticket_id: String,
     /// The question.
@@ -896,6 +899,7 @@ mod tests {
     fn sample_resolution() -> crate::domain::AttentionResolution {
         crate::domain::AttentionResolution {
             card_id: "card-9".to_string(),
+            answer_to: None,
             resolution_kind: crate::domain::AttentionResolutionKind::Resolved,
             chosen_option_id: Some("approve".to_string()),
             open_question_answers: vec![],
@@ -1043,6 +1047,7 @@ mod tests {
                 "human_decision_requested",
                 WorkerEvent::HumanDecisionRequested(HumanDecisionRequestedEvent {
                     session_id: "sess-9".to_string(),
+                    ask_id: "ask-000001".to_string(),
                     ticket_id: "T1".to_string(),
                     question: "Should T2 reuse the existing glob helper?".to_string(),
                     options: vec!["reuse".to_string(), "extract".to_string()],

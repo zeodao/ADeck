@@ -11,13 +11,14 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use panel_protocol::{
     GetSolutionStatusResult, McpJobStatus, ProposalBody, RefineSolutionResult, RequirementBrief,
     SanitizedRepoFacts, SubmitSolutionResult,
 };
 
+use crate::diagnostics::job_transition;
 use crate::token_auth::JobPermit;
 use crate::{McpSolutionInput, RefinementContext, SolutionBackend};
 
@@ -44,6 +45,11 @@ struct JobRecord {
     error: Option<String>,
     /// The token's concurrency slot, held until the job reaches a terminal state.
     permit: Option<JobPermit>,
+    /// The `token_id` that submitted the job, for its diagnostic lines. Kept next to the permit
+    /// because the permit is dropped at the terminal transition and the line is written after it.
+    token_id: String,
+    /// When `submit`/`refine` accepted the job, so every transition can report its duration.
+    accepted_at: Instant,
 }
 
 struct Inner {
@@ -161,15 +167,21 @@ impl JobManager {
     fn enqueue(&self, input: McpSolutionInput, permit: JobPermit) -> (String, McpJobStatus) {
         let seq = self.inner.next_seq.fetch_add(1, Ordering::SeqCst);
         let task_id = format!("task-{seq:06}");
+        let token_id = permit.token_id().to_string();
         let record = JobRecord {
             status: McpJobStatus::Queued,
             input,
             proposal: None,
             error: None,
             permit: Some(permit),
+            token_id: token_id.clone(),
+            accepted_at: Instant::now(),
         };
 
         self.lock_records().insert(task_id.clone(), record);
+        // ADR-0004's third class of line: every job state transition, with token, task, state and
+        // elapsed time, so an operator can reconstruct a job's history from the log collector.
+        eprintln!("{}", job_transition(&task_id, &token_id, "queued", 0, None));
         let manager = self.clone();
         let spawned_id = task_id.clone();
         tokio::spawn(async move { manager.drive(spawned_id).await });
@@ -179,7 +191,7 @@ impl JobManager {
 
     /// The single supervised backend call of one job, and its terminal transition.
     async fn drive(&self, task_id: String) {
-        let (input, backend, job_timeout) = {
+        let (input, backend, job_timeout, token_id, elapsed_ms) = {
             let mut records = self.lock_records();
             match records.get_mut(&task_id) {
                 Some(record) => {
@@ -188,11 +200,17 @@ impl JobManager {
                         record.input.clone(),
                         Arc::clone(&self.inner.backend),
                         self.inner.job_timeout,
+                        record.token_id.clone(),
+                        record.accepted_at.elapsed().as_millis(),
                     )
                 }
                 None => return,
             }
         };
+        eprintln!(
+            "{}",
+            job_transition(&task_id, &token_id, "running", elapsed_ms, None)
+        );
 
         let attempt =
             tokio::time::timeout(job_timeout, backend.generate_proposal(&input, None)).await;
@@ -206,22 +224,45 @@ impl JobManager {
                 .map_err(|error| format!("backend output is not a valid ProposalBody: {error}")),
         };
 
-        let mut records = self.lock_records();
-        if let Some(record) = records.get_mut(&task_id) {
-            match outcome {
-                Ok(proposal) => {
-                    record.status = McpJobStatus::Succeeded;
-                    record.proposal = Some(proposal);
-                    record.error = None;
+        let trace = {
+            let mut records = self.lock_records();
+            match records.get_mut(&task_id) {
+                Some(record) => {
+                    match outcome {
+                        Ok(proposal) => {
+                            record.status = McpJobStatus::Succeeded;
+                            record.proposal = Some(proposal);
+                            record.error = None;
+                        }
+                        Err(diagnostic) => {
+                            record.status = McpJobStatus::Failed;
+                            record.proposal = None;
+                            record.error = Some(diagnostic);
+                        }
+                    }
+                    // Hand the token's concurrency slot back now that the job is terminal.
+                    drop(record.permit.take());
+                    Some((
+                        record.token_id.clone(),
+                        record.accepted_at.elapsed().as_millis(),
+                        record.status,
+                        record.error.clone(),
+                    ))
                 }
-                Err(diagnostic) => {
-                    record.status = McpJobStatus::Failed;
-                    record.proposal = None;
-                    record.error = Some(diagnostic);
-                }
+                None => None,
             }
-            // Hand the token's concurrency slot back now that the job is terminal.
-            drop(record.permit.take());
+        };
+        // Written outside the lock: a log line is I/O, and no other job may wait on it.
+        if let Some((token_id, elapsed_ms, status, error)) = trace {
+            let state = match status {
+                McpJobStatus::Succeeded => "succeeded",
+                McpJobStatus::Failed => "failed",
+                _ => "terminal",
+            };
+            eprintln!(
+                "{}",
+                job_transition(&task_id, &token_id, state, elapsed_ms, error.as_deref())
+            );
         }
     }
 

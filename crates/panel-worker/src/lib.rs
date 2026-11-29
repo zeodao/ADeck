@@ -58,6 +58,7 @@
 //! drivers::ManagedAgentSession trait: prompt, feedback, abort, subscribe to telemetry
 //! drivers::AgentTelemetryEvent typed stdout JSONL events broadcast to subscribers
 //!
+//! owned_paths::path_is_owned             the one `owned_paths` boundary check (L1 gate + Phase A)
 //! worktree_mgr::WorktreeManager          where worktrees live (``~/.panel/worktrees``)
 //! worktree_mgr::ReadOnlyWorktreeGuard    one Stage 2 snapshot: `chmod -R a-w`, restore, remove
 //! worktree_mgr::WslMountWarning          the structured `/mnt/<drive>` performance warning
@@ -82,6 +83,7 @@ pub mod drivers;
 pub mod explore_compare_runner;
 pub mod hub_link;
 pub mod local_ipc;
+pub mod owned_paths;
 pub mod sanitizer;
 pub mod verify_loop;
 pub mod worktree_mgr;
@@ -99,15 +101,15 @@ pub use hub_link::{
 pub use local_ipc::{
     LocalIpcConfig, LocalIpcError, LocalIpcServer, RunningLocalIpc, Tier2Decision, Tier2Policy,
 };
+pub use owned_paths::path_is_owned;
 pub use sanitizer::{
     Sanitizer, SanitizerConfig, SanitizerError, SanitizerViolation, DEFAULT_MAX_IMPL_LINES,
     HOME_PLACEHOLDER, REPO_ROOT_PLACEHOLDER,
 };
 pub use verify_loop::{
-    acceptance_tag, path_is_owned, retry_budget, stage3_prompt, AgentSpawnDefaults,
-    FinalizeOutcome, IntegrationMergeLock, Stage3Request, Stage3Start, Stage4Acceptance,
-    Stage4Request, TicketRunRequest, TicketVerification, VerifyLoop, VerifyLoopError,
-    MAX_VERIFY_RETRIES,
+    acceptance_tag, retry_budget, stage3_prompt, AgentSpawnDefaults, FinalizeOutcome,
+    IntegrationMergeLock, Stage3Request, Stage3Start, Stage4Acceptance, Stage4Request,
+    TicketRunRequest, TicketVerification, VerifyLoop, VerifyLoopError, MAX_VERIFY_RETRIES,
 };
 pub use worktree_mgr::{
     detect_wsl_mnt_path, is_wsl_mnt_path, ReadOnlyWorktreeGuard, TicketWorktreeGuard,

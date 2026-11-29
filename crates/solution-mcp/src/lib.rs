@@ -13,10 +13,16 @@
 //!   ([`MockSolutionBackend`]), and its process-group hygiene — all behind the
 //!   [`SolutionBackend`] trait declared here.
 //!
+//! Observability is [`diagnostics`]: every authentication failure, quota rejection and job state
+//! transition writes one `solution-mcp: …` line to `stderr`, and there is deliberately no durable
+//! audit store ([`docs/adr/0004-mcp-invocation-audit-is-not-shipped.md`]).
+//!
 //! Three credentials never mix: a `panel-web` session cookie and a `panel-hub` Worker `Node Token`
 //! are both refused by [`token_auth`], which knows only its own Domain C hashes. Blindness is
 //! enforced at ingress: `SubmitSolutionArgs` denies unknown fields, so a caller cannot smuggle a
 //! `WorkerProposal` into this server.
+//!
+//! [`docs/adr/0004-mcp-invocation-audit-is-not-shipped.md`]: ../docs/adr/0004-mcp-invocation-audit-is-not-shipped.md
 //!
 //! See `GLOSSARY.md` for the canonical vocabulary (`RequirementBrief`, `SanitizedRepoFacts`,
 //! `ProposalBody`, `McpProposal`, `solution-mcp`) used throughout.
@@ -24,6 +30,7 @@
 #![forbid(unsafe_code)]
 
 pub mod backend;
+pub mod diagnostics;
 pub mod job_manager;
 pub mod mcp_server;
 pub mod token_auth;

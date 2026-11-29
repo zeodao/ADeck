@@ -86,13 +86,11 @@
 //! [`WorkflowEngine::apply_event`] and Stage 3/4 events to [`TicketScheduler::apply_event`], so the
 //! whole ticket DAG advances from the Worker's own reports and never from a Web request.
 //!
-//! # Module-map note
+//! # Where Stage 3 lives
 //!
-//! `docs/architecture.md` assigns the `Implement`-stage topological unlock to
-//! [`crate::workflow_engine`]. Ticket 07's owned paths put it here, in the
-//! [`TicketScheduler`], with the graph algebra in [`crate::attention_ranker`]; correcting
-//! `docs/architecture.md` is a follow-up outside this ticket's paths, so the map is restated in the
-//! modules that own the code.
+//! `docs/architecture.md` §M2 says so explicitly: the `Implement`-stage topological unlock and
+//! `DispatchTicket` belong to [`TicketScheduler`] here, not to [`crate::workflow_engine`] (which
+//! owns Stage 2 decisions), and the DAG algebra they read is [`crate::attention_ranker`]'s.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
@@ -107,7 +105,8 @@ use axum::Json;
 use panel_protocol::domain::{
     AcceptanceBundle, AttentionCard, AttentionKind, AttentionOption, AttentionPriorityFactors,
     AttentionResolution, AttentionResolutionKind, AttentionStatus, AttentionTier, ComparisonReport,
-    QuestionAnswer, RepoBaselineFacts, RequirementBrief, TicketDAGDraft, TicketSpec,
+    HumanAskIdentity, QuestionAnswer, RepoBaselineFacts, RequirementBrief, TicketDAGDraft,
+    TicketSpec,
 };
 use panel_protocol::state::{Stage2SubState, TicketStatus, WorkflowStage};
 use panel_protocol::wire::{
@@ -1197,6 +1196,13 @@ fn stage3_question_card(
     };
     AttentionCard {
         card_id: format!("card_{}", random_hex(8)),
+        // The agent is blocked inside `/ipc/v1/human/ask`, so the card carries the ask's identity:
+        // the `DecisionReply` that resolves it echoes both halves back and the Worker's
+        // `DecisionInbox` delivers the answer to exactly this waiter.
+        answer_to: Some(HumanAskIdentity {
+            session_id: event.session_id.clone(),
+            ask_id: Some(event.ask_id.clone()),
+        }),
         project_id: project_id.to_string(),
         brief_id: row.brief_id.clone(),
         proposal_round: None,
@@ -1233,6 +1239,12 @@ fn tier2_approval_card(
 ) -> AttentionCard {
     AttentionCard {
         card_id: format!("card_{}", random_hex(8)),
+        // A Tier 2 gate blocks a tool call rather than a registered `/ipc/v1/human/ask`, so the card
+        // names the session only; the Worker delivers the decision to that session's oldest open ask.
+        answer_to: Some(HumanAskIdentity {
+            session_id: event.session_id.clone(),
+            ask_id: None,
+        }),
         project_id: project_id.to_string(),
         brief_id: row.brief_id.clone(),
         proposal_round: None,
@@ -1276,6 +1288,7 @@ fn tier2_approval_card(
 fn stage4_sign_off_card(bundle: &AcceptanceBundle) -> AttentionCard {
     AttentionCard {
         card_id: format!("card_{}", random_hex(8)),
+        answer_to: None,
         project_id: bundle.project_id.clone(),
         brief_id: bundle.brief_id.clone(),
         proposal_round: None,
@@ -2009,6 +2022,8 @@ impl WebRuntime {
         }
         Ok(AttentionResolution {
             card_id: card.card_id.clone(),
+            // Echoed verbatim: this is the identity the Worker resolves its waiting ask by.
+            answer_to: card.answer_to.clone(),
             resolution_kind: AttentionResolutionKind::Resolved,
             chosen_option_id: Some(option_id),
             open_question_answers: request.open_question_answers.clone(),
@@ -2513,6 +2528,7 @@ mod tests {
     fn question(ticket_id: &str, options: &[&str]) -> WorkerEvent {
         WorkerEvent::HumanDecisionRequested(HumanDecisionRequestedEvent {
             session_id: format!("sess-{ticket_id}"),
+            ask_id: format!("ask-{ticket_id}"),
             ticket_id: ticket_id.to_string(),
             question: "Should the next ticket reuse the existing glob helper?".to_string(),
             options: options.iter().map(ToString::to_string).collect(),
@@ -3371,6 +3387,84 @@ mod tests {
         );
     }
 
+    // -- the Commander's answer reaches the ask that is waiting --------------
+
+    #[tokio::test]
+    async fn a_stage3_question_carries_the_agents_ask_and_the_reply_echoes_it() {
+        let h = harness().await;
+        h.approve_diamond(&h.brief).await;
+        let _ = h.poll().await;
+        let card_id = h.t1_asks(&AGENT_OPTIONS).await;
+
+        // The card names the session and the Worker's local ask id: without them the Worker cannot
+        // match the `DecisionReply` to the `/ipc/v1/human/ask` that is blocked.
+        let inbox = h.inbox().await;
+        let card = inbox["cards"]
+            .as_array()
+            .expect("cards")
+            .iter()
+            .find(|card| card["card_id"] == json!(card_id))
+            .expect("the question card")
+            .clone();
+        assert_eq!(card["answer_to"]["session_id"], "sess-T1", "{card}");
+        assert_eq!(card["answer_to"]["ask_id"], "ask-T1", "{card}");
+
+        h.resolve_option(&card_id, AGENT_OPTIONS[0]).await;
+
+        let replies: Vec<AttentionResolution> = h
+            .poll()
+            .await
+            .into_iter()
+            .filter_map(|command| match command {
+                HubCommand::DecisionReply(command) => Some(command.resolutions),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        let resolution = replies.first().expect("one reply for the decision");
+        assert_eq!(resolution.card_id, card_id);
+        let identity = resolution
+            .answer_to
+            .as_ref()
+            .expect("the reply echoes the ask identity");
+        assert_eq!(identity.session_id, "sess-T1");
+        assert_eq!(identity.ask_id.as_deref(), Some("ask-T1"));
+    }
+
+    /// A Tier 2 gate blocks a tool call rather than a registered ask, so its card names the session
+    /// only — the Worker then answers that session's oldest open ask.
+    #[tokio::test]
+    async fn a_tier2_card_names_its_session_without_an_ask_id() {
+        let h = harness().await;
+        h.approve_diamond(&h.brief).await;
+        let _ = h.poll().await;
+        h.publish(vec![
+            ticket_moved("T1", TicketStatus::Ready, TicketStatus::Running),
+            WorkerEvent::Tier2ApprovalRequested(Tier2ApprovalRequestedEvent {
+                session_id: "sess-T1".to_string(),
+                ticket_id: "T1".to_string(),
+                tool_name: "bash".to_string(),
+                target: "git push origin main".to_string(),
+                reason: "Tier 2 high-risk command".to_string(),
+            }),
+        ])
+        .await;
+
+        let inbox = h.inbox().await;
+        let card = inbox["cards"]
+            .as_array()
+            .expect("cards")
+            .iter()
+            .find(|card| card["kind"] == json!("tier2_approval_gate"))
+            .expect("the Tier 2 card")
+            .clone();
+        assert_eq!(card["answer_to"]["session_id"], "sess-T1", "{card}");
+        assert!(
+            card["answer_to"]["ask_id"].is_null(),
+            "a Tier 2 gate registers no ask id: {card}"
+        );
+    }
+
     // -- criterion 5: Quick Batch resolution -------------------------------
 
     #[tokio::test]
@@ -3522,6 +3616,7 @@ mod tests {
     fn degraded_card(card_id: &str, round: u32) -> AttentionCard {
         AttentionCard {
             card_id: card_id.to_string(),
+            answer_to: None,
             project_id: "project-1".to_string(),
             brief_id: "brief-1".to_string(),
             proposal_round: Some(round),

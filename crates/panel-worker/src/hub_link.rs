@@ -843,6 +843,14 @@ impl HubLink {
         self.lock(&self.pending_acks).push(cmd_id.into());
     }
 
+    /// The `cmd_id`s that will be retired on the next upload, in the order they were queued.
+    ///
+    /// The daemon's observability seam: "acknowledged" is a promise that the directive's work is
+    /// done, so what is *about* to be promised is worth being able to see.
+    pub fn pending_acks(&self) -> Vec<String> {
+        self.lock(&self.pending_acks).clone()
+    }
+
     // -- WAL queue ---------------------------------------------------------
 
     /// Persists `event` in the WAL queue and returns its envelope.

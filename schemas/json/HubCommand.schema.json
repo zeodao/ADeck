@@ -36,6 +36,18 @@
     "AttentionResolution": {
       "description": "The Commander's decision on an [`AttentionCard`].",
       "properties": {
+        "answer_to": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HumanAskIdentity"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The waiting agent ask the card carried, echoed back so the Worker can deliver the answer to\nexactly that ask ([`AttentionCard::answer_to`])."
+        },
         "card_id": {
           "description": "The card being resolved.",
           "type": "string"
@@ -277,6 +289,27 @@
           "type": "string"
         }
       ]
+    },
+    "HumanAskIdentity": {
+      "description": "The waiting agent ask an [`AttentionCard`] answers.\n\nA Stage 3 agent blocks inside `POST /ipc/v1/human/ask` until the Commander decides, and the\nWorker's `DecisionInbox` keys those waiters by an ask id that is meaningful only inside that\nprocess. Carrying both halves of the identity on the card — and echoing them back on the\n[`AttentionResolution`] — is what lets a `HubCommand::DecisionReply` be delivered to the ask\nthat is actually waiting, instead of the Worker guessing from a Hub-generated `card_id`.",
+      "properties": {
+        "ask_id": {
+          "default": null,
+          "description": "The Worker's local ask id for that session's `/ipc/v1/human/ask`.\n\nAbsent on a gate that blocks a tool call rather than a registered ask (a Tier 2 approval):\nsuch a card names its session, and the Worker delivers the decision to that session's oldest\nopen ask.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "session_id": {
+          "description": "The managed agent session that asked, as it appears in `PANEL_SESSION_ID`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id"
+      ],
+      "type": "object"
     },
     "ProposalAssumption": {
       "description": "A single premise of a proposal, tagged with whether the repository proved it.",

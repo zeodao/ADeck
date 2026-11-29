@@ -531,6 +531,26 @@ pub struct AttentionOption {
     pub description: String,
 }
 
+/// The waiting agent ask an [`AttentionCard`] answers.
+///
+/// A Stage 3 agent blocks inside `POST /ipc/v1/human/ask` until the Commander decides, and the
+/// Worker's `DecisionInbox` keys those waiters by an ask id that is meaningful only inside that
+/// process. Carrying both halves of the identity on the card — and echoing them back on the
+/// [`AttentionResolution`] — is what lets a `HubCommand::DecisionReply` be delivered to the ask
+/// that is actually waiting, instead of the Worker guessing from a Hub-generated `card_id`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct HumanAskIdentity {
+    /// The managed agent session that asked, as it appears in `PANEL_SESSION_ID`.
+    pub session_id: String,
+    /// The Worker's local ask id for that session's `/ipc/v1/human/ask`.
+    ///
+    /// Absent on a gate that blocks a tool call rather than a registered ask (a Tier 2 approval):
+    /// such a card names its session, and the Worker delivers the decision to that session's oldest
+    /// open ask.
+    #[serde(default)]
+    pub ask_id: Option<String>,
+}
+
 /// A structured human decision request shown in the Attention Inbox.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct AttentionCard {
@@ -544,6 +564,12 @@ pub struct AttentionCard {
     pub proposal_round: Option<u32>,
     /// The Stage 3 ticket this card belongs to, when ticket-scoped.
     pub ticket_id: Option<String>,
+    /// The waiting agent ask this card answers, when an agent is blocked on it.
+    ///
+    /// `None` for a card no session is waiting on (a Stage 2 gate, a Stage 4 sign-off), and for
+    /// cards stored before this field existed.
+    #[serde(default)]
+    pub answer_to: Option<HumanAskIdentity>,
     /// What kind of decision is requested.
     pub kind: AttentionKind,
     /// The card's urgency tier.
@@ -595,6 +621,10 @@ pub enum AttentionResolutionKind {
 pub struct AttentionResolution {
     /// The card being resolved.
     pub card_id: String,
+    /// The waiting agent ask the card carried, echoed back so the Worker can deliver the answer to
+    /// exactly that ask ([`AttentionCard::answer_to`]).
+    #[serde(default)]
+    pub answer_to: Option<HumanAskIdentity>,
     /// How the card left the inbox.
     pub resolution_kind: AttentionResolutionKind,
     /// The option the Commander chose, when the card offered options.
@@ -767,6 +797,7 @@ mod tests {
     fn sample_attention_card() -> AttentionCard {
         AttentionCard {
             card_id: "card-9".to_string(),
+            answer_to: None,
             project_id: "project-7".to_string(),
             brief_id: "brief-42".to_string(),
             proposal_round: Some(2),
@@ -1059,6 +1090,7 @@ mod tests {
     fn attention_resolution_round_trip_uses_snake_case_resolution_kind() {
         let resolution = AttentionResolution {
             card_id: "card-9".to_string(),
+            answer_to: None,
             resolution_kind: AttentionResolutionKind::Resolved,
             chosen_option_id: Some("approve".to_string()),
             open_question_answers: vec![QuestionAnswer {

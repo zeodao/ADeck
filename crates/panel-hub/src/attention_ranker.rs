@@ -24,31 +24,29 @@
 //! so a week-old card cannot outrank a fresh gate that unblocks the larger half of the DAG — it
 //! only guarantees an old card is never buried forever.
 //!
-//! ## Reconciliation with the module spec
+//! ## How the spec's constants become per-card factors
 //!
-//! `docs/specs/m2-panel-hub.md` §Implementation Decisions 1 writes the same score as
-//! `(W_block × N_downstream) + W_stage + W_quick/max(1, T_est_sec) + W_biz + min(W_age_max, α × T_wait_min)`,
-//! with `W_stage`, `W_quick` and `W_biz` as constants. This module implements the *card-scoped* form
-//! of it, and the difference is deliberate:
+//! `docs/specs/m2-panel-hub.md` writes the same score. The `W_stage`, `W_quick` and `W_biz` of the
+//! formula are the constants of [`RankerWeights`], and they multiply factors that are carried
+//! **per card** on `AttentionPriorityFactors`:
 //!
 //! * `AttentionPriorityFactors` carries a `stage_weight`, a `quick_win_speed` and a
-//!   `business_priority` **per card**, so the spec's constant weights are the multipliers of those
-//!   factors ([`RankerWeights`]). A constant-only `+ W_stage` cannot satisfy ticket 07's AC4, which
+//!   `business_priority`, so a constant-only `+ W_stage` would not satisfy ticket 07's AC4, which
 //!   requires the order to react to cards having different stage weights.
 //! * `quick_win_speed` is the already-inverted decision-speed term: the stage that opens a card
 //!   estimates how long the decision takes and stores `W_quick / max(1, T_est_sec)` there, so the
 //!   ranker needs no per-kind duration table. The value is 1.0 for a one-second confirmation and
 //!   0.2 for a Stage 4 review.
 //!
-//! The spec text is a read-only reference for this ticket and no `docs/adr/` exists to record the
-//! departure, so the reconciliation lives here.
+//! `docs/adr/0005-attention-score-is-an-additive-weighted-sum.md` records the shipped form and why
+//! each term is additive; `docs/specs/m2-panel-hub.md` and `GLOSSARY.md` §5 describe the same score.
 //!
-//! ## Module-map note
+//! ## Where the DAG algebra lives
 //!
-//! `docs/architecture.md` assigns the `Implement`-stage topological unlock to `workflow_engine` and
-//! the `N_downstream` count to it as well. Ticket 07's owned paths put both in this crate's
-//! `web_api::TicketScheduler` and here ([`TicketGraph`]); correcting `docs/architecture.md` is a
-//! follow-up outside this ticket's paths, so the map is restated in the modules that own the code.
+//! `docs/architecture.md` §M2 assigns the `Implement`-stage topological unlock and `DispatchTicket`
+//! to `web_api`'s [`TicketScheduler`](crate::web_api::TicketScheduler), and the `N_downstream` count
+//! read here ([`TicketGraph`]) is what both the unlock step and this ranker use. `workflow_engine`
+//! owns the Stage 2 decisions only.
 //!
 //! # Quick Batch
 //!
@@ -465,6 +463,7 @@ mod tests {
     fn card(card_id: &str, brief_id: &str, factors: AttentionPriorityFactors) -> AttentionCard {
         AttentionCard {
             card_id: card_id.to_string(),
+            answer_to: None,
             project_id: "project-1".to_string(),
             brief_id: brief_id.to_string(),
             proposal_round: None,
@@ -814,6 +813,7 @@ mod tests {
                 tier_two.clone(),
                 AttentionCard {
                     card_id: "gate-2".to_string(),
+                    answer_to: None,
                     ..tier_two
                 },
                 // One binary card on its own: no group even though the shape is common.

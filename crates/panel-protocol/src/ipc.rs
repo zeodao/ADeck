@@ -577,6 +577,7 @@ mod tests {
                 LocalIpcResponse::HumanAnswered(HumanAskAnswer {
                     resolution: crate::domain::AttentionResolution {
                         card_id: "card-9".to_string(),
+                        answer_to: None,
                         resolution_kind: crate::domain::AttentionResolutionKind::Resolved,
                         chosen_option_id: Some("reuse".to_string()),
                         open_question_answers: vec![],
@@ -876,6 +877,7 @@ mod tests {
         let response = LocalIpcResponse::HumanAnswered(HumanAskAnswer {
             resolution: crate::domain::AttentionResolution {
                 card_id: "card-9".to_string(),
+                answer_to: None,
                 resolution_kind: crate::domain::AttentionResolutionKind::Resolved,
                 chosen_option_id: Some("reuse".to_string()),
                 open_question_answers: vec![],

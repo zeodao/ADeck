@@ -59,6 +59,7 @@ export type AssumptionProvenance =
   | "inferred";
 
 export interface AttentionCard {
+  answer_to?: HumanAskIdentity | null;
   batch_group_id?: string | null;
   brief_id: string;
   card_id: string;
@@ -99,6 +100,7 @@ export interface AttentionPriorityFactors {
 }
 
 export interface AttentionResolution {
+  answer_to?: HumanAskIdentity | null;
   card_id: string;
   chosen_option_id?: string | null;
   note: string;
@@ -257,6 +259,11 @@ export interface HumanAskAnswer {
   resolution: AttentionResolution;
 }
 
+export interface HumanAskIdentity {
+  ask_id?: string | null;
+  session_id: string;
+}
+
 export interface HumanAskRequest {
   context: string;
   options: Array<string>;
@@ -267,6 +274,7 @@ export interface HumanAskRequest {
 }
 
 export interface HumanDecisionRequestedEvent {
+  ask_id: string;
   context: string;
   options: Array<string>;
   question: string;

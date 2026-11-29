@@ -34,7 +34,7 @@
    * 维护需求专属集成分支 `panel/<brief_id>/integration` 与进程内异步互斥锁 `IntegrationMergeLock`；
    * **Phase A（工票内自检）**：在工票独立读写 Worktree 中检查 `git diff --name-only` 是否 100% 位于 `ticket.owned_paths` 内，并顺序运行 `ticket.verify_cmds`；失败或越界时将脱敏尾日志回灌给 `pi` 自动修复（最多 `max_verify_retries = 3` 次），不打扰人类；
    * **Phase B（集成分支合流自检）**：Phase A 全绿后获取 `IntegrationMergeLock`，将集成分支最新头 Rebase/Merge 入当前工票并复跑 `ticket.verify_cmds`；若出现合并冲突或合流后测试破损，释放锁并将冲突/报错回灌给 `pi` 自愈，重走 Phase A → Phase B；通过后快进更新 `panel/<brief_id>/integration` 指针、销毁工票 Worktree 并上报 `TicketSucceeded`；
-   * **Stage 4 验收包生成**：所有工票完成后在集成分支运行 `global_acceptance_cmds`，提取 `git diff --stat`、公共契约签名级 diff 摘要（`ContractDiffSummary`）与测试证据链，经 `Sanitizer` 校验后上报 `AcceptanceBundle`，并在收到 `FinalizeAcceptance` 后完成本地合并或打 Tag 归档。
+   * **Stage 4 验收包生成**：所有工票完成后在集成分支运行 `global_acceptance_cmds`，提取 `git diff --stat`、公共契约签名级 diff 摘要（`ContractDiffSummary`）与测试证据链，经 `Sanitizer` 校验后上报 `AcceptanceBundle`，并在收到 `FinalizeAcceptance` 后完成本地合并或打 Tag 归档。**触发者是 Worker 自己**：协议里没有任何 `HubCommand` 要求生成验收包，因此每收到一张 `DispatchTicket` 就把该工票持久化为“本期应落地工票”（`~/.panel/worktrees/<project_id>/<brief_id>/expected/`），并在每次 `TicketSucceeded` 落地后与守护进程启动时调用 `VerifyLoop::accept_when_complete` 判定是否全部落地；期望集合来自磁盘上的持久记录而非进程内存，因此重启后一个已完成的验收包一定会被重新上报（见 `docs/adr/0007-stage-4-is-triggered-by-the-worker.md`）。
 
 ---
 

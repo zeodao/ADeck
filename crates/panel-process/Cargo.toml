@@ -8,6 +8,8 @@ description = "Shared OS process-group hygiene for every panel subprocess superv
 publish = false
 
 [dependencies]
+# The `Ctrl-C`/`SIGTERM` shutdown future both binaries select on.
+tokio = { version = "1", features = ["signal"] }
 
 [target.'cfg(unix)'.dependencies]
 # Process-group signalling. `nix` is a safe wrapper, which keeps every dependent crate free of
@@ -15,4 +17,6 @@ publish = false
 nix = { version = "0.29", features = ["signal"] }
 
 [dev-dependencies]
+# The shutdown test only needs a timer, not a signal.
+tokio = { version = "1", features = ["macros", "rt", "time"] }
 tempfile = "3"

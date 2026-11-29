@@ -144,7 +144,7 @@ flowchart TB
 * **定位**：受独立 Bearer Token 保护的外网高阶方案生成 MCP 服务。
 * **核心职责**：
   * `mcp_server`：暴露 `submit_solution`、`get_solution_status`、`refine_solution` 三个 MCP 工具。
-  * `token_auth`：独立 Bearer Token 鉴权与配额限流。**逐次调用的持久化审计日志尚未实现**：目前的观测手段是进程级诊断输出（鉴权失败、配额拒绝、任务状态迁移）与 `JobManager` 内的任务记录，`token_auth` 只校验摘要而不再持久化 `token_id`（见 `docs/adr/0004-mcp-invocation-audit-is-not-shipped.md`）。
+  * `token_auth`：独立 Bearer Token 鉴权与配额限流。**逐次调用的持久化审计日志尚未实现**：观测手段是进程级 `stderr` 诊断输出（鉴权失败、配额拒绝、以及每次任务状态迁移，见 `crates/solution-mcp/src/diagnostics.rs`）与 `JobManager` 内的任务记录；`token_auth` 只校验摘要，不持久化 `token_id`（见 `docs/adr/0004-mcp-invocation-audit-is-not-shipped.md`）。
   * `job_manager`：异步任务队列与超时管控，防止强推理长耗时拖垮 HTTP 连接。
   * `solution_backend`：定义 `SolutionBackend` Trait；首发实现 `AntigravitySdkBackend`（通过受控子进程协议调用 Python Antigravity SDK Runner，仅依据 `RequirementBrief` + `SanitizedRepoFacts` 独立生成显式标注 `inferred` 假设的 `McpProposal`），并支持切换 `LlmApiBackend` 或 `MockBackend`。
 * **详细规范**：参见 [m3-solution-mcp.md](file:///home/zd/panel/docs/specs/m3-solution-mcp.md)。

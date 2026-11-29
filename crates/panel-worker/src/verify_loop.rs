@@ -499,23 +499,11 @@ pub struct FinalizeOutcome {
 
 /// True when `path` is inside the ticket's `owned_paths` boundary.
 ///
-/// The check is [`panel_protocol::globs_overlap`] between the pattern and the path, which is exactly
-/// "some single path matches both": a concrete repository-relative path is a glob with no
-/// wildcards. Reusing the DAG validator's matcher is deliberate — Phase A must enforce the same
-/// boundary `TicketDAGDraft::validate` used to prove concurrent tickets cannot collide, and two
-/// independent glob implementations would eventually disagree.
-///
-/// A filename that itself contains `*` or `?` is therefore read as a pattern. That is a documented
-/// limit of the shared matcher rather than a Phase A rule: such a path would also have been matched
-/// as a pattern by the validator that approved the ticket.
-pub fn path_is_owned(owned_paths: &[String], path: &str) -> bool {
-    let path = path.trim();
-    !path.is_empty()
-        && owned_paths
-            .iter()
-            .filter(|pattern| !pattern.trim().is_empty())
-            .any(|pattern| panel_protocol::globs_overlap(pattern, path))
-}
+/// Phase A and the L1 `local_ipc` gate must enforce the *same* boundary — one blocks a write before
+/// it happens, the other rejects the diff after it — so both answer from
+/// [`crate::owned_paths::path_is_owned`], which delegates to [`panel_protocol::globs_overlap`]: the
+/// matcher `TicketDAGDraft::validate` used to prove concurrent tickets cannot collide.
+pub use crate::owned_paths::path_is_owned;
 
 /// The number of repair prompts a ticket may receive.
 ///
@@ -977,6 +965,86 @@ impl VerifyLoop {
         landed
     }
 
+    /// The durable record of the tickets one requirement is expected to land.
+    ///
+    /// Sibling of the landed-ticket ledger, for the same reason: Stage 4 has to know which tickets
+    /// complete a requirement, and "which tickets the Hub dispatched" is process memory that a
+    /// restart loses. The daemon records one file per dispatched ticket, so the expectation survives
+    /// a crash — and an expectation is the conservative direction, because a brief that still owes a
+    /// ticket is never signed off.
+    pub fn expected_ticket_dir(&self, project_id: &str, brief_id: &str) -> PathBuf {
+        self.worktrees
+            .worktrees_dir()
+            .join(project_id)
+            .join(brief_id)
+            .join("expected")
+    }
+
+    /// Record `ticket_id` as a ticket `brief_id` must land, durably and idempotently.
+    pub fn record_expected_ticket(
+        &self,
+        project_id: &str,
+        brief_id: &str,
+        ticket_id: &str,
+    ) -> Result<PathBuf, VerifyLoopError> {
+        if ticket_id.trim().is_empty() {
+            return Err(VerifyLoopError::InvalidRequest(
+                "an expected ticket needs an id, or Stage 4 can never be reached".to_string(),
+            ));
+        }
+        let dir = self.expected_ticket_dir(project_id, brief_id);
+        std::fs::create_dir_all(&dir).map_err(|source| VerifyLoopError::io(&dir, source))?;
+        // The file *name* is the identity, so a torn write can never contribute a half id; the body
+        // repeats it for anyone reading the directory by hand.
+        let path = dir.join(ticket_id);
+        std::fs::write(&path, ticket_id).map_err(|source| VerifyLoopError::io(&path, source))?;
+        Ok(path)
+    }
+
+    /// Every ticket `brief_id` is expected to land, in ticket-id order.
+    pub fn expected_ticket_ids(&self, project_id: &str, brief_id: &str) -> Vec<String> {
+        let dir = self.expected_ticket_dir(project_id, brief_id);
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return Vec::new();
+        };
+        let mut expected: Vec<String> = entries
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.path().is_file())
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .collect();
+        expected.sort();
+        expected
+    }
+
+    /// Every requirement of `project_id` that has a durable record of expected tickets.
+    ///
+    /// This is the startup-reconcile seam: a daemon that restarts after the last ticket landed has no
+    /// pending directive to react to, so it enumerates what it was told to expect and re-offers the
+    /// sign-off.
+    pub fn briefs_with_expectations(&self, project_id: &str) -> Vec<String> {
+        let root = self.worktrees.worktrees_dir().join(project_id);
+        let Ok(entries) = std::fs::read_dir(&root) else {
+            return Vec::new();
+        };
+        let mut briefs: Vec<String> = entries
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.path().join("expected").is_dir())
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .collect();
+        briefs.sort();
+        briefs
+    }
+
+    /// Forget the expected-ticket ledger, for an explicit fresh Stage 3 run.
+    pub fn clear_expected_tickets(&self, project_id: &str, brief_id: &str) -> std::io::Result<()> {
+        let dir = self.expected_ticket_dir(project_id, brief_id);
+        match std::fs::remove_dir_all(&dir) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Forget a requirement's durable ledger, for an explicit fresh Stage 3 run.
     pub fn clear_ticket_ledger(&self, project_id: &str, brief_id: &str) -> std::io::Result<()> {
         let dir = self.ticket_ledger_dir(project_id, brief_id);
@@ -1077,6 +1145,14 @@ impl VerifyLoop {
             .map_err(|error| {
                 VerifyLoopError::InvalidRequest(format!(
                     "the landed-ticket ledger could not be cleared: {error}"
+                ))
+            })?;
+        // The expected-ticket set belongs to the abandoned run: the new run re-dispatches its own,
+        // and keeping the old set would let Stage 4 wait for a ticket that is no longer planned.
+        self.clear_expected_tickets(&request.project_id, &request.brief_id)
+            .map_err(|error| {
+                VerifyLoopError::InvalidRequest(format!(
+                    "the expected-ticket ledger could not be cleared: {error}"
                 ))
             })?;
         self.progress
@@ -1183,7 +1259,6 @@ impl VerifyLoop {
     }
 
     /// The Phase A → Phase B loop for one ticket, with the repair edges.
-    #[allow(clippy::too_many_arguments)]
     async fn drive_ticket(
         &self,
         request: &TicketRunRequest,
@@ -1830,6 +1905,47 @@ impl VerifyLoop {
             },
         ))?;
         Ok(Stage4Acceptance { bundle, envelope })
+    }
+
+    /// Build the brief's Stage 4 bundle **if** every ticket it is expected to land has landed.
+    ///
+    /// This is the trigger the shipped binaries were missing: nothing in the protocol asks for a
+    /// bundle, so the daemon offers one after each landing and once at startup, and this call
+    /// decides whether the requirement is complete. The expected set comes from the durable ledger
+    /// ([`Self::expected_ticket_ids`]), never from the tickets this process happens to remember.
+    ///
+    /// `Ok(None)` is the normal answer and means "not complete yet" — no tickets expected, or at
+    /// least one still owed — so callers do not have to interpret a refusal.
+    pub async fn accept_when_complete(
+        &self,
+        project_id: &str,
+        brief_id: &str,
+        target_branch: &str,
+        global_acceptance_cmds: &[String],
+    ) -> Result<Option<Stage4Acceptance>, VerifyLoopError> {
+        let expected_ticket_ids = self.expected_ticket_ids(project_id, brief_id);
+        if expected_ticket_ids.is_empty() {
+            return Ok(None);
+        }
+        let request = Stage4Request {
+            project_id: project_id.to_string(),
+            brief_id: brief_id.to_string(),
+            target_branch: target_branch.to_string(),
+            global_acceptance_cmds: global_acceptance_cmds.to_vec(),
+            expected_ticket_ids,
+        };
+        match self.stage4_accept(request).await {
+            Ok(acceptance) => Ok(Some(acceptance)),
+            Err(VerifyLoopError::TicketsIncomplete { missing, .. }) => {
+                // Not an error: the requirement is simply still in progress.
+                eprintln!(
+                    "panel-worker: {brief_id} is not ready for sign-off; still waiting on {}",
+                    missing.join(", ")
+                );
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Finish the accepted requirement locally: merge the integration branch into `target_branch`,
@@ -3804,6 +3920,179 @@ mod tests {
                 .await,
             Err(VerifyLoopError::TicketsIncomplete { missing, .. }) if missing == vec!["T2".to_string()]
         ));
+    }
+
+    // -- the Stage 4 trigger -----------------------------------------------
+
+    /// The expectation ledger is what makes "is this requirement complete?" answerable by a process
+    /// that landed none of the tickets: it is written at dispatch time, and read back by a new loop.
+    #[tokio::test]
+    async fn the_expected_ticket_ledger_survives_a_restart() {
+        let repo = TempRepo::init();
+        let first = verify_loop(
+            &repo,
+            ScriptedDriver::new(Arc::new(Diary::default())),
+            Arc::new(RecordingSink::default()),
+        );
+        assert!(
+            first.expected_ticket_ids(PROJECT_ID, BRIEF_ID).is_empty(),
+            "a requirement nobody dispatched expects nothing"
+        );
+
+        first
+            .record_expected_ticket(PROJECT_ID, BRIEF_ID, "T2")
+            .expect("T2 is expected");
+        first
+            .record_expected_ticket(PROJECT_ID, BRIEF_ID, "T1")
+            .expect("T1 is expected");
+        // Idempotent: a re-delivered directive must not duplicate the expectation.
+        first
+            .record_expected_ticket(PROJECT_ID, BRIEF_ID, "T1")
+            .expect("T1 is expected twice");
+
+        let restarted = verify_loop(
+            &repo,
+            ScriptedDriver::new(Arc::new(Diary::default())),
+            Arc::new(RecordingSink::default()),
+        );
+        assert_eq!(
+            restarted.expected_ticket_ids(PROJECT_ID, BRIEF_ID),
+            vec!["T1".to_string(), "T2".to_string()],
+            "the expectation is on disk, in ticket-id order"
+        );
+        assert_eq!(
+            restarted.briefs_with_expectations(PROJECT_ID),
+            vec![BRIEF_ID.to_string()],
+            "the startup reconcile finds the requirement to re-offer"
+        );
+
+        restarted
+            .clear_expected_tickets(PROJECT_ID, BRIEF_ID)
+            .expect("cleared");
+        assert!(restarted
+            .expected_ticket_ids(PROJECT_ID, BRIEF_ID)
+            .is_empty());
+        assert!(restarted.briefs_with_expectations(PROJECT_ID).is_empty());
+    }
+
+    /// The trigger itself: no `HubCommand` asks for a bundle, so `accept_when_complete` is what
+    /// makes Stage 4 reachable. It refuses while a ticket is still owed and produces the bundle —
+    /// with the `AcceptanceBundleReady` event the Hub is waiting for — once the last one lands.
+    #[tokio::test]
+    async fn accept_when_complete_waits_for_every_expected_ticket_then_bundles() {
+        let repo = TempRepo::init();
+        let sink = Arc::new(RecordingSink::default());
+        let driver = ScriptedDriver::new(Arc::new(Diary::default())).with_steps(
+            "T1",
+            vec![Step::write(vec![(
+                "crates/demo/src/lib.rs",
+                "pub fn base() -> u64 {\n    1\n}\n\npub fn extra() -> u32 {\n    2\n}\n",
+            )])],
+        );
+        let loop_ = verify_loop(&repo, driver, Arc::clone(&sink));
+        loop_
+            .start_stage3(&stage3_request(&repo))
+            .await
+            .expect("start");
+
+        // Nothing was dispatched, so nothing is expected and nothing is offered.
+        assert!(loop_
+            .accept_when_complete(PROJECT_ID, BRIEF_ID, "main", &[])
+            .await
+            .expect("no expectation is not a failure")
+            .is_none());
+
+        loop_
+            .record_expected_ticket(PROJECT_ID, BRIEF_ID, "T1")
+            .expect("T1 is expected");
+        loop_
+            .record_expected_ticket(PROJECT_ID, BRIEF_ID, "T2")
+            .expect("T2 is expected");
+
+        // T1 lands: the requirement still owes T2, so no bundle is offered.
+        loop_
+            .run_ticket(TicketRunRequest::new(
+                PROJECT_ID,
+                ticket(
+                    "T1",
+                    &["crates/demo/**"],
+                    &["grep -q 'pub fn extra' crates/demo/src/lib.rs"],
+                ),
+            ))
+            .await
+            .expect("T1 lands");
+        assert!(
+            loop_
+                .accept_when_complete(PROJECT_ID, BRIEF_ID, "main", &[])
+                .await
+                .expect("an incomplete requirement is not an error")
+                .is_none(),
+            "T2 has not landed, so the brief cannot be signed off"
+        );
+        assert!(
+            sink.events()
+                .iter()
+                .all(|event| !matches!(event, WorkerEvent::AcceptanceBundleReady(_))),
+            "no bundle is queued before the last ticket lands"
+        );
+
+        // A restart lands T2 — the process that finally completes the brief never saw T1.
+        let restarted = verify_loop(
+            &repo,
+            ScriptedDriver::new(Arc::new(Diary::default())).with_steps(
+                "T2",
+                vec![Step::write(vec![("README.md", "baseline\nusage\n")])],
+            ),
+            Arc::clone(&sink),
+        );
+        restarted
+            .start_stage3(&stage3_request(&repo))
+            .await
+            .expect("resume");
+        restarted
+            .run_ticket(TicketRunRequest::new(
+                PROJECT_ID,
+                ticket("T2", &["README.md"], &["grep -q usage README.md"]),
+            ))
+            .await
+            .expect("T2 lands");
+
+        let acceptance = restarted
+            .accept_when_complete(
+                PROJECT_ID,
+                BRIEF_ID,
+                "main",
+                &["grep -q 'pub fn extra' crates/demo/src/lib.rs".to_string()],
+            )
+            .await
+            .expect("the last landing completes the requirement")
+            .expect("a bundle is offered");
+        assert_eq!(acceptance.bundle.brief_id, BRIEF_ID);
+        assert_eq!(
+            acceptance.bundle.ticket_reports.len(),
+            4,
+            "T1 and T2, each with Phase A and Phase B"
+        );
+        assert!(acceptance
+            .bundle
+            .ticket_reports
+            .iter()
+            .all(|report| report.passed));
+        assert!(
+            sink.events()
+                .iter()
+                .any(|event| matches!(event, WorkerEvent::AcceptanceBundleReady(_))),
+            "the bundle is queued for the Hub: {:?}",
+            sink.events()
+        );
+
+        // Offering it again is safe: the Hub's `enter_accept_stage` is a compare-and-set, so a
+        // reconcilled re-offer is absorbed rather than opening a second sign-off card.
+        assert!(restarted
+            .accept_when_complete(PROJECT_ID, BRIEF_ID, "main", &[])
+            .await
+            .expect("a re-offer is not a failure")
+            .is_some());
     }
 
     /// AC 1 says Stage 3 "creates **or resets**" the integration branch: a deliberate re-run starts
