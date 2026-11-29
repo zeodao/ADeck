@@ -229,6 +229,34 @@ describe("SpecStudio", () => {
     });
   });
 
+  describe("Stage 1 guards", () => {
+    test("a brief the snapshot does not hold is a loading state, not a fresh draft", async () => {
+      // Freezing from here would mint a second brief for a requirement that already has one, so the
+      // named-but-unknown brief renders no form at all.
+      await mountStudio({ briefId: "brief-unknown" });
+
+      expect(screen.getByTestId("brief-pending")).toHaveTextContent(/brief-unknown/);
+      expect(screen.queryByRole("button", { name: /freeze brief/i })).toBeNull();
+      expect(screen.queryByLabelText(/^title$/i)).toBeNull();
+    });
+
+    test("a project the Hub has not scanned yet waits instead of rendering an empty form", async () => {
+      // The baseline the Stage 1 form reads is `state.projectsById`, i.e. the projects list.
+      const hub = studioHub().reply("GET", PROJECTS_PATH, [
+        { ...PROJECT, baseline_facts: null, baseline_commit_sha: null },
+      ]);
+      const client = new PanelClient({ fetch: hub.fetch });
+      const store = new SseStore({ client, createEventSource: new MockEventSourceFactory().create });
+      await store.connect();
+      render(
+        <SpecStudio client={client} store={store} projectId="project-1" briefId={null} now={() => NOW} />,
+      );
+
+      expect(screen.getByText(/waiting for this project's baseline scan/i)).toBeTruthy();
+      expect(screen.queryByRole("button", { name: /freeze brief/i })).toBeNull();
+    });
+  });
+
   describe("Stage 2 · conclusion-first review", () => {
     test("renders the reality-check bar, the synthesized proposal and the evidence-backed rejections", async () => {
       await mountStudio();

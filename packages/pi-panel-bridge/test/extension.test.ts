@@ -203,6 +203,64 @@ test("managed: a full session emits 0 heartbeats, unmanaged: it emits the sessio
   }
 });
 
+test("PANEL_TICKET_ID reaches the Worker on the ask, which is how the Hub finds the blocked ticket", async () => {
+  // The Worker injects `PANEL_TICKET_ID` (`panel-worker::drivers::pi::panel_environment`); the bridge
+  // stamps it on every ask, and the Hub resolves the ticket through it. Without the middle link the
+  // ask arrives as `unbound` and no card reaches the Attention Inbox.
+  const server = await FakeIpcServer.start(() => ({
+    status: 200,
+    body: {
+      type: "human_answered",
+      data: {
+        resolution: {
+          card_id: "card-1",
+          answer_to: { session_id: "sess-7", ask_id: "ask-1" },
+          resolution_kind: "option_selected",
+          chosen_option_id: "keep the helper",
+          open_question_answers: [],
+          resolved_by: "commander",
+          resolved_at_ms: 1,
+        },
+      },
+    },
+  }));
+  try {
+    const host = new FakeExtensionHost();
+    piPanelBridge(asHost(host), {
+      env: env({
+        PANEL_SESSION_ID: "sess-7",
+        PANEL_PROFILE: "stage3_ticket",
+        PANEL_IPC_URL: server.baseUrl,
+      }),
+      cwd: worktree,
+    });
+    const tool = host.tools.get("ask_human_decision");
+    assert.ok(tool !== undefined);
+
+    await tool.execute(
+      "call-1",
+      {
+        question: "Reuse the existing glob helper for this ticket?",
+        options: ["keep the helper", "write a second one"],
+        recommended_option: "keep the helper",
+        context: "the helper already normalises both patterns",
+      },
+      undefined,
+      undefined,
+      toolContext(worktree),
+    );
+
+    const [ask] = server.requestsTo("/ipc/v1/human/ask");
+    assert.equal(
+      (ask?.body as { data?: { ticket_id?: string } }).data?.ticket_id,
+      "15",
+      `the ask must carry the ticket the session is implementing: ${JSON.stringify(ask?.body)}`,
+    );
+  } finally {
+    await server.stop();
+  }
+});
+
 test("a stage2 profile without PANEL_SESSION_ID cannot reach the Worker", async () => {
   const host = new FakeExtensionHost();
   piPanelBridge(asHost(host), {

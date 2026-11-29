@@ -83,15 +83,15 @@ pub use auth::{
 pub use db::{Db, DbError};
 pub use mcp_client::{BlindMcpClient, McpCallPolicy, McpJobTicket};
 pub use web_api::{
-    attention_inbox, batch_resolve_route, brief_detail_route, create_brief_route,
-    create_project_route, event_stream, integration_branch, list_briefs_route, list_projects_route,
-    project_detail_route, resolve_card_route, AttentionInboxResponse, BatchResolveReply,
-    BatchResolveRequest, BriefDetailResponse, BriefSummary, CreateBriefReply, CreateBriefRequest,
-    CreateProjectRequest, EventBus, HubEvent, ProjectDetailResponse, ProjectResponse,
-    ResolveCardRequest, ResolveReply, RoundResponse, SchedulerConfig, TicketResponse,
-    TicketScheduler, WebError, WebRuntime, CARD_OPTION_ACCEPT_AND_MERGE,
-    CARD_OPTION_ACCEPT_AND_TAG, CARD_OPTION_TIER2_APPROVE, CARD_OPTION_TIER2_DENY,
-    DEFAULT_MAX_VERIFY_RETRIES, DEFAULT_TARGET_BRANCH, EVENT_BUS_CAPACITY,
+    acceptance_bundle_route, attention_inbox, batch_resolve_route, brief_detail_route,
+    create_brief_route, create_project_route, event_stream, integration_branch, list_briefs_route,
+    list_projects_route, project_detail_route, resolve_card_route, AcceptanceBundleResponse,
+    AttentionInboxResponse, BatchResolveReply, BatchResolveRequest, BriefDetailResponse,
+    BriefSummary, CreateBriefReply, CreateBriefRequest, CreateProjectRequest, EventBus, HubEvent,
+    ProjectDetailResponse, ProjectResponse, ResolveCardRequest, ResolveReply, RoundResponse,
+    SchedulerConfig, TicketResponse, TicketScheduler, WebError, WebRuntime,
+    CARD_OPTION_ACCEPT_AND_MERGE, CARD_OPTION_ACCEPT_AND_TAG, CARD_OPTION_TIER2_APPROVE,
+    CARD_OPTION_TIER2_DENY, DEFAULT_MAX_VERIFY_RETRIES, DEFAULT_TARGET_BRANCH, EVENT_BUS_CAPACITY,
 };
 pub use worker_gateway::{
     clamp_timeout_secs, poll_commands, reconcile, session_binding, submit_events, EventsAccepted,
@@ -437,6 +437,10 @@ pub fn router(state: AppState) -> Router {
             post(create_brief_route).get(list_briefs_route),
         )
         .route("/api/v1/briefs/{brief_id}", get(brief_detail_route))
+        .route(
+            "/api/v1/briefs/{brief_id}/acceptance-bundle",
+            get(acceptance_bundle_route),
+        )
         .route("/api/v1/attention-inbox", get(attention_inbox))
         .route(
             "/api/v1/attention-inbox/{card_id}/resolve",

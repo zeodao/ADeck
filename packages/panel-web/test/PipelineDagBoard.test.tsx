@@ -13,11 +13,12 @@ import type { ReactElement } from "react";
 import { useSyncExternalStore } from "react";
 import { afterEach, describe, expect, test } from "vitest";
 
-import type { AcceptanceBundle, AttentionCard } from "../src/api/client";
+import type { AttentionCard } from "../src/api/client";
 import { PanelClient } from "../src/api/client";
 import { SseStore } from "../src/api/sse_store";
 import { PipelineDagBoard } from "../src/views/PipelineDagBoard";
 import {
+  acceptanceBundle,
   attentionCard,
   briefDetail,
   briefSummary,
@@ -78,57 +79,18 @@ function layerTicketIds(depth: number): (string | null)[] {
 }
 
 /** One ticket with the status a test is about. */
-function ticket(ticketId: string, dependsOn: string[], status: TicketResponse["status"]): TicketResponse {
+function ticket(
+  ticketId: string,
+  dependsOn: string[],
+  status: TicketResponse["status"],
+  overrides: Partial<TicketResponse> = {},
+): TicketResponse {
   return ticketResponse({
     ticket_id: ticketId,
     status,
     depends_on: dependsOn,
-  });
-}
-
-/** The sanitized Stage 4 bundle, as `panel-worker`'s `verify_loop` builds one. */
-function acceptanceBundle(overrides: Partial<AcceptanceBundle> = {}): AcceptanceBundle {
-  return {
-    brief_id: "brief-1",
-    project_id: "project-1",
-    integration_branch: "panel/brief-1/integration",
-    head_commit_sha: "c0ffee1",
-    generated_at_ms: 9_000,
-    file_diffs: [
-      { path: "packages/panel-web/src/App.tsx", additions: 12, deletions: 3 },
-      { path: "packages/panel-web/src/views/PipelineDagBoard.tsx", additions: 240, deletions: 0 },
-    ],
-    contract_diffs: [
-      {
-        path: "packages/panel-web/src/api/client.ts",
-        item_path: "pub fn resolve_card",
-        change: "signature_changed",
-        before_signature: "fn resolve_card(card_id: &str)",
-        after_signature: "fn resolve_card(card_id: &str, target_branch: Option<String>)",
-      },
-    ],
-    ticket_reports: [
-      {
-        ticket_id: "T1",
-        phase: "phase_a",
-        passed: true,
-        ran_at_ms: 8_000,
-        results: [
-          { command: "cargo clippy -p panel-web -- -D warnings", exit_code: 0, duration_ms: 1_200, log_tail: "" },
-        ],
-      },
-    ],
-    global_verify_report: {
-      ticket_id: null,
-      phase: "global_acceptance",
-      passed: false,
-      ran_at_ms: 8_500,
-      results: [
-        { command: "bash scripts/test-all.sh", exit_code: 2, duration_ms: 42_000, log_tail: "2 tests failed" },
-      ],
-    },
     ...overrides,
-  };
+  });
 }
 
 /** The Stage 4 sign-off card the Hub opens when the bundle arrives. */
@@ -187,8 +149,7 @@ describe("PipelineDagBoard", () => {
     expect(screen.getByTestId("dag-layer-0")).toHaveTextContent("Layer 0");
   });
 
-  test("the board follows the requirement the Commander picks when a project has two", async () => {
-    const user = userEvent.setup();
+  test("the board follows the requirement the shell selects when a project has two", async () => {
     const hub = new MockHub()
       .reply("GET", INBOX_PATH, { cards: [], batches: [], generated_at_ms: 10 })
       .reply("GET", PROJECTS_PATH, [projectResponse()])
@@ -213,12 +174,13 @@ describe("PipelineDagBoard", () => {
       );
     const { store } = await live(hub);
 
-    renderBoard(store);
+    // The shell's requirement picker (`App.tsx`) owns the choice; the board renders what it is given.
+    const { rerender } = renderBoard(store);
     expect(layerTicketIds(0)).toEqual(["A1"]);
 
-    await user.selectOptions(screen.getByLabelText(/requirement/i), "brief-2");
+    rerender(<PipelineDagBoard state={store.getState()} briefId="brief-2" />);
 
-    await eventually(() => expect(layerTicketIds(0)).toEqual(["B1"]));
+    await waitFor(() => expect(layerTicketIds(0)).toEqual(["B1"]));
   });
 
   test("names each node's lifecycle state, including both verification phases", async () => {
@@ -283,10 +245,13 @@ describe("PipelineDagBoard", () => {
     expect(screen.getByTestId("merge-lock")).toHaveTextContent("free");
   });
 
-  test("shows the auto-repair count against the ticket's own retry ceiling", async () => {
-    const { store } = await live(scriptedHub([ticket("T1", [], "verifying_ticket")]));
+  test("shows the persisted auto-repair count against the ticket's own retry ceiling", async () => {
+    // The count is the Hub's own persisted row field (`tickets.retry_count`), never a view guess.
+    const { store } = await live(
+      scriptedHub([ticket("T1", [], "verifying_ticket", { retry_count: 2 })]),
+    );
 
-    renderBoard(store, { retryCounts: { T1: 2 } });
+    renderBoard(store);
 
     expect(screen.getByTestId("ticket-retries-T1")).toHaveTextContent("retry 2 / 3");
   });

@@ -57,6 +57,13 @@ pub const PANEL_IPC_TOKEN: &str = "PANEL_IPC_TOKEN";
 /// The environment variable carrying a Stage 3 ticket's owned globs as a JSON array.
 pub const PANEL_OWNED_PATHS: &str = "PANEL_OWNED_PATHS";
 
+/// The environment variable naming the ticket a ticket-scoped session implements.
+///
+/// The L1 `pi-panel-bridge` stamps it on every `ask_human_decision` and Tier 2 gate check, which is
+/// how the Hub's `on_human_decision_requested` finds the ticket that is blocked. Omitting it is not
+/// cosmetic: the ask arrives as `unbound`, no ticket matches, and the Commander never sees the card.
+pub const PANEL_TICKET_ID: &str = "PANEL_TICKET_ID";
+
 /// The `pi` mode flag value that selects the JSONL RPC protocol.
 const RPC_MODE: &str = "rpc";
 
@@ -174,6 +181,8 @@ pub fn command_args(cfg: &SpawnConfig) -> Vec<String> {
 ///
 /// `PANEL_OWNED_PATHS` is a JSON array of glob strings, which is what the L1 bridge parses; it is
 /// omitted entirely for Stage 2 sessions, whose boundary is the tool allowlist instead.
+/// `PANEL_TICKET_ID` follows the session's ticket scope for the same reason: a Stage 2 session is not
+/// working on one ticket, so claiming one would let the Hub attribute its asks to the wrong ticket.
 pub fn panel_environment(cfg: &SpawnConfig) -> Vec<(String, String)> {
     let mut environment = vec![
         (PANEL_SESSION_ID.to_owned(), cfg.session_id.clone()),
@@ -184,6 +193,12 @@ pub fn panel_environment(cfg: &SpawnConfig) -> Vec<(String, String)> {
         (PANEL_IPC_URL.to_owned(), cfg.ipc_url.clone()),
         (PANEL_IPC_TOKEN.to_owned(), cfg.ipc_token.clone()),
     ];
+    // A ticket-scoped session owes the bridge its ticket id: that is the identity the Hub resolves
+    // an ask or a Tier 2 gate check through. It is only set for such a session, and the test below
+    // pins it to the `Stage3Ticket` profile's own ticket so the two cannot drift.
+    if let Some(ticket_id) = &cfg.ticket_id {
+        environment.push((PANEL_TICKET_ID.to_owned(), ticket_id.clone()));
+    }
     if let Some(owned_paths) = cfg.profile.owned_paths() {
         let encoded = serde_json::to_string(owned_paths).expect("a Vec<String> always serializes");
         environment.push((PANEL_OWNED_PATHS.to_owned(), encoded));
@@ -512,6 +527,7 @@ mod tests {
             SpawnConfig {
                 session_id: SESSION_ID.to_owned(),
                 cwd: self.dir.path().to_path_buf(),
+                ticket_id: ticket_of(&profile),
                 profile,
                 ipc_url: "http://127.0.0.1:43117".to_owned(),
                 ipc_token: "ipc-token-abc123".to_owned(),
@@ -542,10 +558,21 @@ mod tests {
         SpawnConfig {
             session_id: SESSION_ID.to_owned(),
             cwd: PathBuf::from("/tmp/worktree"),
+            ticket_id: ticket_of(&profile),
             profile,
             ipc_url: "http://127.0.0.1:43117".to_owned(),
             ipc_token: "ipc-token-abc123".to_owned(),
             pi_binary_path: PathBuf::from("/usr/local/bin/pi"),
+        }
+    }
+
+    /// The ticket a profile names, if it names one. Production spells the pair out at the one call
+    /// site that knows both (`verify_loop`); the tests derive it so a config that disagreed with its
+    /// profile would fail the environment assertions instead of passing quietly.
+    fn ticket_of(profile: &AgentSessionProfile) -> Option<String> {
+        match profile {
+            AgentSessionProfile::Stage3Ticket { ticket_id, .. } => Some(ticket_id.clone()),
+            AgentSessionProfile::Stage2ReadOnly { .. } => None,
         }
     }
 
@@ -624,6 +651,10 @@ mod tests {
             !env.contains_key(PANEL_OWNED_PATHS),
             "a read-only session has no write boundary to declare"
         );
+        assert!(
+            !env.contains_key(PANEL_TICKET_ID),
+            "a Stage 2 session implements no ticket, so it must not claim one"
+        );
     }
 
     #[test]
@@ -662,6 +693,26 @@ mod tests {
             vec!["--mode", "rpc"],
             "a Stage 3 session keeps the full tool set, extension tools included"
         );
+    }
+
+    /// The escalation path's first link: the bridge can only stamp an ask with the ticket it is
+    /// implementing if the Worker put that ticket in the child's environment.
+    #[test]
+    fn stage3_ticket_injects_the_ticket_id_the_bridge_stamps_on_an_ask() {
+        let cfg = probe_config(stage3());
+        let env = env_map(&cfg);
+        assert_eq!(
+            env.get(PANEL_TICKET_ID).map(String::as_str),
+            Some("14"),
+            "PANEL_TICKET_ID is what the L1 bridge reads"
+        );
+        // The profile and the field are two spellings of one fact; they must never disagree.
+        match &cfg.profile {
+            AgentSessionProfile::Stage3Ticket { ticket_id, .. } => {
+                assert_eq!(env.get(PANEL_TICKET_ID), Some(ticket_id))
+            }
+            other => panic!("expected a Stage3Ticket profile, got {other:?}"),
+        }
     }
 
     // ----- real child process ----------------------------------------------------------------
@@ -723,6 +774,11 @@ mod tests {
         assert!(env
             .iter()
             .any(|line| line == &format!("{PANEL_PROFILE}=stage3_ticket")));
+        assert!(
+            env.iter()
+                .any(|line| line == &format!("{PANEL_TICKET_ID}=14")),
+            "the child process must receive the ticket it is implementing: {env:?}"
+        );
 
         drop(session);
     }

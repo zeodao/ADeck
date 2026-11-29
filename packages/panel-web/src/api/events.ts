@@ -46,6 +46,7 @@ import type {
   RoundResponse,
   TicketResponse,
 } from "./hub_rest";
+import { isRecord } from "../lib/record";
 
 /**
  * A validator and type declaration in one: it checks the fields the reducer dereferences and returns
@@ -354,8 +355,4 @@ export function parseFrame(eventName: string, raw: string): HubEvent | null {
 function hubEventKind(name: string): HubEventKind | null {
   if (Object.hasOwn(EVENT_ALIASES, name)) return EVENT_ALIASES[name] ?? null;
   return Object.hasOwn(FRAMES, name) ? (name as HubEventKind) : null;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null;
 }

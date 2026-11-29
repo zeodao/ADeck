@@ -11,6 +11,7 @@
 //! | `POST /api/v1/projects/{project_id}/briefs` | freeze a `RequirementBrief` and open Stage 2 |
 //! | `GET /api/v1/projects/{project_id}/briefs` | the project's briefs |
 //! | `GET /api/v1/briefs/{brief_id}` | one brief: its round, report, DAG and open cards |
+//! | `GET /api/v1/briefs/{brief_id}/acceptance-bundle` | the persisted Stage 4 `AcceptanceBundle` the sign-off reviews |
 //! | `GET /api/v1/attention-inbox` | the open `AttentionCard`s, ranked by ROI, plus their Quick Batches |
 //! | `POST /api/v1/attention-inbox/{card_id}/resolve` | one Commander decision |
 //! | `POST /api/v1/attention-inbox/batch-resolve` | one Quick Batch decision |
@@ -442,6 +443,11 @@ pub struct TicketResponse {
     pub depends_on: Vec<String>,
     /// The frozen work item.
     pub spec: TicketSpec,
+    /// How many self-repair rounds the Hub has recorded for the ticket
+    /// (`tickets.retry_count`, `GLOSSARY.md` §4 Phase A). The console reads this instead of guessing
+    /// a count per node; the Worker's own Phase A counter reaches it once the Hub writes the column
+    /// on a repair, which is the M4→M2 follow-up recorded in `docs/adr/0008`.
+    pub retry_count: u32,
     /// The commit it landed as, once `Succeeded`.
     pub integration_commit_sha: Option<String>,
 }
@@ -1507,6 +1513,16 @@ pub struct AttentionInboxResponse {
     pub generated_at_ms: i64,
 }
 
+/// `GET /api/v1/briefs/{brief_id}/acceptance-bundle`: the sanitized Stage 4 package the Worker
+/// uploaded, so the console can render AC2's file statistics, contract diffs and verify exit codes.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct AcceptanceBundleResponse {
+    /// The requirement the bundle proves.
+    pub brief_id: String,
+    /// The sanitized bundle, or `None` before the Worker has offered one (no sign-off yet).
+    pub bundle: Option<AcceptanceBundle>,
+}
+
 /// The Hub's Web-side runtime: the inbox, the decision router, the Stage 3/4 scheduler and the SSE
 /// bus, composed over one [`Db`] and one [`WorkerGateway`].
 #[derive(Clone)]
@@ -1764,6 +1780,7 @@ impl WebRuntime {
                 status: ticket.status,
                 depends_on: ticket.depends_on,
                 spec: ticket.spec,
+                retry_count: ticket.retry_count,
                 integration_commit_sha: ticket.integration_commit_sha,
             })
             .collect();
@@ -1786,6 +1803,25 @@ impl WebRuntime {
             }),
             tickets,
             open_cards,
+        })
+    }
+
+    /// The Stage 4 `AcceptanceBundle` a Worker uploaded for `brief_id`.
+    ///
+    /// The bundle is the persisted one (`briefs.acceptance_bundle_json`, written when
+    /// `WorkerEvent::AcceptanceBundleReady` opened the sign-off card), so a reloaded console renders
+    /// the same evidence that card was created from. An unknown brief is an error; a known brief
+    /// with no bundle is an explicit `null` rather than an empty bundle that would look like proof.
+    pub async fn acceptance_bundle(
+        &self,
+        brief_id: &str,
+    ) -> Result<AcceptanceBundleResponse, HubError> {
+        if self.db.brief(brief_id).await?.is_none() {
+            return Err(HubError::UnknownBrief(brief_id.to_string()));
+        }
+        Ok(AcceptanceBundleResponse {
+            brief_id: brief_id.to_string(),
+            bundle: self.db.acceptance_bundle(brief_id).await?,
         })
     }
 
@@ -2229,6 +2265,15 @@ pub async fn brief_detail_route(
     _session: WebSession,
 ) -> Result<Json<BriefDetailResponse>, WebError> {
     Ok(Json(state.web.brief_detail(&brief_id).await?))
+}
+
+/// `GET /api/v1/briefs/{brief_id}/acceptance-bundle`: the sanitized Stage 4 package.
+pub async fn acceptance_bundle_route(
+    State(state): State<AppState>,
+    Path(brief_id): Path<String>,
+    _session: WebSession,
+) -> Result<Json<AcceptanceBundleResponse>, WebError> {
+    Ok(Json(state.web.acceptance_bundle(&brief_id).await?))
 }
 
 /// `GET /api/v1/attention-inbox`: the open cards, ranked, with their Quick Batches.
@@ -2914,6 +2959,22 @@ mod tests {
             card_id
         }
 
+        /// The lifecycle state the Hub has stored for `ticket_id` of this harness's brief.
+        async fn ticket_status(&self, ticket_id: &str) -> String {
+            let (status, body) = self
+                .get_json(&format!("/api/v1/briefs/{}", self.brief.brief_id))
+                .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            body["tickets"]
+                .as_array()
+                .expect("tickets")
+                .iter()
+                .find(|ticket| ticket["ticket_id"] == json!(ticket_id))
+                .and_then(|ticket| ticket["status"].as_str())
+                .unwrap_or_else(|| panic!("no stored ticket {ticket_id}: {body}"))
+                .to_string()
+        }
+
         /// The id of the one open card of `brief` with `kind`.
         async fn open_card(&self, brief_id: &str, kind: &str) -> String {
             let inbox = self.inbox().await;
@@ -3261,6 +3322,80 @@ mod tests {
                 .any(|card| card["card_id"] == json!(card_id)),
             "a signed-off card leaves the inbox"
         );
+    }
+
+    /// AC2's channel: the bundle the sign-off card was created from is readable by the console, so a
+    /// reloaded tab renders the same evidence instead of only what the card's question summarises.
+    #[tokio::test]
+    async fn the_console_reads_the_persisted_acceptance_bundle() {
+        let h = harness().await;
+        h.approve_diamond(&h.brief).await;
+        let _ = h.poll().await;
+
+        // Before the Worker offers one, the answer is an explicit `null` rather than an empty bundle.
+        let (status, body) = h
+            .get_json(&format!(
+                "/api/v1/briefs/{}/acceptance-bundle",
+                h.brief.brief_id
+            ))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body["bundle"].is_null(), "{body}");
+
+        for (ticket_id, commit) in [
+            ("T1", "land-t1"),
+            ("T2", "land-t2"),
+            ("T3", "land-t3"),
+            ("T4", "land-t4"),
+        ] {
+            h.run_ticket(ticket_id, TicketStatus::Ready, commit).await;
+        }
+        let _ = h.poll().await;
+        h.publish(vec![WorkerEvent::AcceptanceBundleReady(
+            AcceptanceBundleReadyEvent {
+                bundle: h.bundle(&h.brief, "land-t4"),
+            },
+        )])
+        .await;
+
+        let (status, body) = h
+            .get_json(&format!(
+                "/api/v1/briefs/{}/acceptance-bundle",
+                h.brief.brief_id
+            ))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["brief_id"], json!(h.brief.brief_id), "{body}");
+        // The three things the Stage 4 view renders: file statistics, contract diffs, exit codes.
+        assert_eq!(
+            body["bundle"]["file_diffs"][0]["path"], "<REPO_ROOT>/crates/panel-hub/src/db.rs",
+            "{body}"
+        );
+        assert_eq!(body["bundle"]["head_commit_sha"], "land-t4", "{body}");
+        assert_eq!(
+            body["bundle"]["ticket_reports"][0]["ticket_id"], "T1",
+            "every landed ticket's verification travels with the bundle"
+        );
+        assert_eq!(
+            body["bundle"]["global_verify_report"]["passed"], true,
+            "{body}"
+        );
+
+        // The persisted counter the board renders per node, rather than a number the console invents.
+        let (status, detail) = h
+            .get_json(&format!("/api/v1/briefs/{}", h.brief.brief_id))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{detail}");
+        assert_eq!(
+            detail["tickets"][0]["retry_count"], 0,
+            "the board reads the Hub's own persisted retry counter: {detail}"
+        );
+
+        // An unknown brief is a `404`, not an empty bundle.
+        let (status, _) = h
+            .get_json("/api/v1/briefs/no-such-brief/acceptance-bundle")
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
     /// The Stage 4 re-offer, from the Hub's side: a Worker that retries its batch, or that re-bundles
@@ -3618,6 +3753,17 @@ mod tests {
             .clone();
         assert_eq!(card["answer_to"]["session_id"], "sess-T1", "{card}");
         assert_eq!(card["answer_to"]["ask_id"], "ask-T1", "{card}");
+        // The ticket the ask belongs to survives the whole path — Worker IPC, the event, the card —
+        // and it is what the Fleet Monitor binds the session to and the inbox scores by leverage.
+        assert_eq!(
+            card["ticket_id"], "T1",
+            "the card names the ticket that is blocked: {card}"
+        );
+        assert_eq!(
+            h.ticket_status("T1").await,
+            "blocked",
+            "an answered ask leaves the ticket Running until the card opens, then Blocked"
+        );
 
         h.resolve_option(&card_id, AGENT_OPTIONS[0]).await;
 

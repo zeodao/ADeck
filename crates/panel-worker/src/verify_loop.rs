@@ -1286,6 +1286,9 @@ impl VerifyLoop {
                 ticket_id: ticket.ticket_id.clone(),
                 owned_paths: ticket.owned_paths.clone(),
             },
+            // The same ticket the profile names, injected as `PANEL_TICKET_ID`: the bridge stamps it
+            // on every ask and Tier 2 gate check, and the Hub resolves the blocked ticket through it.
+            ticket_id: Some(ticket.ticket_id.clone()),
             ipc_url: self.agent.ipc_url.clone(),
             ipc_token: self.agent.ipc_token.clone(),
             pi_binary_path: self.agent.pi_binary_path.clone(),
@@ -3379,6 +3382,9 @@ mod tests {
                 owned_paths: vec!["src/auth/**".to_string()],
             }
         );
+        // The same ticket travels to the child as `PANEL_TICKET_ID`, which is the identity the L1
+        // bridge stamps on an ask and the Hub resolves the blocked ticket through.
+        assert_eq!(diary.spawn_for("T1").ticket_id.as_deref(), Some("T1"));
 
         // AC 2: two automatic repairs, no human card, and the diagnosis names the real cause.
         assert_eq!(verification.repair_attempts, 2);

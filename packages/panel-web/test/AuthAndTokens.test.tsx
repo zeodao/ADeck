@@ -13,7 +13,8 @@ import { afterEach, describe, expect, test, vi } from "vitest";
 
 import { CSRF_HEADER, PanelClient } from "../src/api/client";
 import type { LoginResponse, SessionResponse, WorkerTokenSummary } from "../src/api/hub_rest";
-import { AuthAndTokens, formatLastSeen } from "../src/views/AuthAndTokens";
+import { formatLastSeen } from "../src/lib/format";
+import { AuthAndTokens } from "../src/views/AuthAndTokens";
 import { MockHub } from "./support/mock_transport";
 
 afterEach(cleanup);

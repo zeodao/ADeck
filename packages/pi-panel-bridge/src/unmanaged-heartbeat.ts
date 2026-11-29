@@ -45,8 +45,6 @@ export interface UnmanagedHeartbeatProbeOptions {
   readonly intervalMs?: number;
   /** Clock, injectable so a test can pin `reported_at_ms`. */
   readonly now?: () => number;
-  /** Id factory, so the derived id is deterministic in tests. */
-  readonly newSessionId?: () => string;
 }
 
 /** Reports one manually started `pi` session's life to the Worker. */
@@ -70,7 +68,7 @@ export class UnmanagedHeartbeatProbe {
   constructor(options: UnmanagedHeartbeatProbeOptions) {
     const { config } = options;
     this.enabled = !isManagedSession(config) && options.client !== undefined;
-    this.sessionId = options.newSessionId?.() ?? `unmanaged-${randomUUID()}`;
+    this.sessionId = `unmanaged-${randomUUID()}`;
     this.client = options.client;
     this.cwd = config.cwd;
     this.intervalMs = options.intervalMs ?? config.heartbeatIntervalMs;

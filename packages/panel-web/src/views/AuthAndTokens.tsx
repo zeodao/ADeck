@@ -29,6 +29,7 @@ import type {
   SessionResponse,
   WorkerTokenSummary,
 } from "../api/hub_rest";
+import { formatLastSeen, messageOf } from "../lib/format";
 
 /** The clipboard write the copy action performs; `navigator.clipboard` in a browser. */
 export interface ClipboardWriter {
@@ -47,21 +48,6 @@ export interface AuthAndTokensProps {
   now?: () => number;
   /** Clipboard override, injected so a test can assert the copied plaintext. */
   clipboard?: ClipboardWriter;
-}
-
-/**
- * Render `last_seen_at_ms` as an age, or `never connected` for a Worker that has not called in yet.
- */
-export function formatLastSeen(lastSeenAtMs: number | null, nowMs: number): string {
-  if (lastSeenAtMs === null) return "never connected";
-  const seconds = Math.floor(Math.max(0, nowMs - lastSeenAtMs) / 1_000);
-  if (seconds < 5) return "last seen just now";
-  if (seconds < 60) return `last seen ${seconds} s ago`;
-  const minutes = Math.floor(seconds / 60);
-  if (minutes < 60) return `last seen ${minutes} min ago`;
-  const hours = Math.floor(minutes / 60);
-  if (hours < 24) return `last seen ${hours} h ago`;
-  return `last seen ${Math.floor(hours / 24)} d ago`;
 }
 
 /** The Auth & Tokens view. */
@@ -329,10 +315,4 @@ function TokenConsole({
       )}
     </section>
   );
-}
-
-/** The sentence a Commander should read: the Hub's own message when the Hub answered. */
-function messageOf(failure: unknown): string {
-  // `ApiError extends Error`, so one branch covers both the Hub's refusals and transport failures.
-  return failure instanceof Error ? failure.message : "The Hub could not be reached.";
 }

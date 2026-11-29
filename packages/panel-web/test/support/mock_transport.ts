@@ -157,10 +157,6 @@ export class MockEventSource {
     this.listeners.set(name, listeners);
   }
 
-  removeEventListener(name: string, listener: StreamListener): void {
-    this.listeners.get(name)?.delete(listener);
-  }
-
   /** Fire the frame `event: name` + `data: JSON.stringify(payload)`. */
   emit(name: string, payload: unknown): void {
     const listeners = this.listeners.get(name);

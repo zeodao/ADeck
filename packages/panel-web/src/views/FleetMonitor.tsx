@@ -30,9 +30,17 @@
  *   takes `onInjectFeedback` / `onAbortSession` as its seams, and says so in the UI when the shell
  *   has no transport to give them rather than pretending a click went somewhere.
  * * **The WSL `/mnt/*` warning.** `worktree_mgr::WslMountWarning` is a Worker-local struct with no
- *   `WorkerEvent` variant (`crates/panel-worker/src/worktree_mgr.rs`), so it reaches the console as
- *   the `warnings` input; the banner is rendered here, prominently, because a repository on a 9P
- *   mount is a 10x-slower build and a Git lock hazard, not a cosmetic note.
+ *   `WorkerEvent` variant (`crates/panel-worker/src/worktree_mgr.rs`), so nothing carries it to the
+ *   console: the daemon writes it as a JSON log line, and this view takes it as the `warnings` input
+ *   for the day a `worker_warning` frame exists. `docs/adr/0008` records that gap and the exact
+ *   wiring it needs; because the shell passes no warnings today, the banner below is hidden rather
+ *   than filled with a guess. It renders prominently when it does appear, because a repository on a
+ *   9P mount is a 10x-slower build and a Git lock hazard, not a cosmetic note.
+ * * **`Unmanaged · Terminal <cwd>`.** `docs/specs/m5-panel-web.md` §Implementation Decisions §2 asks
+ *   for the session's working directory in the unmanaged tag, and `AgentHeartbeatEvent` carries no
+ *   `cwd` — the L1 bridge knows it but the protocol has no field for it. The tag therefore reads
+ *   `Unmanaged · Terminal`, and the missing field is recorded in `docs/adr/0008` beside the frame
+ *   gap so the two land together; inventing a path here would be worse than the shorter label.
  */
 import { useState } from "react";
 import type { ReactElement } from "react";
@@ -40,20 +48,32 @@ import type { ReactElement } from "react";
 import type { AgentHeartbeatEvent } from "../api/client";
 import type { PanelState } from "../api/sse_store";
 import { selectAgentFleet } from "../api/sse_store";
+import { formatHeartbeatAge } from "../lib/format";
 
 /**
  * A local environment warning reported by the Work PC daemon.
  *
- * Mirrors `panel-worker::worktree_mgr::WslMountWarning`, which the protocol does not carry yet (see
- * the module docs); `code` is the daemon's stable warning code, `wsl_mnt_9p_path` for a WSL mount.
+ * It is field-for-field `panel-worker::worktree_mgr::WslMountWarning`, deliberately: when the
+ * `worker_warning` frame lands (`docs/adr/0008`) the wire payload becomes this interface with no
+ * renaming, no dropped field and no second interpretation of what a warning is. Nothing produces one
+ * today — the daemon logs the warning and the protocol has no `WorkerEvent` variant for it — which is
+ * why the shell passes no `warnings` and the banner stays hidden rather than guessing.
  */
 export interface EnvWarning {
-  /** Stable warning code, e.g. `wsl_mnt_9p_path`. */
+  /** Stable warning code ([`WSL_MNT_WARNING_CODE`]). */
   code: string;
   /** The path that triggered the warning. */
-  path: string;
-  /** The mount root it lives under, e.g. `/mnt/c`. */
+  repo_path: string;
+  /** The mount root the path lives under, e.g. `/mnt/c`. */
   mount_root: string;
+  /** The single-letter Windows drive the mount root names. */
+  drive_letter: string;
+  /** True when `/proc/version` identifies a WSL kernel, i.e. this really is the 9P path. */
+  wsl_kernel: boolean;
+  /** Human-readable description of the performance and locking risk. */
+  message: string;
+  /** What the Commander should do about it. */
+  remediation: string;
 }
 
 /** Which session an action addresses. */
@@ -154,7 +174,7 @@ export function FleetMonitor({
                   <td>{session.state}</td>
                   <td>{session.active_tool ?? "—"}</td>
                   <td data-testid={`session-age-${session.session_id}`}>
-                    {formatAge(session.reported_at_ms, now())}
+                    {formatHeartbeatAge(session.reported_at_ms, now())}
                   </td>
                 </tr>
               ))}
@@ -217,7 +237,7 @@ function ManagedSessionRow({
       <td>{session.state}</td>
       <td>{session.active_tool ?? "—"}</td>
       <td data-testid={`session-age-${session.session_id}`}>
-        {formatAge(session.reported_at_ms, nowMs)}
+        {formatHeartbeatAge(session.reported_at_ms, nowMs)}
       </td>
       <td>
         <button
@@ -261,26 +281,30 @@ function ManagedSessionRow({
   );
 }
 
-/** The banner that matters: a repository sitting on a WSL 9P mount. */
+/**
+ * The banner that matters: a repository sitting on a WSL 9P mount.
+ *
+ * A warning is rendered when the daemon labelled it with its own code *and* the path has the
+ * `/mnt/<drive>` shape the daemon's guard checks (`worktree_mgr::is_wsl_mnt_path`): a `worker_warning`
+ * carrying some future code for a native path must not light this banner. The daemon's `message` and
+ * `remediation` are shown verbatim — the console does not paraphrase a diagnosis it did not make.
+ */
 function WslWarnings({ warnings }: { warnings: readonly EnvWarning[] }): ReactElement | null {
-  // The path shape decides, exactly as it does in the daemon's own guard
-  // (`panel-worker::worktree_mgr::detect_wsl_mnt_path`): a warning whose path is native says nothing.
-  const mounts = warnings.filter((warning) => isWslMntPath(warning.path));
+  const mounts = warnings.filter(
+    (warning) => warning.code === WSL_MNT_WARNING_CODE && isWslMntPath(warning.repo_path),
+  );
   if (mounts.length === 0) return null;
 
   return (
     <div role="alert" className="wsl-warning" data-testid="wsl-warning">
       <strong>Slow WSL mount detected.</strong>
-      {mounts.map((warning) => {
-        const root = warning.mount_root === "" ? (mountRootOf(warning.path) ?? "/mnt") : warning.mount_root;
-        return (
-          <p key={`${warning.code}-${warning.path}`} data-testid={`wsl-warning-${warning.path}`}>
-            <code>{warning.path}</code> is on the Windows volume mounted at <code>{root}</code> — a
-            9P filesystem. Git worktrees and builds there are an order of magnitude slower and
-            lock-prone. Move the repository to a native Linux path.
-          </p>
-        );
-      })}
+      {mounts.map((warning) => (
+        <p key={`${warning.code}-${warning.repo_path}`} data-testid={`wsl-warning-${warning.repo_path}`}>
+          <code>{warning.repo_path}</code> is on the Windows volume mounted at{" "}
+          <code>{warning.mount_root}</code> ({warning.drive_letter}:) — a 9P filesystem.{" "}
+          {warning.message} {warning.remediation}
+        </p>
+      ))}
     </div>
   );
 }
@@ -335,15 +359,4 @@ export function sessionBindings(state: PanelState): Record<string, SessionBindin
     }
   }
   return bindings;
-}
-
-/** A heartbeat age, in the shape a Commander scans. */
-function formatAge(reportedAtMs: number, nowMs: number): string {
-  const seconds = Math.floor(Math.max(0, nowMs - reportedAtMs) / 1_000);
-  if (seconds < 1) return "just now";
-  if (seconds < 60) return `${seconds} s ago`;
-  const minutes = Math.floor(seconds / 60);
-  if (minutes < 60) return `${minutes} min ago`;
-  const hours = Math.floor(minutes / 60);
-  return `${hours} h ago`;
 }

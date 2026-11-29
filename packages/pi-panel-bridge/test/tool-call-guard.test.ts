@@ -264,11 +264,22 @@ test("a gate that cannot be consulted fails closed", async () => {
   assert.match(noClientResult?.reason ?? "", /no IPC endpoint/);
 });
 
-test("an unmanaged developer terminal is observed, not constrained", async () => {
+test("a profile without PANEL_SESSION_ID fails closed instead of running a Tier 2 command", async () => {
+  // `index.ts` registers this hook only for a session that declares a profile, so a declared
+  // `stage3_ticket` profile with no session id is a contradiction, not a developer's terminal.
   const env = stage3Env({ PANEL_SESSION_ID: "", PANEL_IPC_URL: "http://127.0.0.1:1" });
   const config = loadBridgeConfig(env, { cwd: worktree });
   assert.equal(config.sessionId, undefined);
   const guard = createToolCallGuard({ config });
 
-  assert.equal(await guard(bashEvent("git push origin main")), undefined);
+  const result = await guard(bashEvent("git push origin main"));
+  assert.equal(result?.block, true);
+  assert.match(result?.reason ?? "", /no PANEL_SESSION_ID/);
+});
+
+test("an unmanaged developer terminal carries no profile, so no hook is registered for it", () => {
+  // The registration rule itself, rather than a guard call: the guard is never installed without a
+  // profile (`src/index.ts::registerToolCallGuard`), which is what keeps a manual `pi` unconstrained.
+  const config = loadBridgeConfig({}, { cwd: worktree });
+  assert.equal(config.profile, undefined);
 });

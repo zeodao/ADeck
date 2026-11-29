@@ -36,7 +36,7 @@
  * Commander's edited `TicketDAGDraft` and the `open_questions` answers in the same body, which is
  * what ticket M5-T3's fourth criterion asks for.
  */
-import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
+import { useEffect, useState } from "react";
 import type { ReactElement } from "react";
 
 import { buildQuestionAnswers, type PanelClient } from "../api/client";
@@ -53,8 +53,10 @@ import type {
   TicketDAGDraft,
 } from "../api/client";
 import type { BriefSummary, ResolveCardRequest, RoundResponse } from "../api/hub_rest";
-import type { PanelState, SseStore } from "../api/sse_store";
+import type { SseStore } from "../api/sse_store";
 import { selectOpenCards } from "../api/sse_store";
+import { messageOf } from "../lib/format";
+import { usePanelState } from "../lib/use_panel_state";
 
 /**
  * The Stage 2 card options the Hub routes
@@ -125,7 +127,12 @@ export function SpecStudio({
   return (
     <section className="spec-studio" aria-labelledby="spec-studio-title">
       <h1 id="spec-studio-title">Discuss &amp; Spec Studio</h1>
-      {activeBriefId === null || summary === null ? (
+      {activeBriefId !== null && summary === null ? (
+        <p data-testid="brief-pending">
+          Waiting for the Hub&apos;s snapshot of brief <code>{activeBriefId}</code>. A brief the Hub
+          has not sent yet is not a new draft: freezing here would mint a second brief.
+        </p>
+      ) : summary === null || activeBriefId === null ? (
         <StageOneDraft
           client={client}
           projectId={projectId}
@@ -951,13 +958,6 @@ export function realityCheckCounts(report: ComparisonReport): Record<RealityVerd
 // Helpers
 // ---------------------------------------------------------------------------
 
-/** Read the store as a React snapshot, mirroring `App.tsx`'s own binding. */
-function usePanelState(store: SseStore): PanelState {
-  const subscribe = useCallback((onChange: () => void) => store.subscribe(onChange), [store]);
-  const getSnapshot = useCallback(() => store.getState(), [store]);
-  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
-}
-
 /** A fresh brief id, minted here because the Hub stores whatever the brief carries. */
 function newBriefId(): string {
   const random = globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random()}`;
@@ -970,9 +970,4 @@ function splitLines(text: string): string[] {
     .split("\n")
     .map((line) => line.trim())
     .filter((line) => line !== "");
-}
-
-/** The sentence a Commander should read: the Hub's own message when the Hub answered. */
-function messageOf(failure: unknown): string {
-  return failure instanceof Error ? failure.message : "The Hub could not be reached.";
 }

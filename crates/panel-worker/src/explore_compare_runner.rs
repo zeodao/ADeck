@@ -380,6 +380,9 @@ impl ExploreCompareRunner {
             session_id: session_id.clone(),
             cwd: snapshot_path.clone(),
             profile: request.profile(),
+            // A Stage 2 session is not implementing one ticket, so it names none: a fabricated id
+            // here would let the Hub attribute a Stage 2 ask to a Stage 3 ticket.
+            ticket_id: None,
             ipc_url: self.ipc.ipc_base_url(),
             ipc_token: self.ipc.ipc_token(),
             pi_binary_path: self.agent_binary_path.clone(),

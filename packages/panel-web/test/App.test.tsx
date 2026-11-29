@@ -91,6 +91,7 @@ describe("App", () => {
   });
 
   test("a signed-in shell reports the live connection and lists the Workers", async () => {
+    const user = userEvent.setup();
     const hub = scriptedHub().reply("GET", TOKENS_PATH, {
       workers: [
         {
@@ -104,6 +105,9 @@ describe("App", () => {
       ],
     });
     renderApp(hub);
+
+    // The console lands on the Attention Inbox (m5 US1), so the token list is one click away.
+    await user.click(await screen.findByRole("button", { name: /worker tokens/i }));
 
     expect(await screen.findByText("work-wsl-01")).toBeTruthy();
     await waitFor(() => expect(screen.getByTestId("connection")).toHaveTextContent("live"));
@@ -126,11 +130,10 @@ describe("App", () => {
   });
 
   test("an expired session mid-decision sends the Commander back to login, not to an error page", async () => {
-    const user = userEvent.setup();
     const hub = scriptedHub();
     hub.fail("POST", `${TOKENS_PATH}`, 401, "unauthenticated");
     const { client } = renderApp(hub);
-    await screen.findByText("work-wsl-01").catch(() => undefined);
+    await screen.findByRole("button", { name: /log out/i });
 
     // Expire the session the way the Hub does: the next mutation answers `401`.
     client.setCsrfToken("csrf-1");
@@ -140,6 +143,17 @@ describe("App", () => {
     expect(expired).toBeInstanceOf(Error);
 
     expect(await screen.findByRole("button", { name: /log in/i })).toBeTruthy();
-    expect(user).toBeTruthy();
+    expect(screen.queryByTestId("bootstrap-error")).toBeNull();
+  });
+
+  test("a Hub outage at bootstrap is reported, not mistaken for a logged-out session", async () => {
+    const hub = scriptedHub().fail("GET", SESSION_PATH, 503, "hub_unavailable");
+    renderApp(hub);
+
+    const error = await screen.findByTestId("bootstrap-error");
+    expect(error).toHaveTextContent(/could not be reached/i);
+    // The login form would tell an administrator their session expired when it did not.
+    expect(screen.queryByRole("button", { name: /log in/i })).toBeNull();
+    expect(await screen.findByRole("button", { name: /try again/i })).toBeTruthy();
   });
 });

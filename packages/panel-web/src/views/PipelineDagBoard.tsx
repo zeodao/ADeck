@@ -15,21 +15,25 @@
  *   and global `VerifyReport` command exit code — with the one action that matters:
  *   `Sign-off & Merge`.
  *
- * # What comes from the store, and what cannot yet
+ * # What comes from the store, and what comes from a read
  *
  * The ticket states, the DAG and the sign-off card are the **live** store's
  * (`api/sse_store.ts`): a `ticket_status_changed` frame moves a node, and the Hub drops the card from
- * the inbox on resolve. Three facts the board needs have no console channel yet, and the board takes
- * them as inputs rather than inventing a wire shape (see `api/events.ts`, which refuses the same
- * guess):
+ * the inbox on resolve. Two facts are persisted by the Hub and read from it rather than streamed, so
+ * the board takes them as inputs instead of inventing a wire shape (see `api/events.ts`, which
+ * refuses the same guess):
  *
- * * **The `AcceptanceBundle` itself** — `HubEvent` publishes `AttentionCardCreated` for the sign-off,
- *   never the bundle, and no console route returns it. Until `panel-hub` publishes one the board
- *   shows what the card carries (the Hub summarises the file and contract counts in its question)
- *   and renders the full bundle when its owner hands it over as `bundle`.
- * * **`retry_count`** — Phase A's repair counter lives in the Worker's landed-ticket ledger; the
- *   Hub's `TicketResponse` does not carry it. `retryCounts` is where it enters this view.
- * * **The `IntegrationMergeLock` holder** needs no input: only one ticket can be in
+ * * **The `AcceptanceBundle` itself** — the bundle is `briefs.acceptance_bundle_json`, read through
+ *   `GET /api/v1/briefs/{brief_id}/acceptance-bundle` (`panel_hub::web_api::acceptance_bundle_route`).
+ *   The shell reads it for the requirement on screen and hands it over as `bundle`; until it arrives
+ *   (or when the brief has no bundle) the board shows what the sign-off card's question carries and
+ *   says so, rather than rendering an empty table that would look like "nothing changed".
+ * * **`retry_count`** — the Hub's persisted `tickets.retry_count`
+ *   (`panel_hub::web_api::TicketResponse::retry_count`), carried on the ticket row itself. The board
+ *   renders that number and never a count of its own; the column is written at DAG freeze today, so
+ *   a Phase A repair the Worker counted in its own ledger shows here only once the Hub records it
+ *   (`docs/adr/0008`).
+ * * **`IntegrationMergeLock` holder** needs no input: only one ticket can be in
  *   `MergingIntegration` at a time, because Phase B runs under that lock
  *   (`GLOSSARY.md` §4), so the ticket in that state *is* the holder.
  *
@@ -57,20 +61,19 @@ export const ACCEPT_AND_MERGE_OPTION = "accept_and_merge";
 export interface PipelineDagBoardProps {
   /** The live store snapshot: projects, briefs, tickets and the open cards. */
   state: PanelState;
-  /** The requirement on screen; the first brief the store knows when omitted. */
+  /**
+   * The requirement on screen, chosen in the shell's requirement picker (`App.tsx`); the first brief
+   * the snapshot holds when omitted. One picker for the whole console, in the shell, so the Spec
+   * Studio and the board cannot disagree about which requirement is being reviewed.
+   */
   briefId?: string;
   /** The REST client the Stage 4 sign-off goes through. */
   client?: PanelClient;
   /**
-   * The sanitized `AcceptanceBundle` to review, when the console has been given one. The Hub has no
-   * console channel for it yet (see the module docs), so the board works without it.
+   * The sanitized `AcceptanceBundle` to review, as the shell read it from the Hub for this brief. An
+   * absent bundle means "not offered yet", which the board says explicitly (see the module docs).
    */
   bundle?: AcceptanceBundle | null;
-  /**
-   * Phase A auto-repair counts per ticket id. The Worker keeps the counter in its landed-ticket
-   * ledger and the Hub does not relay it yet (see the module docs).
-   */
-  retryCounts?: Readonly<Record<string, number>>;
 }
 
 /** The DAG board. */
@@ -79,13 +82,11 @@ export function PipelineDagBoard({
   briefId,
   client,
   bundle = null,
-  retryCounts = {},
 }: PipelineDagBoardProps): ReactElement {
-  const [pickedBriefId, setPickedBriefId] = useState<string | null>(null);
   const briefs = Object.values(state.briefsById).sort((a, b) =>
     a.brief_id.localeCompare(b.brief_id),
   );
-  const activeBriefId = briefId ?? pickedBriefId ?? briefs[0]?.brief_id;
+  const activeBriefId = briefId ?? briefs[0]?.brief_id;
   const brief = activeBriefId === undefined ? undefined : state.briefsById[activeBriefId];
   const tickets = activeBriefId === undefined ? [] : Object.values(state.ticketsByBriefId[activeBriefId] ?? {});
   const layers = dagLayers(tickets);
@@ -103,22 +104,6 @@ export function PipelineDagBoard({
           </p>
         )}
         {brief !== undefined && <p>{brief.requirement.title}</p>}
-        {briefs.length > 1 && (
-          <p>
-            <label htmlFor="dag-brief">Requirement</label>
-            <select
-              id="dag-brief"
-              value={activeBriefId}
-              onChange={(event) => setPickedBriefId(event.target.value)}
-            >
-              {briefs.map((candidate) => (
-                <option key={candidate.brief_id} value={candidate.brief_id}>
-                  {candidate.requirement.title}
-                </option>
-              ))}
-            </select>
-          </p>
-        )}
         <p data-testid="merge-lock">
           IntegrationMergeLock:{" "}
           {lockHolder === undefined ? (
@@ -146,7 +131,6 @@ export function PipelineDagBoard({
                   <TicketNode
                     key={ticket.ticket_id}
                     ticket={ticket}
-                    retryCount={retryCounts[ticket.ticket_id] ?? 0}
                     holdsMergeLock={lockHolder?.ticket_id === ticket.ticket_id}
                   />
                 ))}
@@ -164,11 +148,9 @@ export function PipelineDagBoard({
 /** One ticket in the DAG. */
 function TicketNode({
   ticket,
-  retryCount,
   holdsMergeLock,
 }: {
   ticket: TicketResponse;
-  retryCount: number;
   holdsMergeLock: boolean;
 }): ReactElement {
   return (
@@ -182,7 +164,7 @@ function TicketNode({
         {ticketStatusLabel(ticket.status)}
       </span>
       <span className="retries" data-testid={`ticket-retries-${ticket.ticket_id}`}>
-        retry {retryCount} / {ticket.spec.max_verify_retries}
+        retry {ticket.retry_count} / {ticket.spec.max_verify_retries}
       </span>
       {holdsMergeLock && (
         <span className="merge-lock" data-testid={`ticket-lock-${ticket.ticket_id}`}>
@@ -215,11 +197,12 @@ function Stage4Review({
   // narrowed inside a callback.
   const signOffCard = card;
 
-  // The Hub owns which options a card offers, so the merge id comes from the card itself and the
-  // constant is only the fallback that keeps the button meaningful on a card the Hub trimmed.
-  const mergeOption =
-    signOffCard.options.find((option) => option.option_id === ACCEPT_AND_MERGE_OPTION) ??
-    signOffCard.options[0];
+  // The Hub owns which options a card offers. A sign-off card that does not offer the merge option
+  // is a card this button cannot honour — the Hub's own trim might mean `accept_and_tag` only — so
+  // there is no substitution to a nearby option: the button stays disabled and says why.
+  const mergeOption = signOffCard.options.find(
+    (option) => option.option_id === ACCEPT_AND_MERGE_OPTION,
+  );
   const actionable = client !== undefined && mergeOption !== undefined;
 
   async function signOffTarget(): Promise<void> {
@@ -247,8 +230,9 @@ function Stage4Review({
         <div data-testid="bundle-pending">
           <p>{card.question}</p>
           <p className="bundle-pending-note">
-            The AcceptanceBundle detail (file statistics, contract signature diffs and command exit
-            codes) is not streamed to the console yet; the sign-off card summarises it above.
+            The Hub has no AcceptanceBundle for this requirement yet, so the file statistics, contract
+            signature diffs and command exit codes are not on screen; the sign-off card summarises
+            them above, and the bundle renders here the moment the Hub has one.
           </p>
         </div>
       ) : (
@@ -259,6 +243,13 @@ function Stage4Review({
         <button type="button" disabled={!actionable || signingOff} onClick={() => void signOffTarget()}>
           {signingOff ? "Signing off…" : "Sign-off & Merge"}
         </button>
+        {client !== undefined && mergeOption === undefined && (
+          <span className="hint" data-testid="sign-off-unavailable">
+            {" "}
+            This card offers no <code>{ACCEPT_AND_MERGE_OPTION}</code> option, so the console cannot
+            merge from here; pick the archive option in the card instead.
+          </span>
+        )}
       </p>
       {note !== null && (
         <p role="status" data-testid="sign-off-note">

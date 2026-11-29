@@ -77,7 +77,6 @@ export interface PanelState extends PanelData {
 /** The part of a browser `EventSource` the store uses, so a test can supply its own. */
 export interface EventSourceLike {
   addEventListener(name: string, listener: (event: { data: string }) => void): void;
-  removeEventListener?(name: string, listener: (event: { data: string }) => void): void;
   close(): void;
   onerror: ((event?: unknown) => void) | null;
   onopen?: ((event?: unknown) => void) | null;

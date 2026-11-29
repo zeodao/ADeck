@@ -55,6 +55,14 @@ pub struct SpawnConfig {
     pub cwd: PathBuf,
     /// The role the session is spawned for.
     pub profile: AgentSessionProfile,
+    /// The `ticket_id` this session implements, for a ticket-scoped session.
+    ///
+    /// The driver injects it as `PANEL_TICKET_ID`, which is what the L1 `pi-panel-bridge` reads to
+    /// stamp every `ask_human_decision` and Tier 2 gate check with the ticket it belongs to. Without
+    /// it the Hub cannot find the ticket that asked, so the card never reaches the Attention Inbox
+    /// (`GLOSSARY.md` §5, Agent Ask Identity). A `Stage3Ticket` profile names the same ticket: the
+    /// two are always set from one value, and `panel_environment` proves it.
+    pub ticket_id: Option<String>,
     /// The Worker's loopback IPC base URL, e.g. `http://127.0.0.1:43117`.
     pub ipc_url: String,
     /// The `0600` token from `~/.panel/ipc.token`.

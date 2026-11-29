@@ -5,6 +5,7 @@
  * typecheck failing first.
  */
 import type {
+  AcceptanceBundle,
   AgentHeartbeatEvent,
   AttentionCard,
   AttentionKind,
@@ -141,7 +142,66 @@ export function ticketResponse(overrides: Partial<TicketResponse> = {}): TicketR
     status: "pending",
     depends_on: [],
     spec: ticketSpec(),
+    retry_count: 0,
     integration_commit_sha: null,
+    ...overrides,
+  };
+}
+
+/**
+ * The sanitized Stage 4 `AcceptanceBundle`, as `panel-worker`'s `verify_loop` builds one and
+ * `panel-hub` persists it (`briefs.acceptance_bundle_json`).
+ */
+export function acceptanceBundle(overrides: Partial<AcceptanceBundle> = {}): AcceptanceBundle {
+  return {
+    brief_id: "brief-1",
+    project_id: "project-1",
+    integration_branch: "panel/brief-1/integration",
+    head_commit_sha: "c0ffee1",
+    generated_at_ms: 9_000,
+    file_diffs: [
+      { path: "packages/panel-web/src/App.tsx", additions: 12, deletions: 3 },
+      { path: "packages/panel-web/src/views/PipelineDagBoard.tsx", additions: 240, deletions: 0 },
+    ],
+    contract_diffs: [
+      {
+        path: "packages/panel-web/src/api/client.ts",
+        item_path: "pub fn resolve_card",
+        change: "signature_changed",
+        before_signature: "fn resolve_card(card_id: &str)",
+        after_signature: "fn resolve_card(card_id: &str, target_branch: Option<String>)",
+      },
+    ],
+    ticket_reports: [
+      {
+        ticket_id: "T1",
+        phase: "phase_a",
+        passed: true,
+        ran_at_ms: 8_000,
+        results: [
+          {
+            command: "cargo clippy -p panel-web -- -D warnings",
+            exit_code: 0,
+            duration_ms: 1_200,
+            log_tail: "",
+          },
+        ],
+      },
+    ],
+    global_verify_report: {
+      ticket_id: null,
+      phase: "global_acceptance",
+      passed: false,
+      ran_at_ms: 8_500,
+      results: [
+        {
+          command: "bash scripts/test-all.sh",
+          exit_code: 2,
+          duration_ms: 42_000,
+          log_tail: "2 tests failed",
+        },
+      ],
+    },
     ...overrides,
   };
 }

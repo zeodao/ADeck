@@ -18,7 +18,8 @@ import type { AttentionCard } from "../src/api/client";
 import { PanelClient } from "../src/api/client";
 import type { PanelState } from "../src/api/sse_store";
 import { SseStore } from "../src/api/sse_store";
-import { FleetMonitor } from "../src/views/FleetMonitor";
+import { FleetMonitor, WSL_MNT_WARNING_CODE } from "../src/views/FleetMonitor";
+import type { EnvWarning } from "../src/views/FleetMonitor";
 import { agentHeartbeat, attentionCard, briefDetail, briefSummary, projectResponse } from "./support/fixtures";
 import { FakeTimers, MockEventSourceFactory, MockHub, eventually } from "./support/mock_transport";
 
@@ -36,6 +37,23 @@ function scriptedHub(cards: AttentionCard[] = []): MockHub {
     .reply("GET", PROJECTS_PATH, [projectResponse()])
     .reply("GET", PROJECT_PATH, { project: projectResponse(), briefs: [briefSummary()] })
     .reply("GET", BRIEF_PATH, briefDetail());
+}
+
+/**
+ * One environment warning in the daemon's own shape (`worktree_mgr::WslMountWarning`, which the
+ * protocol does not carry yet — `docs/adr/0008`).
+ */
+function wslWarning(overrides: Partial<EnvWarning> = {}): EnvWarning {
+  return {
+    code: WSL_MNT_WARNING_CODE,
+    repo_path: "/mnt/c/work/panel",
+    mount_root: "/mnt/c",
+    drive_letter: "c",
+    wsl_kernel: true,
+    message: "Git worktrees and builds on a 9P mount are an order of magnitude slower.",
+    remediation: "Move the repository to a native Linux path.",
+    ...overrides,
+  };
 }
 
 /** A live store over `hub`, with the fleet already reported by `heartsBySession`. */
@@ -209,12 +227,18 @@ describe("FleetMonitor", () => {
     expect(screen.getByRole("button", { name: /inject feedback/i })).toBeDisabled();
   });
 
+  test("a warning with another daemon code raises no banner even on a /mnt path", async () => {
+    const { store } = await live(scriptedHub(), [managedHeartbeat]);
+
+    renderMonitor(store, { warnings: [wslWarning({ code: "disk_pressure" })] });
+
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
   test("a WSL /mnt mount is a prominent warning banner", async () => {
     const { store } = await live(scriptedHub(), [managedHeartbeat]);
 
-    renderMonitor(store, {
-      warnings: [{ code: "wsl_mnt_9p_path", path: "/mnt/c/work/panel", mount_root: "/mnt/c" }],
-    });
+    renderMonitor(store, { warnings: [wslWarning()] });
 
     const banner = screen.getByRole("alert");
     expect(banner).toHaveTextContent("/mnt/c/work/panel");
@@ -226,7 +250,9 @@ describe("FleetMonitor", () => {
     const { store } = await live(scriptedHub(), [managedHeartbeat]);
 
     renderMonitor(store, {
-      warnings: [{ code: "wsl_mnt_9p_path", path: "/home/dev/panel", mount_root: "" }],
+      warnings: [
+        wslWarning({ repo_path: "/home/dev/panel", mount_root: "", message: "native path" }),
+      ],
     });
 
     expect(screen.queryByRole("alert")).toBeNull();
@@ -257,8 +283,9 @@ describe("FleetMonitor", () => {
   test("an age is read from the heartbeat's reported time", async () => {
     const { store } = await live(scriptedHub(), [managedHeartbeat]);
 
-    renderMonitor(store, { now: () => 12_000 });
+    // Six seconds after the heartbeat: past the shared "just now" band, so the ladder speaks.
+    renderMonitor(store, { now: () => 15_000 });
 
-    expect(screen.getByTestId("session-age-sess-T1")).toHaveTextContent("3 s ago");
+    expect(screen.getByTestId("session-age-sess-T1")).toHaveTextContent("6 s ago");
   });
 });

@@ -18,6 +18,7 @@
  * @see crates/panel-hub/src/auth.rs
  */
 import type {
+  AcceptanceBundle,
   AttentionCard,
   AttentionKind,
   ComparisonReport,
@@ -96,6 +97,12 @@ export interface TicketResponse {
   status: TicketStatus;
   depends_on: string[];
   spec: TicketSpec;
+  /**
+   * The Hub's persisted Phase A/B repair count (`tickets.retry_count`). The board renders this and
+   * never a count of its own; `docs/adr/0008` records that the column is only written at DAG freeze
+   * until the Hub records the Worker's repairs into it.
+   */
+  retry_count: number;
   integration_commit_sha: string | null;
 }
 
@@ -105,6 +112,17 @@ export interface BriefDetailResponse {
   round: RoundResponse | null;
   tickets: TicketResponse[];
   open_cards: AttentionCard[];
+}
+
+/**
+ * `GET /api/v1/briefs/{brief_id}/acceptance-bundle`: the persisted Stage 4 package.
+ *
+ * `bundle` is `null` until the Worker uploads one; the Hub answers `null` rather than an empty
+ * bundle, because an empty bundle would read as "nothing changed, nothing to verify".
+ */
+export interface AcceptanceBundleResponse {
+  brief_id: string;
+  bundle: AcceptanceBundle | null;
 }
 
 /** `POST /api/v1/projects` request body. */

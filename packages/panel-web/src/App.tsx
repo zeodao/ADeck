@@ -1,61 +1,58 @@
 /**
- * The console shell: session bootstrap, the signed-in frame, the pane navigation, and the one place
- * a `401` is turned into the login screen.
+ * The console shell: session bootstrap, the signed-in frame, the pane navigation, the requirement
+ * every view is scoped to, and the one place a `401` is turned into the login screen.
  *
  * Five things live here and nowhere else:
  *
  * 1. **Session bootstrap.** A reload has a cookie but no CSRF token in memory, so the shell calls
  *    `GET /api/v1/auth/session` once on mount. Its `401` is not an error to render — it means "not
- *    signed in", and the shell goes straight to the login form.
- * 2. **Expiry.** Any other `401` reaches this file through `api/client.ts` → `onUnauthorized` and
+ *    signed in", and the shell goes straight to the login form. Every *other* failure (a Hub `5xx`, a
+ *    dead network) is an error the operator must see and can retry: rendering the login form there
+ *    would tell an administrator their session expired when it did not.
+ * 2. **Expiry.** Any later `401` reaches this file through `api/client.ts` → `onUnauthorized` and
  *    drops the shell to the same login form, disconnecting the live store on the way out. No view
  *    has to know how a session ends.
  * 3. **Wiring.** The signed-in shell connects [`SseStore`] to the Hub's event stream and disconnects
  *    it on logout/unmount, so the console never holds a stream it is not showing.
  * 4. **Identity.** "Signed in as …" is rendered here and only here; the views say nothing about who
  *    is signed in, so that fact cannot drift between shell and view.
- * 5. **Navigation.** Every M5 view is reached from one nav bar: the Attention Inbox (M5-T2), the Spec
- *    Studio (M5-T3), the Pipeline DAG Board and the Fleet Monitor (M5-T4) beside the Worker token
- *    console (M5-T1). The board and the monitor are driven by the same live snapshot the shell
- *    already subscribes to, so a `ticket_status_changed` or an `agent_telemetry` frame re-renders
- *    them without either view holding a subscription of its own.
+ * 5. **The requirement on screen.** The Hub is the authority on projects and briefs, so the shell
+ *    selects one from the live snapshot (`projectsById` / `briefsById`) and passes the pair down to
+ *    the views that are scoped by it — the Spec Studio is scoped by a project *and* a brief, the DAG
+ *    board by a brief. Defaulting to the first project and its first brief is what makes a
+ *    signed-in reload land on a working screen instead of an empty one.
  *
- * # Why the two Stage 2 views are resolved, not imported
+ * Navigation is one nav bar: the Attention Inbox (M5-T2), the Spec Studio (M5-T3), the Pipeline DAG
+ * Board and the Fleet Monitor (M5-T4) beside the Worker token console (M5-T1).
  *
- * M5-T2 and M5-T3 land in parallel on their own branches, so this file cannot assume
- * `views/AttentionInbox.tsx` or `views/SpecStudio.tsx` is in the tree it is compiled against — a
- * static import of a missing module would fail `pnpm --filter panel-web typecheck` on every branch
- * that has not merged them yet. The build-time module glob below records whichever of the two exist,
- * and the pane says so plainly when one is absent instead of breaking the shell.
+ * # Why the views are imported, not resolved
+ *
+ * Every M5 view is in the tree, so they are imported statically and each one is given *its own*
+ * exported props interface. That matters more than it looks: this file used to resolve
+ * `views/*.tsx` through a build-time glob and hand the component
+ * `ComponentType<Record<string, unknown>>`, which turned every required prop into an
+ * unchecked wish — a missing `SpecStudio.projectId` compiled and shipped. `docs/specs/m5-panel-web.md`
+ * US15 asks for the opposite ("any contract mismatch fails `pnpm --filter panel-web typecheck`"), and
+ * a static import with the real prop type is the only way to get it.
+ *
+ * @see docs/specs/m5-panel-web.md §Solution §2 (the Attention Inbox is the landing view)
  */
-import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
-import type { ComponentType, ReactElement } from "react";
+import { useCallback, useEffect, useState } from "react";
+import type { ReactElement } from "react";
 
-import { PanelClient } from "./api/client";
+import { ApiError, PanelClient } from "./api/client";
+import type { AcceptanceBundle } from "./api/client";
 import type { SessionResponse } from "./api/hub_rest";
 import { SseStore } from "./api/sse_store";
 import type { PanelState } from "./api/sse_store";
+import { messageOf } from "./lib/format";
+import { usePanelState } from "./lib/use_panel_state";
+import { AttentionInbox } from "./views/AttentionInbox";
 import { AuthAndTokens } from "./views/AuthAndTokens";
 import type { ClipboardWriter } from "./views/AuthAndTokens";
 import { FleetMonitor } from "./views/FleetMonitor";
 import { PipelineDagBoard } from "./views/PipelineDagBoard";
-
-declare global {
-  interface ImportMeta {
-    /**
-     * Vite's build-time module glob (`vite/client`'s declaration, restated here so this file does not
-     * depend on a `vite-env.d.ts` another branch may or may not have added).
-     */
-    glob(pattern: string, options?: { eager?: boolean }): Record<string, Record<string, unknown>>;
-  }
-}
-
-/**
- * The views this shell renders, resolved at build time by their agreed module paths.
- *
- * Empty when the view's branch has not landed; see the module docs.
- */
-const VIEW_MODULES = import.meta.glob("./views/*.tsx", { eager: true });
+import { SpecStudio } from "./views/SpecStudio";
 
 /** What the shell needs. */
 export interface AppProps {
@@ -69,13 +66,33 @@ export interface AppProps {
   clipboard?: ClipboardWriter;
 }
 
-/** The props every view in this console is given. */
-interface ViewProps {
+/**
+ * Everything every view in this console is given, in one typed object.
+ *
+ * A view takes what it needs out of it, and each `pane` branch below passes the view *its own*
+ * interface, so dropping a required prop is a compile error at the branch that renders it.
+ */
+export interface ViewProps {
+  /** The REST client every decision goes through. */
   client: PanelClient;
+  /** The signed-in session, or `null` on the login screen. */
   session: SessionResponse | null;
+  /** Called with the new session on login, and with `null` on logout or expiry. */
   onSessionChange: (session: SessionResponse | null) => void;
+  /** The live store itself, for the views that subscribe on their own. */
+  store?: SseStore;
+  /** The live snapshot, or `null` before the first one arrives. */
+  state: PanelState | null;
+  /** Clock forwarded to the views, injected for a fixed "now" in tests. */
   now?: () => number;
+  /** Clipboard forwarded to the token console. */
   clipboard?: ClipboardWriter;
+  /** The project the requirement views are scoped to; `null` until the Hub reports one. */
+  projectId: string | null;
+  /** The brief the requirement views are scoped to; `null` when the project has none yet. */
+  briefId: string | null;
+  /** The Stage 4 bundle of `briefId`, as the Hub persisted it; `null` when it has none. */
+  bundle: AcceptanceBundle | null;
 }
 
 /** The panes the nav bar offers, in reading order. */
@@ -91,19 +108,27 @@ const PANES = [
 type PaneId = (typeof PANES)[number]["id"];
 
 /**
- * The landing pane.
+ * The landing pane: the Attention Inbox.
  *
- * The Worker token console, deliberately: it is the one view whose module is guaranteed present, so
- * a signed-in reload always lands on a working screen. Promoting the Attention Inbox to the landing
- * pane is a one-line change once M5-T2's view is merged (`docs/specs/m5-panel-web.md` §Solution §2).
+ * `docs/specs/m5-panel-web.md` User Story 1 asks the console to "land directly on the Attention
+ * Inbox", `GLOSSARY.md` §5 calls it "the default landing view of `panel-web`", and
+ * `docs/architecture.md` says the same. The console's whole premise is that the top card is the
+ * decision blocking the most work, so that is what a signed-in reload opens on.
  */
-const LANDING_PANE: PaneId = "tokens";
+const LANDING_PANE: PaneId = "inbox";
 
 /** The console shell. */
 export function App({ client, store, now, clipboard }: AppProps): ReactElement {
   const [session, setSession] = useState<SessionResponse | null>(null);
   const [bootstrapping, setBootstrapping] = useState(true);
+  const [bootstrapError, setBootstrapError] = useState<string | null>(null);
+  // Bumped by the retry button to re-run the bootstrap effect.
+  const [bootstrapAttempt, setBootstrapAttempt] = useState(0);
   const [pane, setPane] = useState<PaneId>(LANDING_PANE);
+  // The Commander's own pick, when they made one; the snapshot's first project/brief otherwise.
+  const [pickedProjectId, setPickedProjectId] = useState<string | null>(null);
+  const [pickedBriefId, setPickedBriefId] = useState<string | null>(null);
+  const [bundle, setBundle] = useState<AcceptanceBundle | null>(null);
 
   // Expiry is a shell concern: one handler, one transition, whoever hit the `401`.
   useEffect(() => {
@@ -113,15 +138,21 @@ export function App({ client, store, now, clipboard }: AppProps): ReactElement {
     };
   }, [client]);
 
-  // A reloaded tab holds a cookie but no CSRF token: ask the Hub for it once.
+  // A reloaded tab holds a cookie but no CSRF token: ask the Hub for it once (again on retry).
   useEffect(() => {
     let cancelled = false;
+    setBootstrapping(true);
+    setBootstrapError(null);
     void (async () => {
       try {
         const recovered = await client.currentSession();
         if (!cancelled) setSession(recovered);
-      } catch {
-        // `401` here is simply "not signed in"; the login form is already what renders.
+      } catch (failure) {
+        if (cancelled) return;
+        // A `401` here is simply "not signed in" — the login form is already what renders. Anything
+        // else (a Hub `5xx`, a transport failure) is an outage the operator must see, not a logout.
+        if (failure instanceof ApiError && failure.isUnauthenticated) return;
+        setBootstrapError(messageOf(failure));
       } finally {
         if (!cancelled) setBootstrapping(false);
       }
@@ -129,7 +160,7 @@ export function App({ client, store, now, clipboard }: AppProps): ReactElement {
     return () => {
       cancelled = true;
     };
-  }, [client]);
+  }, [client, bootstrapAttempt]);
 
   // The live stream follows the session, so logging out closes it.
   useEffect(() => {
@@ -141,6 +172,49 @@ export function App({ client, store, now, clipboard }: AppProps): ReactElement {
   }, [store, session]);
 
   const state = usePanelState(store);
+
+  // The requirement on screen: the Commander's pick when it still exists, the snapshot's first
+  // project and that project's first brief otherwise. Both come from the Hub's own records.
+  const projects = (state === null ? [] : Object.values(state.projectsById)).sort((a, b) =>
+    a.project_id.localeCompare(b.project_id),
+  );
+  const projectId =
+    projects.find((project) => project.project_id === pickedProjectId)?.project_id ??
+    projects[0]?.project_id ??
+    null;
+  const briefs = (state === null ? [] : Object.values(state.briefsById))
+    .filter((brief) => brief.project_id === projectId)
+    .sort((a, b) => a.brief_id.localeCompare(b.brief_id));
+  const briefId =
+    briefs.find((brief) => brief.brief_id === pickedBriefId)?.brief_id ??
+    briefs[0]?.brief_id ??
+    null;
+
+  // The Stage 4 bundle is a REST read, not a frame (`panel_hub::web_api::acceptance_bundle_route`):
+  // it is fetched once for the requirement on screen, and only when a sign-off card is actually open.
+  const signOffOffered =
+    state !== null &&
+    Object.values(state.attentionCardsById).some(
+      (card) => card.kind === "stage4_sign_off" && card.brief_id === briefId && card.status === "open",
+    );
+  useEffect(() => {
+    setBundle(null);
+    if (!signOffOffered || briefId === null) return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const reply = await client.acceptanceBundle(briefId);
+        if (!cancelled) setBundle(reply.bundle);
+      } catch {
+        // A failed read is not a failure of the board: it renders the sign-off card's own summary
+        // and says the bundle detail is not on screen. The next resolve re-reads it.
+        if (!cancelled) setBundle(null);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [client, briefId, signOffOffered]);
 
   const logout = useCallback(async (): Promise<void> => {
     try {
@@ -156,8 +230,13 @@ export function App({ client, store, now, clipboard }: AppProps): ReactElement {
     client,
     session,
     onSessionChange: setSession,
+    ...(store === undefined ? {} : { store }),
+    state,
     ...(now === undefined ? {} : { now }),
     ...(clipboard === undefined ? {} : { clipboard }),
+    projectId,
+    briefId,
+    bundle,
   };
 
   return (
@@ -182,121 +261,163 @@ export function App({ client, store, now, clipboard }: AppProps): ReactElement {
       </header>
       {bootstrapping ? (
         <p>Loading…</p>
+      ) : bootstrapError !== null ? (
+        <section className="bootstrap-error" role="alert" data-testid="bootstrap-error">
+          <h2>The Hub could not be reached</h2>
+          <p>{bootstrapError}</p>
+          <button type="button" onClick={() => setBootstrapAttempt((attempt) => attempt + 1)}>
+            Try again
+          </button>
+        </section>
+      ) : session !== null ? (
+        <>
+          <nav aria-label="Views">
+            {PANES.map((candidate) => (
+              <button
+                key={candidate.id}
+                type="button"
+                aria-pressed={pane === candidate.id}
+                onClick={() => setPane(candidate.id)}
+              >
+                {candidate.label}
+              </button>
+            ))}
+          </nav>
+          <RequirementPicker
+            projects={projects.map((project) => ({
+              project_id: project.project_id,
+              name: project.name,
+            }))}
+            briefs={briefs.map((brief) => ({
+              brief_id: brief.brief_id,
+              title: brief.requirement.title,
+            }))}
+            projectId={projectId}
+            briefId={briefId}
+            onProjectChange={(nextProjectId) => {
+              // A brief belongs to one project, so the pick is dropped with its project.
+              setPickedProjectId(nextProjectId);
+              setPickedBriefId(null);
+            }}
+            onBriefChange={setPickedBriefId}
+          />
+          <div className="pane" data-testid={`pane-${pane}`}>
+            <Pane pane={pane} view={viewProps} />
+          </div>
+        </>
       ) : (
-        session !== null && (
-          <>
-            <nav aria-label="Views">
-              {PANES.map((candidate) => (
-                <button
-                  key={candidate.id}
-                  type="button"
-                  aria-pressed={pane === candidate.id}
-                  onClick={() => setPane(candidate.id)}
-                >
-                  {candidate.label}
-                </button>
-              ))}
-            </nav>
-            <div className="pane" data-testid={`pane-${pane}`}>
-              <Pane
-                pane={pane}
-                state={state}
-                viewProps={viewProps}
-                {...(store === undefined ? {} : { store })}
-                {...(now === undefined ? {} : { now })}
-              />
-            </div>
-          </>
-        )
+        <AuthAndTokens {...viewProps} />
       )}
-      {bootstrapping === false && session === null && <AuthAndTokens {...viewProps} />}
     </main>
   );
 }
 
-/** The pane on screen. */
-function Pane({
-  pane,
-  state,
-  viewProps,
-  store,
-  now,
+/**
+ * The requirement every scoped view renders: one project, one of its briefs.
+ *
+ * The Hub's records are the options — nothing here invents a project or a brief — and the select is
+ * only rendered once the snapshot carries one, so an empty Hub shows no picker rather than an empty
+ * dropdown claiming a choice exists.
+ */
+function RequirementPicker({
+  projects,
+  briefs,
+  projectId,
+  briefId,
+  onProjectChange,
+  onBriefChange,
 }: {
-  pane: PaneId;
-  state: PanelState | null;
-  viewProps: ViewProps;
-  /** The store itself, forwarded to the parallel views that may want to subscribe on their own. */
-  store?: SseStore;
-  now?: () => number;
-}): ReactElement {
-  if (pane === "tokens") return <AuthAndTokens {...viewProps} />;
-  if (state === null) return <p>Waiting for the Hub's live state…</p>;
+  projects: readonly { project_id: string; name: string }[];
+  briefs: readonly { brief_id: string; title: string }[];
+  projectId: string | null;
+  briefId: string | null;
+  onProjectChange: (projectId: string) => void;
+  onBriefChange: (briefId: string) => void;
+}): ReactElement | null {
+  if (projectId === null) return null;
+  return (
+    <div className="requirement-picker" data-testid="requirement-picker">
+      <label htmlFor="requirement-project">Project</label>
+      <select
+        id="requirement-project"
+        value={projectId}
+        onChange={(event) => onProjectChange(event.target.value)}
+      >
+        {projects.map((project) => (
+          <option key={project.project_id} value={project.project_id}>
+            {project.name}
+          </option>
+        ))}
+      </select>
+      <label htmlFor="requirement-brief">Requirement</label>
+      <select
+        id="requirement-brief"
+        value={briefId ?? ""}
+        disabled={briefs.length === 0}
+        onChange={(event) => onBriefChange(event.target.value)}
+      >
+        {briefs.length === 0 ? (
+          <option value="">No brief frozen yet</option>
+        ) : (
+          briefs.map((brief) => (
+            <option key={brief.brief_id} value={brief.brief_id}>
+              {brief.title}
+            </option>
+          ))
+        )}
+      </select>
+    </div>
+  );
+}
+
+/** The pane on screen, each view given its own props interface. */
+function Pane({ pane, view }: { pane: PaneId; view: ViewProps }): ReactElement {
+  const { client, session, state, store, now, clipboard, projectId, briefId, bundle } = view;
+
+  if (pane === "tokens") {
+    return (
+      <AuthAndTokens
+        client={client}
+        session={session}
+        onSessionChange={view.onSessionChange}
+        {...(now === undefined ? {} : { now })}
+        {...(clipboard === undefined ? {} : { clipboard })}
+      />
+    );
+  }
+  if (state === null) {
+    return <p>Waiting for the Hub&apos;s live state…</p>;
+  }
 
   switch (pane) {
-    case "pipeline-dag":
-      return <PipelineDagBoard state={state} client={viewProps.client} />;
-    case "fleet":
-      return <FleetMonitor state={state} {...(now === undefined ? {} : { now })} />;
     case "inbox":
       return (
-        <ParallelView
-          name="AttentionInbox"
-          state={state}
-          viewProps={viewProps}
-          {...(store === undefined ? {} : { store })}
-        />
+        <AttentionInbox state={state} client={client} {...(now === undefined ? {} : { now })} />
       );
     case "spec-studio":
-      return (
-        <ParallelView
-          name="SpecStudio"
-          state={state}
-          viewProps={viewProps}
-          {...(store === undefined ? {} : { store })}
+      return store === undefined ? (
+        <p>The Spec Studio needs the live store the shell connects.</p>
+      ) : projectId === null ? (
+        <p data-testid="no-project">The Hub reports no project yet, so there is no baseline to scope a brief from.</p>
+      ) : (
+        <SpecStudio
+          client={client}
+          store={store}
+          projectId={projectId}
+          briefId={briefId}
+          {...(now === undefined ? {} : { now })}
         />
       );
+    case "pipeline-dag":
+      return (
+        <PipelineDagBoard
+          state={state}
+          client={client}
+          {...(briefId === null ? {} : { briefId })}
+          bundle={bundle}
+        />
+      );
+    case "fleet":
+      return <FleetMonitor state={state} {...(now === undefined ? {} : { now })} />;
   }
-}
-
-/**
- * A view whose branch may not have landed yet (M5-T2's `AttentionInbox`, M5-T3's `SpecStudio`).
- *
- * When it has, it receives the shell's own props — the client, the session, the live snapshot and
- * the clock — because those are what every view in this console is given.
- */
-function ParallelView({
-  name,
-  state,
-  viewProps,
-  store,
-}: {
-  name: "AttentionInbox" | "SpecStudio";
-  state: PanelState;
-  viewProps: ViewProps;
-  store?: SseStore;
-}): ReactElement {
-  const view = optionalView(name);
-  if (view === null) {
-    return <p>The {name} view is not part of this build yet.</p>;
-  }
-  const View = view.component;
-  return <View {...viewProps} {...(store === undefined ? {} : { store })} state={state} />;
-}
-
-/** Find a view module by its agreed path, or `null` when that branch has not landed. */
-function optionalView(name: string): { component: ComponentType<Record<string, unknown>> } | null {
-  const module = VIEW_MODULES[`./views/${name}.tsx`];
-  const component = module?.[name];
-  if (typeof component !== "function") return null;
-  return { component: component as ComponentType<Record<string, unknown>> };
-}
-
-/** Read the store as a React snapshot, or `null` when the shell has no store. */
-function usePanelState(store: SseStore | undefined): PanelState | null {
-  const subscribe = useCallback(
-    (onChange: () => void) => (store === undefined ? () => {} : store.subscribe(onChange)),
-    [store],
-  );
-  const getSnapshot = useCallback(() => (store === undefined ? null : store.getState()), [store]);
-  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 }

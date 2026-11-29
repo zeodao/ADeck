@@ -177,10 +177,16 @@ async function shellCallVerdict(
   }
 
   // The Tier 2 gate is a managed-session policy: `local_ipc` identifies the session by
-  // `PANEL_SESSION_ID`, and an unmanaged developer terminal (`GLOSSARY.md` §1) is observed, not
-  // constrained.
+  // `PANEL_SESSION_ID`. An unmanaged developer terminal (`GLOSSARY.md` §1) carries no `PANEL_PROFILE`
+  // at all, so `index.ts` does not even register this hook for it — reaching here without a session
+  // id therefore means a session that *claims* a managed profile the Worker cannot name. That is a
+  // contradiction, and this file is otherwise fail-closed, so it blocks rather than letting a
+  // `stage3_ticket` profile run a Tier 2 command unchecked.
   if (!isManagedSession(config)) {
-    return undefined;
+    return {
+      block: true,
+      reason: `The command ${JSON.stringify(command)} matches a Tier 2 pattern, but this session carries PANEL_PROFILE=${config.profile ?? "(none)"} with no PANEL_SESSION_ID, so the Worker cannot check it. Refusing rather than running it unchecked.`,
+    };
   }
 
   if (client === undefined || config.ipcUrl === undefined || config.ipcToken === undefined) {

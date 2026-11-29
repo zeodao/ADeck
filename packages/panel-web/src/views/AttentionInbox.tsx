@@ -50,6 +50,7 @@ import type { PanelClient } from "../api/client";
 import type { AttentionCard, AttentionKind, AttentionOption } from "../api/client";
 import type { PanelState } from "../api/sse_store";
 import { selectOpenCards } from "../api/sse_store";
+import { formatWaitAge, messageOf } from "../lib/format";
 
 /** The one batch a Commander may resolve in a single click. */
 export interface QuickBatchGroup {
@@ -90,18 +91,6 @@ export function stageTag(kind: AttentionKind): string {
 export function unlockBadge(card: AttentionCard): string {
   const count = card.priority.downstream_blocked_count;
   return `Unlocks ${count} downstream ${count === 1 ? "ticket" : "tickets"}`;
-}
-
-/** How long a card has waited, from its creation to `nowMs` (ADR 0005's wait-age definition). */
-export function formatWaitAge(createdAtMs: number, nowMs: number): string {
-  const seconds = Math.floor(Math.max(0, nowMs - createdAtMs) / 1_000);
-  if (seconds < 5) return "waiting just now";
-  if (seconds < 60) return `waiting ${seconds} s`;
-  const minutes = Math.floor(seconds / 60);
-  if (minutes < 60) return `waiting ${minutes} min`;
-  const hours = Math.floor(minutes / 60);
-  if (hours < 24) return `waiting ${hours} h`;
-  return `waiting ${Math.floor(hours / 24)} d`;
 }
 
 /** The recommendation the Hub wrote into a card's question, e.g. ``agent recommends `Bulk insert` ``. */
@@ -331,10 +320,4 @@ function CardItem({
       </ul>
     </li>
   );
-}
-
-/** The sentence a Commander should read: the Hub's own message when the Hub answered. */
-function messageOf(failure: unknown): string {
-  // `ApiError extends Error`, so one branch covers both the Hub's refusals and transport failures.
-  return failure instanceof Error ? failure.message : "The Hub could not be reached.";
 }

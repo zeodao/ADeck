@@ -22,9 +22,9 @@ import type { AttentionCard } from "../src/api/client";
 import { emptyPanelData } from "../src/api/events";
 import type { PanelState } from "../src/api/sse_store";
 import { SseStore } from "../src/api/sse_store";
+import { formatWaitAge } from "../src/lib/format";
 import {
   AttentionInbox,
-  formatWaitAge,
   quickBatchGroups,
   recommendedOption,
   stageTag,

@@ -32,7 +32,9 @@ import type {
   OpenQuestion,
   QuestionAnswer,
 } from "../../../../schemas/typescript/panel-protocol";
+import { isRecord } from "../lib/record";
 import type {
+  AcceptanceBundleResponse,
   AttentionInboxResponse,
   BatchResolveReply,
   BatchResolveRequest,
@@ -298,6 +300,19 @@ export class PanelClient {
     );
   }
 
+  /**
+   * `GET /api/v1/briefs/{brief_id}/acceptance-bundle`: the sanitized Stage 4 package.
+   *
+   * `bundle` is `null` when the Worker has not offered one, which the board renders as "not streamed
+   * yet" rather than as an empty review.
+   */
+  acceptanceBundle(briefId: string): Promise<AcceptanceBundleResponse> {
+    return this.request<AcceptanceBundleResponse>(
+      "GET",
+      `/api/v1/briefs/${encodeURIComponent(briefId)}/acceptance-bundle`,
+    );
+  }
+
   // -------------------------------------------------------------------------
   // Attention Inbox
   // -------------------------------------------------------------------------
@@ -347,6 +362,3 @@ async function readJson(response: Response): Promise<unknown> {
   }
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null;
-}
