@@ -6,16 +6,26 @@
  * name in the SSE `event:` field. The `data` payloads are M1 domain types, imported from the
  * generated declarations rather than restated here.
  *
- * Two things this module deliberately does *not* do:
+ * # One table, not four
  *
- * * It does not invent events the Hub never emits. `docs/specs/m5-panel-web.md` §"Centralized SSE
- *   Store" lists frame names from before `panel-hub` was built (`attention_card_upserted`,
- *   `agent_telemetry_updated`, `acceptance_bundle_ready`, `worker_warning`); the Hub's own names are
- *   the contract, and the handful of renames are accepted as [`EVENT_ALIASES`] so a reader of the
- *   spec still finds them. A frame naming nothing the Hub emits is ignored, never guessed at.
- * * It does not derive a card's Quick Batch group. `batch_group_id` is a SHA-256 digest the Hub
- *   computes per read (`attention_ranker::batch_group_id`), so the store asks the Hub again instead
- *   of re-implementing the digest in the browser.
+ * [`FRAMES`] is the single source of truth for the Hub's frames: each entry validates the payload
+ * *and* names its TypeScript type, and both [`HubEvent`] and the subscription list
+ * [`SSE_EVENT_NAMES`] are derived from it. Adding a frame the Hub starts publishing is therefore one
+ * entry, and it is impossible to end up with a parser the store never subscribes to (or a
+ * subscription with no parser).
+ *
+ * # What this module refuses to invent
+ *
+ * The Hub emits the eight frames below and nothing else. `docs/specs/m5-panel-web.md` §"Centralized
+ * SSE Store" also names `acceptance_bundle_ready` and `worker_warning`, which have no
+ * `HubEvent` variant: the Stage 4 bundle and the WSL `/mnt/*` warning exist only as *Worker* events
+ * today. Guessing a frame shape here would make the console disagree with the Hub, so they are
+ * absent — with the consequence, recorded for its owner, that **M5-T4's AcceptanceBundle sign-off and
+ * WSL warning banner have no live channel until `panel-hub` publishes one**; that Hub-side addition
+ * belongs to M5-T4, not to this ticket.
+ *
+ * Frame names the spec spells differently are accepted as [`EVENT_ALIASES`], so a reader of the spec
+ * still finds them; a frame naming nothing the Hub emits is ignored, never guessed at.
  *
  * @see crates/panel-hub/src/web_api.rs (`HubEvent`, `sse_frame`)
  */
@@ -33,85 +43,137 @@ import type {
   BriefSummary,
   ProjectResponse,
   QuickBatch,
+  RoundResponse,
   TicketResponse,
 } from "./hub_rest";
 
-/** A decision request entered the Attention Inbox. */
-export interface AttentionCardCreatedFrame {
-  type: "attention_card_created";
-  data: { card: AttentionCard };
+/**
+ * A validator and type declaration in one: it checks the fields the reducer dereferences and returns
+ * the typed payload, or `null` when the frame must be dropped.
+ */
+type FrameParser<T> = (data: Record<string, unknown>) => T | null;
+
+/** Declare a frame's payload type at its validator, so the two cannot drift. */
+function frame<T>(parser: FrameParser<T>): FrameParser<T> {
+  return parser;
 }
 
-/** A decision request was answered. */
-export interface AttentionCardResolvedFrame {
-  type: "attention_card_resolved";
-  data: {
+/**
+ * Every frame `panel-hub` publishes on `GET /api/v1/events/stream`, keyed by its SSE event name.
+ *
+ * The Hub is the schema authority; each validator checks exactly what the reducer reads, so a
+ * truncated frame is dropped instead of writing `undefined` into the state the views render.
+ */
+const FRAMES = {
+  /** A decision request entered the Attention Inbox. */
+  attention_card_created: frame<{ card: AttentionCard }>((data) => {
+    const card = data["card"];
+    if (!isRecord(card) || typeof card["card_id"] !== "string") return null;
+    return { card: card as unknown as AttentionCard };
+  }),
+  /** A decision request was answered. */
+  attention_card_resolved: frame<{
     card_id: string;
     card_kind: AttentionKind;
     resolution: AttentionResolution;
-  };
-}
-
-/** A decision request left the inbox because its round was superseded. */
-export interface AttentionCardSupersededFrame {
-  type: "attention_card_superseded";
-  data: {
+  }>((data) => {
+    if (typeof data["card_id"] !== "string") return null;
+    return {
+      card_id: data["card_id"],
+      card_kind: data["card_kind"] as AttentionKind,
+      resolution: data["resolution"] as AttentionResolution,
+    };
+  }),
+  /** A decision request left the inbox because its round was superseded. */
+  attention_card_superseded: frame<{
     card_id: string;
     brief_id: string;
     proposal_round: number | null;
     superseded_at_ms: number;
-  };
-}
-
-/** A brief moved inside Stage 2. */
-export interface Stage2SubstateChangedFrame {
-  type: "stage2_substate_changed";
-  data: {
+  }>((data) => {
+    if (typeof data["card_id"] !== "string") return null;
+    return {
+      card_id: data["card_id"],
+      brief_id: typeof data["brief_id"] === "string" ? data["brief_id"] : "",
+      proposal_round: typeof data["proposal_round"] === "number" ? data["proposal_round"] : null,
+      superseded_at_ms: typeof data["superseded_at_ms"] === "number" ? data["superseded_at_ms"] : 0,
+    };
+  }),
+  /** A brief moved inside Stage 2. */
+  stage2_substate_changed: frame<{
     brief_id: string;
     project_id: string;
     proposal_round: number;
     from: Stage2SubState;
     to: Stage2SubState;
-  };
-}
+  }>((data) => {
+    if (typeof data["brief_id"] !== "string" || typeof data["to"] !== "string") return null;
+    return {
+      brief_id: data["brief_id"],
+      project_id: typeof data["project_id"] === "string" ? data["project_id"] : "",
+      proposal_round: typeof data["proposal_round"] === "number" ? data["proposal_round"] : 1,
+      from: data["from"] as Stage2SubState,
+      to: data["to"] as Stage2SubState,
+    };
+  }),
+  /** A Stage 3 ticket moved between lifecycle states. */
+  ticket_status_changed: frame<{
+    brief_id: string;
+    ticket_id: string;
+    from: TicketStatus;
+    to: TicketStatus;
+  }>((data) => {
+    if (
+      typeof data["brief_id"] !== "string" ||
+      typeof data["ticket_id"] !== "string" ||
+      typeof data["to"] !== "string"
+    ) {
+      return null;
+    }
+    return {
+      brief_id: data["brief_id"],
+      ticket_id: data["ticket_id"],
+      from: data["from"] as TicketStatus,
+      to: data["to"] as TicketStatus,
+    };
+  }),
+  /** A project advanced to another macro stage. */
+  project_stage_changed: frame<{
+    project_id: string;
+    from: WorkflowStage;
+    to: WorkflowStage;
+  }>((data) => {
+    if (typeof data["project_id"] !== "string" || typeof data["to"] !== "string") return null;
+    return {
+      project_id: data["project_id"],
+      from: data["from"] as WorkflowStage,
+      to: data["to"] as WorkflowStage,
+    };
+  }),
+  /** An agent session heartbeat, managed or unmanaged. */
+  agent_telemetry: frame<{ heartbeat: AgentHeartbeatEvent }>((data) => {
+    const heartbeat = data["heartbeat"];
+    if (!isRecord(heartbeat) || typeof heartbeat["session_id"] !== "string") return null;
+    return { heartbeat: heartbeat as unknown as AgentHeartbeatEvent };
+  }),
+  /** An agent session ended, so the fleet monitor drops it. */
+  session_ended: frame<{ event: SessionEndedEvent }>((data) => {
+    const event = data["event"];
+    if (!isRecord(event) || typeof event["session_id"] !== "string") return null;
+    return { event: event as unknown as SessionEndedEvent };
+  }),
+};
 
-/** A Stage 3 ticket moved between lifecycle states. */
-export interface TicketStatusChangedFrame {
-  type: "ticket_status_changed";
-  data: { brief_id: string; ticket_id: string; from: TicketStatus; to: TicketStatus };
-}
+/** The event name of every frame the Hub publishes. */
+export type HubEventKind = keyof typeof FRAMES;
 
-/** A project advanced to another macro stage. */
-export interface ProjectStageChangedFrame {
-  type: "project_stage_changed";
-  data: { project_id: string; from: WorkflowStage; to: WorkflowStage };
-}
+/** The typed `data` of frame `K`. */
+export type HubEventData<K extends HubEventKind> = NonNullable<ReturnType<(typeof FRAMES)[K]>>;
 
-/** An agent session heartbeat, managed or unmanaged. */
-export interface AgentTelemetryFrame {
-  type: "agent_telemetry";
-  data: { heartbeat: AgentHeartbeatEvent };
-}
-
-/** An agent session ended, so the fleet monitor drops it. */
-export interface SessionEndedFrame {
-  type: "session_ended";
-  data: { event: SessionEndedEvent };
-}
-
-/** Every frame `panel-hub` can publish on `GET /api/v1/events/stream`. */
-export type HubEvent =
-  | AttentionCardCreatedFrame
-  | AttentionCardResolvedFrame
-  | AttentionCardSupersededFrame
-  | Stage2SubstateChangedFrame
-  | TicketStatusChangedFrame
-  | ProjectStageChangedFrame
-  | AgentTelemetryFrame
-  | SessionEndedFrame;
-
-/** The `AttentionCardCreatedFrame` type tag, and the SSE `event:` name behind it. */
-type HubEventKind = HubEvent["type"];
+/** Any frame the Hub publishes: `{ type, data }`, discriminated by `type`. */
+export type HubEvent = {
+  [K in HubEventKind]: { type: K; data: HubEventData<K> };
+}[HubEventKind];
 
 /**
  * The frame names `docs/specs/m5-panel-web.md` names differently from the Hub that was built.
@@ -124,16 +186,9 @@ export const EVENT_ALIASES: Readonly<Record<string, HubEventKind>> = {
   agent_telemetry_updated: "agent_telemetry",
 };
 
-/** Every SSE event name the store subscribes to: the Hub's own plus the aliases above. */
+/** Every SSE event name the store subscribes to, derived from [`FRAMES`] plus the aliases. */
 export const SSE_EVENT_NAMES: readonly string[] = [
-  "attention_card_created",
-  "attention_card_resolved",
-  "attention_card_superseded",
-  "stage2_substate_changed",
-  "ticket_status_changed",
-  "project_stage_changed",
-  "agent_telemetry",
-  "session_ended",
+  ...Object.keys(FRAMES),
   ...Object.keys(EVENT_ALIASES),
 ];
 
@@ -142,10 +197,18 @@ export interface PanelData {
   /** Open cards only: the Hub's inbox projection never carries a resolved one. */
   attentionCardsById: Record<string, AttentionCard>;
   quickBatches: QuickBatch[];
+  /**
+   * Whether the last Quick Batch read failed, so what is on screen may no longer match the Hub.
+   * Set by the store and cleared by the next successful read.
+   */
+  quickBatchesStale: boolean;
   projectsById: Record<string, ProjectResponse>;
   briefsById: Record<string, BriefSummary>;
+  /** A brief's Stage 2 round — `round` number, head commit and `comparison_report`. */
+  roundsByBriefId: Record<string, RoundResponse>;
   ticketsByBriefId: Record<string, Record<string, TicketResponse>>;
-  fleetById: Record<string, AgentHeartbeatEvent>;
+  /** The agent fleet: managed worktree sessions and unmanaged terminal sessions alike. */
+  agentFleetById: Record<string, AgentHeartbeatEvent>;
 }
 
 /** A console with no Hub state yet. */
@@ -153,10 +216,12 @@ export function emptyPanelData(): PanelData {
   return {
     attentionCardsById: {},
     quickBatches: [],
+    quickBatchesStale: false,
     projectsById: {},
     briefsById: {},
+    roundsByBriefId: {},
     ticketsByBriefId: {},
-    fleetById: {},
+    agentFleetById: {},
   };
 }
 
@@ -193,6 +258,7 @@ export function applyEvent(data: PanelData, event: HubEvent): PanelData {
     case "stage2_substate_changed": {
       const brief = data.briefsById[event.data.brief_id];
       if (brief === undefined) return data;
+      const round = data.roundsByBriefId[event.data.brief_id];
       return {
         ...data,
         briefsById: {
@@ -203,6 +269,14 @@ export function applyEvent(data: PanelData, event: HubEvent): PanelData {
             active_round: event.data.proposal_round,
           },
         },
+        // Keep the round's number with its report, so the Spec Studio reads one round, not a mix.
+        roundsByBriefId:
+          round === undefined
+            ? data.roundsByBriefId
+            : {
+                ...data.roundsByBriefId,
+                [brief.brief_id]: { ...round, round: event.data.proposal_round },
+              },
       };
     }
     case "ticket_status_changed": {
@@ -235,15 +309,15 @@ export function applyEvent(data: PanelData, event: HubEvent): PanelData {
       const heartbeat = event.data.heartbeat;
       return {
         ...data,
-        fleetById: { ...data.fleetById, [heartbeat.session_id]: heartbeat },
+        agentFleetById: { ...data.agentFleetById, [heartbeat.session_id]: heartbeat },
       };
     }
     case "session_ended": {
       const sessionId = event.data.event.session_id;
-      if (data.fleetById[sessionId] === undefined) return data;
-      const fleet = { ...data.fleetById };
+      if (data.agentFleetById[sessionId] === undefined) return data;
+      const fleet = { ...data.agentFleetById };
       delete fleet[sessionId];
-      return { ...data, fleetById: fleet };
+      return { ...data, agentFleetById: fleet };
     }
   }
 }
@@ -263,111 +337,24 @@ export function parseFrame(eventName: string, raw: string): HubEvent | null {
   if (!isRecord(payload)) return null;
 
   const declared = payload["type"];
-  const name = typeof declared === "string" ? declared : eventName;
-  const kind = Object.hasOwn(EVENT_ALIASES, name) ? EVENT_ALIASES[name] : name;
-  if (!isHubEventKind(kind)) return null;
+  const kind = hubEventKind(typeof declared === "string" ? declared : eventName);
+  if (kind === null) return null;
 
   const data = payload["data"];
   if (!isRecord(data)) return null;
-  return PARSERS[kind](data);
+
+  const parsed = FRAMES[kind](data);
+  if (parsed === null) return null;
+  // One cast, here: `kind` and `parsed` are correlated by `FRAMES`, which TypeScript cannot see
+  // through a computed key. Every entry pairs its own payload type with its own validator.
+  return { type: kind, data: parsed } as HubEvent;
 }
 
-function isHubEventKind(value: string | undefined): value is HubEventKind {
-  return value !== undefined && Object.hasOwn(PARSERS, value);
+/** Resolve a wire name — the Hub's own or a spec alias — to a frame kind. */
+function hubEventKind(name: string): HubEventKind | null {
+  if (Object.hasOwn(EVENT_ALIASES, name)) return EVENT_ALIASES[name] ?? null;
+  return Object.hasOwn(FRAMES, name) ? (name as HubEventKind) : null;
 }
-
-/**
- * One parser per frame kind.
- *
- * The Hub is the schema authority; these check exactly the fields the reducer dereferences, so a
- * truncated frame is dropped instead of writing `undefined` into the state the views render.
- */
-const PARSERS: Record<HubEventKind, (data: Record<string, unknown>) => HubEvent | null> = {
-  attention_card_created: (data) => {
-    const card = data["card"];
-    if (!isRecord(card) || typeof card["card_id"] !== "string") return null;
-    return { type: "attention_card_created", data: { card: card as unknown as AttentionCard } };
-  },
-  attention_card_resolved: (data) => {
-    if (typeof data["card_id"] !== "string") return null;
-    return {
-      type: "attention_card_resolved",
-      data: {
-        card_id: data["card_id"],
-        card_kind: data["card_kind"] as AttentionKind,
-        resolution: data["resolution"] as AttentionResolution,
-      },
-    };
-  },
-  attention_card_superseded: (data) => {
-    if (typeof data["card_id"] !== "string") return null;
-    return {
-      type: "attention_card_superseded",
-      data: {
-        card_id: data["card_id"],
-        brief_id: typeof data["brief_id"] === "string" ? data["brief_id"] : "",
-        proposal_round: typeof data["proposal_round"] === "number" ? data["proposal_round"] : null,
-        superseded_at_ms:
-          typeof data["superseded_at_ms"] === "number" ? data["superseded_at_ms"] : 0,
-      },
-    };
-  },
-  stage2_substate_changed: (data) => {
-    if (typeof data["brief_id"] !== "string" || typeof data["to"] !== "string") return null;
-    return {
-      type: "stage2_substate_changed",
-      data: {
-        brief_id: data["brief_id"],
-        project_id: typeof data["project_id"] === "string" ? data["project_id"] : "",
-        proposal_round: typeof data["proposal_round"] === "number" ? data["proposal_round"] : 1,
-        from: data["from"] as Stage2SubState,
-        to: data["to"] as Stage2SubState,
-      },
-    };
-  },
-  ticket_status_changed: (data) => {
-    if (
-      typeof data["brief_id"] !== "string" ||
-      typeof data["ticket_id"] !== "string" ||
-      typeof data["to"] !== "string"
-    ) {
-      return null;
-    }
-    return {
-      type: "ticket_status_changed",
-      data: {
-        brief_id: data["brief_id"],
-        ticket_id: data["ticket_id"],
-        from: data["from"] as TicketStatus,
-        to: data["to"] as TicketStatus,
-      },
-    };
-  },
-  project_stage_changed: (data) => {
-    if (typeof data["project_id"] !== "string" || typeof data["to"] !== "string") return null;
-    return {
-      type: "project_stage_changed",
-      data: {
-        project_id: data["project_id"],
-        from: data["from"] as WorkflowStage,
-        to: data["to"] as WorkflowStage,
-      },
-    };
-  },
-  agent_telemetry: (data) => {
-    const heartbeat = data["heartbeat"];
-    if (!isRecord(heartbeat) || typeof heartbeat["session_id"] !== "string") return null;
-    return {
-      type: "agent_telemetry",
-      data: { heartbeat: heartbeat as unknown as AgentHeartbeatEvent },
-    };
-  },
-  session_ended: (data) => {
-    const event = data["event"];
-    if (!isRecord(event) || typeof event["session_id"] !== "string") return null;
-    return { type: "session_ended", data: { event: event as unknown as SessionEndedEvent } };
-  },
-};
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;

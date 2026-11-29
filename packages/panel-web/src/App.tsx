@@ -2,19 +2,21 @@
  * The console shell: session bootstrap, the signed-in frame, and the one place a `401` is turned
  * into the login screen.
  *
- * Three things live here and nowhere else:
+ * Four things live here and nowhere else:
  *
  * 1. **Session bootstrap.** A reload has a cookie but no CSRF token in memory, so the shell calls
  *    `GET /api/v1/auth/session` once on mount. Its `401` is not an error to render — it means "not
  *    signed in", and the shell goes straight to the login form.
- * 2. **Expiry.** Any other `401` reaches `constant` (`api/client.ts` → `onUnauthorized`) and drops
- *    the shell to the same login form, disconnecting the live store on the way out. No view has to
- *    know how a session ends.
- * 3. **Wiring.** The signed-in shell connects [`SseStore`] to the Hub's event stream and
- *    disconnects it on logout/unmount, so the console never holds a stream it is not showing.
+ * 2. **Expiry.** Any other `401` reaches this file through `api/client.ts` → `onUnauthorized` and
+ *    drops the shell to the same login form, disconnecting the live store on the way out. No view
+ *    has to know how a session ends.
+ * 3. **Wiring.** The signed-in shell connects [`SseStore`] to the Hub's event stream and disconnects
+ *    it on logout/unmount, so the console never holds a stream it is not showing.
+ * 4. **Identity.** "Signed in as …" is rendered here and only here; the views say nothing about who
+ *    is signed in, so that fact cannot drift between shell and view.
  *
- * Views are rendered through [`AuthAndTokens`] today; the later M5 tickets add their own view files
- * and are expected to join this frame (see `PANEL_VIEWS` below for where).
+ * Views are rendered through [`AuthAndTokens`] today; M5-T2..T4 add their own view files to the
+ * same frame.
  */
 import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 import type { ReactElement } from "react";
@@ -121,10 +123,8 @@ export function App({ client, store, now, clipboard }: AppProps): ReactElement {
       {bootstrapping ? (
         <p>Loading…</p>
       ) : (
-        <>
-          {/* `PANEL_VIEWS`: M5-T2..T4 add the Inbox, Spec Studio, DAG board and fleet monitor here. */}
-          <AuthAndTokens {...viewProps} />
-        </>
+        /* M5-T2..T4 add the Inbox, Spec Studio, DAG board and fleet monitor beside this view. */
+        <AuthAndTokens {...viewProps} />
       )}
     </main>
   );
@@ -139,6 +139,3 @@ function usePanelState(store: SseStore | undefined): PanelState | null {
   const getSnapshot = useCallback(() => (store === undefined ? null : store.getState()), [store]);
   return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 }
-
-/** The navigation the later tickets extend; kept here so a shell change is one edit. */
-export const PANEL_VIEWS = ["auth"] as const;

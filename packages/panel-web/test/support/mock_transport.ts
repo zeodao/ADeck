@@ -1,3 +1,5 @@
+import { vi } from "vitest";
+
 /**
  * The deterministic Mock REST + SSE transport behind the view integration seam
  * (`docs/specs/m5-panel-web.md` §Testing Decisions §1).
@@ -249,4 +251,15 @@ export class FakeTimers {
     await Promise.resolve();
     return callback.delayMs;
   }
+}
+
+/**
+ * Wait until `assertion` holds.
+ *
+ * The store's healing reads are promise-driven, so a test that asserted immediately after an SSE
+ * frame would race them; this polls the public state instead of asking the store for a hook that
+ * only tests would use.
+ */
+export function eventually(assertion: () => void, timeoutMs = 1_000): Promise<void> {
+  return vi.waitFor(assertion, { timeout: timeoutMs, interval: 5 });
 }

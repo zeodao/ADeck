@@ -5,17 +5,22 @@
  *
  * `panel-hub` publishes *deltas* (`docs/specs/m5-panel-web.md` §"Centralized SSE Store"): a card was
  * created, a ticket moved to `MergingIntegration`, an agent heartbeat arrived. The console keeps
- * those in normalized maps keyed exactly the way the Hub keys them (`attentionCardsById`,
- * `briefsById`, `ticketsByBriefId`, `fleetById`, …) so an update is a map write and the views re-read
- * one record instead of re-fetching a page.
+ * those in the normalized maps that section names — `attentionCardsById`, `projectsById`,
+ * `briefsById`, `ticketsByBriefId` and `agentFleetById` — so an update is a map write and the views
+ * re-read one record instead of re-fetching a page. `roundsByBriefId` holds the Stage 2 round
+ * (`round` number, head commit, `comparison_report`) that the Spec Studio reads.
  *
  * # The one gap deltas cannot close, and how it is closed
  *
  * A browser's `EventSource` can drop a socket at any time, and the Hub drops frames for a subscriber
  * that has gone away rather than stalling a writer (`web_api::event_stream`). So the store re-reads
  * the whole projection on every (re)connect: `GET /api/v1/attention-inbox`, `GET /api/v1/projects`,
- * then the briefs and tickets behind each project. That is the "re-fetches state on reconnect"
- * guarantee — a missed `attention_card_superseded` still removes the card.
+ * then the briefs, rounds and tickets behind each project. That is the "re-fetches state on
+ * reconnect" guarantee — a missed `attention_card_superseded` still removes the card.
+ *
+ * The snapshot is an N+1 read (one project detail, then one brief detail per brief) and it runs
+ * sequentially, deliberately: it only happens on (re)connect, and a deterministic request order is
+ * what lets an operator read a Hub access log and see exactly which read failed.
  *
  * # Ordering
  *
@@ -25,10 +30,14 @@
  *
  * # Quick Batches
  *
- * `batch_group_id` is a SHA-256 digest the Hub computes per read, and a batch exists only for cards
- * whose decision the Hub can apply in one transaction. The console therefore never invents a group:
- * a card event is applied at once *and* triggers a re-read of `GET /api/v1/attention-inbox`, which is
- * the only place batch membership comes from.
+ * Quick Batch membership is the Hub's answer, not the console's guess. A group id is
+ * `sha256(project_id + kind + ordered option ids)` — reproducible from the card — but membership
+ * also requires that *every* option of the card is one the Hub may apply as a plain decision reply
+ * (`web_api::is_batchable`, which owns the rule for which options advance a state machine). The
+ * console therefore applies a card frame at once and then re-reads `GET /api/v1/attention-inbox`
+ * rather than mirroring the router's ownership table and drifting from it; that read is one extra
+ * round trip per card frame, and if it fails the state says so (`quickBatchesStale`) instead of
+ * showing batches that may no longer exist.
  *
  * # Backoff
  *
@@ -38,7 +47,12 @@
  *
  * @see docs/specs/m5-panel-web.md §"Implementation Decisions §1. Architecture & State Management"
  */
-import { ApiError, PanelClient } from "./client";
+import {
+  ApiError,
+  PanelClient,
+  type AgentHeartbeatEvent,
+  type AttentionCard,
+} from "./client";
 import {
   applyEvent,
   changesQuickBatches,
@@ -47,7 +61,6 @@ import {
   SSE_EVENT_NAMES,
   type PanelData,
 } from "./events";
-import type { AttentionCard, AttentionResolution } from "../../../../schemas/typescript/panel-protocol";
 import type { BriefSummary, QuickBatch, TicketResponse } from "./hub_rest";
 
 /** Where the subscription stands. */
@@ -191,19 +204,6 @@ export class SseStore {
     this.setConnection("idle");
   }
 
-  /**
-   * Resolves once no healing read or replay is in flight.
-   *
-   * Views never need it; tests do, and so does anything that wants a converged state before asserting.
-   */
-  async whenIdle(): Promise<void> {
-    for (;;) {
-      const pending = this.connectPromise ?? this.inboxRefresh;
-      if (pending === null) return;
-      await pending;
-    }
-  }
-
   // -------------------------------------------------------------------------
   // Stream
   // -------------------------------------------------------------------------
@@ -272,6 +272,7 @@ export class SseStore {
     const projects = await this.client.projects();
 
     const briefsById: Record<string, BriefSummary> = {};
+    const roundsByBriefId: PanelState["roundsByBriefId"] = {};
     const ticketsByBriefId: Record<string, Record<string, TicketResponse>> = {};
     for (const project of projects) {
       const detail = await this.client.project(project.project_id);
@@ -279,6 +280,7 @@ export class SseStore {
         briefsById[brief.brief_id] = brief;
         const briefDetail = await this.client.brief(brief.brief_id);
         briefsById[brief.brief_id] = briefDetail.brief;
+        if (briefDetail.round !== null) roundsByBriefId[brief.brief_id] = briefDetail.round;
         ticketsByBriefId[brief.brief_id] = keyById(briefDetail.tickets, (ticket) => ticket.ticket_id);
       }
     }
@@ -287,8 +289,10 @@ export class SseStore {
       ...this.state,
       attentionCardsById: keyById(inbox.cards, (card) => card.card_id),
       quickBatches: inbox.batches,
+      quickBatchesStale: false,
       projectsById: keyById(projects, (project) => project.project_id),
       briefsById,
+      roundsByBriefId,
       ticketsByBriefId,
       snapshotAtMs: this.clock(),
     };
@@ -301,24 +305,31 @@ export class SseStore {
       this.inboxRefreshQueued = true;
       return;
     }
-    this.inboxRefresh = this.refreshInbox()
-      .catch(() => undefined)
-      .finally(() => {
-        this.inboxRefresh = null;
-        if (this.inboxRefreshQueued) {
-          this.inboxRefreshQueued = false;
-          this.refreshInboxSoon();
-        }
-      });
+    this.inboxRefresh = this.refreshInbox().finally(() => {
+      this.inboxRefresh = null;
+      if (this.inboxRefreshQueued) {
+        this.inboxRefreshQueued = false;
+        this.refreshInboxSoon();
+      }
+    });
   }
 
   private async refreshInbox(): Promise<void> {
-    const inbox = await this.client.inbox();
-    this.state = {
-      ...this.state,
-      attentionCardsById: keyById(inbox.cards, (card) => card.card_id),
-      quickBatches: inbox.batches,
-    };
+    try {
+      const inbox = await this.client.inbox();
+      this.state = {
+        ...this.state,
+        attentionCardsById: keyById(inbox.cards, (card) => card.card_id),
+        quickBatches: inbox.batches,
+        quickBatchesStale: false,
+      };
+    } catch {
+      // The card itself is already applied; only the grouping is unconfirmed, and the state says so.
+      // A `401` has already reached the shell through `onUnauthorized`, and the next reconnect
+      // re-reads everything.
+      if (this.state.quickBatchesStale) return;
+      this.state = { ...this.state, quickBatchesStale: true };
+    }
     this.notify();
   }
 
@@ -355,21 +366,15 @@ export function selectTickets(state: PanelState, briefId: string): TicketRespons
   return Object.values(state.ticketsByBriefId[briefId] ?? {});
 }
 
-/** The live agent sessions, newest heartbeat first. */
-export function selectFleet(state: PanelState): AgentHeartbeatSnapshot[] {
-  return Object.values(state.fleetById).sort((a, b) => b.reported_at_ms - a.reported_at_ms);
+/** The live agent sessions — managed worktree sessions and unmanaged terminals — newest first. */
+export function selectAgentFleet(state: PanelState): AgentHeartbeatEvent[] {
+  return Object.values(state.agentFleetById).sort((a, b) => b.reported_at_ms - a.reported_at_ms);
 }
 
 /** The Quick Batches the Hub grouped, as the inbox shows them. */
 export function selectQuickBatches(state: PanelState): QuickBatch[] {
   return state.quickBatches;
 }
-
-/** A resolution as the console records it, re-exported for the views that build one. */
-export type { AttentionResolution };
-
-/** An agent heartbeat, as the fleet monitor lists it. */
-export type AgentHeartbeatSnapshot = PanelData["fleetById"][string];
 
 function keyById<T>(items: readonly T[], key: (item: T) => string): Record<string, T> {
   const out: Record<string, T> = {};

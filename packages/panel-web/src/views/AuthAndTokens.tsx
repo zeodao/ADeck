@@ -10,6 +10,8 @@
  * * **Issuance** shows the plaintext `Node Token` exactly once, inside a `role="status"` panel with
  *   a copy action, because the Hub stores only its SHA-256 and can never show it again. Dismissing
  *   the panel is irreversible by design — the token is not kept in component state afterwards.
+ * * **Identity is the shell's.** The signed-in user is rendered once, in `App.tsx`; this view never
+ *   repeats it, so the two cannot drift.
  * * **The Worker list** is the Hub's answer, not a local guess: `last_seen_at_ms` renders as an age
  *   (`never connected` until the Worker calls in), and every mutation re-reads the list.
  * * **Revocation** is two-step. A single misclick must not cut a Worker off mid-ticket, so the row
@@ -21,7 +23,7 @@
 import { useCallback, useEffect, useState } from "react";
 import type { FormEvent, ReactElement } from "react";
 
-import { ApiError, PanelClient } from "../api/client";
+import type { PanelClient } from "../api/client";
 import type {
   IssueWorkerTokenResponse,
   SessionResponse,
@@ -76,7 +78,6 @@ export function AuthAndTokens({
   return (
     <TokenConsole
       client={client}
-      session={session}
       now={now}
       {...(clipboard === undefined ? {} : { clipboard })}
     />
@@ -101,7 +102,7 @@ function LoginPanel({
     setPending(true);
     setError(null);
     try {
-      const session = await client.login(username, password);
+      const session = await client.login({ username, password });
       onSessionChange(session);
     } catch (failure) {
       setError(messageOf(failure));
@@ -143,12 +144,10 @@ function LoginPanel({
 /** The signed-in Worker Node Token console. */
 function TokenConsole({
   client,
-  session,
   now,
   clipboard,
 }: {
   client: PanelClient;
-  session: SessionResponse;
   now: () => number;
   clipboard?: ClipboardWriter;
 }): ReactElement {
@@ -182,7 +181,7 @@ function TokenConsole({
     setIssuing(true);
     setIssueError(null);
     try {
-      const token = await client.issueWorkerToken(name.trim());
+      const token = await client.issueWorkerToken({ name: name.trim() });
       setIssued(token);
       setCopyState("idle");
       setName("");
@@ -228,12 +227,7 @@ function TokenConsole({
 
   return (
     <section className="tokens" aria-labelledby="tokens-title">
-      <header>
-        <h1 id="tokens-title">Worker node tokens</h1>
-        <p className="session">
-          Signed in as <strong>{session.username}</strong>
-        </p>
-      </header>
+      <h1 id="tokens-title">Worker node tokens</h1>
 
       <form className="issue" onSubmit={(event) => void issue(event)}>
         <label htmlFor="worker-name">Worker name</label>
@@ -339,7 +333,6 @@ function TokenConsole({
 
 /** The sentence a Commander should read: the Hub's own message when the Hub answered. */
 function messageOf(failure: unknown): string {
-  if (failure instanceof ApiError) return failure.message;
-  if (failure instanceof Error) return failure.message;
-  return "The Hub could not be reached.";
+  // `ApiError extends Error`, so one branch covers both the Hub's refusals and transport failures.
+  return failure instanceof Error ? failure.message : "The Hub could not be reached.";
 }

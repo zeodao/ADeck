@@ -7,22 +7,31 @@
  * * `credentials: "same-origin"` — the session cookie travels with the request, because the Hub
  *   authenticates the console by cookie, not by a bearer token it would have to store somewhere
  *   script-readable.
- * * `X-CSRF-Token` on `POST` / `PUT` / `DELETE` only — the Hub's `require_web_session` rejects a
- *   mutation without it (`403 csrf_rejected`), and sending it on a `GET` would leak the token into
- *   caches and logs for no benefit.
+ * * `X-CSRF-Token` on every non-`GET` method — the Hub's `require_web_session` rejects a mutation
+ *   without it with `403` and the wire code `csrf_token_invalid`
+ *   (`panel-hub::auth::ApiError::csrf_rejected`, which is only the Rust constructor's name). Sending
+ *   the token on a `GET` would leak it into caches and logs for no benefit.
  *
  * A `401` means the session is gone (expired, or logged out in another tab). [`PanelClient`] reports
  * that once through `onUnauthorized` so the shell can drop to the login screen, and still rejects
  * with an [`ApiError`] so a caller that wants to render the failure can. Login itself is the
  * exception: its `401` is `invalid_credentials`, a form error, not an expiry.
  *
- * Domain types are imported straight from M1's generated declarations — this module adds HTTP
- * transport, never a second copy of the protocol.
+ * # This is where M1's contract enters the console
+ *
+ * `docs/specs/m5-panel-web.md` §"Implementation Decisions §1" says this module *re-exports and
+ * consumes* the declarations M1-T3 generates, so every view can reach `AttentionCard`,
+ * `ComparisonReport`, `TicketDAGDraft` — and every other protocol type — from `api/client`, with no
+ * second copy anywhere in the package (`test/protocol_types.test.ts` proves that mechanically).
  *
  * @see docs/specs/m5-panel-web.md §"Implementation Decisions §1: CSRF & Credentials"
  * @see crates/panel-hub/src/lib.rs (the route table)
  */
-import type { OpenQuestion, QuestionAnswer } from "../../../../schemas/typescript/panel-protocol";
+
+import type {
+  OpenQuestion,
+  QuestionAnswer,
+} from "../../../../schemas/typescript/panel-protocol";
 import type {
   AttentionInboxResponse,
   BatchResolveReply,
@@ -32,7 +41,9 @@ import type {
   CreateBriefReply,
   CreateBriefRequest,
   CreateProjectRequest,
+  IssueWorkerTokenRequest,
   IssueWorkerTokenResponse,
+  LoginRequest,
   LoginResponse,
   ProjectDetailResponse,
   ProjectResponse,
@@ -43,6 +54,15 @@ import type {
   WorkerTokenList,
 } from "./hub_rest";
 
+/**
+ * M1's generated contract, re-exported for the whole console.
+ *
+ * `export type *` keeps this a *projection* of `schemas/typescript/panel-protocol.d.ts`: no name is
+ * restated, so a Rust contract change fails `pnpm --filter panel-web typecheck` here, and every view
+ * can import `AttentionCard`, `ComparisonReport`, `TicketDAGDraft`, … from `api/client`.
+ */
+export type * from "../../../../schemas/typescript/panel-protocol";
+
 /** The header the Hub compares against the session's CSRF token on every mutation. */
 export const CSRF_HEADER = "X-CSRF-Token";
 
@@ -52,8 +72,15 @@ export const EVENT_STREAM_PATH = "/api/v1/events/stream";
 /** The Hub's login route; its `401` is a credential error rather than an expired session. */
 export const LOGIN_PATH = "/api/v1/auth/login";
 
-/** HTTP methods the console issues. */
-export type HttpMethod = "GET" | "POST" | "PUT" | "DELETE";
+/**
+ * HTTP methods the console issues.
+ *
+ * `panel-hub`'s Web-session island registers `get`, `post` and `delete` routes and no `put`
+ * (`crates/panel-hub/src/lib.rs`), so claiming `PUT` here would only advertise a route that answers
+ * `405` in production. CSRF attachment keys off "not a `GET`", so a future `PUT` route would carry
+ * the token with no change to this union.
+ */
+export type HttpMethod = "GET" | "POST" | "DELETE";
 
 /** The `fetch` shape the client needs, so a test can hand it a scripted transport. */
 export type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
@@ -62,7 +89,11 @@ export type FetchLike = (input: string, init?: RequestInit) => Promise<Response>
 export class ApiError extends Error {
   /** HTTP status code. */
   readonly status: number;
-  /** The Hub's stable `error` code, e.g. `unauthenticated`, `csrf_rejected`. */
+  /**
+   * The Hub's stable wire `error` code: `unauthenticated`, `invalid_credentials`,
+   * `csrf_token_invalid`, `worker_name_taken`, … — the string the Hub sends, never a Rust symbol
+   * name.
+   */
   readonly code: string;
 
   constructor(status: number, code: string, message: string) {
@@ -96,7 +127,6 @@ interface RequestOptions {
   body?: unknown;
   /** Set `false` for the mutation-free handshake routes (login) that cannot carry a token yet. */
   csrf?: boolean;
-  signal?: AbortSignal;
 }
 
 /**
@@ -162,7 +192,6 @@ export class PanelClient {
 
     const init: RequestInit = { method, headers, credentials: "same-origin" };
     if (options.body !== undefined) init.body = JSON.stringify(options.body);
-    if (options.signal !== undefined) init.signal = options.signal;
 
     const response = await this.transport(`${this.baseUrl}${path}`, init);
     if (!response.ok) throw await this.failure(path, response);
@@ -176,9 +205,9 @@ export class PanelClient {
   // -------------------------------------------------------------------------
 
   /** `POST /api/v1/auth/login`: exchange credentials for a session cookie plus CSRF token. */
-  async login(username: string, password: string): Promise<LoginResponse> {
+  async login(request: LoginRequest): Promise<LoginResponse> {
     const session = await this.request<LoginResponse>("POST", LOGIN_PATH, {
-      body: { username, password },
+      body: request,
       csrf: false,
     });
     this.token = session.csrf_token;
@@ -208,9 +237,9 @@ export class PanelClient {
   }
 
   /** `POST /api/v1/admin/worker-tokens`: mint a Node Token; the plaintext comes back once. */
-  issueWorkerToken(name: string): Promise<IssueWorkerTokenResponse> {
+  issueWorkerToken(request: IssueWorkerTokenRequest): Promise<IssueWorkerTokenResponse> {
     return this.request<IssueWorkerTokenResponse>("POST", "/api/v1/admin/worker-tokens", {
-      body: { name },
+      body: request,
     });
   }
 

@@ -3,9 +3,12 @@
   "version": "0.1.0",
   "private": true,
   "description": "Panel workspace root: Rust crates under crates/, the panel-web console under packages/.",
-  "packageManager": "pnpm@12.23.0",
   "scripts": {
     "typecheck": "pnpm -r --if-present run typecheck",
     "test": "pnpm -r --if-present run test"
+  },
+  "engines": {
+    "node": ">=24",
+    "pnpm": ">=12"
   }
 }

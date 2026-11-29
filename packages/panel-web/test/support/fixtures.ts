@@ -21,6 +21,7 @@ import type {
   BriefSummary,
   ProjectResponse,
   QuickBatch,
+  RoundResponse,
   TicketResponse,
 } from "../../src/api/hub_rest";
 
@@ -146,6 +147,19 @@ export function quickBatch(overrides: Partial<QuickBatch> = {}): QuickBatch {
     project_id: "project-1",
     kind: "tier2_approval_gate",
     card_ids: ["card-1", "card-2"],
+    ...overrides,
+  };
+}
+
+/** One Stage 2 round, as the Spec Studio reads it. */
+export function roundResponse(overrides: Partial<RoundResponse> = {}): RoundResponse {
+  return {
+    round: 1,
+    head_commit_sha: "958c7b4",
+    has_worker_proposal: true,
+    mcp_task_id: "task-1",
+    has_mcp_proposal: true,
+    comparison_report: null,
     ...overrides,
   };
 }

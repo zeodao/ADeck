@@ -5,9 +5,9 @@
  *
  * `panel-protocol` (M1) owns every *domain* and *wire* type — `AttentionCard`, `RequirementBrief`,
  * `ComparisonReport`, `TicketDAGDraft`, `AcceptanceBundle`, `AgentHeartbeatEvent`, … — and
- * `schemas/typescript/panel-protocol.d.ts` is the single copy of them. The console imports those
- * names from that generated file and never redeclares one (`test/protocol_types.test.ts` enforces
- * exactly that, mechanically).
+ * `schemas/typescript/panel-protocol.d.ts` is the single copy of them. `api/client.ts` re-exports
+ * that contract for the views, and this module imports the handful of types it composes envelopes
+ * from; no name is ever redeclared (`test/protocol_types.test.ts` enforces that mechanically).
  *
  * What M1 does not generate is the *HTTP envelope* around them: the page-level request/reply bodies
  * `panel-hub`'s `web_api` and `auth` modules define (`ProjectResponse`, `BriefDetailResponse`,
@@ -161,7 +161,7 @@ export interface BatchResolveReply {
   excluded_card_ids: string[];
 }
 
-/** `POST /api/v1/auth/login` request body. */
+/** `POST /api/v1/auth/login` request body — the argument `PanelClient.login` takes. */
 export interface LoginRequest {
   username: string;
   password: string;
@@ -184,7 +184,7 @@ export interface SessionResponse {
   expires_at_ms: number;
 }
 
-/** `POST /api/v1/admin/worker-tokens` request body. */
+/** `POST /api/v1/admin/worker-tokens` request body — the argument `PanelClient.issueWorkerToken` takes. */
 export interface IssueWorkerTokenRequest {
   /** Human label for the workstation, e.g. `work-wsl-01`. */
   name: string;

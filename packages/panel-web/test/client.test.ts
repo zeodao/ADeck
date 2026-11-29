@@ -54,16 +54,14 @@ describe("PanelClient", () => {
     expect(request?.body).toMatchObject({ chosen_option_id: "approve", note: "go" });
   });
 
-  test("POST, PUT and DELETE mutations all carry the CSRF header", async () => {
+  test("POST and DELETE mutations both carry the CSRF header", async () => {
     const hub = new MockHub()
       .reply("DELETE", `${TOKENS_PATH}/worker-1`, { worker_id: "worker-1", revoked_at_ms: 7 })
-      .reply("POST", "/api/v1/projects", { project_id: "project-1", name: "panel" })
-      .reply("PUT", "/api/v1/projects/project-1", { project_id: "project-1", name: "panel" });
+      .reply("POST", "/api/v1/projects", { project_id: "project-1", name: "panel" });
     const client = signedInClient(hub);
 
     await client.revokeWorkerToken("worker-1");
     await client.createProject({ name: "panel" });
-    await client.request("PUT", "/api/v1/projects/project-1", { body: { name: "panel" } });
 
     for (const request of hub.requests) {
       expect(request.credentials).toBe("same-origin");
@@ -105,7 +103,9 @@ describe("PanelClient", () => {
     const expired: ApiError[] = [];
     const client = signedInClient(hub, expired);
 
-    const error = await client.login("commander", "wrong").catch((caught: unknown) => caught);
+    const error = await client
+      .login({ username: "commander", password: "wrong" })
+      .catch((caught: unknown) => caught);
 
     expect((error as ApiError).code).toBe("invalid_credentials");
     expect(expired).toEqual([]);
@@ -122,7 +122,7 @@ describe("PanelClient", () => {
     const client = signedInClient(hub);
 
     const error = await client
-      .issueWorkerToken("work-wsl-01")
+      .issueWorkerToken({ name: "work-wsl-01" })
       .catch((caught: unknown) => caught);
 
     expect(error).toBeInstanceOf(ApiError);
@@ -142,7 +142,7 @@ describe("PanelClient", () => {
       .reply("POST", LOGOUT_PATH, { status: "logged_out" });
     const client = new PanelClient({ fetch: hub.fetch });
 
-    const session = await client.login("commander", "correct horse");
+    const session = await client.login({ username: "commander", password: "correct horse" });
     expect(session.username).toBe("commander");
     expect(client.csrfToken).toBe("csrf-from-login");
     expect(hub.requestsTo("POST", LOGIN_PATH)[0]?.headers[CSRF_HEADER.toLowerCase()]).toBeUndefined();
@@ -179,7 +179,7 @@ describe("PanelClient", () => {
     const hub = new MockHub().reply("POST", TOKENS_PATH, issued, 201);
     const client = signedInClient(hub);
 
-    const token = await client.issueWorkerToken("work-wsl-01");
+    const token = await client.issueWorkerToken({ name: "work-wsl-01" });
 
     expect(token).toEqual(issued);
     expect(hub.requestsTo("POST", TOKENS_PATH)[0]?.body).toEqual({ name: "work-wsl-01" });

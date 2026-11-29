@@ -12,6 +12,7 @@ import {
   MockEventSourceFactory,
   MockHub,
   FakeTimers,
+  eventually,
   type MockEventSource,
 } from "./support/mock_transport";
 import {
@@ -21,6 +22,7 @@ import {
   cardWith,
   projectResponse,
   quickBatch,
+  roundResponse,
   ticketResponse,
 } from "./support/fixtures";
 
@@ -46,7 +48,7 @@ function scriptedHub(): MockHub {
     .reply(
       "GET",
       BRIEF_PATH,
-      briefDetail({ tickets: [ticketResponse({ status: "ready" })] }),
+      briefDetail({ tickets: [ticketResponse({ status: "ready" })], round: roundResponse() }),
     );
 }
 
@@ -102,6 +104,9 @@ describe("SseStore", () => {
     expect(state().projectsById["project-1"]?.name).toBe("panel");
     expect(state().briefsById["brief-1"]?.stage2_substate).toBe("worker_exploring");
     expect(state().ticketsByBriefId["brief-1"]?.["ticket-1"]?.status).toBe("ready");
+    // The Spec Studio reads the round (number, head commit, comparison report) from the snapshot.
+    expect(state().roundsByBriefId["brief-1"]?.round).toBe(1);
+    expect(state().roundsByBriefId["brief-1"]?.mcp_task_id).toBe("task-1");
     expect(state().snapshotAtMs).toBe(10_000);
   });
 
@@ -115,7 +120,7 @@ describe("SseStore", () => {
 
   test("a created card is applied at once and its Quick Batch arrives from the Hub", async () => {
     const hub = scriptedHub();
-    const { store, streams, state } = await live(hub);
+    const { streams, state } = await live(hub);
     hub.reply("GET", INBOX_PATH, {
       cards: [
         cardWith("card-1", { priority_score: 92 }),
@@ -134,15 +139,17 @@ describe("SseStore", () => {
     // Incremental first: no round trip is needed for the card itself to be there.
     expect(state().attentionCardsById["card-3"]?.priority_score).toBe(70);
 
-    // Quick Batch grouping is the Hub's digest, so the console re-reads it rather than guessing.
-    await store.whenIdle();
-    expect(state().quickBatches[0]?.card_ids).toEqual(["card-1", "card-2", "card-3"]);
+    // Quick Batch membership is the Hub's rule (which options a batch may carry), so the console
+    // re-reads it rather than re-deriving it in the browser.
+    await eventually(() =>
+      expect(state().quickBatches[0]?.card_ids).toEqual(["card-1", "card-2", "card-3"]),
+    );
     expect(hub.requestsTo("GET", INBOX_PATH)).toHaveLength(2);
   });
 
   test("resolved and superseded cards leave the inbox on the frame, without a reload", async () => {
     const hub = scriptedHub();
-    const { store, streams, state } = await live(hub);
+    const { streams, state } = await live(hub);
     hub.reply("GET", INBOX_PATH, { cards: [], batches: [], generated_at_ms: 12 });
 
     stream(streams).emit("attention_card_resolved", {
@@ -172,8 +179,7 @@ describe("SseStore", () => {
     });
 
     expect(Object.keys(state().attentionCardsById)).toEqual([]);
-    await store.whenIdle();
-    expect(state().quickBatches).toEqual([]);
+    await eventually(() => expect(state().quickBatches).toEqual([]));
   });
 
   test("a brief's Stage 2 sub-state moves with stage2_substate_changed", async () => {
@@ -192,11 +198,13 @@ describe("SseStore", () => {
 
     expect(state().briefsById["brief-1"]?.stage2_substate).toBe("failed_degraded");
     expect(state().briefsById["brief-1"]?.active_round).toBe(2);
+    // The round moves with the brief, so the Spec Studio never shows round 1's report as round 2's.
+    expect(state().roundsByBriefId["brief-1"]?.round).toBe(2);
   });
 
   test("a ticket's Phase A/B status moves with ticket_status_changed, with no refetch", async () => {
     const hub = scriptedHub();
-    const { store, streams, state } = await live(hub);
+    const { streams, state } = await live(hub);
 
     stream(streams).emit("ticket_status_changed", {
       type: "ticket_status_changed",
@@ -204,7 +212,7 @@ describe("SseStore", () => {
     });
 
     expect(state().ticketsByBriefId["brief-1"]?.["ticket-1"]?.status).toBe("merging_integration");
-    await store.whenIdle();
+    // A ticket frame is self-contained: no read follows it.
     expect(hub.requestsTo("GET", BRIEF_PATH)).toHaveLength(1);
   });
 
@@ -234,18 +242,18 @@ describe("SseStore", () => {
         },
       },
     });
-    expect(state().fleetById["session-1"]?.active_tool).toBe("bash");
+    expect(state().agentFleetById["session-1"]?.active_tool).toBe("bash");
 
     stream(streams).emit("session_ended", {
       type: "session_ended",
       data: { event: { final_state: "completed", managed: true, session_id: "session-1" } },
     });
-    expect(state().fleetById["session-1"]).toBeUndefined();
+    expect(state().agentFleetById["session-1"]).toBeUndefined();
   });
 
   test("the spec's alternative frame names are accepted as aliases of the Hub's", async () => {
     const hub = scriptedHub();
-    const { store, streams, state } = await live(hub);
+    const { streams, state } = await live(hub);
     hub.reply("GET", INBOX_PATH, {
       cards: [cardWith("card-1", { priority_score: 92 }), cardWith("card-9", { priority_score: 99 })],
       batches: [],
@@ -269,13 +277,11 @@ describe("SseStore", () => {
     });
 
     expect(state().attentionCardsById["card-9"]?.priority_score).toBe(99);
-    expect(state().fleetById["session-2"]?.managed).toBe(false);
-    await store.whenIdle();
-    expect(state().attentionCardsById["card-9"]?.priority_score).toBe(99);
+    expect(state().agentFleetById["session-2"]?.managed).toBe(false);
   });
 
   test("an unknown frame or malformed payload leaves the state untouched", async () => {
-    const { store, streams, state } = await live();
+    const { streams, state } = await live();
     const before = state();
 
     stream(streams).emit("worker_warning", { type: "worker_warning", data: { message: "wsl" } });
@@ -285,7 +291,6 @@ describe("SseStore", () => {
     // A frame whose payload is not JSON at all must not throw into the browser's error channel.
     const listeners = streams.latest;
     expect(() => listeners?.emit("ticket_status_changed", null)).not.toThrow();
-    await store.whenIdle();
     expect(state().ticketsByBriefId["brief-1"]?.["ticket-1"]?.status).toBe("ready");
   });
 
@@ -315,6 +320,33 @@ describe("SseStore", () => {
     expect(store.getState().attentionCardsById["card-7"]?.priority_score).toBe(88);
   });
 
+  test("a failed Quick Batch re-read says the batches are stale instead of hiding it", async () => {
+    const hub = scriptedHub();
+    const { streams, state } = await live(hub);
+    hub.fail("GET", INBOX_PATH, 503, "unavailable");
+
+    stream(streams).emit("attention_card_created", {
+      type: "attention_card_created",
+      data: { card: cardWith("card-3", { priority_score: 70 }) },
+    });
+
+    // The card is applied either way; only its grouping is unconfirmed, and the state admits it.
+    expect(state().attentionCardsById["card-3"]?.priority_score).toBe(70);
+    await eventually(() => expect(state().quickBatchesStale).toBe(true));
+
+    // A Hub that answers again clears the flag.
+    hub.reply("GET", INBOX_PATH, {
+      cards: [cardWith("card-3", { priority_score: 70 })],
+      batches: [],
+      generated_at_ms: 30,
+    });
+    stream(streams).emit("attention_card_created", {
+      type: "attention_card_created",
+      data: { card: cardWith("card-3", { priority_score: 70 }) },
+    });
+    await eventually(() => expect(state().quickBatchesStale).toBe(false));
+  });
+
   test("a Hub that cannot answer the snapshot is retried with exponential backoff", async () => {
     const hub = scriptedHub().fail("GET", INBOX_PATH, 503, "unavailable");
     const { store, timers } = wired(hub);
@@ -324,17 +356,16 @@ describe("SseStore", () => {
     expect(timers.lastDelayMs).toBe(1_000);
 
     await timers.runNext();
-    await store.whenIdle();
-    expect(timers.lastDelayMs).toBe(2_000);
+    await eventually(() => expect(timers.lastDelayMs).toBe(2_000));
 
     await timers.runNext();
-    await store.whenIdle();
-    expect(timers.lastDelayMs).toBe(4_000);
+    await eventually(() => expect(timers.lastDelayMs).toBe(4_000));
 
     // The ceiling keeps a Hub outage from turning into a hot loop.
     for (let attempt = 0; attempt < 8; attempt += 1) {
+      const previous = timers.lastDelayMs;
       await timers.runNext();
-      await store.whenIdle();
+      await eventually(() => expect(timers.lastDelayMs).not.toBe(previous));
     }
     expect(timers.lastDelayMs).toBe(30_000);
   });
@@ -361,7 +392,7 @@ describe("SseStore", () => {
 
     stream(streams).fail();
     await timers.runNext();
-    await store.whenIdle();
+    await eventually(() => expect(store.getState().connection).toBe("live"));
 
     expect(hub.requestsTo("GET", INBOX_PATH)).toHaveLength(2);
     expect(streams.opened).toBe(2);
@@ -438,7 +469,7 @@ describe("SseStore", () => {
 
   test("cards arrive keyed by card_id, so a card promoted between rounds replaces itself", async () => {
     const hub = scriptedHub();
-    const { store, streams, state } = await live(hub);
+    const { streams, state } = await live(hub);
     const promoted = attentionCard({ card_id: "card-1", priority_score: 99, proposal_round: 2 });
     hub.reply("GET", INBOX_PATH, {
       cards: [promoted, cardWith("card-2", { priority_score: 45 })],
@@ -453,8 +484,7 @@ describe("SseStore", () => {
 
     expect(state().attentionCardsById["card-1"]?.priority_score).toBe(99);
     expect(Object.keys(state().attentionCardsById)).toHaveLength(2);
-    await store.whenIdle();
-    expect(state().attentionCardsById["card-1"]?.priority_score).toBe(99);
+    await eventually(() => expect(hub.requestsTo("GET", INBOX_PATH)).toHaveLength(2));
   });
 
   test("the open-card selector orders by priority, then age, then id", async () => {

@@ -134,7 +134,9 @@ describe("App", () => {
 
     // Expire the session the way the Hub does: the next mutation answers `401`.
     client.setCsrfToken("csrf-1");
-    const expired = await client.issueWorkerToken("work-wsl-02").catch((error: unknown) => error);
+    const expired = await client
+      .issueWorkerToken({ name: "work-wsl-02" })
+      .catch((error: unknown) => error);
     expect(expired).toBeInstanceOf(Error);
 
     expect(await screen.findByRole("button", { name: /log in/i })).toBeTruthy();

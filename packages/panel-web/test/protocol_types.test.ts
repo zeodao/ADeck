@@ -97,10 +97,24 @@ describe("the protocol types are imported, never redeclared", () => {
     expect(duplicates).toEqual([]);
   });
 
-  test("the REST client imports M1's declarations from the generated file itself", () => {
+  test("the REST client is where M1's declarations enter, and re-enter the views", () => {
     const client = readFileSync(join(PACKAGE_ROOT, "src", "api", "client.ts"), "utf8");
 
-    expect(client).toContain(`from "${PROTOCOL_IMPORT}"`);
+    // `docs/specs/m5-panel-web.md` §Implementation Decisions §1: client.ts *re-exports* and consumes
+    // the generated interfaces, so a view reaches `AttentionCard`/`ComparisonReport` from `api/client`
+    // and there is one import point for the protocol in the console.
+    expect(client).toContain(`export type * from "${PROTOCOL_IMPORT}"`);
+    // Consumed, not only re-exported: the decision builder is typed by two generated declarations.
+    expect(client).toContain("OpenQuestion");
+    expect(client).toContain("QuestionAnswer");
+  });
+
+  test("no other module offers itself as a second re-export point for the protocol", () => {
+    const reExporters = sourceFiles(join(PACKAGE_ROOT, "src"))
+      .filter((file) => !file.endsWith(join("api", "client.ts")))
+      .filter((file) => readFileSync(file, "utf8").includes(`export type * from "${PROTOCOL_IMPORT}"`));
+
+    expect(reExporters).toEqual([]);
   });
 
   test("no vendored copy of the declarations ships inside the package", () => {
