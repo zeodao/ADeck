@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Work PC daemon: three-layer outbound sanitizer, project baseline scanner, enterprise-proxy hub link, loopback IPC, and the L2 managed agent driver layer"
+description = "Work PC daemon: three-layer outbound sanitizer, project baseline scanner, enterprise-proxy hub link, loopback IPC, the L2 managed agent driver layer, and the git worktree / Stage 2 execution layer"
 publish = false
 
 [dependencies]
