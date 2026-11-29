@@ -103,7 +103,6 @@ pub struct PublicContractFact {
 /// Kinds of public contract items carried by `SanitizedRepoFacts`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-#[schemars(rename_all = "snake_case")]
 pub enum ContractItemKind {
     /// A struct definition.
     Struct,
@@ -152,7 +151,6 @@ pub struct ProposalAssumption {
 /// How a proposal premise was established.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-#[schemars(rename_all = "snake_case")]
 pub enum AssumptionProvenance {
     /// Confirmed against `SanitizedRepoFacts`.
     VerifiedInRepo,
@@ -183,7 +181,6 @@ pub struct EstimatedScope {
 /// Coarse complexity class of a proposed change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-#[schemars(rename_all = "snake_case")]
 pub enum ScopeComplexity {
     /// A single small change.
     Small,
@@ -209,7 +206,6 @@ pub struct RealityCheckItem {
 /// The verdict of a Stage 2.3 reality check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-#[schemars(rename_all = "snake_case")]
 pub enum RealityVerdict {
     /// The assumption holds in the real repository.
     Verified,
@@ -360,7 +356,6 @@ pub struct TicketSpec {
 /// Which verification pass produced a [`VerifyReport`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-#[schemars(rename_all = "snake_case")]
 pub enum VerifyPhase {
     /// Phase A: the ticket's own worktree.
     PhaseA,
@@ -412,7 +407,6 @@ pub struct FileDiffSummary {
 /// How a public contract item changed between the target branch and the integration branch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-#[schemars(rename_all = "snake_case")]
 pub enum ContractChange {
     /// The item is new.
     Added,
@@ -474,7 +468,6 @@ pub struct AcceptanceBundle {
 /// What kind of human decision an [`AttentionCard`] requests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-#[schemars(rename_all = "snake_case")]
 pub enum AttentionKind {
     /// Approve, reject, or refine the Stage 2 spec and ticket DAG.
     Stage2SpecGate,
@@ -491,22 +484,18 @@ pub enum AttentionKind {
 /// The urgency tier of an [`AttentionCard`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-#[schemars(rename_all = "snake_case")]
 pub enum AttentionTier {
     /// Binary or enum confirmation; eligible for Quick Batch.
     #[serde(rename = "tier_1")]
-    #[schemars(rename = "tier_1")]
     TierOne,
     /// High-risk operation requiring individual review.
     #[serde(rename = "tier_2")]
-    #[schemars(rename = "tier_2")]
     TierTwo,
 }
 
 /// The lifecycle state of an [`AttentionCard`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-#[schemars(rename_all = "snake_case")]
 pub enum AttentionStatus {
     /// Waiting for the Commander.
     Open,
@@ -588,11 +577,13 @@ pub struct QuestionAnswer {
     pub answer: String,
 }
 
-/// How an [`AttentionCard`] left the inbox.
+/// How an [`AttentionCard`] left the inbox; the kind of an [`AttentionResolution`].
+///
+/// Distinct from [`AttentionStatus`]: the status is the card's own lifecycle field, while this
+/// records what the resolution did to it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-#[schemars(rename_all = "snake_case")]
-pub enum AttentionOutcome {
+pub enum AttentionResolutionKind {
     /// The Commander decided.
     Resolved,
     /// A new Stage 2 round obsoleted the card.
@@ -605,7 +596,7 @@ pub struct AttentionResolution {
     /// The card being resolved.
     pub card_id: String,
     /// How the card left the inbox.
-    pub outcome: AttentionOutcome,
+    pub resolution_kind: AttentionResolutionKind,
     /// The option the Commander chose, when the card offered options.
     pub chosen_option_id: Option<String>,
     /// Answers to the card's mandatory open questions.
@@ -1072,10 +1063,10 @@ mod tests {
     }
 
     #[test]
-    fn attention_resolution_round_trip_uses_snake_case_outcome() {
+    fn attention_resolution_round_trip_uses_snake_case_resolution_kind() {
         let resolution = AttentionResolution {
             card_id: "card-9".to_string(),
-            outcome: AttentionOutcome::Resolved,
+            resolution_kind: AttentionResolutionKind::Resolved,
             chosen_option_id: Some("approve".to_string()),
             open_question_answers: vec![QuestionAnswer {
                 question_id: "q1".to_string(),
@@ -1087,14 +1078,14 @@ mod tests {
         };
 
         let json = round_trip(&resolution);
-        assert_eq!(json["outcome"], "resolved");
+        assert_eq!(json["resolution_kind"], "resolved");
         assert_eq!(json["open_question_answers"][0]["question_id"], "q1");
 
         let superseded = AttentionResolution {
-            outcome: AttentionOutcome::Superseded,
+            resolution_kind: AttentionResolutionKind::Superseded,
             ..resolution
         };
-        assert_eq!(round_trip(&superseded)["outcome"], "superseded");
+        assert_eq!(round_trip(&superseded)["resolution_kind"], "superseded");
     }
 
     #[test]

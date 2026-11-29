@@ -5,9 +5,22 @@
 //! same guards, so an illegal jump is rejected identically on the server, the daemon, and the
 //! browser — see `GLOSSARY.md` §2.
 //!
-//! Idempotent replay rule: a state is always allowed to transition to itself. Command polling
-//! and event ingestion retry, so re-applying the state a brief or ticket already holds must
-//! never fail.
+//! Idempotent replay is handled upstream by `(worker_id, seq_id)` event deduplication, not by
+//! the guards: a guard only admits the transitions its machine enumerates.
+//!
+//! # Run-frozen decision D1 (`WorkflowStage`, `AgentRunState`)
+//!
+//! The spec names these two machines but does not enumerate their matrices. The matrices
+//! implemented here are a decision frozen for this run (to be folded into the spec in a later
+//! documentation pass); downstream modules may treat them as authoritative until then:
+//!
+//! * `WorkflowStage`: strictly one step forward — `Discuss → Specify → Implement → Accept`.
+//!   `Accept` is terminal.
+//! * `AgentRunState`: `Starting → {Running, Failed, Aborted}`; `Running → {AwaitingHuman,
+//!   Completed, Failed, Aborted}`; `AwaitingHuman → {Running, Failed, Aborted}`; `Completed`,
+//!   `Failed`, and `Aborted` are terminal.
+//!
+//! Neither machine admits a self-transition.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -26,268 +39,256 @@ pub enum ProtocolError {
     },
 }
 
-impl ProtocolError {
-    fn invalid(from: &'static str, to: &'static str) -> Self {
-        ProtocolError::InvalidStateTransition { from, to }
+/// Declares a state-machine enum whose wire spelling has exactly one source of truth.
+///
+/// Each variant is declared as `Variant => "wire_name"`; that literal feeds the serde tag, the
+/// JSON Schema, and [`as_str`](WireStateNames::as_str) alike, so the JSON contract and the error
+/// text rendered by [`ProtocolError::InvalidStateTransition`] cannot drift apart.
+macro_rules! wire_state_enum {
+    (
+        $(#[$enum_meta:meta])*
+        pub enum $name:ident {
+            $(
+                $(#[$variant_meta:meta])*
+                $variant:ident => $wire:literal,
+            )*
+        }
+    ) => {
+        $(#[$enum_meta])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+        pub enum $name {
+            $(
+                $(#[$variant_meta])*
+                #[serde(rename = $wire)]
+                $variant,
+            )*
+        }
+
+        impl $name {
+            /// Every variant, in declaration order.
+            pub const ALL: &'static [Self] = &[$(Self::$variant,)*];
+
+            /// Canonical wire name: the same literal serde and JSON Schema use.
+            pub const fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $wire,)*
+                }
+            }
+        }
+    };
+}
+
+/// Turns a transition verdict and its endpoints into the guard's result type.
+fn transition(allowed: bool, from: &'static str, to: &'static str) -> Result<(), ProtocolError> {
+    if allowed {
+        Ok(())
+    } else {
+        Err(ProtocolError::InvalidStateTransition { from, to })
     }
 }
 
-/// The four macro phases of a requirement lifecycle.
-///
-/// `Discuss` (Stage 1) → `Specify` (Stage 2) → `Implement` (Stage 3) → `Accept` (Stage 4).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-#[schemars(rename_all = "snake_case")]
-pub enum WorkflowStage {
-    /// Stage 1: requirement alignment.
-    Discuss,
-    /// Stage 2: architecture, blind dual proposal, and ticket DAG.
-    Specify,
-    /// Stage 3: concurrent ticket execution with two-phase verification.
-    Implement,
-    /// Stage 4: sanitized acceptance sign-off.
-    Accept,
+wire_state_enum! {
+    /// The four macro phases of a requirement lifecycle.
+    ///
+    /// `Discuss` (Stage 1) → `Specify` (Stage 2) → `Implement` (Stage 3) → `Accept` (Stage 4).
+    pub enum WorkflowStage {
+        /// Stage 1: requirement alignment.
+        Discuss => "discuss",
+        /// Stage 2: architecture, blind dual proposal, and ticket DAG.
+        Specify => "specify",
+        /// Stage 3: concurrent ticket execution with two-phase verification.
+        Implement => "implement",
+        /// Stage 4: sanitized acceptance sign-off.
+        Accept => "accept",
+    }
 }
 
 impl WorkflowStage {
-    /// Canonical snake_case wire name.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            WorkflowStage::Discuss => "discuss",
-            WorkflowStage::Specify => "specify",
-            WorkflowStage::Implement => "implement",
-            WorkflowStage::Accept => "accept",
-        }
-    }
-
-    /// Stages may only advance one step forward (`Accept` is terminal), or replay themselves.
+    /// The workflow advances exactly one stage at a time; `Accept` is terminal and nothing
+    /// replays itself (see module decision D1).
     pub fn can_transition_to(self, next: WorkflowStage) -> Result<(), ProtocolError> {
-        let allowed = self == next
-            || matches!(
-                (self, next),
-                (WorkflowStage::Discuss, WorkflowStage::Specify)
-                    | (WorkflowStage::Specify, WorkflowStage::Implement)
-                    | (WorkflowStage::Implement, WorkflowStage::Accept)
-            );
+        let allowed = matches!(
+            (self, next),
+            (WorkflowStage::Discuss, WorkflowStage::Specify)
+                | (WorkflowStage::Specify, WorkflowStage::Implement)
+                | (WorkflowStage::Implement, WorkflowStage::Accept)
+        );
 
-        if allowed {
-            Ok(())
-        } else {
-            Err(ProtocolError::invalid(self.as_str(), next.as_str()))
-        }
+        transition(allowed, self.as_str(), next.as_str())
     }
 }
 
-/// The state machine inside Stage 2 (`Specify`), tracked per `(brief_id, proposal_round)`.
-///
-/// Standard mode walks `WorkerExploring` → `McpSolving` → `WorkerComparing` → `WaitDecision` →
-/// `SpecFrozen`; fast-track mode skips the blind external proposal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-#[schemars(rename_all = "snake_case")]
-pub enum Stage2SubState {
-    /// Stage 2.1: read-only exploration and `WorkerProposal` authoring.
-    WorkerExploring,
-    /// Stage 2.2: blind external `McpProposal` generation (skipped when `fast_track`).
-    McpSolving,
-    /// Stage 2.3: evidence-based reality checks and synthesis.
-    WorkerComparing,
-    /// The `Stage2SpecGate` decision package waits for the Commander.
-    WaitDecision,
-    /// The approved spec and ticket DAG are frozen; Stage 3 may dispatch.
-    SpecFrozen,
-    /// The external `solution-mcp` failed; the Commander chooses retry or degrade.
-    FailedDegraded,
+wire_state_enum! {
+    /// The state machine inside Stage 2 (`Specify`), tracked per `(brief_id, proposal_round)`.
+    ///
+    /// Standard mode walks `WorkerExploring` → `McpSolving` → `WorkerComparing` → `WaitDecision`
+    /// → `SpecFrozen`; fast-track mode skips the blind external proposal.
+    pub enum Stage2SubState {
+        /// Stage 2.1: read-only exploration and `WorkerProposal` authoring.
+        WorkerExploring => "worker_exploring",
+        /// Stage 2.2: blind external `McpProposal` generation (skipped when `fast_track`).
+        McpSolving => "mcp_solving",
+        /// Stage 2.3: evidence-based reality checks and synthesis.
+        WorkerComparing => "worker_comparing",
+        /// The `Stage2SpecGate` decision package waits for the Commander.
+        WaitDecision => "wait_decision",
+        /// The approved spec and ticket DAG are frozen; Stage 3 may dispatch.
+        SpecFrozen => "spec_frozen",
+        /// The external `solution-mcp` failed; the Commander chooses retry or degrade.
+        FailedDegraded => "failed_degraded",
+    }
 }
 
 impl Stage2SubState {
-    /// Canonical snake_case wire name.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Stage2SubState::WorkerExploring => "worker_exploring",
-            Stage2SubState::McpSolving => "mcp_solving",
-            Stage2SubState::WorkerComparing => "worker_comparing",
-            Stage2SubState::WaitDecision => "wait_decision",
-            Stage2SubState::SpecFrozen => "spec_frozen",
-            Stage2SubState::FailedDegraded => "failed_degraded",
-        }
-    }
-
     /// Guard for Stage 2 sub-state transitions.
     ///
     /// `fast_track` only affects the two transitions that leave `WorkerExploring`: standard
     /// requirements must pass through the blind external proposal, fast-track ones must not.
+    /// `WorkerExploring → WorkerExploring` is the machine's only legal self-transition
+    /// (idempotent retry or reconcile continuation); every other state rejects replay.
     pub fn can_transition_to(
         self,
         next: Stage2SubState,
         fast_track: bool,
     ) -> Result<(), ProtocolError> {
-        let allowed = if self == next {
-            true
-        } else {
-            match (self, next) {
-                (Stage2SubState::WorkerExploring, Stage2SubState::McpSolving) => !fast_track,
-                (Stage2SubState::WorkerExploring, Stage2SubState::WaitDecision) => fast_track,
-                (Stage2SubState::McpSolving, Stage2SubState::WorkerComparing) => true,
-                (Stage2SubState::McpSolving, Stage2SubState::FailedDegraded) => true,
-                (Stage2SubState::WorkerComparing, Stage2SubState::WaitDecision) => true,
-                (Stage2SubState::WaitDecision, Stage2SubState::SpecFrozen) => true,
-                (Stage2SubState::WaitDecision, Stage2SubState::WorkerExploring) => true,
-                (Stage2SubState::WaitDecision, Stage2SubState::McpSolving) => true,
-                (Stage2SubState::FailedDegraded, Stage2SubState::McpSolving) => true,
-                (Stage2SubState::FailedDegraded, Stage2SubState::WorkerComparing) => true,
-                _ => false,
-            }
+        let allowed = match (self, next) {
+            (Stage2SubState::WorkerExploring, Stage2SubState::WorkerExploring) => true,
+            (Stage2SubState::WorkerExploring, Stage2SubState::McpSolving) => !fast_track,
+            (Stage2SubState::WorkerExploring, Stage2SubState::WaitDecision) => fast_track,
+            (Stage2SubState::McpSolving, Stage2SubState::WorkerComparing) => true,
+            (Stage2SubState::McpSolving, Stage2SubState::FailedDegraded) => true,
+            (Stage2SubState::WorkerComparing, Stage2SubState::WaitDecision) => true,
+            (Stage2SubState::WaitDecision, Stage2SubState::SpecFrozen) => true,
+            (Stage2SubState::WaitDecision, Stage2SubState::WorkerExploring) => true,
+            (Stage2SubState::WaitDecision, Stage2SubState::McpSolving) => true,
+            (Stage2SubState::FailedDegraded, Stage2SubState::McpSolving) => true,
+            (Stage2SubState::FailedDegraded, Stage2SubState::WorkerComparing) => true,
+            _ => false,
         };
 
-        if allowed {
-            Ok(())
-        } else {
-            Err(ProtocolError::invalid(self.as_str(), next.as_str()))
-        }
+        transition(allowed, self.as_str(), next.as_str())
     }
 }
 
-/// The lifecycle state of a Stage 3 ticket.
-///
-/// `Succeeded` is only reachable through both verification phases: `VerifyingTicket`
-/// (Phase A, ticket worktree) and `MergingIntegration` (Phase B, integration branch).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-#[schemars(rename_all = "snake_case")]
-pub enum TicketStatus {
-    /// Waiting for an upstream `depends_on` ticket.
-    Pending,
-    /// All dependencies reached `Succeeded`; dispatchable to a worker worktree.
-    Ready,
-    /// A managed agent session is implementing the ticket.
-    Running,
-    /// Phase A: `owned_paths` diff check plus `verify_cmds` in the ticket worktree.
-    VerifyingTicket,
-    /// Phase B: merge into `panel/<brief_id>/integration` under `IntegrationMergeLock`.
-    MergingIntegration,
-    /// Phase A and Phase B are both green and the integration pointer advanced.
-    Succeeded,
-    /// A blocking `AttentionCard` (Tier 2 gate or `ask_human_decision`) is open.
-    Blocked,
-    /// Unrecoverable failure, or the retry budget is exhausted.
-    Failed,
+wire_state_enum! {
+    /// The lifecycle state of a Stage 3 ticket.
+    ///
+    /// `Succeeded` is only reachable through both verification phases: `VerifyingTicket`
+    /// (Phase A, ticket worktree) and `MergingIntegration` (Phase B, integration branch).
+    pub enum TicketStatus {
+        /// Waiting for an upstream `depends_on` ticket.
+        Pending => "pending",
+        /// All dependencies reached `Succeeded`; dispatchable to a worker worktree.
+        Ready => "ready",
+        /// A managed agent session is implementing the ticket.
+        Running => "running",
+        /// Phase A: `owned_paths` diff check plus `verify_cmds` in the ticket worktree.
+        VerifyingTicket => "verifying_ticket",
+        /// Phase B: merge into `panel/<brief_id>/integration` under `IntegrationMergeLock`.
+        MergingIntegration => "merging_integration",
+        /// Phase A and Phase B are both green and the integration pointer advanced.
+        Succeeded => "succeeded",
+        /// A blocking `AttentionCard` (Tier 2 gate or `ask_human_decision`) is open.
+        Blocked => "blocked",
+        /// Unrecoverable failure, or the retry budget is exhausted.
+        Failed => "failed",
+    }
 }
 
 impl TicketStatus {
-    /// Canonical snake_case wire name.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            TicketStatus::Pending => "pending",
-            TicketStatus::Ready => "ready",
-            TicketStatus::Running => "running",
-            TicketStatus::VerifyingTicket => "verifying_ticket",
-            TicketStatus::MergingIntegration => "merging_integration",
-            TicketStatus::Succeeded => "succeeded",
-            TicketStatus::Blocked => "blocked",
-            TicketStatus::Failed => "failed",
-        }
-    }
-
     /// Guard for the Stage 3 ticket state machine.
     ///
     /// `Running → Succeeded`, `VerifyingTicket → Succeeded`, and `Pending → Running` are the
-    /// forbidden shortcuts: no ticket is done without passing Phase A and Phase B.
+    /// forbidden shortcuts: no ticket is done without passing Phase A and Phase B. No ticket
+    /// state replays itself.
     pub fn can_transition_to(self, next: TicketStatus) -> Result<(), ProtocolError> {
-        let allowed = if self == next {
-            true
-        } else {
-            match (self, next) {
-                (TicketStatus::Pending, TicketStatus::Ready) => true,
-                (TicketStatus::Ready, TicketStatus::Running) => true,
-                (TicketStatus::Running, TicketStatus::VerifyingTicket) => true,
-                (TicketStatus::Running, TicketStatus::Blocked) => true,
-                (TicketStatus::Running, TicketStatus::Failed) => true,
-                (TicketStatus::Blocked, TicketStatus::Running) => true,
-                (TicketStatus::Blocked, TicketStatus::Failed) => true,
+        let allowed = matches!(
+            (self, next),
+            (TicketStatus::Pending, TicketStatus::Ready)
+                | (TicketStatus::Ready, TicketStatus::Running)
+                | (TicketStatus::Running, TicketStatus::VerifyingTicket)
+                | (TicketStatus::Running, TicketStatus::Blocked)
+                | (TicketStatus::Running, TicketStatus::Failed)
+                | (TicketStatus::Blocked, TicketStatus::Running)
+                | (TicketStatus::Blocked, TicketStatus::Failed)
                 // Phase A feedback loop and budget exhaustion.
-                (TicketStatus::VerifyingTicket, TicketStatus::Running) => true,
-                (TicketStatus::VerifyingTicket, TicketStatus::Failed) => true,
+                | (TicketStatus::VerifyingTicket, TicketStatus::Running)
+                | (TicketStatus::VerifyingTicket, TicketStatus::Failed)
                 // Phase A all green: acquire the integration merge lock.
-                (TicketStatus::VerifyingTicket, TicketStatus::MergingIntegration) => true,
+                | (TicketStatus::VerifyingTicket, TicketStatus::MergingIntegration)
                 // Phase B feedback loop and budget exhaustion.
-                (TicketStatus::MergingIntegration, TicketStatus::Running) => true,
-                (TicketStatus::MergingIntegration, TicketStatus::Failed) => true,
-                (TicketStatus::MergingIntegration, TicketStatus::Succeeded) => true,
-                _ => false,
-            }
-        };
+                | (TicketStatus::MergingIntegration, TicketStatus::Running)
+                | (TicketStatus::MergingIntegration, TicketStatus::Failed)
+                | (TicketStatus::MergingIntegration, TicketStatus::Succeeded)
+        );
 
-        if allowed {
-            Ok(())
-        } else {
-            Err(ProtocolError::invalid(self.as_str(), next.as_str()))
-        }
+        transition(allowed, self.as_str(), next.as_str())
     }
 }
 
-/// The lifecycle of one agent run (managed session, or observed unmanaged session).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-#[schemars(rename_all = "snake_case")]
-pub enum AgentRunState {
-    /// The process is being spawned and its profile injected.
-    Starting,
-    /// The agent is actively working on its turn.
-    Running,
-    /// A human decision (`AttentionCard`) is required before the run may continue.
-    AwaitingHuman,
-    /// The run finished successfully.
-    Completed,
-    /// The run ended with an unrecoverable error.
-    Failed,
-    /// The run was aborted (orphan reconcile, superseded round, or explicit abort).
-    Aborted,
+wire_state_enum! {
+    /// The lifecycle of one agent run (managed session, or observed unmanaged session).
+    pub enum AgentRunState {
+        /// The process is being spawned and its profile injected.
+        Starting => "starting",
+        /// The agent is actively working on its turn.
+        Running => "running",
+        /// A human decision (`AttentionCard`) is required before the run may continue.
+        AwaitingHuman => "awaiting_human",
+        /// The run finished successfully.
+        Completed => "completed",
+        /// The run ended with an unrecoverable error.
+        Failed => "failed",
+        /// The run was aborted (orphan reconcile, superseded round, or explicit abort).
+        Aborted => "aborted",
+    }
 }
 
 impl AgentRunState {
-    /// Canonical snake_case wire name.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            AgentRunState::Starting => "starting",
-            AgentRunState::Running => "running",
-            AgentRunState::AwaitingHuman => "awaiting_human",
-            AgentRunState::Completed => "completed",
-            AgentRunState::Failed => "failed",
-            AgentRunState::Aborted => "aborted",
-        }
-    }
-
-    /// Guard for the agent run state machine. `Completed`, `Failed`, and `Aborted` are terminal.
+    /// Guard for the agent run state machine; see module decision D1 for the frozen matrix.
     pub fn can_transition_to(self, next: AgentRunState) -> Result<(), ProtocolError> {
-        let allowed = self == next
-            || matches!(
-                (self, next),
-                (AgentRunState::Starting, AgentRunState::Running)
-                    | (AgentRunState::Starting, AgentRunState::Failed)
-                    | (AgentRunState::Starting, AgentRunState::Aborted)
-                    | (AgentRunState::Running, AgentRunState::AwaitingHuman)
-                    | (AgentRunState::Running, AgentRunState::Completed)
-                    | (AgentRunState::Running, AgentRunState::Failed)
-                    | (AgentRunState::Running, AgentRunState::Aborted)
-                    | (AgentRunState::AwaitingHuman, AgentRunState::Running)
-                    | (AgentRunState::AwaitingHuman, AgentRunState::Failed)
-                    | (AgentRunState::AwaitingHuman, AgentRunState::Aborted)
-            );
+        let allowed = matches!(
+            (self, next),
+            (AgentRunState::Starting, AgentRunState::Running)
+                | (AgentRunState::Starting, AgentRunState::Failed)
+                | (AgentRunState::Starting, AgentRunState::Aborted)
+                | (AgentRunState::Running, AgentRunState::AwaitingHuman)
+                | (AgentRunState::Running, AgentRunState::Completed)
+                | (AgentRunState::Running, AgentRunState::Failed)
+                | (AgentRunState::Running, AgentRunState::Aborted)
+                | (AgentRunState::AwaitingHuman, AgentRunState::Running)
+                | (AgentRunState::AwaitingHuman, AgentRunState::Failed)
+                | (AgentRunState::AwaitingHuman, AgentRunState::Aborted)
+        );
 
-        if allowed {
-            Ok(())
-        } else {
-            Err(ProtocolError::invalid(self.as_str(), next.as_str()))
-        }
+        transition(allowed, self.as_str(), next.as_str())
     }
 }
 
 #[cfg(test)]
 mod tests {
     //! Tests live at the public crate boundary: `panel_protocol::state::*` guards only.
+    //!
+    //! Expected matrices are transcribed from the spec's enumerated transitions (and, for
+    //! `WorkflowStage` / `AgentRunState`, from module decision D1) as explicit pair lists, never
+    //! from the production `match` tables.
 
     use crate::state::*;
+
+    macro_rules! assert_wire_names {
+        ($($ty:ty),* $(,)?) => {
+            $(
+                for &variant in <$ty>::ALL {
+                    assert_eq!(
+                        serde_json::to_value(variant).expect("serialize variant"),
+                        serde_json::Value::String(variant.as_str().to_string()),
+                        "serde tag and as_str diverged for {}",
+                        variant.as_str()
+                    );
+                }
+            )*
+        };
+    }
 
     fn allowed(result: Result<(), ProtocolError>) {
         assert_eq!(result, Ok(()));
@@ -298,6 +299,88 @@ mod tests {
             matches!(result, Err(ProtocolError::InvalidStateTransition { .. })),
             "expected ProtocolError::InvalidStateTransition, got {result:?}"
         );
+    }
+
+    /// Spec §2: transitions that hold regardless of `fast_track`.
+    const STAGE2_ALWAYS_LEGAL: &[(Stage2SubState, Stage2SubState)] = &[
+        // "WorkerExploring → WorkerExploring: Valid (idempotent retry / reconcile continuation)"
+        (
+            Stage2SubState::WorkerExploring,
+            Stage2SubState::WorkerExploring,
+        ),
+        (Stage2SubState::McpSolving, Stage2SubState::WorkerComparing),
+        (Stage2SubState::McpSolving, Stage2SubState::FailedDegraded),
+        (
+            Stage2SubState::WorkerComparing,
+            Stage2SubState::WaitDecision,
+        ),
+        (Stage2SubState::WaitDecision, Stage2SubState::SpecFrozen),
+        (
+            Stage2SubState::WaitDecision,
+            Stage2SubState::WorkerExploring,
+        ),
+        (Stage2SubState::WaitDecision, Stage2SubState::McpSolving),
+        (Stage2SubState::FailedDegraded, Stage2SubState::McpSolving),
+        (
+            Stage2SubState::FailedDegraded,
+            Stage2SubState::WorkerComparing,
+        ),
+    ];
+
+    /// Spec §2: "WorkerExploring → McpSolving: Valid only when fast_track == false".
+    const STAGE2_STANDARD_MODE_ONLY: &[(Stage2SubState, Stage2SubState)] =
+        &[(Stage2SubState::WorkerExploring, Stage2SubState::McpSolving)];
+
+    /// Spec §2: "WorkerExploring → WaitDecision: Valid only when fast_track == true".
+    const STAGE2_FAST_TRACK_ONLY: &[(Stage2SubState, Stage2SubState)] = &[(
+        Stage2SubState::WorkerExploring,
+        Stage2SubState::WaitDecision,
+    )];
+
+    /// Spec §2: the Stage 3 ticket pipeline, its recovery edges, and both verification retry loops.
+    const TICKET_LEGAL: &[(TicketStatus, TicketStatus)] = &[
+        (TicketStatus::Pending, TicketStatus::Ready),
+        (TicketStatus::Ready, TicketStatus::Running),
+        (TicketStatus::Running, TicketStatus::VerifyingTicket),
+        (TicketStatus::Running, TicketStatus::Blocked),
+        (TicketStatus::Running, TicketStatus::Failed),
+        (TicketStatus::Blocked, TicketStatus::Running),
+        (TicketStatus::Blocked, TicketStatus::Failed),
+        (TicketStatus::VerifyingTicket, TicketStatus::Running),
+        (TicketStatus::VerifyingTicket, TicketStatus::Failed),
+        (
+            TicketStatus::VerifyingTicket,
+            TicketStatus::MergingIntegration,
+        ),
+        (TicketStatus::MergingIntegration, TicketStatus::Running),
+        (TicketStatus::MergingIntegration, TicketStatus::Failed),
+        (TicketStatus::MergingIntegration, TicketStatus::Succeeded),
+    ];
+
+    /// Decision D1: the workflow advances one stage at a time and never replays itself.
+    const WORKFLOW_LEGAL: &[(WorkflowStage, WorkflowStage)] = &[
+        (WorkflowStage::Discuss, WorkflowStage::Specify),
+        (WorkflowStage::Specify, WorkflowStage::Implement),
+        (WorkflowStage::Implement, WorkflowStage::Accept),
+    ];
+
+    /// Decision D1: the agent run lifecycle, with `Completed` / `Failed` / `Aborted` terminal.
+    const AGENT_RUN_LEGAL: &[(AgentRunState, AgentRunState)] = &[
+        (AgentRunState::Starting, AgentRunState::Running),
+        (AgentRunState::Starting, AgentRunState::Failed),
+        (AgentRunState::Starting, AgentRunState::Aborted),
+        (AgentRunState::Running, AgentRunState::AwaitingHuman),
+        (AgentRunState::Running, AgentRunState::Completed),
+        (AgentRunState::Running, AgentRunState::Failed),
+        (AgentRunState::Running, AgentRunState::Aborted),
+        (AgentRunState::AwaitingHuman, AgentRunState::Running),
+        (AgentRunState::AwaitingHuman, AgentRunState::Failed),
+        (AgentRunState::AwaitingHuman, AgentRunState::Aborted),
+    ];
+
+    #[test]
+    fn wire_tags_and_as_str_share_one_source_of_truth() {
+        assert_wire_names!(WorkflowStage, Stage2SubState, TicketStatus, AgentRunState);
     }
 
     #[test]
@@ -340,15 +423,9 @@ mod tests {
 
     #[test]
     fn stage2_rejects_backward_and_terminal_transitions_out_of_spec_frozen() {
-        for next in [
-            Stage2SubState::WorkerExploring,
-            Stage2SubState::McpSolving,
-            Stage2SubState::WorkerComparing,
-            Stage2SubState::WaitDecision,
-            Stage2SubState::FailedDegraded,
-        ] {
-            rejected(Stage2SubState::SpecFrozen.can_transition_to(next, false));
-            rejected(Stage2SubState::SpecFrozen.can_transition_to(next, true));
+        for next in Stage2SubState::ALL {
+            rejected(Stage2SubState::SpecFrozen.can_transition_to(*next, false));
+            rejected(Stage2SubState::SpecFrozen.can_transition_to(*next, true));
         }
 
         // Backward: once blind comparison started, the proposal stages cannot be re-entered.
@@ -361,35 +438,44 @@ mod tests {
     }
 
     #[test]
-    fn stage2_transition_matrix_is_deterministic_for_every_pair() {
-        use Stage2SubState::*;
+    fn stage2_only_worker_exploring_replays_itself() {
+        for &state in Stage2SubState::ALL {
+            let expected = state == Stage2SubState::WorkerExploring;
+            for fast_track in [false, true] {
+                assert_eq!(
+                    state.can_transition_to(state, fast_track).is_ok(),
+                    expected,
+                    "self-transition verdict for {state:?} (fast_track = {fast_track})"
+                );
+            }
+        }
+    }
 
-        let states = [
-            WorkerExploring,
-            McpSolving,
-            WorkerComparing,
-            WaitDecision,
-            SpecFrozen,
-            FailedDegraded,
-        ];
+    #[test]
+    fn stage2_transition_matrix_matches_the_spec_bullets() {
+        for &(from, to) in STAGE2_ALWAYS_LEGAL {
+            for fast_track in [false, true] {
+                allowed(from.can_transition_to(to, fast_track));
+            }
+        }
+        for &(from, to) in STAGE2_STANDARD_MODE_ONLY {
+            allowed(from.can_transition_to(to, false));
+            rejected(from.can_transition_to(to, true));
+        }
+        for &(from, to) in STAGE2_FAST_TRACK_ONLY {
+            allowed(from.can_transition_to(to, true));
+            rejected(from.can_transition_to(to, false));
+        }
+    }
 
-        for from in states {
-            for to in states {
+    #[test]
+    fn stage2_rejects_every_transition_the_spec_does_not_enumerate() {
+        for &from in Stage2SubState::ALL {
+            for &to in Stage2SubState::ALL {
                 for fast_track in [false, true] {
-                    let expected = match (from, to) {
-                        _ if from == to => true,
-                        (WorkerExploring, McpSolving) => !fast_track,
-                        (WorkerExploring, WaitDecision) => fast_track,
-                        (McpSolving, WorkerComparing) => true,
-                        (McpSolving, FailedDegraded) => true,
-                        (WorkerComparing, WaitDecision) => true,
-                        (WaitDecision, SpecFrozen) => true,
-                        (WaitDecision, WorkerExploring) => true,
-                        (WaitDecision, McpSolving) => true,
-                        (FailedDegraded, McpSolving) => true,
-                        (FailedDegraded, WorkerComparing) => true,
-                        _ => false,
-                    };
+                    let expected = STAGE2_ALWAYS_LEGAL.contains(&(from, to))
+                        || (!fast_track && STAGE2_STANDARD_MODE_ONLY.contains(&(from, to)))
+                        || (fast_track && STAGE2_FAST_TRACK_ONLY.contains(&(from, to)));
 
                     assert_eq!(
                         from.can_transition_to(to, fast_track).is_ok(),
@@ -455,42 +541,26 @@ mod tests {
     }
 
     #[test]
-    fn ticket_status_transition_matrix_is_deterministic_for_every_pair() {
-        use TicketStatus::*;
+    fn ticket_status_never_replays_itself() {
+        for &state in TicketStatus::ALL {
+            rejected(state.can_transition_to(state));
+        }
+    }
 
-        let legal_pairs = [
-            (Pending, Ready),
-            (Ready, Running),
-            (Running, VerifyingTicket),
-            (Running, Blocked),
-            (Running, Failed),
-            (Blocked, Running),
-            (Blocked, Failed),
-            (VerifyingTicket, Running),
-            (VerifyingTicket, Failed),
-            (VerifyingTicket, MergingIntegration),
-            (MergingIntegration, Running),
-            (MergingIntegration, Failed),
-            (MergingIntegration, Succeeded),
-        ];
+    #[test]
+    fn ticket_status_transition_matrix_matches_the_spec_bullets() {
+        for &(from, to) in TICKET_LEGAL {
+            allowed(from.can_transition_to(to));
+        }
+    }
 
-        let states = [
-            Pending,
-            Ready,
-            Running,
-            VerifyingTicket,
-            MergingIntegration,
-            Succeeded,
-            Blocked,
-            Failed,
-        ];
-
-        for from in states {
-            for to in states {
-                let expected = from == to || legal_pairs.contains(&(from, to));
+    #[test]
+    fn ticket_status_rejects_every_transition_the_spec_does_not_enumerate() {
+        for &from in TicketStatus::ALL {
+            for &to in TicketStatus::ALL {
                 assert_eq!(
                     from.can_transition_to(to).is_ok(),
-                    expected,
+                    TICKET_LEGAL.contains(&(from, to)),
                     "unexpected verdict for {from:?} -> {to:?}"
                 );
             }
@@ -502,21 +572,8 @@ mod tests {
         use TicketStatus::*;
 
         for terminal in [Succeeded, Failed] {
-            for next in [
-                Pending,
-                Ready,
-                Running,
-                VerifyingTicket,
-                MergingIntegration,
-                Succeeded,
-                Blocked,
-                Failed,
-            ] {
-                if next == terminal {
-                    allowed(terminal.can_transition_to(next));
-                } else {
-                    rejected(terminal.can_transition_to(next));
-                }
+            for &next in TicketStatus::ALL {
+                rejected(terminal.can_transition_to(next));
             }
         }
     }
@@ -525,9 +582,9 @@ mod tests {
     fn workflow_stage_advances_only_one_stage_forward() {
         use WorkflowStage::*;
 
-        allowed(Discuss.can_transition_to(Specify));
-        allowed(Specify.can_transition_to(Implement));
-        allowed(Implement.can_transition_to(Accept));
+        for &(from, to) in WORKFLOW_LEGAL {
+            allowed(from.can_transition_to(to));
+        }
 
         rejected(Discuss.can_transition_to(Implement));
         rejected(Discuss.can_transition_to(Accept));
@@ -535,10 +592,23 @@ mod tests {
     }
 
     #[test]
+    fn workflow_stage_matrix_matches_decision_d1_without_replay() {
+        for &from in WorkflowStage::ALL {
+            for &to in WorkflowStage::ALL {
+                assert_eq!(
+                    from.can_transition_to(to).is_ok(),
+                    WORKFLOW_LEGAL.contains(&(from, to)),
+                    "unexpected verdict for {from:?} -> {to:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn workflow_stage_accept_is_terminal() {
         use WorkflowStage::*;
 
-        for next in [Discuss, Specify, Implement] {
+        for &next in WorkflowStage::ALL {
             rejected(Accept.can_transition_to(next));
         }
     }
@@ -547,10 +617,9 @@ mod tests {
     fn agent_run_state_allows_bounded_lifecycle_with_human_wait() {
         use AgentRunState::*;
 
-        allowed(Starting.can_transition_to(Running));
-        allowed(Running.can_transition_to(AwaitingHuman));
-        allowed(AwaitingHuman.can_transition_to(Running));
-        allowed(Running.can_transition_to(Completed));
+        for &(from, to) in AGENT_RUN_LEGAL {
+            allowed(from.can_transition_to(to));
+        }
 
         rejected(Starting.can_transition_to(Completed));
         rejected(Starting.can_transition_to(AwaitingHuman));
@@ -558,13 +627,25 @@ mod tests {
     }
 
     #[test]
-    fn agent_run_state_terminal_states_only_admit_idempotent_replay() {
+    fn agent_run_state_terminal_states_reject_reentry_and_replay() {
         use AgentRunState::*;
 
         for terminal in [Completed, Failed, Aborted] {
-            allowed(terminal.can_transition_to(terminal));
-            for next in [Starting, Running, AwaitingHuman] {
+            for &next in AgentRunState::ALL {
                 rejected(terminal.can_transition_to(next));
+            }
+        }
+    }
+
+    #[test]
+    fn agent_run_state_matrix_matches_decision_d1_without_replay() {
+        for &from in AgentRunState::ALL {
+            for &to in AgentRunState::ALL {
+                assert_eq!(
+                    from.can_transition_to(to).is_ok(),
+                    AGENT_RUN_LEGAL.contains(&(from, to)),
+                    "unexpected verdict for {from:?} -> {to:?}"
+                );
             }
         }
     }
