@@ -388,6 +388,93 @@ pub struct Stage2RoundRow {
     pub comparison_report: Option<ComparisonReport>,
 }
 
+/// Who recorded one round's Stage 2.1 artifacts; the verdict of
+/// [`Db::claim_stage2_explore`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExploreClaim {
+    /// This call recorded the round's facts and the Worker's proposal.
+    Claimed,
+    /// The round already carried them: the event was a re-delivery.
+    Replayed,
+    /// Another driver moved the brief out of `WorkerExploring` first.
+    LostRace,
+}
+
+/// One Stage 2.1 upload to claim.
+#[derive(Debug)]
+pub struct Stage2ExploreClaim<'a> {
+    /// The requirement the upload belongs to.
+    pub brief_id: &'a str,
+    /// The 1-based round being explored.
+    pub round: u32,
+    /// Whether the round skips the blind external proposal.
+    ///
+    /// A fast-track round stays in `WorkerExploring` after the claim (the transition matrix has no
+    /// `WorkerExploring -> WorkerComparing` edge); a standard round advances to `McpSolving`.
+    pub fast_track: bool,
+    /// The sanitized facts Stage 2.2 would send to `solution-mcp`.
+    pub repo_facts: &'a SanitizedRepoFacts,
+    /// The Worker's own proposal.
+    pub worker_proposal: &'a ProposalBody,
+}
+
+/// Stage 2.1 artifacts carried into the next round by `Refine MCP Solution`.
+#[derive(Debug)]
+pub struct CarriedStage2Explore<'a> {
+    /// The sanitized facts of the round being refined.
+    pub repo_facts: &'a SanitizedRepoFacts,
+    /// The Worker's own proposal of the round being refined.
+    pub worker_proposal: &'a ProposalBody,
+}
+
+/// One `round + 1` advance, applied as a single transaction by [`Db::advance_stage2_round`].
+#[derive(Debug)]
+pub struct Stage2RoundAdvance<'a> {
+    /// The requirement whose round advances.
+    pub brief_id: &'a str,
+    /// The round the decision belongs to.
+    pub from_round: u32,
+    /// The sub-state the brief must still be in; anything else means another driver won.
+    pub expected: Stage2SubState,
+    /// The sub-state the new round starts in.
+    pub next: Stage2SubState,
+    /// The new active round, `from_round + 1`.
+    pub next_round: u32,
+    /// Commit the new round's read-only snapshot worktree detaches at.
+    pub head_commit_sha: &'a str,
+    /// Stage 2.1 artifacts the new round inherits, for a refinement that keeps the Worker's side.
+    pub carried: Option<CarriedStage2Explore<'a>>,
+    /// Timestamp stamped on the cards the advance supersedes.
+    pub resolved_at_ms: i64,
+}
+
+/// One Stage 2 write: a sub-state change plus the artifacts and card it carries.
+///
+/// Private to this module so every transition the Hub performs goes through a named method
+/// ([`Db::begin_stage2_comparison`], [`Db::complete_stage2_comparison`],
+/// [`Db::begin_stage2_degradation`], [`Db::resolve_stage2_decision`]) that states which
+/// `(expected, next)` pair it means.
+struct Stage2Write<'a> {
+    /// The requirement being advanced.
+    brief_id: &'a str,
+    /// The round being advanced.
+    round: u32,
+    /// The sub-state the brief must still be in.
+    expected: Stage2SubState,
+    /// The sub-state to enter.
+    next: Stage2SubState,
+    /// The blind external proposal to record, when this write finishes Stage 2.2.
+    mcp_proposal: Option<&'a ProposalBody>,
+    /// The validated decision package to record, when this write finishes Stage 2.3.
+    comparison_report: Option<&'a ComparisonReport>,
+    /// The card this write opens.
+    open_card: Option<&'a AttentionCard>,
+    /// The Commander's card this write closes.
+    resolve: Option<&'a AttentionResolution>,
+    /// Timestamp stamped on the resolved card.
+    resolved_at_ms: i64,
+}
+
 /// Handle to the Hub's SQLite database.
 #[derive(Debug, Clone)]
 pub struct Db {
@@ -839,7 +926,7 @@ impl Db {
         .bind(&project_id)
         .bind(name)
         .bind(worker_id)
-        .bind(wire(&WorkflowStage::Discuss)?)
+        .bind(wire(&WorkflowStage::Discuss, "projects.current_stage")?)
         .execute(&self.pool)
         .await?;
         Ok(project_id)
@@ -886,24 +973,31 @@ impl Db {
     /// Move the project to `stage`; the caller has already run the `WorkflowStage` guard.
     pub async fn set_project_stage(&self, project_id: &str, stage: WorkflowStage) -> Result<()> {
         sqlx::query("UPDATE projects SET current_stage = ? WHERE project_id = ?")
-            .bind(wire(&stage)?)
+            .bind(wire(&stage, "projects.current_stage")?)
             .bind(project_id)
             .execute(&self.pool)
             .await?;
         Ok(())
     }
 
-    /// Freeze a Stage 1 `RequirementBrief` at the given Stage 2 sub-state and round.
+    /// Freeze a Stage 1 `RequirementBrief` and open its first Stage 2 round.
+    ///
+    /// The `briefs` row and the `stage2_rounds` row are written in one transaction: a brief that
+    /// exists without its round would have nowhere to record the artifacts every later step reads
+    /// (`head_commit_sha`, the sanitized facts, the Worker's proposal).
     pub async fn insert_brief(
         &self,
         brief: &RequirementBrief,
         stage2_substate: &Stage2SubState,
-        active_round: u32,
+        head_commit_sha: &str,
     ) -> Result<()> {
         let requirement_json = serde_json::to_string(brief).map_err(|source| DbError::Json {
             column: "briefs.requirement_json",
             source,
         })?;
+        let first_round = 1u32;
+
+        let mut tx = self.pool.begin().await?;
         sqlx::query(
             "INSERT INTO briefs \
              (brief_id, project_id, requirement_json, fast_track, stage2_substate, active_round, \
@@ -914,10 +1008,19 @@ impl Db {
         .bind(&brief.project_id)
         .bind(requirement_json)
         .bind(i64::from(brief.fast_track))
-        .bind(wire(stage2_substate)?)
-        .bind(i64::from(active_round))
-        .execute(&self.pool)
+        .bind(wire(stage2_substate, "briefs.stage2_substate")?)
+        .bind(i64::from(first_round))
+        .execute(&mut *tx)
         .await?;
+        sqlx::query(
+            "INSERT INTO stage2_rounds (brief_id, round, head_commit_sha) VALUES (?, ?, ?)",
+        )
+        .bind(&brief.brief_id)
+        .bind(i64::from(first_round))
+        .bind(head_commit_sha)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -934,79 +1037,87 @@ impl Db {
         row.as_ref().map(brief_from_row).transpose()
     }
 
-    /// Compare-and-set the Stage 2 sub-state and active round.
+    /// Claim one `(brief_id, round)` for the uploader of the Stage 2.1 artifacts.
     ///
-    /// Returns whether this call performed the transition. Stage 2 has several concurrent
-    /// drivers — a Worker event, the `solution-mcp` poller, a Commander decision — so the
-    /// `expected_substate`/`expected_round` predicate is what makes "the first driver wins, every
-    /// later one is a no-op" true, instead of relying on call order.
-    pub async fn transition_brief_stage2(
+    /// A Stage 2.1 event can be re-delivered (the Worker retries its batch), and in `fast_track`
+    /// mode the brief *stays* in `WorkerExploring` until the report arrives, so the sub-state alone
+    /// cannot tell a first delivery from a replay. The claim is therefore the conditional write of
+    /// `worker_proposal_json` itself: whichever caller writes it first owns the round, and every
+    /// later delivery is told so (see [`ExploreClaim`]).
+    ///
+    /// The claim and the sub-state change are one transaction: a round that recorded its artifacts
+    /// but never left `WorkerExploring` would be a round nothing can retry.
+    pub async fn claim_stage2_explore(
         &self,
-        brief_id: &str,
-        expected_substate: Stage2SubState,
-        expected_round: u32,
-        next_substate: Stage2SubState,
-        next_round: u32,
-    ) -> Result<bool> {
-        let result = sqlx::query(
-            "UPDATE briefs SET stage2_substate = ?, active_round = ? \
-             WHERE brief_id = ? AND stage2_substate = ? AND active_round = ?",
-        )
-        .bind(wire(&next_substate)?)
-        .bind(i64::from(next_round))
-        .bind(brief_id)
-        .bind(wire(&expected_substate)?)
-        .bind(i64::from(expected_round))
-        .execute(&self.pool)
-        .await?;
-        Ok(result.rows_affected() > 0)
-    }
-
-    /// Create the `stage2_rounds` row for a round; a re-dispatch of the same round is a no-op.
-    pub async fn start_stage2_round(
-        &self,
-        brief_id: &str,
-        round: u32,
-        head_commit_sha: &str,
-    ) -> Result<()> {
-        sqlx::query(
-            "INSERT INTO stage2_rounds (brief_id, round, head_commit_sha) VALUES (?, ?, ?) \
-             ON CONFLICT (brief_id, round) DO NOTHING",
-        )
-        .bind(brief_id)
-        .bind(i64::from(round))
-        .bind(head_commit_sha)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
-    }
-
-    /// Record the Stage 2.1 artifacts of `round`: the sanitized facts and the Worker's proposal.
-    pub async fn record_stage2_explore(
-        &self,
-        brief_id: &str,
-        round: u32,
-        head_commit_sha: Option<&str>,
-        repo_facts: &SanitizedRepoFacts,
-        worker_proposal: &ProposalBody,
-    ) -> Result<()> {
-        let facts_json = serde_json::to_string(repo_facts).map_err(|source| DbError::Json {
-            column: "stage2_rounds.repo_facts_json",
-            source,
-        })?;
+        claim: Stage2ExploreClaim<'_>,
+    ) -> Result<ExploreClaim> {
+        let facts_json =
+            serde_json::to_string(claim.repo_facts).map_err(|source| DbError::Json {
+                column: "stage2_rounds.repo_facts_json",
+                source,
+            })?;
         let proposal_json =
-            serde_json::to_string(worker_proposal).map_err(|source| DbError::Json {
+            serde_json::to_string(claim.worker_proposal).map_err(|source| DbError::Json {
                 column: "stage2_rounds.worker_proposal_json",
                 source,
             })?;
-        sqlx::query(
-            "UPDATE stage2_rounds SET head_commit_sha = COALESCE(?1, head_commit_sha), \
-                    repo_facts_json = ?2, worker_proposal_json = ?3 \
-             WHERE brief_id = ?4 AND round = ?5",
+        let next_substate = if claim.fast_track {
+            Stage2SubState::WorkerExploring
+        } else {
+            Stage2SubState::McpSolving
+        };
+
+        let mut tx = self.pool.begin().await?;
+        let claimed = sqlx::query(
+            "UPDATE stage2_rounds SET repo_facts_json = ?, worker_proposal_json = ? \
+             WHERE brief_id = ? AND round = ? AND worker_proposal_json IS NULL",
         )
-        .bind(head_commit_sha)
         .bind(facts_json)
         .bind(proposal_json)
+        .bind(claim.brief_id)
+        .bind(i64::from(claim.round))
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            > 0;
+        if !claimed {
+            tx.rollback().await?;
+            return Ok(ExploreClaim::Replayed);
+        }
+
+        let advanced = sqlx::query(
+            "UPDATE briefs SET stage2_substate = ? \
+             WHERE brief_id = ? AND stage2_substate = ? AND active_round = ?",
+        )
+        .bind(wire(&next_substate, "briefs.stage2_substate")?)
+        .bind(claim.brief_id)
+        .bind(wire(
+            &Stage2SubState::WorkerExploring,
+            "briefs.stage2_substate",
+        )?)
+        .bind(i64::from(claim.round))
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            > 0;
+        if !advanced {
+            tx.rollback().await?;
+            return Ok(ExploreClaim::LostRace);
+        }
+
+        tx.commit().await?;
+        Ok(ExploreClaim::Claimed)
+    }
+
+    /// Release a round's Stage 2.1 claim so a resumed exploration can be recorded again.
+    ///
+    /// Used when a lost Stage 2.1 session is re-dispatched: without clearing the claim the Worker's
+    /// fresh upload would look like a replay of the failed attempt and be dropped.
+    pub async fn clear_stage2_explore(&self, brief_id: &str, round: u32) -> Result<()> {
+        sqlx::query(
+            "UPDATE stage2_rounds SET repo_facts_json = NULL, worker_proposal_json = NULL \
+             WHERE brief_id = ? AND round = ?",
+        )
         .bind(brief_id)
         .bind(i64::from(round))
         .execute(&self.pool)
@@ -1014,7 +1125,264 @@ impl Db {
         Ok(())
     }
 
+    /// Stage 2.2 succeeded: record the blind proposal and move the round to `WorkerComparing`.
+    ///
+    /// Returns whether this call performed the transition; `false` means the round was superseded
+    /// while the external job ran, and nothing was written.
+    pub async fn begin_stage2_comparison(
+        &self,
+        brief_id: &str,
+        round: u32,
+        mcp_proposal: &ProposalBody,
+    ) -> Result<bool> {
+        self.apply_stage2_write(Stage2Write {
+            brief_id,
+            round,
+            expected: Stage2SubState::McpSolving,
+            next: Stage2SubState::WorkerComparing,
+            mcp_proposal: Some(mcp_proposal),
+            comparison_report: None,
+            open_card: None,
+            resolve: None,
+            resolved_at_ms: 0,
+        })
+        .await
+    }
+
+    /// Stage 2.3 finished: record the validated `ComparisonReport` and open the decision card.
+    ///
+    /// The report write, the `-> WaitDecision` transition and the card insert are one transaction.
+    /// Splitting them would let a failed insert leave the brief in `WaitDecision` with no gate card
+    /// — a round no later delivery could reopen, because the report would then be treated as a
+    /// replay.
+    ///
+    /// `expected` is the sub-state the report was produced in: `WorkerComparing` for a standard
+    /// round, `WorkerExploring` for a `fast_track` one (the matrix has no
+    /// `WorkerExploring -> WorkerComparing` edge, so a fast-track round waits for its report where
+    /// it is).
+    pub async fn complete_stage2_comparison(
+        &self,
+        brief_id: &str,
+        round: u32,
+        expected: Stage2SubState,
+        report: &ComparisonReport,
+        card: &AttentionCard,
+    ) -> Result<bool> {
+        self.apply_stage2_write(Stage2Write {
+            brief_id,
+            round,
+            expected,
+            next: Stage2SubState::WaitDecision,
+            mcp_proposal: None,
+            comparison_report: Some(report),
+            open_card: Some(card),
+            resolve: None,
+            resolved_at_ms: 0,
+        })
+        .await
+    }
+
+    /// `McpSolving -> FailedDegraded` together with the recovery card it opens.
+    ///
+    /// One transaction, so a degraded round always has the card the Commander acts on. A retry
+    /// that degrades again closes the Commander's card first
+    /// ([`Self::resolve_stage2_decision`]), so the round never carries two open recovery cards.
+    pub async fn begin_stage2_degradation(
+        &self,
+        brief_id: &str,
+        round: u32,
+        card: &AttentionCard,
+    ) -> Result<bool> {
+        self.apply_stage2_write(Stage2Write {
+            brief_id,
+            round,
+            expected: Stage2SubState::McpSolving,
+            next: Stage2SubState::FailedDegraded,
+            mcp_proposal: None,
+            comparison_report: None,
+            open_card: Some(card),
+            resolve: None,
+            resolved_at_ms: 0,
+        })
+        .await
+    }
+
+    /// Apply a Commander's decision that changes the sub-state and closes their card.
+    ///
+    /// One transaction, so the card can never be `Resolved` while the round it decided has not
+    /// moved (or the reverse).
+    pub async fn resolve_stage2_decision(
+        &self,
+        brief_id: &str,
+        round: u32,
+        expected: Stage2SubState,
+        next: Stage2SubState,
+        resolution: &AttentionResolution,
+        resolved_at_ms: i64,
+    ) -> Result<bool> {
+        self.apply_stage2_write(Stage2Write {
+            brief_id,
+            round,
+            expected,
+            next,
+            mcp_proposal: None,
+            comparison_report: None,
+            open_card: None,
+            resolve: Some(resolution),
+            resolved_at_ms,
+        })
+        .await
+    }
+
+    /// Open the next Stage 2 round: `active_round = round + 1`, the new `stage2_rounds` row, and
+    /// the previous round's open cards marked `Superseded` — one transaction.
+    ///
+    /// This is the `round + 1` rule of `docs/specs/stage2-dual-proposal.md` §1. Doing it in
+    /// separate statements would let a crash leave the brief on a round with no row, or a
+    /// superseded gate with no new round behind it.
+    pub async fn advance_stage2_round(&self, advance: Stage2RoundAdvance<'_>) -> Result<bool> {
+        let carried = match advance.carried {
+            Some(carried) => Some((
+                serde_json::to_string(carried.repo_facts).map_err(|source| DbError::Json {
+                    column: "stage2_rounds.repo_facts_json",
+                    source,
+                })?,
+                serde_json::to_string(carried.worker_proposal).map_err(|source| DbError::Json {
+                    column: "stage2_rounds.worker_proposal_json",
+                    source,
+                })?,
+            )),
+            None => None,
+        };
+
+        let mut tx = self.pool.begin().await?;
+        let advanced = sqlx::query(
+            "UPDATE briefs SET stage2_substate = ?, active_round = ? \
+             WHERE brief_id = ? AND stage2_substate = ? AND active_round = ?",
+        )
+        .bind(wire(&advance.next, "briefs.stage2_substate")?)
+        .bind(i64::from(advance.next_round))
+        .bind(advance.brief_id)
+        .bind(wire(&advance.expected, "briefs.stage2_substate")?)
+        .bind(i64::from(advance.from_round))
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            > 0;
+        if !advanced {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+
+        sqlx::query(
+            "INSERT INTO stage2_rounds (brief_id, round, head_commit_sha) VALUES (?, ?, ?) \
+             ON CONFLICT (brief_id, round) DO UPDATE SET head_commit_sha = excluded.head_commit_sha",
+        )
+        .bind(advance.brief_id)
+        .bind(i64::from(advance.next_round))
+        .bind(advance.head_commit_sha)
+        .execute(&mut *tx)
+        .await?;
+
+        if let Some((facts_json, proposal_json)) = carried {
+            sqlx::query(
+                "UPDATE stage2_rounds SET repo_facts_json = ?, worker_proposal_json = ? \
+                 WHERE brief_id = ? AND round = ?",
+            )
+            .bind(facts_json)
+            .bind(proposal_json)
+            .bind(advance.brief_id)
+            .bind(i64::from(advance.next_round))
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        supersede_attention_cards_tx(
+            &mut tx,
+            advance.brief_id,
+            advance.from_round,
+            advance.resolved_at_ms,
+        )
+        .await?;
+
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    /// One Stage 2 sub-state change plus the artifacts and card it carries, in one transaction.
+    ///
+    /// Kept private: [`Self::begin_stage2_comparison`], [`Self::complete_stage2_comparison`],
+    /// [`Self::begin_stage2_degradation`] and [`Self::resolve_stage2_decision`] are the four
+    /// transitions this Hub performs, and naming them keeps the call sites honest about which
+    /// `(expected, next)` pair they mean.
+    async fn apply_stage2_write(&self, write: Stage2Write<'_>) -> Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        let advanced = sqlx::query(
+            "UPDATE briefs SET stage2_substate = ? \
+             WHERE brief_id = ? AND stage2_substate = ? AND active_round = ?",
+        )
+        .bind(wire(&write.next, "briefs.stage2_substate")?)
+        .bind(write.brief_id)
+        .bind(wire(&write.expected, "briefs.stage2_substate")?)
+        .bind(i64::from(write.round))
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            > 0;
+        if !advanced {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+
+        if let Some(mcp_proposal) = write.mcp_proposal {
+            let proposal_json =
+                serde_json::to_string(mcp_proposal).map_err(|source| DbError::Json {
+                    column: "stage2_rounds.mcp_proposal_json",
+                    source,
+                })?;
+            sqlx::query(
+                "UPDATE stage2_rounds SET mcp_proposal_json = ? \
+                 WHERE brief_id = ? AND round = ?",
+            )
+            .bind(proposal_json)
+            .bind(write.brief_id)
+            .bind(i64::from(write.round))
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        if let Some(report) = write.comparison_report {
+            let report_json = serde_json::to_string(report).map_err(|source| DbError::Json {
+                column: "stage2_rounds.comparison_report_json",
+                source,
+            })?;
+            sqlx::query(
+                "UPDATE stage2_rounds SET comparison_report_json = ? \
+                 WHERE brief_id = ? AND round = ?",
+            )
+            .bind(report_json)
+            .bind(write.brief_id)
+            .bind(i64::from(write.round))
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        if let Some(card) = write.open_card {
+            insert_attention_card_tx(&mut tx, card).await?;
+        }
+
+        if let Some(resolution) = write.resolve {
+            resolve_attention_card_tx(&mut tx, resolution, write.resolved_at_ms).await?;
+        }
+
+        tx.commit().await?;
+        Ok(true)
+    }
+
     /// Record the `solution-mcp` job that is solving `round`.
+    ///
+    /// A single statement on an existing round row: the job id is what the background driver needs
+    /// in order to poll, so it is written immediately after the submission is accepted.
     pub async fn record_mcp_task(&self, brief_id: &str, round: u32, task_id: &str) -> Result<()> {
         sqlx::query("UPDATE stage2_rounds SET mcp_task_id = ? WHERE brief_id = ? AND round = ?")
             .bind(task_id)
@@ -1022,52 +1390,6 @@ impl Db {
             .bind(i64::from(round))
             .execute(&self.pool)
             .await?;
-        Ok(())
-    }
-
-    /// Record the blind `McpProposal` of `round`.
-    pub async fn record_mcp_proposal(
-        &self,
-        brief_id: &str,
-        round: u32,
-        mcp_proposal: &ProposalBody,
-    ) -> Result<()> {
-        let proposal_json =
-            serde_json::to_string(mcp_proposal).map_err(|source| DbError::Json {
-                column: "stage2_rounds.mcp_proposal_json",
-                source,
-            })?;
-        sqlx::query(
-            "UPDATE stage2_rounds SET mcp_proposal_json = ? WHERE brief_id = ? AND round = ?",
-        )
-        .bind(proposal_json)
-        .bind(brief_id)
-        .bind(i64::from(round))
-        .execute(&self.pool)
-        .await?;
-        Ok(())
-    }
-
-    /// Record the validated `ComparisonReport` of `round`.
-    pub async fn record_comparison_report(
-        &self,
-        brief_id: &str,
-        round: u32,
-        report: &ComparisonReport,
-    ) -> Result<()> {
-        let report_json = serde_json::to_string(report).map_err(|source| DbError::Json {
-            column: "stage2_rounds.comparison_report_json",
-            source,
-        })?;
-        sqlx::query(
-            "UPDATE stage2_rounds SET comparison_report_json = ? \
-             WHERE brief_id = ? AND round = ?",
-        )
-        .bind(report_json)
-        .bind(brief_id)
-        .bind(i64::from(round))
-        .execute(&self.pool)
-        .await?;
         Ok(())
     }
 
@@ -1090,33 +1412,14 @@ impl Db {
     /// `payload_json` carries the whole M1 [`AttentionCard`], so the Web API can render the
     /// question, its options and its priority factors without a join; the typed columns beside it
     /// are what the inbox ranks and filters on.
+    ///
+    /// A card that belongs to a state change is inserted through
+    /// [`Self::complete_stage2_comparison`] / [`Self::begin_stage2_degradation`] instead, so the
+    /// card and the state it reports cannot land apart.
     pub async fn insert_attention_card(&self, card: &AttentionCard) -> Result<()> {
-        let payload_json = serde_json::to_string(card).map_err(|source| DbError::Json {
-            column: "attention_cards.payload_json",
-            source,
-        })?;
-        sqlx::query(
-            "INSERT INTO attention_cards \
-             (card_id, project_id, brief_id, round, ticket_id, kind, tier, \
-              downstream_blocked_count, priority_score, batch_group_id, payload_json, \
-              resolution_json, status, created_at_ms, resolved_at_ms) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, NULL)",
-        )
-        .bind(&card.card_id)
-        .bind(&card.project_id)
-        .bind(&card.brief_id)
-        .bind(card.proposal_round.map(i64::from))
-        .bind(&card.ticket_id)
-        .bind(wire(&card.kind)?)
-        .bind(wire(&card.tier)?)
-        .bind(i64::from(card.priority.downstream_blocked_count))
-        .bind(card.priority_score)
-        .bind(&card.batch_group_id)
-        .bind(payload_json)
-        .bind(wire(&card.status)?)
-        .bind(card.created_at_ms)
-        .execute(&self.pool)
-        .await?;
+        let mut tx = self.pool.begin().await?;
+        insert_attention_card_tx(&mut tx, card).await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -1144,30 +1447,23 @@ impl Db {
         rows.iter().map(card_from_row).collect()
     }
 
-    /// Mark one card `Resolved` with the Commander's decision. Returns whether it was `Open`.
+    /// Mark the resolution's card `Resolved`. Returns whether it was still `Open`.
+    ///
+    /// The card is named by the resolution itself ([`AttentionResolution::card_id`]), so a caller
+    /// cannot close one card while recording the answer on another.
     pub async fn resolve_attention_card(
         &self,
-        card_id: &str,
         resolution: &AttentionResolution,
         resolved_at_ms: i64,
     ) -> Result<bool> {
-        let resolution_json =
-            serde_json::to_string(resolution).map_err(|source| DbError::Json {
-                column: "attention_cards.resolution_json",
-                source,
-            })?;
-        let result = sqlx::query(
-            "UPDATE attention_cards SET status = ?, resolution_json = ?, resolved_at_ms = ? \
-             WHERE card_id = ? AND status = ?",
-        )
-        .bind(wire(&AttentionStatus::Resolved)?)
-        .bind(resolution_json)
-        .bind(resolved_at_ms)
-        .bind(card_id)
-        .bind(wire(&AttentionStatus::Open)?)
-        .execute(&self.pool)
-        .await?;
-        Ok(result.rows_affected() > 0)
+        let mut tx = self.pool.begin().await?;
+        let resolved = resolve_attention_card_tx(&mut tx, resolution, resolved_at_ms).await?;
+        if !resolved {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        tx.commit().await?;
+        Ok(true)
     }
 
     /// Mark every `Open` card of one Stage 2 round `Superseded`; returns how many.
@@ -1181,36 +1477,109 @@ impl Db {
         round: u32,
         resolved_at_ms: i64,
     ) -> Result<u64> {
-        let result = sqlx::query(
-            "UPDATE attention_cards SET status = ?, resolved_at_ms = ? \
-             WHERE brief_id = ? AND round = ? AND status = ?",
-        )
-        .bind(wire(&AttentionStatus::Superseded)?)
-        .bind(resolved_at_ms)
-        .bind(brief_id)
-        .bind(i64::from(round))
-        .bind(wire(&AttentionStatus::Open)?)
-        .execute(&self.pool)
-        .await?;
-        Ok(result.rows_affected())
+        let mut tx = self.pool.begin().await?;
+        let superseded =
+            supersede_attention_cards_tx(&mut tx, brief_id, round, resolved_at_ms).await?;
+        tx.commit().await?;
+        Ok(superseded)
     }
+}
+
+/// Insert one attention card inside `tx`.
+async fn insert_attention_card_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    card: &AttentionCard,
+) -> Result<()> {
+    let payload_json = serde_json::to_string(card).map_err(|source| DbError::Json {
+        column: "attention_cards.payload_json",
+        source,
+    })?;
+    sqlx::query(
+        "INSERT INTO attention_cards \
+         (card_id, project_id, brief_id, round, ticket_id, kind, tier, \
+          downstream_blocked_count, priority_score, batch_group_id, payload_json, \
+          resolution_json, status, created_at_ms, resolved_at_ms) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, NULL)",
+    )
+    .bind(&card.card_id)
+    .bind(&card.project_id)
+    .bind(&card.brief_id)
+    .bind(card.proposal_round.map(i64::from))
+    .bind(&card.ticket_id)
+    .bind(wire(&card.kind, "attention_cards.kind")?)
+    .bind(wire(&card.tier, "attention_cards.tier")?)
+    .bind(i64::from(card.priority.downstream_blocked_count))
+    .bind(card.priority_score)
+    .bind(&card.batch_group_id)
+    .bind(payload_json)
+    .bind(wire(&card.status, "attention_cards.status")?)
+    .bind(card.created_at_ms)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// Mark `resolution`'s card `Resolved` inside `tx`; returns whether it was still `Open`.
+async fn resolve_attention_card_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    resolution: &AttentionResolution,
+    resolved_at_ms: i64,
+) -> Result<bool> {
+    let resolution_json = serde_json::to_string(resolution).map_err(|source| DbError::Json {
+        column: "attention_cards.resolution_json",
+        source,
+    })?;
+    let result = sqlx::query(
+        "UPDATE attention_cards SET status = ?, resolution_json = ?, resolved_at_ms = ? \
+         WHERE card_id = ? AND status = ?",
+    )
+    .bind(wire(&AttentionStatus::Resolved, "attention_cards.status")?)
+    .bind(resolution_json)
+    .bind(resolved_at_ms)
+    .bind(&resolution.card_id)
+    .bind(wire(&AttentionStatus::Open, "attention_cards.status")?)
+    .execute(&mut **tx)
+    .await?;
+    Ok(result.rows_affected() > 0)
+}
+
+/// Mark every `Open` card of one round `Superseded` inside `tx`; returns how many.
+async fn supersede_attention_cards_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    brief_id: &str,
+    round: u32,
+    resolved_at_ms: i64,
+) -> Result<u64> {
+    let result = sqlx::query(
+        "UPDATE attention_cards SET status = ?, resolved_at_ms = ? \
+         WHERE brief_id = ? AND round = ? AND status = ?",
+    )
+    .bind(wire(
+        &AttentionStatus::Superseded,
+        "attention_cards.status",
+    )?)
+    .bind(resolved_at_ms)
+    .bind(brief_id)
+    .bind(i64::from(round))
+    .bind(wire(&AttentionStatus::Open, "attention_cards.status")?)
+    .execute(&mut **tx)
+    .await?;
+    Ok(result.rows_affected())
 }
 
 /// Serialise a protocol enum to the wire name its column stores.
 ///
 /// The `panel-protocol` enums are the single source of truth for these spellings, so the Hub never
-/// hard-codes `"worker_exploring"` in SQL.
-fn wire<T: serde::Serialize>(value: &T) -> Result<String> {
+/// hard-codes `"worker_exploring"` in SQL. `column` is the real `table.column` the value is bound
+/// for, so a failure names the field an operator can look at instead of a placeholder.
+fn wire<T: serde::Serialize>(value: &T, column: &'static str) -> Result<String> {
     match serde_json::to_value(value) {
         Ok(serde_json::Value::String(name)) => Ok(name),
         Ok(other) => Err(DbError::CorruptState {
-            column: "state",
+            column,
             value: other.to_string(),
         }),
-        Err(source) => Err(DbError::Json {
-            column: "state",
-            source,
-        }),
+        Err(source) => Err(DbError::Json { column, source }),
     }
 }
 
@@ -1468,7 +1837,7 @@ mod tests {
             .expect("project");
         let mut brief = brief_fixture(&project_id);
         brief.fast_track = true;
-        db.insert_brief(&brief, &Stage2SubState::WorkerExploring, 1)
+        db.insert_brief(&brief, &Stage2SubState::WorkerExploring, "c41031e")
             .await
             .expect("freeze");
 
@@ -1484,47 +1853,260 @@ mod tests {
         assert!(db.brief("brief-unknown").await.expect("load").is_none());
     }
 
+    fn proposal_fixture(understanding: &str) -> ProposalBody {
+        ProposalBody {
+            understanding: understanding.to_string(),
+            architecture_changes: vec![],
+            interface_and_data_flow: String::new(),
+            ux_or_interaction_design: String::new(),
+            assumptions: vec![],
+            risks_and_mitigations: vec![],
+            estimated_scope: panel_protocol::domain::EstimatedScope {
+                complexity: panel_protocol::domain::ScopeComplexity::Small,
+                modules_touched: vec![],
+                estimated_ticket_count: 1,
+            },
+        }
+    }
+
+    fn explore_fixture(brief_id: &str) -> SanitizedRepoFacts {
+        SanitizedRepoFacts {
+            brief_id: brief_id.to_string(),
+            head_commit_sha: "c41031e".to_string(),
+            public_contracts: vec![],
+            constraints_and_debt: vec![],
+        }
+    }
+
     #[tokio::test]
-    async fn the_stage2_transition_is_a_compare_and_set() {
+    async fn a_stage2_transition_is_a_compare_and_set() {
         let (_dir, db, worker_id) = stage2_db().await;
         let project_id = db
             .insert_project("panel", &worker_id)
             .await
             .expect("project");
         let brief = brief_fixture(&project_id);
-        db.insert_brief(&brief, &Stage2SubState::WorkerExploring, 1)
+        db.insert_brief(&brief, &Stage2SubState::WorkerExploring, "c41031e")
             .await
             .expect("freeze");
+        let facts = explore_fixture(&brief.brief_id);
+        let proposal = proposal_fixture("own the seam");
+        assert_eq!(
+            db.claim_stage2_explore(Stage2ExploreClaim {
+                brief_id: &brief.brief_id,
+                round: 1,
+                fast_track: false,
+                repo_facts: &facts,
+                worker_proposal: &proposal,
+            })
+            .await
+            .expect("claim"),
+            ExploreClaim::Claimed
+        );
 
         assert!(db
-            .transition_brief_stage2(
-                &brief.brief_id,
-                Stage2SubState::WorkerExploring,
-                1,
-                Stage2SubState::McpSolving,
-                1,
-            )
+            .begin_stage2_comparison(&brief.brief_id, 1, &proposal)
             .await
-            .expect("first transition"));
-        // A second driver that read the same row must lose, not replay the transition.
-        assert!(!db
-            .transition_brief_stage2(
-                &brief.brief_id,
-                Stage2SubState::WorkerExploring,
-                1,
-                Stage2SubState::WaitDecision,
-                1,
-            )
-            .await
-            .expect("second transition"));
+            .expect("a lost race is not an error"));
+        assert!(
+            !db.begin_stage2_comparison(&brief.brief_id, 1, &proposal)
+                .await
+                .expect("second attempt"),
+            "a second driver that read the same row must lose, not replay the transition"
+        );
 
         let row = db
             .brief(&brief.brief_id)
             .await
             .expect("load")
             .expect("exists");
-        assert_eq!(row.stage2_substate, Stage2SubState::McpSolving);
+        assert_eq!(row.stage2_substate, Stage2SubState::WorkerComparing);
         assert_eq!(row.active_round, 1);
+    }
+
+    #[tokio::test]
+    async fn a_stage2_explore_claim_is_taken_exactly_once() {
+        let (_dir, db, worker_id) = stage2_db().await;
+        let project_id = db
+            .insert_project("panel", &worker_id)
+            .await
+            .expect("project");
+        let brief = brief_fixture(&project_id);
+        db.insert_brief(&brief, &Stage2SubState::WorkerExploring, "c41031e")
+            .await
+            .expect("freeze");
+        let facts = explore_fixture(&brief.brief_id);
+        let proposal = proposal_fixture("own the seam");
+        let claim = |fast_track| Stage2ExploreClaim {
+            brief_id: &brief.brief_id,
+            round: 1,
+            fast_track,
+            repo_facts: &facts,
+            worker_proposal: &proposal,
+        };
+
+        // A fast-track claim leaves the sub-state alone, so only the artifact write can tell a
+        // replay from a first delivery.
+        assert_eq!(
+            db.claim_stage2_explore(claim(true)).await.expect("claim"),
+            ExploreClaim::Claimed
+        );
+        assert_eq!(
+            db.claim_stage2_explore(claim(true)).await.expect("replay"),
+            ExploreClaim::Replayed
+        );
+        assert_eq!(
+            db.brief(&brief.brief_id)
+                .await
+                .expect("load")
+                .expect("exists")
+                .stage2_substate,
+            Stage2SubState::WorkerExploring
+        );
+
+        // Releasing the claim lets a resumed exploration record its artifacts again.
+        db.clear_stage2_explore(&brief.brief_id, 1)
+            .await
+            .expect("clear the claim");
+        assert_eq!(
+            db.claim_stage2_explore(claim(false)).await.expect("claim"),
+            ExploreClaim::Claimed
+        );
+        assert_eq!(
+            db.brief(&brief.brief_id)
+                .await
+                .expect("load")
+                .expect("exists")
+                .stage2_substate,
+            Stage2SubState::McpSolving
+        );
+    }
+
+    #[tokio::test]
+    async fn a_lost_stage2_write_leaves_no_report_and_no_card() {
+        let (_dir, db, worker_id) = stage2_db().await;
+        let project_id = db
+            .insert_project("panel", &worker_id)
+            .await
+            .expect("project");
+        let brief = brief_fixture(&project_id);
+        // The brief is *not* in `WorkerComparing`, so the compare-and-set must refuse the write.
+        db.insert_brief(&brief, &Stage2SubState::WorkerExploring, "c41031e")
+            .await
+            .expect("freeze");
+        let card = card_fixture(&brief.brief_id, 1, "card_gate");
+
+        assert!(
+            !db.complete_stage2_comparison(
+                &brief.brief_id,
+                1,
+                Stage2SubState::WorkerComparing,
+                &panel_protocol::domain::ComparisonReport {
+                    schema_version: panel_protocol::domain::STAGE2_SCHEMA_VERSION.to_string(),
+                    project_id: brief.project_id.clone(),
+                    brief_id: brief.brief_id.clone(),
+                    proposal_round: 1,
+                    parent_round: None,
+                    head_commit_sha: "c41031e".to_string(),
+                    fast_track: true,
+                    worker_proposal: proposal_fixture("worker"),
+                    mcp_proposal: None,
+                    reality_checks: vec![],
+                    mcp_steelman_strengths: vec![],
+                    adopted_from_mcp: vec![],
+                    rejected_from_mcp: vec![],
+                    synthesized_proposal: proposal_fixture("synth"),
+                    execution_plan: panel_protocol::domain::TicketDAGDraft {
+                        brief_id: brief.brief_id.clone(),
+                        tickets: vec![],
+                    },
+                    open_questions: vec![],
+                },
+                &card,
+            )
+            .await
+            .expect("a lost race is not an error"),
+            "the compare-and-set refuses the write"
+        );
+
+        assert!(
+            db.attention_card("card_gate")
+                .await
+                .expect("load")
+                .is_none(),
+            "the card must not land without the transition it belongs to"
+        );
+        assert_eq!(
+            db.stage2_round(&brief.brief_id, 1)
+                .await
+                .expect("load")
+                .expect("the round exists")
+                .comparison_report,
+            None,
+            "and neither must the report"
+        );
+        assert_eq!(
+            db.brief(&brief.brief_id)
+                .await
+                .expect("load")
+                .expect("exists")
+                .stage2_substate,
+            Stage2SubState::WorkerExploring
+        );
+    }
+
+    #[tokio::test]
+    async fn a_lost_round_advance_leaves_no_new_round_and_no_superseded_card() {
+        let (_dir, db, worker_id) = stage2_db().await;
+        let project_id = db
+            .insert_project("panel", &worker_id)
+            .await
+            .expect("project");
+        let brief = brief_fixture(&project_id);
+        db.insert_brief(&brief, &Stage2SubState::WorkerExploring, "c41031e")
+            .await
+            .expect("freeze");
+        db.insert_attention_card(&card_fixture(&brief.brief_id, 1, "card_gate"))
+            .await
+            .expect("card");
+
+        let advanced = db
+            .advance_stage2_round(Stage2RoundAdvance {
+                brief_id: &brief.brief_id,
+                from_round: 1,
+                // Wrong expectation: the decision belongs to `WaitDecision`.
+                expected: Stage2SubState::WaitDecision,
+                next: Stage2SubState::WorkerExploring,
+                next_round: 2,
+                head_commit_sha: "c41031e",
+                carried: None,
+                resolved_at_ms: 99,
+            })
+            .await
+            .expect("a lost race is not an error");
+
+        assert!(!advanced);
+        assert!(
+            db.stage2_round(&brief.brief_id, 2)
+                .await
+                .expect("load")
+                .is_none(),
+            "no round row may be created by a refused advance"
+        );
+        let cards = db.attention_cards(&brief.brief_id, 1).await.expect("cards");
+        assert_eq!(
+            cards[0].status,
+            AttentionStatus::Open,
+            "and the Commander's gate must not be superseded by it"
+        );
+        assert_eq!(
+            db.brief(&brief.brief_id)
+                .await
+                .expect("load")
+                .expect("exists")
+                .active_round,
+            1
+        );
     }
 
     #[tokio::test]
@@ -1535,7 +2117,7 @@ mod tests {
             .await
             .expect("project");
         let brief = brief_fixture(&project_id);
-        db.insert_brief(&brief, &Stage2SubState::WaitDecision, 1)
+        db.insert_brief(&brief, &Stage2SubState::WaitDecision, "c41031e")
             .await
             .expect("freeze");
         db.insert_attention_card(&card_fixture(&brief.brief_id, 1, "card_a"))
@@ -1583,7 +2165,7 @@ mod tests {
             .await
             .expect("project");
         let brief = brief_fixture(&project_id);
-        db.insert_brief(&brief, &Stage2SubState::WaitDecision, 1)
+        db.insert_brief(&brief, &Stage2SubState::WaitDecision, "c41031e")
             .await
             .expect("freeze");
         db.insert_attention_card(&card_fixture(&brief.brief_id, 1, "card_a"))
@@ -1600,11 +2182,11 @@ mod tests {
             resolved_at_ms: 42,
         };
         assert!(db
-            .resolve_attention_card("card_a", &resolution, 42)
+            .resolve_attention_card(&resolution, 42)
             .await
             .expect("resolve"));
         assert!(
-            !db.resolve_attention_card("card_a", &resolution, 43)
+            !db.resolve_attention_card(&resolution, 43)
                 .await
                 .expect("resolve twice"),
             "a card is resolved exactly once"
@@ -1627,16 +2209,11 @@ mod tests {
             .await
             .expect("project");
         let brief = brief_fixture(&project_id);
-        db.insert_brief(&brief, &Stage2SubState::WorkerExploring, 1)
+        db.insert_brief(&brief, &Stage2SubState::WorkerExploring, "c41031e")
             .await
             .expect("freeze");
-        db.start_stage2_round(&brief.brief_id, 1, "c41031e")
-            .await
-            .expect("start round");
-        db.start_stage2_round(&brief.brief_id, 1, "ignored")
-            .await
-            .expect("starting a round twice is a no-op");
 
+        // Freezing is one transaction: the brief and its first round land together.
         let empty = db
             .stage2_round(&brief.brief_id, 1)
             .await

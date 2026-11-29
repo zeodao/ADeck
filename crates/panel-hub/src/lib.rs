@@ -69,7 +69,7 @@ pub use worker_gateway::{
 pub use workflow_engine::{
     Stage2Decision, Stage2Reply, Stage2Step, WorkflowEngine, CARD_OPTION_APPROVE_AND_FREEZE,
     CARD_OPTION_DEGRADE_TO_SINGLE_PROPOSAL, CARD_OPTION_REFINE_MCP_SOLUTION,
-    CARD_OPTION_REJECT_AND_RE_EXPLORE, CARD_OPTION_RETRY_MCP,
+    CARD_OPTION_REJECT_AND_RE_EXPLORE, CARD_OPTION_RETRY_MCP, CARD_OPTION_RETRY_STAGE2_SESSION,
 };
 
 use std::sync::Arc;
@@ -181,6 +181,14 @@ pub enum HubError {
         card_id: String,
         /// The option the caller chose.
         option_id: String,
+    },
+    /// A `Retry Stage 2 Session` decision arrived for a step that has nothing to re-run.
+    #[error("brief `{brief_id}` is in `{substate}`, which has no Stage 2 step to re-dispatch")]
+    Stage2SessionNotRetryable {
+        /// The requirement whose card was decided.
+        brief_id: String,
+        /// The sub-state the brief is actually in.
+        substate: &'static str,
     },
     /// The chosen option belongs to a stage this ticket does not own (Stage 3 dispatch, Stage 4).
     #[error("decision `{option_id}` on card `{card_id}` is owned by another stage")]

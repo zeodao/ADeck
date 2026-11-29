@@ -51,8 +51,9 @@ use crate::HubError;
 /// The JSON-RPC `id` this client stamps on every call.
 ///
 /// The Hub has at most one request in flight per call site, so a constant is enough to pair a
-/// response with its request; a mismatch is treated as a protocol error by
-/// [`BlindMcpClient::call_tool`]'s result parsing.
+/// response with its request, and [`BlindMcpClient::post_once`] proves the pairing: an answer
+/// carrying any other `id` is refused as [`HubError::McpRefused`] rather than accepted as this
+/// call's result.
 const JSON_RPC_ID: u32 = 1;
 
 /// Bound on one `solution-mcp` round trip, and the retry/backoff policy around it.
@@ -125,12 +126,26 @@ impl McpJobTicket {
 /// Deliberately holds no repository data, no worker data and no proposal: it can only be called
 /// with a [`RequirementBrief`] and a [`SanitizedRepoFacts`], which is the physical isolation the
 /// anti-anchoring rule in `GLOSSARY.md` §3 requires.
-#[derive(Debug, Clone)]
+///
+/// `Debug` is implemented by hand: the Domain C `MCP Bearer Token` is a server-side credential, so
+/// no `{:?}` on this client (or on any struct holding it) may write it to a log.
+#[derive(Clone)]
 pub struct BlindMcpClient {
     endpoint: String,
     bearer_token: String,
     http: reqwest::Client,
     policy: McpCallPolicy,
+}
+
+impl std::fmt::Debug for BlindMcpClient {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("BlindMcpClient")
+            .field("endpoint", &self.endpoint)
+            .field("bearer_token", &"<redacted>")
+            .field("policy", &self.policy)
+            .finish_non_exhaustive()
+    }
 }
 
 impl BlindMcpClient {
@@ -342,6 +357,16 @@ impl BlindMcpClient {
             })
         })?;
 
+        if let Some(id) = body.get("id") {
+            if id.as_u64() != Some(u64::from(JSON_RPC_ID)) {
+                return Err(Attempt::Fatal(HubError::McpRefused {
+                    detail: format!(
+                        "the JSON-RPC answer carries id {id}, not this call's {JSON_RPC_ID}"
+                    ),
+                }));
+            }
+        }
+
         if let Some(error) = body.get("error") {
             return Err(Attempt::Fatal(HubError::McpRefused {
                 detail: error.to_string().chars().take(512).collect(),
@@ -430,6 +455,8 @@ pub(crate) mod mock {
         TransportFailure,
         /// Answer every request with a JSON-RPC error.
         ProtocolError(String),
+        /// Answer a valid result, but under another request's JSON-RPC `id`.
+        ForeignResponseId,
     }
 
     #[derive(Debug, Default)]
@@ -559,6 +586,11 @@ pub(crate) mod mock {
             .unwrap_or_default()
             .to_string();
 
+        let response_id = match shared.script {
+            Script::ForeignResponseId => json!(999),
+            _ => json!(super::JSON_RPC_ID),
+        };
+
         let result = match tool.as_str() {
             panel_protocol::wire::SUBMIT_SOLUTION_TOOL => {
                 let task_id = queue_job(&shared);
@@ -591,7 +623,7 @@ pub(crate) mod mock {
             }
         };
 
-        Json(json!({ "jsonrpc": "2.0", "id": 1, "result": result })).into_response()
+        Json(json!({ "jsonrpc": "2.0", "id": response_id, "result": result })).into_response()
     }
 
     /// Number and hand out the next job id.
@@ -647,9 +679,10 @@ pub(crate) mod mock {
                 }
             }
             Script::JobFails(detail) => failed(detail),
-            Script::NeverCompletes | Script::TransportFailure | Script::ProtocolError(_) => {
-                running()
-            }
+            Script::NeverCompletes
+            | Script::TransportFailure
+            | Script::ProtocolError(_)
+            | Script::ForeignResponseId => running(),
         };
         json!(result)
     }
@@ -1064,6 +1097,45 @@ mod tests {
             server.requests().len(),
             2,
             "the retry budget bounds how often the Hub dials out"
+        );
+    }
+
+    #[test]
+    fn the_client_debug_output_redacts_the_bearer_token() {
+        let client = BlindMcpClient::new("https://mcp.example/mcp", "mcp_live_secret_token");
+
+        let rendered = format!("{client:?}");
+
+        assert!(
+            !rendered.contains("mcp_live_secret_token"),
+            "the Domain C credential may never reach a log: {rendered}"
+        );
+        assert!(
+            rendered.contains("<redacted>") && rendered.contains("mcp.example"),
+            "the endpoint stays legible while the credential does not: {rendered}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_result_carrying_another_requests_id_is_refused() {
+        let server = MockSolutionMcp::start(Script::ForeignResponseId).await;
+        let client = client(&server);
+
+        let error = client
+            .submit_blind_solution(&sample_brief(false), &sample_repo_facts())
+            .await
+            .expect_err("the answer belongs to a different request");
+
+        match error {
+            HubError::McpRefused { detail } => {
+                assert!(detail.contains("999"), "the foreign id is named: {detail}");
+            }
+            other => panic!("expected McpRefused, got {other:?}"),
+        }
+        assert_eq!(
+            server.requests().len(),
+            1,
+            "a mismatched answer is definitive, not a retryable transport fault"
         );
     }
 
