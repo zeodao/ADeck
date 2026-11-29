@@ -563,24 +563,25 @@ impl Daemon {
 
         let (commands_tx, mut commands_rx) = mpsc::channel(COMMAND_CHANNEL_CAPACITY);
         let link = Arc::clone(&self.link);
-        tokio::pin!(shutdown);
+        let ipc = Arc::clone(&self.ipc);
 
         // The link and the command consumer run side by side: the poll loop must keep draining the
         // Hub while a directive is being executed, exactly as the offline-queue contract assumes.
+        // `shutdown` is handed to the link itself — passing an already-resolved future here would
+        // end `HubLink::run` on its first `select!` and stop the poll loop the daemon exists for.
         let consumer = async {
             while let Some(envelope) = commands_rx.recv().await {
                 self.dispatch(envelope).await;
             }
         };
         tokio::select! {
-            _ = &mut shutdown => {}
-            _ = link.run(commands_tx, async {}) => {}
+            _ = link.run(commands_tx, shutdown) => {}
             _ = consumer => {}
         }
 
         // Stop the loopback server last: an in-flight bridge submission is finished rather than
         // severed, and the 0600 token file outlives the process for the next boot.
-        if let Ok(ipc) = Arc::try_unwrap(self.ipc) {
+        if let Ok(ipc) = Arc::try_unwrap(ipc) {
             ipc.shutdown().await;
         }
     }
@@ -997,6 +998,43 @@ mod tests {
         assert!(
             queued_events(&link).is_empty(),
             "a Worker never reports another project's baseline"
+        );
+    }
+
+    /// The daemon's own loop: it scans the baseline at startup, drives `hub_link` (which here only
+    /// ever reaches an unreachable host and backs off), and stops when the shutdown signal resolves
+    /// — including the loopback server it owns.
+    #[tokio::test]
+    async fn the_daemon_runs_the_link_until_it_is_told_to_stop() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (daemon, link) = queued_daemon(dir.path()).await;
+
+        let started = std::time::Instant::now();
+        let stopped = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            daemon.run(async {
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }),
+        )
+        .await;
+        assert!(
+            stopped.is_ok(),
+            "the daemon stops when its shutdown signal resolves"
+        );
+        assert!(
+            started.elapsed() >= std::time::Duration::from_millis(200),
+            "the link keeps running until the shutdown signal, not for one poll iteration: {:?}",
+            started.elapsed()
+        );
+
+        // The startup baseline scan is the first thing the link owes the Hub, even with the Hub
+        // unreachable: the event is durable in the WAL queue.
+        let queued = queued_events(&link);
+        assert!(
+            queued
+                .iter()
+                .any(|envelope| matches!(envelope.event, WorkerEvent::BaselineScanned(_))),
+            "the startup baseline scan is queued: {queued:?}"
         );
     }
 

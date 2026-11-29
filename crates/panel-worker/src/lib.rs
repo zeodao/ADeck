@@ -23,6 +23,10 @@
 //!   extension stays silent for them (see `docs/specs/m6-agent-plugins.md` §1 and `GLOSSARY.md`).
 //! * [`worktree_mgr`] — the Git worktree lifecycle: the WSL `/mnt/[a-z]` performance guard, the
 //!   detached `chmod -R a-w` read-only snapshot Stage 2 runs in, and Stage 3 ticket worktrees.
+//! * [`daemon`] — the composition root: [`DaemonConfig`](daemon::DaemonConfig) reads the Hub URL,
+//!   the `Node Token` and the project/repository binding from the environment, and
+//!   [`Daemon`](daemon::Daemon) assembles `hub_link`, `local_ipc`, `worktree_mgr`, the Stage 2 runner
+//!   and the Stage 3/4 `verify_loop` over one `Sanitizer` and dispatches every `HubCommand` variant.
 //! * [`explore_compare_runner`] — executes Stage 2.1 (`Stage2RoundKind::Explore`) and Stage 2.3
 //!   (`Stage2RoundKind::Compare`) inside such a snapshot and queues the scrubbed completion event.
 //! * [`verify_loop`] — Stage 3 and Stage 4: [`VerifyLoop`](verify_loop::VerifyLoop) opens
