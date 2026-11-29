@@ -11,8 +11,11 @@
 //!   dual-proposal round, `FailedDegraded` recovery, and `round + 1` re-exploration.
 //! * [`mcp_client`] — [`BlindMcpClient`], the outbound `solution-mcp` client whose signature
 //!   physically isolates the `WorkerProposal` from the external model.
-//! * `attention_ranker` / `web_api` (M2-T4) build on [`router`] and [`AppState`]; [`router`] is the
-//!   single composition point they extend.
+//! * [`attention_ranker`] — the deterministic ROI score behind the Attention Inbox, the `QuickBatch`
+//!   grouping, and the [`TicketGraph`] algebra the Stage 3 scheduler unlocks tickets with.
+//! * [`web_api`] — the [`TicketScheduler`] (Stage 3 ticket DAG instantiation and topological
+//!   unlocking, Stage 4 sign-off), the decision router ([`WebRuntime`]), the REST endpoints and the
+//!   [`EventBus`] behind `GET /api/v1/events/stream`.
 //!
 //! The HTTP surface is three disjoint islands — public login, the Web-session island, and the
 //! Worker-token island — so a route cannot be added to a domain without naming that domain's
@@ -30,30 +33,42 @@
 //! | `GET /api/v1/worker/poll` | B (Worker) | bearer; `25 s` long poll, `204` on the ceiling |
 //! | `POST /api/v1/worker/events` | B (Worker) | bearer; idempotent by `(worker_id, seq_id)` |
 //! | `POST /api/v1/worker/reconcile` | B (Worker) | bearer; `ReconcileSnapshot` → `ReconcileDirective` |
+//! | `GET /api/v1/attention-inbox` | A (Web) | cookie; open cards ranked by ROI, plus Quick Batches |
+//! | `POST /api/v1/attention-inbox/{card_id}/resolve` | A (Web) | cookie + `X-CSRF-Token`; one decision |
+//! | `POST /api/v1/attention-inbox/batch-resolve` | A (Web) | cookie + `X-CSRF-Token`; one Quick Batch |
+//! | `GET /api/v1/events/stream` | A (Web) | cookie; SSE frames for cards, stages, tickets, telemetry |
 //!
 //! Two notes on that surface. `GET /api/v1/worker/identity` is the Domain B probe the
 //! cross-domain boundary is tested against; the three gateway routes beside it are
 //! [`worker_gateway`]'s. The session, logout and worker-token list routes exist because
 //! `panel-web` (M5-T1) owns only `packages/panel-web/**`: without a CSRF re-bootstrap, a logout and
-//! a worker list it cannot implement its Auth/Tokens view. The Attention Inbox
-//! (`/api/v1/attention-inbox`) and the Stage 2 workflow APIs arrive with M2-T4, which extends
-//! [`router`].
+//! a worker list it cannot implement its Auth/Tokens view. The four Web-session routes at the
+//! bottom are [`web_api`]'s: the inbox, the two decision endpoints and the SSE stream `panel-web`
+//! (M5-T2, M5-T4) reads them from.
 //!
 //! [`AppState::workflow_engine`] is how the Stage 2 engine joins that composition: it borrows the
 //! Hub's [`Db`] and the *same* [`WorkerGateway`], so a `DispatchExplore` enqueued by the engine
-//! wakes a suspended Worker long poll exactly like any other directive.
+//! wakes a suspended Worker long poll exactly like any other directive. [`AppState::web`] is the
+//! same idea for Stage 3/4: its [`TicketScheduler`] enqueues `DispatchTicket` and
+//! `FinalizeAcceptance` through that one gateway, and publishes every state change on
+//! [`AppState::events`].
 
 #![forbid(unsafe_code)]
 // The ticket's lint bar, enforced in-source: clippy fails on any new warning whether or not the
 // caller passes `-D warnings`.
 #![deny(clippy::all)]
 
+pub mod attention_ranker;
 pub mod auth;
 pub mod db;
 pub mod mcp_client;
+pub mod web_api;
 pub mod worker_gateway;
 pub mod workflow_engine;
 
+pub use attention_ranker::{
+    AttentionInbox, AttentionRanker, QuickBatch, RankerWeights, TicketGraph,
+};
 pub use auth::{
     issue_worker_token, list_worker_tokens, login, logout, require_web_session,
     require_worker_node, revoke_worker_token, session_info, worker_identity, AuthConfig,
@@ -61,6 +76,13 @@ pub use auth::{
 };
 pub use db::{Db, DbError};
 pub use mcp_client::{BlindMcpClient, McpCallPolicy, McpJobTicket};
+pub use web_api::{
+    attention_inbox, batch_resolve_route, event_stream, integration_branch, resolve_card_route,
+    AttentionInboxResponse, BatchResolveReply, BatchResolveRequest, EventBus, HubEvent,
+    ResolveCardRequest, ResolveReply, SchedulerConfig, TicketScheduler, WebError, WebRuntime,
+    CARD_OPTION_ACCEPT_AND_MERGE, CARD_OPTION_ACCEPT_AND_TAG, CARD_OPTION_TIER2_APPROVE,
+    CARD_OPTION_TIER2_DENY, DEFAULT_MAX_VERIFY_RETRIES, DEFAULT_TARGET_BRANCH, EVENT_BUS_CAPACITY,
+};
 pub use worker_gateway::{
     clamp_timeout_secs, poll_commands, reconcile, session_binding, submit_events, EventsAccepted,
     GatewayError, PollQuery, SessionBinding, WorkerGateway, DEFAULT_POLL_TIMEOUT_SECS,
@@ -198,13 +220,60 @@ pub enum HubError {
         /// The option the caller chose.
         option_id: String,
     },
+    /// The `TicketDAGDraft` the Commander approved does not describe an executable graph.
+    #[error(transparent)]
+    Dag(#[from] panel_protocol::dag::DagValidationError),
+    /// A Stage 3 ticket or `WorkflowStage` change is not in the M1 transition matrix.
+    #[error(transparent)]
+    Transition(panel_protocol::state::ProtocolError),
+    /// The Web runtime has no Stage 2 engine attached, so it cannot apply a Stage 2 decision.
+    #[error("no Stage 2 engine is attached to this Hub's Web runtime")]
+    Stage2EngineUnavailable,
+    /// The spec cannot be frozen while a mandatory question of its report is unanswered.
+    #[error(
+        "card `{card_id}` cannot be approved while open questions {question_ids:?} are unanswered"
+    )]
+    UnansweredOpenQuestions {
+        /// The gate card being approved.
+        card_id: String,
+        /// The mandatory questions still lacking an answer.
+        question_ids: Vec<String>,
+    },
+    /// An `AcceptanceBundle` arrived before every ticket of the brief succeeded.
+    #[error(
+        "brief `{brief_id}` is not ready for acceptance; unfinished tickets: {pending_tickets:?}"
+    )]
+    AcceptanceNotReady {
+        /// The requirement whose tickets are unfinished.
+        brief_id: String,
+        /// The tickets that have not reached `Succeeded`.
+        pending_tickets: Vec<String>,
+    },
+    /// A sign-off was resolved before any `AcceptanceBundle` had been uploaded.
+    #[error("brief `{0}` has no acceptance bundle to sign off")]
+    MissingAcceptanceBundle(String),
+    /// The bundle names a project that does not own the brief it describes.
+    #[error("acceptance bundle for brief `{brief_id}` claims project `{project_id}`")]
+    BundleMismatch {
+        /// The requirement the bundle describes.
+        brief_id: String,
+        /// The project the bundle claims to belong to.
+        project_id: String,
+    },
+    /// No open Quick Batch carries that `batch_group_id`.
+    #[error("no open attention cards form quick batch `{0}`")]
+    UnknownBatch(String),
+    /// No Stage 3 ticket carries this identifier, so the directive it implies has no work item.
+    #[error("unknown ticket `{0}`")]
+    UnknownTicket(String),
 }
 
 use axum::routing::{delete, get, post};
 use axum::{middleware, Router};
 
-/// Shared state handed to every handler: the database, the authentication service, and the Worker
-/// gateway that owns the outbox wake channels.
+/// Shared state handed to every handler: the database, the authentication service, the Worker
+/// gateway that owns the outbox wake channels, and the Web-side runtime that ranks the inbox,
+/// schedules the Stage 3 ticket DAG and publishes the SSE frames.
 #[derive(Clone)]
 pub struct AppState {
     /// Durable Hub state.
@@ -214,16 +283,42 @@ pub struct AppState {
     /// Worker long-poll delivery, idempotent ingestion and reconcile. One per process, shared by
     /// every handler and by the modules that enqueue directives (M2-T3, M2-T4).
     pub gateway: Arc<WorkerGateway>,
+    /// The SSE fan-out every state change is published on.
+    pub events: Arc<EventBus>,
+    /// The Attention Inbox ranker, the decision router and the Stage 3/4 scheduler.
+    pub web: Arc<WebRuntime>,
 }
 
 impl AppState {
     /// Build the shared state for `db` under the given authentication policy.
+    ///
+    /// The Stage 3/4 runtime starts without a Stage 2 engine: [`AppState::with_stage2_engine`] is how
+    /// the Hub runtime attaches the [`BlindMcpClient`] the Stage 2 decisions need. Everything else —
+    /// the inbox, the ticket scheduler, the SSE stream — works without one.
     pub fn new(db: Db, config: AuthConfig) -> Self {
+        let gateway = Arc::new(WorkerGateway::new(db.clone()));
+        let events = Arc::new(EventBus::new());
+        let web = Arc::new(WebRuntime::new(
+            db.clone(),
+            Arc::clone(&gateway),
+            Arc::clone(&events),
+        ));
         Self {
-            gateway: Arc::new(WorkerGateway::new(db.clone())),
             db,
             auth: Arc::new(AuthService::new(config)),
+            gateway,
+            events,
+            web,
         }
+    }
+
+    /// Attach the `solution-mcp` client the Stage 2 decisions need, returning the updated state.
+    ///
+    /// `panel-hub`'s binary calls this with the deployment's `BlindMcpClient`; a Hub built only for
+    /// Stage 3/4 work (and every test that does not exercise Stage 2 decisions) can skip it.
+    pub fn with_stage2_engine(mut self, mcp: BlindMcpClient) -> Self {
+        self.web = Arc::new((*self.web).clone().attach_stage2_engine(mcp));
+        self
     }
 
     /// Build the Stage 2 workflow engine over this Hub's database and gateway.
@@ -307,6 +402,16 @@ pub fn router(state: AppState) -> Router {
             "/api/v1/admin/worker-tokens/{worker_id}",
             delete(revoke_worker_token),
         )
+        .route("/api/v1/attention-inbox", get(attention_inbox))
+        .route(
+            "/api/v1/attention-inbox/{card_id}/resolve",
+            post(resolve_card_route),
+        )
+        .route(
+            "/api/v1/attention-inbox/batch-resolve",
+            post(batch_resolve_route),
+        )
+        .route("/api/v1/events/stream", get(event_stream))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             require_web_session,

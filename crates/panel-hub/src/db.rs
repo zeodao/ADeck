@@ -29,10 +29,11 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, S
 use sqlx::{Row, SqlitePool};
 
 use panel_protocol::domain::{
-    AttentionCard, AttentionResolution, AttentionStatus, ComparisonReport, ProposalBody,
-    RepoBaselineFacts, RequirementBrief, SanitizedRepoFacts,
+    AcceptanceBundle, AttentionCard, AttentionResolution, AttentionStatus, ComparisonReport,
+    ProposalBody, RepoBaselineFacts, RequirementBrief, SanitizedRepoFacts, TicketDAGDraft,
+    TicketSpec, VerifyReport,
 };
-use panel_protocol::state::{Stage2SubState, WorkflowStage};
+use panel_protocol::state::{Stage2SubState, TicketStatus, WorkflowStage};
 
 use crate::random_hex;
 
@@ -398,6 +399,92 @@ pub enum ExploreClaim {
     Replayed,
     /// Another driver moved the brief out of `WorkerExploring` first.
     LostRace,
+}
+
+/// One Stage 3 ticket row (`tickets`): the frozen spec plus where it stands.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TicketRow {
+    /// Owning requirement.
+    pub brief_id: String,
+    /// Ticket identifier inherited from the `TicketDAGDraft`.
+    pub ticket_id: String,
+    /// Ticket identifiers this ticket waits on.
+    pub depends_on: Vec<String>,
+    /// The instantiated, frozen work item.
+    pub spec: TicketSpec,
+    /// Lifecycle state the scheduler last recorded.
+    pub status: TicketStatus,
+    /// How many Phase A/B self-repair rounds the ticket spent.
+    pub retry_count: u32,
+    /// Verification evidence the Worker reported for the last phase it ran.
+    pub verify_report: Option<VerifyReport>,
+    /// Commit the ticket landed as on `panel/<brief_id>/integration`.
+    pub integration_commit_sha: Option<String>,
+}
+
+/// One Stage 2 approval to apply as a single transaction by [`Db::freeze_stage2_spec`].
+#[derive(Debug)]
+pub struct Stage2Freeze<'a> {
+    /// The requirement being frozen.
+    pub brief_id: &'a str,
+    /// The project whose stage advances to `Implement`.
+    pub project_id: &'a str,
+    /// The Stage 2 round the approval belongs to; a stale round loses the compare-and-set.
+    pub round: u32,
+    /// The accepted (optionally Commander-adjusted) ticket graph, stored as the frozen spec.
+    pub draft: &'a TicketDAGDraft,
+    /// The instantiated tickets and the status each one starts in.
+    pub tickets: &'a [(TicketSpec, TicketStatus)],
+    /// The Commander's approval, recorded on the card in the same transaction.
+    pub resolution: &'a AttentionResolution,
+    /// Timestamp stamped on the resolved card.
+    pub resolved_at_ms: i64,
+}
+
+/// One Stage 3 ticket status change, applied as a compare-and-set by
+/// [`Db::transition_ticket`].
+#[derive(Debug)]
+pub struct TicketTransition<'a> {
+    /// Owning requirement.
+    pub brief_id: &'a str,
+    /// The ticket that moved.
+    pub ticket_id: &'a str,
+    /// The status the row must still hold; anything else means the event was a replay.
+    pub expected: TicketStatus,
+    /// The status to record.
+    pub next: TicketStatus,
+    /// Verification evidence to keep, when the transition ran a phase.
+    pub verify_report: Option<&'a VerifyReport>,
+    /// The integration commit this ticket landed as, when Phase B advanced the pointer.
+    pub integration_commit_sha: Option<&'a str>,
+}
+
+/// One Stage 4 acceptance to apply as a single transaction by [`Db::enter_accept_stage`].
+#[derive(Debug)]
+pub struct EnterAcceptStage<'a> {
+    /// The project whose stage advances to `Accept`.
+    pub project_id: &'a str,
+    /// The requirement being accepted.
+    pub brief_id: &'a str,
+    /// The stage the project must still be in.
+    pub expected: WorkflowStage,
+    /// The stage to record.
+    pub next: WorkflowStage,
+    /// The sanitized sign-off package the Worker uploaded.
+    pub bundle: &'a AcceptanceBundle,
+    /// The `Stage4SignOff` card the acceptance opens.
+    pub card: &'a AttentionCard,
+}
+
+/// One recomputed `attention_cards` ranking, written back by [`Db::record_attention_ranking`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct AttentionRanking {
+    /// The card being ranked.
+    pub card_id: String,
+    /// Its freshly computed ROI score.
+    pub priority_score: f64,
+    /// Its Quick Batch group, when the card is homogeneous with an open sibling.
+    pub batch_group_id: Option<String>,
 }
 
 /// One Stage 2.1 upload to claim.
@@ -1483,6 +1570,330 @@ impl Db {
         tx.commit().await?;
         Ok(superseded)
     }
+
+    // -- The Attention Inbox: every open card, ranked live ---------------------
+
+    /// Every `Open` attention card, whatever project or round it belongs to.
+    ///
+    /// The inbox ranks what this returns; a decided or superseded card is never in it, which is
+    /// what makes `GET /api/v1/attention-inbox` "only `Open` cards" by construction rather than by
+    /// the handler filtering.
+    pub async fn open_attention_cards(&self) -> Result<Vec<AttentionCard>> {
+        let rows = sqlx::query(
+            "SELECT payload_json, status, resolved_at_ms FROM attention_cards \
+             WHERE status = ? ORDER BY created_at_ms ASC, card_id ASC",
+        )
+        .bind(wire(&AttentionStatus::Open, "attention_cards.status")?)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(card_from_row).collect()
+    }
+
+    /// Every attention card of one requirement, whatever round or status, oldest first.
+    ///
+    /// Used to report the cards a decision superseded: a `round + 1` advance retires the previous
+    /// round's gate, and the Web console has to learn that without polling.
+    pub async fn brief_attention_cards(&self, brief_id: &str) -> Result<Vec<AttentionCard>> {
+        let rows = sqlx::query(
+            "SELECT payload_json, status, resolved_at_ms FROM attention_cards \
+             WHERE brief_id = ? ORDER BY created_at_ms ASC, card_id ASC",
+        )
+        .bind(brief_id)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(card_from_row).collect()
+    }
+
+    /// Write a fresh ROI ranking back onto the cards it was computed from.
+    ///
+    /// The score is recomputed on every inbox read (it depends on how long a card has waited), so
+    /// this is a cache of the last computation rather than a source of truth: the typed columns
+    /// exist so an operator (or a later SQL report) can see what the console saw.
+    pub async fn record_attention_ranking(&self, rankings: &[AttentionRanking]) -> Result<()> {
+        if rankings.is_empty() {
+            return Ok(());
+        }
+        let mut tx = self.pool.begin().await?;
+        for ranking in rankings {
+            sqlx::query(
+                "UPDATE attention_cards SET priority_score = ?, batch_group_id = ? \
+                 WHERE card_id = ?",
+            )
+            .bind(ranking.priority_score)
+            .bind(&ranking.batch_group_id)
+            .bind(&ranking.card_id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Resolve several cards in one transaction; returns how many were still `Open`.
+    ///
+    /// A Quick Batch is one Commander gesture, so it is one write: either the whole batch lands or
+    /// none of it does. A card another driver resolved first is simply not counted.
+    pub async fn resolve_attention_cards(
+        &self,
+        resolutions: &[AttentionResolution],
+        resolved_at_ms: i64,
+    ) -> Result<u64> {
+        let mut tx = self.pool.begin().await?;
+        let mut resolved = 0;
+        for resolution in resolutions {
+            if resolve_attention_card_tx(&mut tx, resolution, resolved_at_ms).await? {
+                resolved += 1;
+            }
+        }
+        tx.commit().await?;
+        Ok(resolved)
+    }
+
+    // -- Stage 3: the frozen ticket graph -------------------------------------
+
+    /// Freeze an approved Stage 2 spec into its Stage 3 ticket graph, in one transaction.
+    ///
+    /// Approval means four things at once, and a Hub that recorded three of them would be stuck:
+    /// the brief reaches [`Stage2SubState::SpecFrozen`], the project advances to
+    /// [`WorkflowStage::Implement`], every ticket of the accepted `TicketDAGDraft` exists with the
+    /// status the scheduler derived, and the Commander's card is closed. The brief write is a
+    /// compare-and-set on `(stage2_substate, active_round)` so a re-delivered approval loses to the
+    /// first one instead of instantiating a second graph.
+    pub async fn freeze_stage2_spec(&self, freeze: Stage2Freeze<'_>) -> Result<bool> {
+        let draft_json = serde_json::to_string(freeze.draft).map_err(|source| DbError::Json {
+            column: "briefs.frozen_spec_json",
+            source,
+        })?;
+
+        let mut tx = self.pool.begin().await?;
+        let frozen = sqlx::query(
+            "UPDATE briefs SET stage2_substate = ?, frozen_spec_json = ? \
+             WHERE brief_id = ? AND stage2_substate = ? AND active_round = ?",
+        )
+        .bind(wire(&Stage2SubState::SpecFrozen, "briefs.stage2_substate")?)
+        .bind(draft_json)
+        .bind(freeze.brief_id)
+        .bind(wire(
+            &Stage2SubState::WaitDecision,
+            "briefs.stage2_substate",
+        )?)
+        .bind(i64::from(freeze.round))
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            > 0;
+        if !frozen {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+
+        sqlx::query("UPDATE projects SET current_stage = ? WHERE project_id = ?")
+            .bind(wire(&WorkflowStage::Implement, "projects.current_stage")?)
+            .bind(freeze.project_id)
+            .execute(&mut *tx)
+            .await?;
+
+        for (spec, status) in freeze.tickets {
+            let depends_on_json =
+                serde_json::to_string(&spec.depends_on).map_err(|source| DbError::Json {
+                    column: "tickets.depends_on_json",
+                    source,
+                })?;
+            let spec_json = serde_json::to_string(spec).map_err(|source| DbError::Json {
+                column: "tickets.spec_json",
+                source,
+            })?;
+            sqlx::query(
+                "INSERT INTO tickets \
+                 (ticket_id, brief_id, depends_on_json, spec_json, status, retry_count, \
+                  verify_report_json, integration_commit_sha) \
+                 VALUES (?, ?, ?, ?, ?, 0, NULL, NULL)",
+            )
+            .bind(&spec.ticket_id)
+            .bind(freeze.brief_id)
+            .bind(depends_on_json)
+            .bind(spec_json)
+            .bind(wire(status, "tickets.status")?)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        resolve_attention_card_tx(&mut tx, freeze.resolution, freeze.resolved_at_ms).await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    /// Every ticket of one requirement, in the order the DAG declared them.
+    ///
+    /// Declaration order is the draft's own order, which is what makes "roots first" and "the
+    /// integration head is the last ticket that landed" deterministic.
+    pub async fn tickets(&self, brief_id: &str) -> Result<Vec<TicketRow>> {
+        let rows = sqlx::query(
+            "SELECT ticket_id, brief_id, depends_on_json, spec_json, status, retry_count, \
+                    verify_report_json, integration_commit_sha \
+             FROM tickets WHERE brief_id = ? ORDER BY rowid ASC",
+        )
+        .bind(brief_id)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(ticket_row_from_row).collect()
+    }
+
+    /// One ticket of one requirement.
+    pub async fn ticket(&self, brief_id: &str, ticket_id: &str) -> Result<Option<TicketRow>> {
+        let row = sqlx::query(
+            "SELECT ticket_id, brief_id, depends_on_json, spec_json, status, retry_count, \
+                    verify_report_json, integration_commit_sha \
+             FROM tickets WHERE brief_id = ? AND ticket_id = ?",
+        )
+        .bind(brief_id)
+        .bind(ticket_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.as_ref().map(ticket_row_from_row).transpose()
+    }
+
+    /// Every ticket carrying `ticket_id`, across requirements.
+    ///
+    /// `Stage 3` events (`TicketSucceeded`, `TicketStatusChanged`, `TicketFailed`) name a ticket but
+    /// no brief — the Worker implements one ticket at a time — and `tickets` is keyed by
+    /// `(brief_id, ticket_id)`, so the scheduler resolves the event against these rows and picks
+    /// the one whose status the event claims to leave.
+    pub async fn tickets_by_id(&self, ticket_id: &str) -> Result<Vec<TicketRow>> {
+        let rows = sqlx::query(
+            "SELECT ticket_id, brief_id, depends_on_json, spec_json, status, retry_count, \
+                    verify_report_json, integration_commit_sha \
+             FROM tickets WHERE ticket_id = ? ORDER BY brief_id ASC",
+        )
+        .bind(ticket_id)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(ticket_row_from_row).collect()
+    }
+
+    /// Apply one ticket status change as a compare-and-set; `false` means the row had moved on.
+    ///
+    /// `verify_report_json` and `integration_commit_sha` are only overwritten when the caller has a
+    /// new value, so a Phase A report survives the later Phase B transition of the same ticket.
+    pub async fn transition_ticket(&self, transition: TicketTransition<'_>) -> Result<bool> {
+        let verify_report_json = match transition.verify_report {
+            Some(report) => {
+                Some(
+                    serde_json::to_string(report).map_err(|source| DbError::Json {
+                        column: "tickets.verify_report_json",
+                        source,
+                    })?,
+                )
+            }
+            None => None,
+        };
+        let affected = sqlx::query(
+            "UPDATE tickets SET status = ?, \
+                    verify_report_json = COALESCE(?, verify_report_json), \
+                    integration_commit_sha = COALESCE(?, integration_commit_sha) \
+             WHERE brief_id = ? AND ticket_id = ? AND status = ?",
+        )
+        .bind(wire(&transition.next, "tickets.status")?)
+        .bind(verify_report_json)
+        .bind(transition.integration_commit_sha)
+        .bind(transition.brief_id)
+        .bind(transition.ticket_id)
+        .bind(wire(&transition.expected, "tickets.status")?)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        Ok(affected > 0)
+    }
+
+    /// Move `ticket_ids` from `Pending` to `Ready` in one transaction, returning the ones that
+    /// actually moved.
+    ///
+    /// Two concurrent `TicketSucceeded` events (T2 and T3 both unlocking T4) can both decide T4 is
+    /// dispatchable; the compare-and-set on `Pending` is what makes exactly one of them dispatch it.
+    pub async fn mark_tickets_ready(
+        &self,
+        brief_id: &str,
+        ticket_ids: &[String],
+    ) -> Result<Vec<String>> {
+        if ticket_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut tx = self.pool.begin().await?;
+        let mut moved = Vec::with_capacity(ticket_ids.len());
+        for ticket_id in ticket_ids {
+            let affected = sqlx::query(
+                "UPDATE tickets SET status = ? \
+                 WHERE brief_id = ? AND ticket_id = ? AND status = ?",
+            )
+            .bind(wire(&TicketStatus::Ready, "tickets.status")?)
+            .bind(brief_id)
+            .bind(ticket_id)
+            .bind(wire(&TicketStatus::Pending, "tickets.status")?)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            if affected > 0 {
+                moved.push(ticket_id.clone());
+            }
+        }
+        tx.commit().await?;
+        Ok(moved)
+    }
+
+    // -- Stage 4: acceptance --------------------------------------------------
+
+    /// Record a Stage 4 acceptance: the project advances to `Accept`, the sanitized bundle is
+    /// stored, and the `Stage4SignOff` card opens — in one transaction.
+    ///
+    /// The project write is a compare-and-set on the stage it must still be in, so a re-uploaded
+    /// `AcceptanceBundle` (the Worker retries its batch) opens exactly one sign-off card.
+    pub async fn enter_accept_stage(&self, accept: EnterAcceptStage<'_>) -> Result<bool> {
+        let bundle_json = serde_json::to_string(accept.bundle).map_err(|source| DbError::Json {
+            column: "briefs.acceptance_bundle_json",
+            source,
+        })?;
+
+        let mut tx = self.pool.begin().await?;
+        let advanced = sqlx::query(
+            "UPDATE projects SET current_stage = ? WHERE project_id = ? AND current_stage = ?",
+        )
+        .bind(wire(&accept.next, "projects.current_stage")?)
+        .bind(accept.project_id)
+        .bind(wire(&accept.expected, "projects.current_stage")?)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            > 0;
+        if !advanced {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+
+        sqlx::query("UPDATE briefs SET acceptance_bundle_json = ? WHERE brief_id = ?")
+            .bind(bundle_json)
+            .bind(accept.brief_id)
+            .execute(&mut *tx)
+            .await?;
+
+        insert_attention_card_tx(&mut tx, accept.card).await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    /// The sanitized sign-off package a Worker uploaded for `brief_id`, if it has.
+    pub async fn acceptance_bundle(&self, brief_id: &str) -> Result<Option<AcceptanceBundle>> {
+        let row = sqlx::query("SELECT acceptance_bundle_json FROM briefs WHERE brief_id = ?")
+            .bind(brief_id)
+            .fetch_optional(&self.pool)
+            .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        optional_json_column(
+            "briefs.acceptance_bundle_json",
+            row.get("acceptance_bundle_json"),
+        )
+    }
 }
 
 /// Insert one attention card inside `tx`.
@@ -1673,6 +2084,24 @@ fn card_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<AttentionCard> {
     card.status = from_wire("attention_cards.status", &row.get::<String, _>("status"))?;
     card.resolved_at_ms = row.get("resolved_at_ms");
     Ok(card)
+}
+
+fn ticket_row_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<TicketRow> {
+    let depends_on_json: String = row.get("depends_on_json");
+    let spec_json: String = row.get("spec_json");
+    Ok(TicketRow {
+        brief_id: row.get("brief_id"),
+        ticket_id: row.get("ticket_id"),
+        depends_on: json_column("tickets.depends_on_json", &depends_on_json)?,
+        spec: json_column("tickets.spec_json", &spec_json)?,
+        status: from_wire("tickets.status", &row.get::<String, _>("status"))?,
+        retry_count: row.get::<i64, _>("retry_count").max(0) as u32,
+        verify_report: optional_json_column(
+            "tickets.verify_report_json",
+            row.get("verify_report_json"),
+        )?,
+        integration_commit_sha: row.get("integration_commit_sha"),
+    })
 }
 
 fn worker_from_row(row: &sqlx::sqlite::SqliteRow) -> WorkerRow {
