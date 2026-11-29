@@ -25,6 +25,11 @@
 //!   detached `chmod -R a-w` read-only snapshot Stage 2 runs in, and Stage 3 ticket worktrees.
 //! * [`explore_compare_runner`] — executes Stage 2.1 (`Stage2RoundKind::Explore`) and Stage 2.3
 //!   (`Stage2RoundKind::Compare`) inside such a snapshot and queues the scrubbed completion event.
+//! * [`verify_loop`] — Stage 3 and Stage 4: [`VerifyLoop`](verify_loop::VerifyLoop) opens
+//!   `panel/<brief_id>/integration`, implements each ticket in its own read-write worktree, runs
+//!   Phase A (`owned_paths` + `verify_cmds`) and Phase B (merge the integration head, re-run the
+//!   commands) under the [`IntegrationMergeLock`](verify_loop::IntegrationMergeLock) with automated
+//!   self-repair, and builds the sanitized Stage 4 `AcceptanceBundle`.
 //!
 //! The read-only-exploration profile is a *process-level* guarantee: `Stage2ReadOnly` spawns `pi`
 //! with `--tools read,grep,find,ls`, so `bash`, `edit`, and `write` do not exist inside the child
@@ -54,6 +59,11 @@
 //! worktree_mgr::WslMountWarning          the structured `/mnt/<drive>` performance warning
 //! explore_compare_runner::ExploreCompareRunner  Stage 2.1/2.3 execution loop
 //! explore_compare_runner::Stage2RunRequest      one round: kind, brief, round, HEAD, prompt
+//!
+//! verify_loop::VerifyLoop                Stage 3 ticket execution + Stage 4 acceptance
+//! verify_loop::IntegrationMergeLock      the per-requirement Phase B serialisation point
+//! verify_loop::TicketRunRequest          one dispatched ticket: the frozen TicketSpec
+//! verify_loop::Stage4Request             global acceptance commands + the expected ticket set
 //! ```
 
 #![forbid(unsafe_code)]
@@ -68,6 +78,7 @@ pub mod explore_compare_runner;
 pub mod hub_link;
 pub mod local_ipc;
 pub mod sanitizer;
+pub mod verify_loop;
 pub mod worktree_mgr;
 
 pub use baseline_scanner::{BaselineScanError, BaselineScanner};
@@ -85,6 +96,12 @@ pub use local_ipc::{
 pub use sanitizer::{
     Sanitizer, SanitizerConfig, SanitizerError, SanitizerViolation, DEFAULT_MAX_IMPL_LINES,
     HOME_PLACEHOLDER, REPO_ROOT_PLACEHOLDER,
+};
+pub use verify_loop::{
+    acceptance_tag, path_is_owned, retry_budget, stage3_prompt, AgentSpawnDefaults,
+    FinalizeOutcome, IntegrationMergeLock, Stage3Request, Stage3Start, Stage4Acceptance,
+    Stage4Request, TicketRunRequest, TicketVerification, VerifyLoop, VerifyLoopError,
+    MAX_VERIFY_RETRIES,
 };
 pub use worktree_mgr::{
     detect_wsl_mnt_path, is_wsl_mnt_path, ReadOnlyWorktreeGuard, TicketWorktreeGuard,
