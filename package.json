@@ -2,8 +2,13 @@
   "name": "panel",
   "version": "0.1.0",
   "private": true,
-  "description": "Multi-Agent Control Plane — TypeScript workspace root (see pnpm-workspace.yaml)",
-  "workspaces": [
-    "packages/*"
-  ]
+  "description": "Panel workspace root: Rust crates under crates/, the TypeScript console under packages/.",
+  "scripts": {
+    "typecheck": "pnpm -r --if-present run typecheck",
+    "test": "pnpm -r --if-present run test"
+  },
+  "engines": {
+    "node": ">=24",
+    "pnpm": ">=12"
+  }
 }
