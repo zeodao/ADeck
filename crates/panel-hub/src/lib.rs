@@ -5,9 +5,10 @@
 //! * [`db`] — SQLite WAL storage: schema plus typed row access.
 //! * [`auth`] — the three credential domains: Web sessions (Argon2id + CSRF + rate limiting) and
 //!   Worker `Node Token`s (SHA-256 digests with instant revocation).
-//! * `worker_gateway` (M2-T2), `workflow_engine` / `mcp_client` (M2-T3), and `attention_ranker` /
-//!   `web_api` (M2-T4) build on [`router`] and [`AppState`]; [`router`] is the single composition
-//!   point they extend.
+//! * [`worker_gateway`] — the `25 s` long poll, the persistent `outbox_commands` delivery queue,
+//!   `(worker_id, seq_id)` idempotent ingestion, and reconnect reconciliation.
+//! * `workflow_engine` / `mcp_client` (M2-T3), and `attention_ranker` / `web_api` (M2-T4) build on
+//!   [`router`] and [`AppState`]; [`router`] is the single composition point they extend.
 //!
 //! The HTTP surface is three disjoint islands — public login, the Web-session island, and the
 //! Worker-token island — so a route cannot be added to a domain without naming that domain's
@@ -22,17 +23,17 @@
 //! | `GET /api/v1/admin/worker-tokens` | A (Web) | cookie; liveness for the token console |
 //! | `DELETE /api/v1/admin/worker-tokens/{worker_id}` | A (Web) | cookie + `X-CSRF-Token`; instant revocation |
 //! | `GET /api/v1/worker/identity` | B (Worker) | `Authorization: Bearer <node_token>` |
+//! | `GET /api/v1/worker/poll` | B (Worker) | bearer; `25 s` long poll, `204` on the ceiling |
+//! | `POST /api/v1/worker/events` | B (Worker) | bearer; idempotent by `(worker_id, seq_id)` |
+//! | `POST /api/v1/worker/reconcile` | B (Worker) | bearer; `ReconcileSnapshot` → `ReconcileDirective` |
 //!
 //! Two notes on that surface. `GET /api/v1/worker/identity` is the Domain B probe the
-//! cross-domain boundary is tested against, and the one route M2-T2's gateway supersedes. The
-//! session, logout and worker-token list routes exist because `panel-web` (M5-T1) owns only
-//! `packages/panel-web/**`: without a CSRF re-bootstrap, a logout and a worker list it cannot
-//! implement its Auth/Tokens view. No business endpoint is stubbed here — the Attention Inbox
-//! (`/api/v1/attention-inbox`) and the workflow APIs arrive with M2-T2..T4, which extend
+//! cross-domain boundary is tested against; the three gateway routes beside it are
+//! [`worker_gateway`]'s. The session, logout and worker-token list routes exist because
+//! `panel-web` (M5-T1) owns only `packages/panel-web/**`: without a CSRF re-bootstrap, a logout and
+//! a worker list it cannot implement its Auth/Tokens view. The Attention Inbox
+//! (`/api/v1/attention-inbox`) and the workflow APIs arrive with M2-T3..T4, which extend
 //! [`router`].
-//!
-//! `panel-protocol` wire payloads arrive with those same tickets; this ticket's seam is the
-//! credential boundary and the schema.
 
 #![forbid(unsafe_code)]
 // The ticket's lint bar, enforced in-source: clippy fails on any new warning whether or not the
@@ -41,6 +42,7 @@
 
 pub mod auth;
 pub mod db;
+pub mod worker_gateway;
 
 pub use auth::{
     issue_worker_token, list_worker_tokens, login, logout, require_web_session,
@@ -48,6 +50,11 @@ pub use auth::{
     AuthService, ClientAddressSource, LoginRequest, LoginResponse, WebSession, WorkerNode,
 };
 pub use db::{Db, DbError};
+pub use worker_gateway::{
+    clamp_timeout_secs, poll_commands, reconcile, session_binding, submit_events, EventsAccepted,
+    GatewayError, PollQuery, SessionBinding, WorkerGateway, DEFAULT_POLL_TIMEOUT_SECS,
+    LONG_POLL_CEILING_SECS,
+};
 
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -55,19 +62,24 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use axum::routing::{delete, get, post};
 use axum::{middleware, Router};
 
-/// Shared state handed to every handler: the database and the authentication service.
+/// Shared state handed to every handler: the database, the authentication service, and the Worker
+/// gateway that owns the outbox wake channels.
 #[derive(Clone)]
 pub struct AppState {
     /// Durable Hub state.
     pub db: Db,
     /// Session/CSRF/rate-limit policy and the sliding failure window.
     pub auth: Arc<AuthService>,
+    /// Worker long-poll delivery, idempotent ingestion and reconcile. One per process, shared by
+    /// every handler and by the modules that enqueue directives (M2-T3, M2-T4).
+    pub gateway: Arc<WorkerGateway>,
 }
 
 impl AppState {
     /// Build the shared state for `db` under the given authentication policy.
     pub fn new(db: Db, config: AuthConfig) -> Self {
         Self {
+            gateway: Arc::new(WorkerGateway::new(db.clone())),
             db,
             auth: Arc::new(AuthService::new(config)),
         }
@@ -152,6 +164,9 @@ pub fn router(state: AppState) -> Router {
 
     let worker = Router::new()
         .route("/api/v1/worker/identity", get(worker_identity))
+        .route("/api/v1/worker/poll", get(poll_commands))
+        .route("/api/v1/worker/events", post(submit_events))
+        .route("/api/v1/worker/reconcile", post(reconcile))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             require_worker_node,

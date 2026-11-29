@@ -272,6 +272,44 @@ pub struct WorkerRow {
     pub revoked_at_ms: Option<i64>,
 }
 
+/// One row of the Worker outbox (`outbox_commands`).
+///
+/// The column set is the envelope's metadata plus the directive itself: `workers`-facing
+/// `HubCommandEnvelope`s are assembled from these fields by the worker gateway, so `payload_json`
+/// holds the [`panel_protocol::wire::HubCommand`] and never a second copy of the envelope.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutboxCommandRow {
+    /// Stable command identity the Worker echoes back in `ack_cmd_ids`.
+    pub cmd_id: String,
+    /// The Worker the directive is addressed to.
+    pub worker_id: String,
+    /// The project the directive belongs to, when it is project-scoped.
+    pub project_id: Option<String>,
+    /// Per-Worker dispatch sequence, assigned by the insert.
+    pub seq_id: i64,
+    /// The directive itself, serialized as a `panel_protocol::wire::HubCommand`.
+    pub payload_json: String,
+    /// Enqueue timestamp in Unix milliseconds; the envelope's `issued_at_ms`.
+    pub created_at_ms: i64,
+    /// When the long poll first handed the directive out, if it did.
+    pub dispatched_at_ms: Option<i64>,
+    /// When the Worker acknowledged it, if it did.
+    pub acked_at_ms: Option<i64>,
+}
+
+/// The outcome of one atomic `POST /api/v1/worker/events` ingestion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventIngest {
+    /// `workers.last_ack_seq_id` before the batch.
+    pub previous_last_ack_seq_id: u64,
+    /// `workers.last_ack_seq_id` after it.
+    pub last_ack_seq_id: u64,
+    /// The `seq_id`s this batch applied, ascending.
+    pub applied_seq_ids: Vec<u64>,
+    /// The `seq_id`s this batch dropped as already applied, ascending.
+    pub ignored_seq_ids: Vec<u64>,
+}
+
 /// Handle to the Hub's SQLite database.
 #[derive(Debug, Clone)]
 pub struct Db {
@@ -537,6 +575,174 @@ impl Db {
         .await?;
         Ok(result.rows_affected() > 0)
     }
+
+    // -- Domain B: the Worker outbox and event ledger -----------------------
+
+    /// Append one directive to `worker_id`'s persistent outbox and return the stored row.
+    ///
+    /// The per-Worker `seq_id` is allocated by the same transaction as the insert
+    /// (`COALESCE(MAX(seq_id), 0) + 1`), so two concurrent enqueues can never share a dispatch
+    /// sequence. The first statement of the transaction is a no-op `UPDATE` on the Worker row,
+    /// which takes SQLite's write lock up front: a `DEFERRED` read-then-write would otherwise be
+    /// able to fail with `SQLITE_BUSY_SNAPSHOT` under the gateway's concurrent polls.
+    pub async fn enqueue_outbox_command(
+        &self,
+        cmd_id: &str,
+        worker_id: &str,
+        project_id: Option<&str>,
+        payload_json: &str,
+        created_at_ms: i64,
+    ) -> Result<OutboxCommandRow> {
+        let mut tx = self.pool.begin().await?;
+        begin_write(&mut tx, worker_id).await?;
+        let seq_id: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(seq_id), 0) + 1 FROM outbox_commands WHERE worker_id = ?",
+        )
+        .bind(worker_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO outbox_commands \
+             (cmd_id, worker_id, project_id, seq_id, payload_json, created_at_ms, \
+              dispatched_at_ms, acked_at_ms) \
+             VALUES (?, ?, ?, ?, ?, ?, NULL, NULL)",
+        )
+        .bind(cmd_id)
+        .bind(worker_id)
+        .bind(project_id)
+        .bind(seq_id)
+        .bind(payload_json)
+        .bind(created_at_ms)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+
+        Ok(OutboxCommandRow {
+            cmd_id: cmd_id.to_string(),
+            worker_id: worker_id.to_string(),
+            project_id: project_id.map(str::to_string),
+            seq_id,
+            payload_json: payload_json.to_string(),
+            created_at_ms,
+            dispatched_at_ms: None,
+            acked_at_ms: None,
+        })
+    }
+
+    /// Every directive `worker_id` has not acknowledged yet, in dispatch order.
+    ///
+    /// Re-delivery is the design: a command stays in this result until the Worker retires it
+    /// through `ack_cmd_ids`, which is what makes a crashed Worker recover without Hub state.
+    pub async fn unacked_outbox_commands(&self, worker_id: &str) -> Result<Vec<OutboxCommandRow>> {
+        let rows = sqlx::query(
+            "SELECT cmd_id, worker_id, project_id, seq_id, payload_json, created_at_ms, \
+                    dispatched_at_ms, acked_at_ms \
+             FROM outbox_commands WHERE worker_id = ? AND acked_at_ms IS NULL \
+             ORDER BY COALESCE(seq_id, 0) ASC, created_at_ms ASC",
+        )
+        .bind(worker_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.iter().map(outbox_from_row).collect())
+    }
+
+    /// Stamp `dispatched_at_ms` on `cmd_ids`, keeping the first dispatch time. Returns how many
+    /// rows this call stamped.
+    pub async fn mark_outbox_dispatched(&self, cmd_ids: &[String], now_ms: i64) -> Result<u64> {
+        let mut stamped = 0;
+        for cmd_id in cmd_ids {
+            let result = sqlx::query(
+                "UPDATE outbox_commands SET dispatched_at_ms = ? \
+                 WHERE cmd_id = ? AND dispatched_at_ms IS NULL",
+            )
+            .bind(now_ms)
+            .bind(cmd_id)
+            .execute(&self.pool)
+            .await?;
+            stamped += result.rows_affected();
+        }
+        Ok(stamped)
+    }
+
+    /// Hand a command back to the poll queue: it is still unacknowledged, but no longer in flight.
+    ///
+    /// Used by reconcile for a command whose session the Worker lost. Returns whether the row
+    /// existed and was still unacknowledged.
+    pub async fn requeue_outbox_command(&self, cmd_id: &str) -> Result<bool> {
+        let result = sqlx::query(
+            "UPDATE outbox_commands SET dispatched_at_ms = NULL \
+             WHERE cmd_id = ? AND acked_at_ms IS NULL",
+        )
+        .bind(cmd_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Apply one Worker batch as a single transaction: retire `ack_cmd_ids`, then advance
+    /// `workers.last_ack_seq_id` past every `seq_ids` entry it has not seen yet.
+    ///
+    /// `seq_ids` are the batch's `seq_id`s; they are sorted here so "applied in order" is a
+    /// property of this function rather than of the caller. The deduplication read
+    /// (`last_ack_seq_id`) and the write both happen inside the write transaction, so two
+    /// concurrent retries of the same batch cannot both apply it.
+    pub async fn ingest_event_batch(
+        &self,
+        worker_id: &str,
+        ack_cmd_ids: &[String],
+        seq_ids: &[u64],
+        now_ms: i64,
+    ) -> Result<EventIngest> {
+        let mut tx = self.pool.begin().await?;
+        begin_write(&mut tx, worker_id).await?;
+
+        for cmd_id in ack_cmd_ids {
+            sqlx::query(
+                "UPDATE outbox_commands SET acked_at_ms = COALESCE(acked_at_ms, ?) \
+                 WHERE worker_id = ? AND cmd_id = ?",
+            )
+            .bind(now_ms)
+            .bind(worker_id)
+            .bind(cmd_id)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        let previous: i64 =
+            sqlx::query_scalar("SELECT last_ack_seq_id FROM workers WHERE worker_id = ?")
+                .bind(worker_id)
+                .fetch_one(&mut *tx)
+                .await?;
+        let previous_last_ack_seq_id = previous.max(0) as u64;
+
+        let mut applied_seq_ids = Vec::new();
+        let mut ignored_seq_ids = Vec::new();
+        let mut last_ack_seq_id = previous_last_ack_seq_id;
+        for seq_id in sorted(seq_ids) {
+            if seq_id > last_ack_seq_id {
+                applied_seq_ids.push(seq_id);
+                last_ack_seq_id = seq_id;
+            } else {
+                ignored_seq_ids.push(seq_id);
+            }
+        }
+
+        if last_ack_seq_id > previous_last_ack_seq_id {
+            sqlx::query("UPDATE workers SET last_ack_seq_id = ? WHERE worker_id = ?")
+                .bind(last_ack_seq_id as i64)
+                .bind(worker_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+
+        Ok(EventIngest {
+            previous_last_ack_seq_id,
+            last_ack_seq_id,
+            applied_seq_ids,
+            ignored_seq_ids,
+        })
+    }
 }
 
 fn worker_from_row(row: &sqlx::sqlite::SqliteRow) -> WorkerRow {
@@ -549,6 +755,39 @@ fn worker_from_row(row: &sqlx::sqlite::SqliteRow) -> WorkerRow {
         status: row.get("status"),
         revoked_at_ms: row.get("revoked_at_ms"),
     }
+}
+
+fn outbox_from_row(row: &sqlx::sqlite::SqliteRow) -> OutboxCommandRow {
+    OutboxCommandRow {
+        cmd_id: row.get("cmd_id"),
+        worker_id: row.get("worker_id"),
+        project_id: row.get("project_id"),
+        seq_id: row.get("seq_id"),
+        payload_json: row.get("payload_json"),
+        created_at_ms: row.get("created_at_ms"),
+        dispatched_at_ms: row.get("dispatched_at_ms"),
+        acked_at_ms: row.get("acked_at_ms"),
+    }
+}
+
+/// Upgrade a deferred SQLite transaction to a write transaction before reading.
+///
+/// SQLite's `DEFERRED` transactions take the write lock on the first *write*, so a read followed by
+/// a write can fail with `SQLITE_BUSY_SNAPSHOT` when another connection committed in between. A
+/// no-op `UPDATE` on the row the transaction is about makes the lock order explicit.
+async fn begin_write(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>, worker_id: &str) -> Result<()> {
+    sqlx::query("UPDATE workers SET last_ack_seq_id = last_ack_seq_id WHERE worker_id = ?")
+        .bind(worker_id)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+/// `seq_ids` in ascending order, so ingestion order is deterministic whatever the batch order.
+fn sorted(seq_ids: &[u64]) -> Vec<u64> {
+    let mut sorted = seq_ids.to_vec();
+    sorted.sort_unstable();
+    sorted
 }
 
 /// Storage-invariant tests.
