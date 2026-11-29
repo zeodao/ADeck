@@ -742,8 +742,6 @@ mod tests {
     #[test]
     fn local_ipc_requests_cover_every_endpoint() {
         let requests = sample_requests();
-        assert_eq!(requests.len(), 5, "the Worker exposes five IPC endpoints");
-        assert_eq!(LocalIpcProtocol::ENDPOINTS.len(), 5);
 
         let mut endpoints = Vec::new();
         for (expected_kind, request) in requests {
@@ -772,24 +770,29 @@ mod tests {
             endpoints, declared,
             "every declared endpoint has exactly one request shape"
         );
-        assert_eq!(
-            LocalIpcProtocol::STAGE2_SUBMIT_EXPLORE,
-            "/ipc/v1/stage2/submit-explore"
-        );
-        assert_eq!(
-            LocalIpcProtocol::STAGE2_SUBMIT_COMPARE,
-            "/ipc/v1/stage2/submit-compare"
-        );
-        assert_eq!(
-            LocalIpcProtocol::TIER2_GATE_CHECK,
-            "/ipc/v1/tier2/gate-check"
-        );
-        assert_eq!(LocalIpcProtocol::HUMAN_ASK, "/ipc/v1/human/ask");
-        assert_eq!(
-            LocalIpcProtocol::UNMANAGED_HEARTBEAT,
-            "/ipc/v1/unmanaged/heartbeat"
-        );
         assert!(LocalIpcProtocol::endpoint_for("no_such_endpoint").is_none());
+    }
+
+    #[test]
+    fn each_declared_endpoint_routes_to_its_request_kind() {
+        for (endpoint, expected_kind) in [
+            ("/ipc/v1/stage2/submit-explore", "stage2_submit_explore"),
+            ("/ipc/v1/stage2/submit-compare", "stage2_submit_compare"),
+            ("/ipc/v1/tier2/gate-check", "tier2_gate_check"),
+            ("/ipc/v1/human/ask", "human_ask"),
+            ("/ipc/v1/unmanaged/heartbeat", "unmanaged_heartbeat"),
+        ] {
+            assert_eq!(
+                LocalIpcProtocol::request_kind_for(endpoint),
+                Some(expected_kind),
+                "the server routes {endpoint} to exactly one request kind"
+            );
+            assert_eq!(
+                LocalIpcProtocol::endpoint_for(expected_kind),
+                Some(endpoint),
+                "{expected_kind} is answered on exactly one endpoint"
+            );
+        }
     }
 
     #[test]

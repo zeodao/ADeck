@@ -8,11 +8,10 @@
 //! Idempotent replay is handled upstream by `(worker_id, seq_id)` event deduplication, not by
 //! the guards: a guard only admits the transitions its machine enumerates.
 //!
-//! # Run-frozen decision D1 (`WorkflowStage`, `AgentRunState`)
+//! # Decision D1 (`WorkflowStage`, `AgentRunState`)
 //!
-//! The spec names these two machines but does not enumerate their matrices. The matrices
-//! implemented here are a decision frozen for this run (to be folded into the spec in a later
-//! documentation pass); downstream modules may treat them as authoritative until then:
+//! The matrices for these two machines are the decision D1 tables of the M1 spec, §2 "State
+//! Machine Transition Matrix Decisions", so they are contract, not implementation detail:
 //!
 //! * `WorkflowStage`: strictly one step forward — `Discuss → Specify → Implement → Accept`.
 //!   `Accept` is terminal.
@@ -20,7 +19,8 @@
 //!   Completed, Failed, Aborted}`; `AwaitingHuman → {Running, Failed, Aborted}`; `Completed`,
 //!   `Failed`, and `Aborted` are terminal.
 //!
-//! Neither machine admits a self-transition.
+//! Neither machine admits a self-transition. A change to either matrix is a spec change, so
+//! update the §2 bullets and this module together.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -42,8 +42,8 @@ pub enum ProtocolError {
 /// Declares a state-machine enum whose wire spelling has exactly one source of truth.
 ///
 /// Each variant is declared as `Variant => "wire_name"`; that literal feeds the serde tag, the
-/// JSON Schema, and [`as_str`](WorkflowStage::as_str) alike, so the JSON contract and the error
-/// text rendered by [`ProtocolError::InvalidStateTransition`] cannot drift apart.
+/// JSON Schema, and [`Self::as_str`] alike, so the JSON contract and the error text rendered by
+/// [`ProtocolError::InvalidStateTransition`] cannot drift apart.
 macro_rules! wire_state_enum {
     (
         $(#[$enum_meta:meta])*

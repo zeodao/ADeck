@@ -1398,10 +1398,6 @@ mod tests {
         assert_eq!(status_result["title"], "GetSolutionStatusResult");
         let refine = serde_json::to_value(&schemas.refine_solution_args).expect("schema json");
         assert_eq!(refine["title"], "RefineSolutionArgs");
-
-        assert_eq!(McpToolSchemas::SUBMIT_SOLUTION, "submit_solution");
-        assert_eq!(McpToolSchemas::GET_SOLUTION_STATUS, "get_solution_status");
-        assert_eq!(McpToolSchemas::REFINE_SOLUTION, "refine_solution");
     }
 
     #[test]

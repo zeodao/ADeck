@@ -74,8 +74,24 @@ const USAGE: &str = concat!(
     "  export_schemas --check   exit 0 when the committed artifacts are up to date, 1 on drift\n",
 );
 
+/// Environment variable that overrides the artifact root.
+///
+/// The default root is derived from the crate location, which is what CI and developers use. The
+/// override exists so `tests/export_schemas_cli.rs` can drive the compiled binary against a
+/// scratch tree and observe the drift verdict at the process boundary; it changes only where the
+/// artifacts are read from and written to, never what counts as drift.
+const ROOT_OVERRIDE_ENV: &str = "PANEL_PROTOCOL_EXPORT_ROOT";
+
 /// The repository root, resolved from the crate directory so the binary works from any cwd.
+///
+/// `PANEL_PROTOCOL_EXPORT_ROOT` replaces it when set, which is how the process-level tests point
+/// the CLI at a temporary artifact tree.
 fn workspace_root() -> PathBuf {
+    if let Some(override_root) = std::env::var_os(ROOT_OVERRIDE_ENV) {
+        let root = PathBuf::from(override_root);
+        return root.canonicalize().unwrap_or(root);
+    }
+
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let root = manifest_dir.join("..").join("..");
     root.canonicalize().unwrap_or(root)
