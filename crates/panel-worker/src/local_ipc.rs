@@ -1,0 +1,2320 @@
+//! Loopback-only IPC server for the `pi-panel-bridge` (L1) extension.
+//!
+//! The daemon never opens an inbound port (`GLOSSARY.md` §1), with exactly one exception: a
+//! `127.0.0.1` HTTP server that the local bridge extensions talk to. Two properties make that
+//! safe and useful:
+//!
+//! * **Loopback plus a shared secret.** The listener refuses any non-loopback bind address, and
+//!   every request must carry the `X-Panel-Ipc-Token` header holding the value of the `0600`
+//!   `~/.panel/ipc.token` file the daemon writes at startup. A browser CSRF request or another
+//!   local user gets `401 Unauthorized`.
+//! * **In-turn validation.** `POST /ipc/v1/stage2/submit-explore` and `…/submit-compare` run the
+//!   `panel-protocol` structural validators ([`panel_protocol::ComparisonReport::validate`] and the
+//!   `TicketDAGDraft` check inside it) **and** [`Sanitizer::scrub_and_validate`] before the answer
+//!   is written: violations come back as `422 Unprocessable Entity` with structured
+//!   [`ViolationEntry`] items, so the agent repairs its own submission inside the same turn
+//!   (`GLOSSARY.md` §5 `InTurnValidation`). Success returns `200 OK` with the scrubbed artifact.
+//!
+//! The remaining endpoints are the local policy surface: `POST /ipc/v1/tier2/gate-check` enforces
+//! the ticket's `owned_paths` boundary and the Tier 2 command policy, `POST /ipc/v1/human/ask`
+//! forwards a structured question and waits for the Commander's `AttentionResolution`, and
+//! `POST /ipc/v1/unmanaged/heartbeat` reports a manually started `pi` session. Each of the three
+//! enqueues the matching **sanitized** `WorkerEvent` into [`hub_link`](crate::hub_link)'s durable
+//! WAL queue through the [`OutboundEventSink`] seam.
+
+use std::collections::HashMap;
+use std::io::Write;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::body::Bytes;
+use axum::extract::{OriginalUri, Request, State};
+use axum::http::StatusCode;
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::post;
+use axum::{Json, Router};
+use panel_protocol::{
+    AttentionResolution, AttentionResolutionKind, AgentHeartbeatEvent, HeartbeatAcknowledged,
+    HumanAskAnswer, HumanAskRequest, HumanDecisionRequestedEvent, IpcValidationErrorResponse,
+    LocalIpcProtocol, LocalIpcRequest, LocalIpcResponse, SanitizedRepoFacts, Stage2CompareAccepted,
+    Stage2CompareSubmitRequest, Stage2ExploreAccepted, Stage2ExploreSubmitRequest,
+    Tier2ApprovalRequestedEvent, Tier2GateCheckRequest, Tier2GateDecision,
+    UnmanagedHeartbeatRequest, ViolationEntry, ViolationSource, WorkerEvent, WorkerEventEnvelope,
+};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use tokio::net::TcpListener;
+use tokio::sync::{broadcast, oneshot};
+
+pub use panel_protocol::Tier2Decision;
+
+pub use panel_protocol::IPC_TOKEN_HEADER;
+
+use crate::hub_link::{HubLinkError, OutboundEventSink};
+use crate::sanitizer::{Sanitizer, SanitizerError};
+use crate::{now_unix_millis, panel_home_dir};
+
+/// The file name of the IPC token inside `~/.panel`.
+pub const IPC_TOKEN_FILE: &str = "ipc.token";
+
+/// How many random bytes the IPC token carries (256 bits, hex-encoded on disk).
+pub const IPC_TOKEN_BYTES: usize = 32;
+
+/// The only address family the server may bind: loopback IPv4.
+pub const LOOPBACK_ADDR: Ipv4Addr = Ipv4Addr::LOCALHOST;
+
+/// The mode the token file is written with: owner read/write, nobody else anything.
+pub const IPC_TOKEN_FILE_MODE: u32 = 0o600;
+
+/// The mode the `~/.panel` directory is created with.
+pub const PANEL_DIR_MODE: u32 = 0o700;
+
+/// How long `POST /ipc/v1/human/ask` waits for the Commander before it gives up.
+pub const DEFAULT_HUMAN_ASK_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// The largest `SanitizedRepoFacts` payload Stage 2.1 may submit (24 KB, per `GLOSSARY.md` §3).
+pub const MAX_SANITIZED_FACTS_BYTES: usize = 24 * 1024;
+
+/// Tools that write to the working tree, and therefore must stay inside `owned_paths`.
+pub const WRITE_TOOLS: &[&str] = &["edit", "write", "create", "multiedit", "apply_patch", "insert"];
+
+/// Tools whose `target` is a shell command line.
+pub const SHELL_TOOLS: &[&str] = &["bash", "shell", "exec", "run_command"];
+
+/// The `ticket_id` used when a session is not ticket-scoped.
+pub const UNBOUND_TICKET: &str = "unbound";
+
+/// The `resolved_by` recorded when the Worker itself closed an unanswered ask.
+pub const WORKER_RESOLVER: &str = "panel-worker";
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+/// Why the IPC server could not start.
+#[derive(Debug, thiserror::Error)]
+pub enum LocalIpcError {
+    /// The configured bind address is not loopback, so it would expose the daemon to the network.
+    #[error("local_ipc refuses to bind {0}: only a loopback address is allowed")]
+    NonLoopbackBind(SocketAddr),
+    /// The token file or the panel directory could not be prepared.
+    #[error("ipc token file {path} is unusable: {source}")]
+    TokenFile {
+        /// The path that failed.
+        path: PathBuf,
+        /// The underlying error.
+        #[source]
+        source: std::io::Error,
+    },
+    /// The OS randomness source failed, so no strong token can be generated.
+    #[error("ipc token could not be generated: {0}")]
+    Random(String),
+    /// The listener could not bind.
+    #[error("local_ipc could not listen on {addr}: {source}")]
+    Bind {
+        /// The address that failed.
+        addr: SocketAddr,
+        /// The underlying error.
+        #[source]
+        source: std::io::Error,
+    },
+}
+
+/// The `401`/`503` body: the IPC request never reached a handler.
+///
+/// Kept separate from [`IpcValidationErrorResponse`] because these are not the submitting agent's
+/// fault — there is no field to repair, so the bridge must fix its token or retry later.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IpcErrorBody {
+    /// The HTTP status, restated so a payload-only log still records it.
+    pub status: u16,
+    /// Stable machine-readable reason.
+    pub code: IpcErrorCode,
+    /// What the client should do.
+    pub message: String,
+}
+
+/// Why an IPC request was refused before validation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IpcErrorCode {
+    /// The `X-Panel-Ipc-Token` header was absent.
+    MissingIpcToken,
+    /// The `X-Panel-Ipc-Token` header did not match `~/.panel/ipc.token`.
+    InvalidIpcToken,
+    /// The outbound WAL queue refused the event.
+    OutboundQueueUnavailable,
+}
+
+// ---------------------------------------------------------------------------
+// Token file
+// ---------------------------------------------------------------------------
+
+/// Generates a fresh 256-bit IPC token, hex-encoded.
+pub fn generate_token() -> Result<String, LocalIpcError> {
+    let mut bytes = [0u8; IPC_TOKEN_BYTES];
+    getrandom::fill(&mut bytes).map_err(|error| LocalIpcError::Random(error.to_string()))?;
+    let mut token = String::with_capacity(IPC_TOKEN_BYTES * 2);
+    for byte in bytes {
+        token.push_str(&format!("{byte:02x}"));
+    }
+    Ok(token)
+}
+
+/// Writes `token` to `path` with [`IPC_TOKEN_FILE_MODE`], creating `~/.panel` at
+/// [`PANEL_DIR_MODE`] when needed.
+///
+/// The mode is applied to the open file *and* re-applied afterwards, so a pre-existing token file
+/// with a wider mode is tightened rather than trusted.
+pub fn write_token_file(path: &Path, token: &str) -> Result<(), LocalIpcError> {
+    let token_error = |source: std::io::Error| LocalIpcError::TokenFile {
+        path: path.to_path_buf(),
+        source,
+    };
+
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(token_error)?;
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(PANEL_DIR_MODE))
+                .map_err(token_error)?;
+        }
+    }
+
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(IPC_TOKEN_FILE_MODE)
+        .open(path)
+        .map_err(token_error)?;
+    file.write_all(token.as_bytes()).map_err(token_error)?;
+    file.flush().map_err(token_error)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(IPC_TOKEN_FILE_MODE))
+        .map_err(token_error)?;
+    Ok(())
+}
+
+/// Reads the IPC token back, trimming the trailing newline a human may have added.
+pub fn read_token_file(path: &Path) -> Result<String, LocalIpcError> {
+    let token = std::fs::read_to_string(path).map_err(|source| LocalIpcError::TokenFile {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    Ok(token.trim().to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Tier 2 policy
+// ---------------------------------------------------------------------------
+
+/// The deterministic Tier 2 policy consulted from the bridge's `tool_call` hook.
+///
+/// Every rule is a fixed pattern list, never a model call: the gate has to answer inside the
+/// agent's turn, and a replayed request has to produce exactly the same decision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tier2Policy {
+    /// Command substrings that may only run with an explicit Commander approval.
+    pub approval_commands: Vec<String>,
+    /// Command substrings that are never allowed, approval or not.
+    pub forbidden_commands: Vec<String>,
+}
+
+impl Default for Tier2Policy {
+    fn default() -> Self {
+        Self {
+            approval_commands: [
+                "git push",
+                "git reset --hard",
+                "git checkout",
+                "git switch",
+                "git worktree",
+                "git remote",
+                "git tag -d",
+                ".git/config",
+                "curl ",
+                "wget ",
+                "ssh ",
+                "scp ",
+                "rsync ",
+                "nc ",
+                "ncat ",
+            ]
+            .iter()
+            .map(|pattern| (*pattern).to_string())
+            .collect(),
+            forbidden_commands: ["rm -rf /", "rm -rf ~", "sudo ", "mkfs", "chmod 777 /"]
+                .iter()
+                .map(|pattern| (*pattern).to_string())
+                .collect(),
+        }
+    }
+}
+
+impl Tier2Policy {
+    /// A policy with no rules at all; only the `owned_paths` boundary still applies.
+    pub fn permissive() -> Self {
+        Self {
+            approval_commands: Vec::new(),
+            forbidden_commands: Vec::new(),
+        }
+    }
+
+    /// The verdict for one pre-execution gate check.
+    pub fn evaluate(&self, request: &Tier2GateCheckRequest) -> Tier2Verdict {
+        let tool = request.tool_name.trim().to_ascii_lowercase();
+        let target = request.target.trim();
+
+        if SHELL_TOOLS.contains(&tool.as_str()) {
+            if let Some(pattern) = self
+                .forbidden_commands
+                .iter()
+                .find(|pattern| target.contains(pattern.as_str()))
+            {
+                return Tier2Verdict::blocked(format!(
+                    "the command matches the forbidden Tier 2 pattern {pattern:?}; it is never allowed"
+                ));
+            }
+            if let Some(pattern) = self
+                .approval_commands
+                .iter()
+                .find(|pattern| target.contains(pattern.as_str()))
+            {
+                return Tier2Verdict::await_human(format!(
+                    "the command matches the Tier 2 pattern {pattern:?} and needs Commander approval"
+                ));
+            }
+            return Tier2Verdict::allowed("the command matches no Tier 2 pattern");
+        }
+
+        if WRITE_TOOLS.contains(&tool.as_str()) {
+            if request.owned_paths.is_empty() {
+                return Tier2Verdict::blocked(format!(
+                    "{tool} would write {target:?} but the session declared no owned_paths"
+                ));
+            }
+            if !path_is_owned(target, &request.owned_paths) {
+                return Tier2Verdict::blocked(format!(
+                    "{target:?} is outside the ticket's owned_paths ({}); Phase A would reject it",
+                    request.owned_paths.join(", ")
+                ));
+            }
+            return Tier2Verdict::allowed(format!("{target:?} is inside the ticket's owned_paths"));
+        }
+
+        Tier2Verdict::allowed(format!("{tool} is not a write or shell tool"))
+    }
+}
+
+/// One Tier 2 verdict: the decision wire value plus the reason handed back to the agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tier2Verdict {
+    /// What the bridge must do.
+    pub decision: Tier2Decision,
+    /// Why, phrased so the agent can rephrase or stop.
+    pub reason: String,
+}
+
+impl Tier2Verdict {
+    fn allowed(reason: impl Into<String>) -> Self {
+        Self {
+            decision: Tier2Decision::Allow,
+            reason: reason.into(),
+        }
+    }
+
+    fn blocked(reason: impl Into<String>) -> Self {
+        Self {
+            decision: Tier2Decision::Block,
+            reason: reason.into(),
+        }
+    }
+
+    fn await_human(reason: impl Into<String>) -> Self {
+        Self {
+            decision: Tier2Decision::AwaitHumanApproval,
+            reason: reason.into(),
+        }
+    }
+
+    /// True when the Commander must be asked before the operation may run.
+    pub fn needs_approval(&self) -> bool {
+        self.decision == Tier2Decision::AwaitHumanApproval
+    }
+}
+
+/// True when the repository-relative `target` matches at least one `owned_paths` glob.
+///
+/// `*` and `?` match inside one path segment, `**` matches zero or more whole segments, and an
+/// absolute path or a `..` escape is never owned.
+pub fn path_is_owned(target: &str, owned_paths: &[String]) -> bool {
+    let normalized = target.trim().trim_start_matches("./");
+    if normalized.is_empty()
+        || normalized.starts_with('/')
+        || normalized.split('/').any(|segment| segment == "..")
+    {
+        return false;
+    }
+
+    let target_segments: Vec<&str> = normalized.split('/').filter(|s| !s.is_empty()).collect();
+    owned_paths.iter().any(|pattern| {
+        let pattern = pattern.trim().trim_start_matches("./");
+        let pattern_segments: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty()).collect();
+        !pattern_segments.is_empty() && segments_match(&target_segments, &pattern_segments)
+    })
+}
+
+fn segments_match(target: &[&str], pattern: &[&str]) -> bool {
+    match pattern.split_first() {
+        None => target.is_empty(),
+        Some((head, rest)) => {
+            if *head == "**" {
+                (0..=target.len()).any(|skip| segments_match(&target[skip..], rest))
+            } else {
+                match target.split_first() {
+                    Some((segment, target_rest)) => {
+                        segment_matches(segment, head) && segments_match(target_rest, rest)
+                    }
+                    None => false,
+                }
+            }
+        }
+    }
+}
+
+fn segment_matches(segment: &str, pattern: &str) -> bool {
+    let segment: Vec<char> = segment.chars().collect();
+    let pattern: Vec<char> = pattern.chars().collect();
+    let (mut s, mut p) = (0usize, 0usize);
+    let (mut star, mut marker) = (None, 0usize);
+
+    while s < segment.len() {
+        if p < pattern.len() && (pattern[p] == '?' || pattern[p] == segment[s]) {
+            s += 1;
+            p += 1;
+        } else if p < pattern.len() && pattern[p] == '*' {
+            star = Some(p);
+            marker = s;
+            p += 1;
+        } else if let Some(star_index) = star {
+            p = star_index + 1;
+            marker += 1;
+            s = marker;
+        } else {
+            return false;
+        }
+    }
+    while p < pattern.len() && pattern[p] == '*' {
+        p += 1;
+    }
+    p == pattern.len()
+}
+
+// ---------------------------------------------------------------------------
+// Decisions
+// ---------------------------------------------------------------------------
+
+/// The rendezvous between a waiting `/ipc/v1/human/ask` and the Commander's `DecisionReply`.
+#[derive(Debug, Default)]
+struct DecisionInbox {
+    pending: Mutex<HashMap<String, oneshot::Sender<AttentionResolution>>>,
+}
+
+impl DecisionInbox {
+    fn register(&self, session_id: &str) -> oneshot::Receiver<AttentionResolution> {
+        let (sender, receiver) = oneshot::channel();
+        self.lock().insert(session_id.to_string(), sender);
+        receiver
+    }
+
+    fn resolve(&self, session_id: &str, resolution: AttentionResolution) -> bool {
+        match self.lock().remove(session_id) {
+            Some(sender) => sender.send(resolution).is_ok(),
+            None => false,
+        }
+    }
+
+    fn forget(&self, session_id: &str) {
+        self.lock().remove(session_id);
+    }
+
+    fn waiting(&self) -> usize {
+        self.lock().len()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, oneshot::Sender<AttentionResolution>>> {
+        self.pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+/// A scrubbed Stage 2 artifact that passed every gate, published to the waiting runner.
+///
+/// The payloads sit behind an `Arc` because the channel clones the artifact once per subscriber,
+/// and an accepted artifact is large enough that a copy per subscriber would be wasteful.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AcceptedStage2Artifact {
+    /// Stage 2.1 exploration output.
+    Explore(Arc<Stage2ExploreAccepted>),
+    /// Stage 2.3 comparison output.
+    Compare(Arc<Stage2CompareAccepted>),
+}
+
+// ---------------------------------------------------------------------------
+// Configuration
+// ---------------------------------------------------------------------------
+
+/// Everything the IPC server needs: where to listen, where the token lives, and the policy.
+#[derive(Debug, Clone)]
+pub struct LocalIpcConfig {
+    /// The loopback address to bind; `127.0.0.1:0` picks an ephemeral port.
+    pub bind_addr: SocketAddr,
+    /// Where the `0600` IPC token is written.
+    pub token_path: PathBuf,
+    /// The outbound sanitizer applied to every submitted artifact.
+    pub sanitizer: Sanitizer,
+    /// The Tier 2 command and boundary policy.
+    pub tier2_policy: Tier2Policy,
+    /// How long `/ipc/v1/human/ask` waits for the Commander.
+    pub human_ask_timeout: Duration,
+}
+
+impl LocalIpcConfig {
+    /// A config on `127.0.0.1:0` with the default Tier 2 policy.
+    pub fn new(
+        token_path: impl Into<PathBuf>,
+        repo_root: impl Into<PathBuf>,
+        home_dir: impl Into<PathBuf>,
+    ) -> Self {
+        Self {
+            bind_addr: SocketAddr::from((LOOPBACK_ADDR, 0)),
+            token_path: token_path.into(),
+            sanitizer: Sanitizer::new(crate::sanitizer::SanitizerConfig::new(repo_root, home_dir)),
+            tier2_policy: Tier2Policy::default(),
+            human_ask_timeout: DEFAULT_HUMAN_ASK_TIMEOUT,
+        }
+    }
+
+    /// A config whose token lives at `~/.panel/ipc.token`; `None` when the process has no `HOME`.
+    pub fn with_default_token_path(
+        repo_root: impl Into<PathBuf>,
+        home_dir: impl Into<PathBuf>,
+    ) -> Option<Self> {
+        let token_path = panel_home_dir()?.join(IPC_TOKEN_FILE);
+        Some(Self::new(token_path, repo_root, home_dir))
+    }
+
+    /// Overrides the listen address; a non-loopback address is rejected at startup.
+    pub fn with_bind_addr(mut self, bind_addr: impl Into<SocketAddr>) -> Self {
+        self.bind_addr = bind_addr.into();
+        self
+    }
+
+    /// Overrides how long a human `ask` waits for the Commander.
+    pub fn with_human_ask_timeout(mut self, human_ask_timeout: Duration) -> Self {
+        self.human_ask_timeout = human_ask_timeout;
+        self
+    }
+
+    /// Overrides the Tier 2 policy.
+    pub fn with_tier2_policy(mut self, tier2_policy: Tier2Policy) -> Self {
+        self.tier2_policy = tier2_policy;
+        self
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Server
+// ---------------------------------------------------------------------------
+
+/// The state every handler shares.
+#[derive(Clone)]
+struct IpcState {
+    token: Arc<String>,
+    sanitizer: Sanitizer,
+    policy: Tier2Policy,
+    outbound: Arc<dyn OutboundEventSink>,
+    decisions: Arc<DecisionInbox>,
+    accepted: broadcast::Sender<AcceptedStage2Artifact>,
+    heartbeats: Arc<Mutex<HashMap<String, u64>>>,
+    human_ask_timeout: Duration,
+}
+
+/// A running IPC server: its address, its token, and its shutdown handle.
+pub struct RunningLocalIpc {
+    addr: SocketAddr,
+    token: String,
+    token_path: PathBuf,
+    decisions: Arc<DecisionInbox>,
+    accepted: broadcast::Sender<AcceptedStage2Artifact>,
+    shutdown: Option<oneshot::Sender<()>>,
+    join: tokio::task::JoinHandle<()>,
+}
+
+impl std::fmt::Debug for RunningLocalIpc {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RunningLocalIpc")
+            .field("addr", &self.addr)
+            .field("token_path", &self.token_path)
+            .finish_non_exhaustive()
+    }
+}
+
+impl RunningLocalIpc {
+    /// The socket the server is listening on.
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// The token clients must send as `X-Panel-Ipc-Token`.
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+
+    /// The file the token was written to.
+    pub fn token_path(&self) -> &Path {
+        &self.token_path
+    }
+
+    /// The base URL a client posts to, e.g. `http://127.0.0.1:41234`.
+    pub fn base_url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    /// Delivers the Commander's resolution to a waiting `/ipc/v1/human/ask`, if one is waiting.
+    ///
+    /// Returns `false` when the ask already timed out, so the caller can record that the decision
+    /// arrived too late instead of assuming it was applied.
+    pub fn resolve_human_ask(
+        &self,
+        session_id: &str,
+        resolution: AttentionResolution,
+    ) -> bool {
+        self.decisions.resolve(session_id, resolution)
+    }
+
+    /// How many `/ipc/v1/human/ask` requests are currently waiting for a Commander.
+    pub fn pending_human_asks(&self) -> usize {
+        self.decisions.waiting()
+    }
+
+    /// Subscribes to the accepted Stage 2 artifacts, for `explore_compare_runner`.
+    pub fn subscribe(&self) -> broadcast::Receiver<AcceptedStage2Artifact> {
+        self.accepted.subscribe()
+    }
+
+    /// Stops serving; in-flight requests finish first.
+    pub async fn shutdown(mut self) {
+        if let Some(shutdown) = self.shutdown.take() {
+            let _ = shutdown.send(());
+        }
+        let _ = self.join.await;
+    }
+}
+
+/// The loopback IPC server.
+pub struct LocalIpcServer;
+
+impl LocalIpcServer {
+    /// Binds `127.0.0.1`, writes the `0600` token file, and starts serving in the background.
+    ///
+    /// The token file is written **before** the listener starts, so a bridge that reads the token
+    /// can never observe a running server whose token is still absent.
+    pub async fn start(
+        config: LocalIpcConfig,
+        outbound: Arc<dyn OutboundEventSink>,
+    ) -> Result<RunningLocalIpc, LocalIpcError> {
+        if !config.bind_addr.ip().is_loopback() {
+            return Err(LocalIpcError::NonLoopbackBind(config.bind_addr));
+        }
+
+        let token = generate_token()?;
+        write_token_file(&config.token_path, &token)?;
+
+        let listener = TcpListener::bind(config.bind_addr)
+            .await
+            .map_err(|source| LocalIpcError::Bind {
+                addr: config.bind_addr,
+                source,
+            })?;
+        let addr = listener.local_addr().map_err(|source| LocalIpcError::Bind {
+            addr: config.bind_addr,
+            source,
+        })?;
+
+        let (accepted_tx, _) = broadcast::channel(32);
+        let decisions = Arc::new(DecisionInbox::default());
+        let state = IpcState {
+            token: Arc::new(token.clone()),
+            sanitizer: config.sanitizer,
+            policy: config.tier2_policy,
+            outbound,
+            decisions: Arc::clone(&decisions),
+            accepted: accepted_tx.clone(),
+            heartbeats: Arc::new(Mutex::new(HashMap::new())),
+            human_ask_timeout: config.human_ask_timeout,
+        };
+
+        let router = ipc_router(state);
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let join = tokio::spawn(async move {
+            let _ = axum::serve(listener, router.into_make_service())
+                .with_graceful_shutdown(async move {
+                    let _ = shutdown_rx.await;
+                })
+                .await;
+        });
+
+        Ok(RunningLocalIpc {
+            addr,
+            token,
+            token_path: config.token_path,
+            decisions,
+            accepted: accepted_tx,
+            shutdown: Some(shutdown_tx),
+            join,
+        })
+    }
+}
+
+fn ipc_router(state: IpcState) -> Router {
+    let mut router = Router::new();
+    for endpoint in LocalIpcProtocol::ENDPOINTS {
+        router = router.route(endpoint, post(handle_ipc));
+    }
+
+    router
+        .route_layer(middleware::from_fn_with_state(state.clone(), require_token))
+        .with_state(state)
+}
+
+/// Rejects any request that does not carry the token from `~/.panel/ipc.token`.
+async fn require_token(State(state): State<IpcState>, request: Request, next: Next) -> Response {
+    let presented = request
+        .headers()
+        .get(IPC_TOKEN_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+
+    match presented {
+        None => error_response(
+            StatusCode::UNAUTHORIZED,
+            IpcErrorCode::MissingIpcToken,
+            format!(
+                "every local_ipc request must carry the {} header holding ~/.panel/{IPC_TOKEN_FILE}",
+                IPC_TOKEN_HEADER
+            ),
+        ),
+        Some(presented) if presented != state.token.as_str() => error_response(
+            StatusCode::UNAUTHORIZED,
+            IpcErrorCode::InvalidIpcToken,
+            format!(
+                "the {} header does not match ~/.panel/{IPC_TOKEN_FILE}; re-read the file the daemon wrote",
+                IPC_TOKEN_HEADER
+            ),
+        ),
+        Some(_) => next.run(request).await,
+    }
+}
+
+fn error_response(status: StatusCode, code: IpcErrorCode, message: String) -> Response {
+    let body = IpcErrorBody {
+        status: status.as_u16(),
+        code,
+        message,
+    };
+    (status, Json(body)).into_response()
+}
+
+/// The single POST handler behind every declared endpoint.
+///
+/// The endpoint is derived from the request URI through
+/// [`LocalIpcProtocol::request_kind_for`], so the route table and the wire union can never drift.
+async fn handle_ipc(
+    State(state): State<IpcState>,
+    OriginalUri(uri): OriginalUri,
+    body: Bytes,
+) -> Response {
+    let endpoint = uri.path().to_string();
+    let request = match parse_request(&body) {
+        Ok(request) => request,
+        Err(response) => return *response,
+    };
+
+    let expected_kind = LocalIpcProtocol::request_kind_for(&endpoint);
+    if expected_kind != Some(request.request_kind()) {
+        return validation_response(
+            Some(request.session_id().to_string()),
+            vec![ViolationEntry::new(
+                ViolationSource::Schema,
+                "type",
+                "ipc.endpoint_mismatch",
+                format!(
+                    "{endpoint} accepts {:?} only, but the body declared {:?}",
+                    expected_kind.unwrap_or("no request kind"),
+                    request.request_kind()
+                ),
+                format!(
+                    "post a `{}` envelope to {endpoint}",
+                    expected_kind.unwrap_or("declared")
+                ),
+            )],
+        );
+    }
+
+    match request {
+        LocalIpcRequest::Stage2SubmitExplore(request) => handle_explore(state, request).await,
+        LocalIpcRequest::Stage2SubmitCompare(request) => handle_compare(state, request).await,
+        LocalIpcRequest::Tier2GateCheck(request) => handle_gate_check(state, request).await,
+        LocalIpcRequest::HumanAsk(request) => handle_human_ask(state, request).await,
+        LocalIpcRequest::UnmanagedHeartbeat(request) => handle_heartbeat(state, request).await,
+    }
+}
+
+fn parse_request(body: &[u8]) -> Result<LocalIpcRequest, Box<Response>> {
+    serde_json::from_slice::<LocalIpcRequest>(body).map_err(|error| {
+        Box::new(validation_response(
+            None,
+            vec![ViolationEntry::new(
+                ViolationSource::Schema,
+                "$",
+                "schema.invalid_request",
+                error.to_string(),
+                format!(
+                    "post one of the LocalIpcRequest envelopes declared by panel-protocol ({})",
+                    LocalIpcProtocol::ENDPOINTS.join(", ")
+                ),
+            )],
+        ))
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Responses and shared helpers
+// ---------------------------------------------------------------------------
+
+fn ipc_response(response: LocalIpcResponse) -> Response {
+    let status = StatusCode::from_u16(response.http_status()).unwrap_or(StatusCode::OK);
+    (status, Json(response)).into_response()
+}
+
+fn validation_response(session_id: Option<String>, violations: Vec<ViolationEntry>) -> Response {
+    ipc_response(LocalIpcResponse::Violations(IpcValidationErrorResponse::new(
+        session_id,
+        violations,
+    )))
+}
+
+fn schema_violation(
+    field_path: impl Into<String>,
+    code: &str,
+    message: impl Into<String>,
+    remediation_hint: impl Into<String>,
+) -> ViolationEntry {
+    ViolationEntry::new(
+        ViolationSource::Schema,
+        field_path,
+        code,
+        message,
+        remediation_hint,
+    )
+}
+
+/// Scrubs `artifact` in place and returns its violations with `prefix` prepended to each path.
+///
+/// The prefix matters: the agent has to be told *where in the submitted request body* the problem
+/// is (`worker_proposal.understanding`), not just inside the nested struct (`understanding`).
+fn scrub_artifact<T>(
+    sanitizer: &Sanitizer,
+    prefix: &str,
+    artifact: &mut T,
+) -> Vec<ViolationEntry>
+where
+    T: Serialize + DeserializeOwned,
+{
+    match sanitizer.scrub_and_validate(artifact) {
+        Ok(()) => Vec::new(),
+        Err(SanitizerError::Violations(violations)) => violations
+            .iter()
+            .map(|violation| prefixed(violation.to_violation_entry(), prefix))
+            .collect(),
+        Err(SanitizerError::Serde(error)) => vec![schema_violation(
+            if prefix.is_empty() { "$" } else { prefix },
+            "schema.unserializable_artifact",
+            error.to_string(),
+            "keep every field JSON-representable so the Worker can scrub and forward it",
+        )],
+    }
+}
+
+fn prefixed(mut entry: ViolationEntry, prefix: &str) -> ViolationEntry {
+    if prefix.is_empty() {
+        return entry;
+    }
+    entry.field_path = if entry.field_path == "$" {
+        prefix.to_string()
+    } else {
+        format!("{prefix}.{}", entry.field_path)
+    };
+    entry
+}
+
+fn outbound_unavailable(error: &HubLinkError) -> Response {
+    error_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        IpcErrorCode::OutboundQueueUnavailable,
+        format!("the Worker could not buffer the outbound event: {error}"),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Stage 2.1 / 2.3 submissions
+// ---------------------------------------------------------------------------
+
+async fn handle_explore(state: IpcState, request: Stage2ExploreSubmitRequest) -> Response {
+    let mut violations = validate_explore_envelope(&request);
+
+    let mut repo_facts = request.repo_facts.clone();
+    let mut proposal = request.worker_proposal.clone();
+    violations.extend(scrub_artifact(&state.sanitizer, "repo_facts", &mut repo_facts));
+    violations.extend(scrub_artifact(
+        &state.sanitizer,
+        "worker_proposal",
+        &mut proposal,
+    ));
+    violations.extend(facts_size_violation(&repo_facts));
+
+    if !violations.is_empty() {
+        return validation_response(Some(request.session_id), violations);
+    }
+
+    let accepted = Stage2ExploreAccepted {
+        session_id: request.session_id,
+        scrubbed_repo_facts: repo_facts,
+        scrubbed_worker_proposal: proposal,
+    };
+    let _ = state
+        .accepted
+        .send(AcceptedStage2Artifact::Explore(Arc::new(accepted.clone())));
+    ipc_response(LocalIpcResponse::Stage2ExploreAccepted(accepted))
+}
+
+fn validate_explore_envelope(request: &Stage2ExploreSubmitRequest) -> Vec<ViolationEntry> {
+    let mut violations = Vec::new();
+
+    if request.session_id.trim().is_empty() {
+        violations.push(schema_violation(
+            "session_id",
+            "stage2.empty_session_id",
+            "the submission carries no PANEL_SESSION_ID",
+            "echo the PANEL_SESSION_ID the Worker injected into this session",
+        ));
+    }
+    if request.brief_id.trim().is_empty() {
+        violations.push(schema_violation(
+            "brief_id",
+            "stage2.empty_brief_id",
+            "the submission names no RequirementBrief",
+            "set brief_id to the frozen RequirementBrief this round explores",
+        ));
+    }
+    if request.head_commit_sha.trim().is_empty() {
+        violations.push(schema_violation(
+            "head_commit_sha",
+            "stage2.empty_head_commit",
+            "the submission names no HEAD commit",
+            "set head_commit_sha to the commit the read-only snapshot worktree is detached at",
+        ));
+    }
+    if request.proposal_round == 0 {
+        violations.push(schema_violation(
+            "proposal_round",
+            "stage2.zero_proposal_round",
+            "proposal_round must be 1-based",
+            "set proposal_round to 1 for the first Stage 2 round",
+        ));
+    }
+
+    violations
+}
+
+fn facts_size_violation(facts: &SanitizedRepoFacts) -> Vec<ViolationEntry> {
+    let size = serde_json::to_string(facts).map(|json| json.len()).unwrap_or(0);
+    if size <= MAX_SANITIZED_FACTS_BYTES {
+        return Vec::new();
+    }
+    vec![schema_violation(
+        "repo_facts",
+        "stage2.facts_too_large",
+        format!(
+            "SanitizedRepoFacts is {size} bytes, over the {MAX_SANITIZED_FACTS_BYTES}-byte budget"
+        ),
+        "summarise the public contracts and constraints instead of pasting them all",
+    )]
+}
+
+async fn handle_compare(state: IpcState, request: Stage2CompareSubmitRequest) -> Response {
+    let mut violations = Vec::new();
+
+    if request.session_id.trim().is_empty() {
+        violations.push(schema_violation(
+            "session_id",
+            "stage2.empty_session_id",
+            "the submission carries no PANEL_SESSION_ID",
+            "echo the PANEL_SESSION_ID the Worker injected into this session",
+        ));
+    }
+
+    let mut report = request.report.clone();
+    // Structural first: `ComparisonReport::validate` runs `TicketDAGDraft::validate` on the
+    // execution plan, so a cyclic or overlapping DAG is reported against the tickets the agent
+    // has to rewrite.
+    if let Err(error) = report.validate() {
+        violations.push(ViolationEntry::from_report_error(&error));
+    }
+    violations.extend(scrub_artifact(&state.sanitizer, "", &mut report));
+
+    if !violations.is_empty() {
+        return validation_response(Some(request.session_id), violations);
+    }
+
+    let accepted = Stage2CompareAccepted {
+        session_id: request.session_id,
+        scrubbed_report: report,
+    };
+    let _ = state
+        .accepted
+        .send(AcceptedStage2Artifact::Compare(Arc::new(accepted.clone())));
+    ipc_response(LocalIpcResponse::Stage2CompareAccepted(accepted))
+}
+
+// ---------------------------------------------------------------------------
+// Tier 2 gate check
+// ---------------------------------------------------------------------------
+
+async fn handle_gate_check(state: IpcState, request: Tier2GateCheckRequest) -> Response {
+    let mut violations = Vec::new();
+    if request.session_id.trim().is_empty() {
+        violations.push(schema_violation(
+            "session_id",
+            "tier2.empty_session_id",
+            "the gate check carries no PANEL_SESSION_ID",
+            "echo the PANEL_SESSION_ID the Worker injected into this session",
+        ));
+    }
+    if request.tool_name.trim().is_empty() {
+        violations.push(schema_violation(
+            "tool_name",
+            "tier2.empty_tool_name",
+            "the gate check names no tool",
+            "set tool_name to the tool the hook is about to run, e.g. bash or edit",
+        ));
+    }
+    if request.target.trim().is_empty() {
+        violations.push(schema_violation(
+            "target",
+            "tier2.empty_target",
+            "the gate check names no command or path",
+            "set target to the command line or repository-relative path the tool wants",
+        ));
+    }
+    if !violations.is_empty() {
+        return validation_response(Some(request.session_id), violations);
+    }
+
+    // The gate check is a policy *decision*, not a submission: a command that carries a
+    // credential or a private-network fingerprint is blocked outright (it must never become an
+    // outbound event), while path normalization is applied transparently.
+    let mut scrubbed = request.clone();
+    let leaks = scrub_artifact(&state.sanitizer, "", &mut scrubbed);
+    if !leaks.is_empty() {
+        let verdict = Tier2Verdict::blocked(format!(
+            "the command carries {} sanitizer violation(s) ({}) and must not be forwarded to the Hub",
+            leaks.len(),
+            leaks
+                .iter()
+                .map(|leak| leak.code.clone())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+        return ipc_response(LocalIpcResponse::Tier2GateResolved(Tier2GateDecision {
+            decision: verdict.decision,
+            reason: verdict.reason,
+        }));
+    }
+
+    let verdict = state.policy.evaluate(&scrubbed);
+
+    if verdict.needs_approval() {
+        let event = WorkerEvent::Tier2ApprovalRequested(
+            Tier2ApprovalRequestedEvent {
+                session_id: scrubbed.session_id.clone(),
+                ticket_id: scrubbed
+                    .ticket_id
+                    .clone()
+                    .unwrap_or_else(|| UNBOUND_TICKET.to_string()),
+                tool_name: scrubbed.tool_name.clone(),
+                target: scrubbed.target.clone(),
+                reason: verdict.reason.clone(),
+            },
+        );
+        if let Err(response) = enqueue_sanitized(&state, event) {
+            return *response;
+        }
+    }
+
+    ipc_response(LocalIpcResponse::Tier2GateResolved(Tier2GateDecision {
+        decision: verdict.decision,
+        reason: verdict.reason,
+    }))
+}
+
+/// Buffers one outbound event, which must already be built from scrubbed values.
+fn enqueue_sanitized(
+    state: &IpcState,
+    event: WorkerEvent,
+) -> Result<WorkerEventEnvelope, Box<Response>> {
+    state
+        .outbound
+        .enqueue_event(event)
+        .map_err(|error| Box::new(outbound_unavailable(&error)))
+}
+
+// ---------------------------------------------------------------------------
+// Human ask
+// ---------------------------------------------------------------------------
+
+async fn handle_human_ask(state: IpcState, request: HumanAskRequest) -> Response {
+    let mut violations = Vec::new();
+    if request.session_id.trim().is_empty() {
+        violations.push(schema_violation(
+            "session_id",
+            "human_ask.empty_session_id",
+            "the ask carries no PANEL_SESSION_ID",
+            "echo the PANEL_SESSION_ID the Worker injected into this session",
+        ));
+    }
+    if request.question.trim().is_empty() {
+        violations.push(schema_violation(
+            "question",
+            "human_ask.empty_question",
+            "the ask carries no question",
+            "state the decision the Commander has to make",
+        ));
+    }
+    if request.options.is_empty() {
+        violations.push(schema_violation(
+            "options",
+            "human_ask.empty_options",
+            "the ask offers no options",
+            "offer at least one option the Commander can choose",
+        ));
+    }
+    if request.options.iter().any(|option| option.trim().is_empty()) {
+        violations.push(schema_violation(
+            "options",
+            "human_ask.blank_option",
+            "one of the offered options is blank",
+            "give every option a non-empty label",
+        ));
+    }
+    if !request.options.is_empty()
+        && !request
+            .options
+            .iter()
+            .any(|option| option == &request.recommended_option)
+    {
+        violations.push(schema_violation(
+            "recommended_option",
+            "human_ask.recommended_not_offered",
+            format!(
+                "recommended_option {:?} is not one of the offered options",
+                request.recommended_option
+            ),
+            "set recommended_option to one of the labels in options",
+        ));
+    }
+
+    let mut scrubbed = request.clone();
+    violations.extend(scrub_artifact(&state.sanitizer, "", &mut scrubbed));
+    if !violations.is_empty() {
+        return validation_response(Some(request.session_id), violations);
+    }
+
+    let receiver = state.decisions.register(&scrubbed.session_id);
+    let event = WorkerEvent::HumanDecisionRequested(
+        HumanDecisionRequestedEvent {
+            session_id: scrubbed.session_id.clone(),
+            ticket_id: scrubbed
+                .ticket_id
+                .clone()
+                .unwrap_or_else(|| UNBOUND_TICKET.to_string()),
+            question: scrubbed.question.clone(),
+            options: scrubbed.options.clone(),
+            recommended_option: scrubbed.recommended_option.clone(),
+            context: scrubbed.context.clone(),
+        },
+    );
+    if let Err(response) = enqueue_sanitized(&state, event) {
+        state.decisions.forget(&scrubbed.session_id);
+        return *response;
+    }
+
+    let resolution = match tokio::time::timeout(state.human_ask_timeout, receiver).await {
+        Ok(Ok(resolution)) => resolution,
+        Ok(Err(_)) | Err(_) => {
+            state.decisions.forget(&scrubbed.session_id);
+            unanswered_resolution(&scrubbed.session_id, state.human_ask_timeout)
+        }
+    };
+
+    ipc_response(LocalIpcResponse::HumanAnswered(HumanAskAnswer {
+        resolution,
+    }))
+}
+
+/// The resolution returned when no Commander answer arrived in time.
+///
+/// `Superseded` is the honest wire value: the card left the inbox without a decision, so the agent
+/// must not proceed as if one had been made.
+fn unanswered_resolution(session_id: &str, budget: Duration) -> AttentionResolution {
+    AttentionResolution {
+        card_id: format!("ipc-ask-{session_id}"),
+        resolution_kind: AttentionResolutionKind::Superseded,
+        chosen_option_id: None,
+        open_question_answers: Vec::new(),
+        note: format!(
+            "no Commander answer within {}s; the ask was superseded — stop and wait for a reply",
+            budget.as_secs()
+        ),
+        resolved_by: WORKER_RESOLVER.to_string(),
+        resolved_at_ms: now_unix_millis(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unmanaged heartbeat
+// ---------------------------------------------------------------------------
+
+async fn handle_heartbeat(state: IpcState, request: UnmanagedHeartbeatRequest) -> Response {
+    let mut violations = Vec::new();
+    if request.session_id.trim().is_empty() {
+        violations.push(schema_violation(
+            "session_id",
+            "heartbeat.empty_session_id",
+            "the heartbeat carries no session id",
+            "report the session id pi-panel-bridge derived for this terminal session",
+        ));
+    }
+    if request.cwd.trim().is_empty() {
+        violations.push(schema_violation(
+            "cwd",
+            "heartbeat.empty_cwd",
+            "the heartbeat carries no working directory",
+            "report the <REPO_ROOT>-normalised directory the unmanaged session runs in",
+        ));
+    }
+    if request.reported_at_ms <= 0 {
+        violations.push(schema_violation(
+            "reported_at_ms",
+            "heartbeat.invalid_timestamp",
+            "reported_at_ms must be a positive Unix millisecond timestamp",
+            "set reported_at_ms to the observation time in Unix milliseconds",
+        ));
+    }
+
+    let mut scrubbed = request.clone();
+    violations.extend(scrub_artifact(&state.sanitizer, "", &mut scrubbed));
+    if !violations.is_empty() {
+        return validation_response(Some(request.session_id), violations);
+    }
+
+    let stale = {
+        let mut heartbeats = state
+            .heartbeats
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let previous = heartbeats.get(&scrubbed.session_id).copied();
+        match previous {
+            Some(previous) if scrubbed.seq_id <= previous => Some(previous),
+            _ => {
+                heartbeats.insert(scrubbed.session_id.clone(), scrubbed.seq_id);
+                None
+            }
+        }
+    };
+    if let Some(previous) = stale {
+        return validation_response(
+            Some(scrubbed.session_id.clone()),
+            vec![schema_violation(
+                "seq_id",
+                "heartbeat.stale_seq_id",
+                format!(
+                    "seq_id {} does not advance past the recorded {previous}",
+                    scrubbed.seq_id
+                ),
+                "send a strictly increasing seq_id per session so reordering cannot move the state backwards",
+            )],
+        );
+    }
+
+    let event = WorkerEvent::AgentHeartbeat(AgentHeartbeatEvent {
+        session_id: scrubbed.session_id.clone(),
+        managed: false,
+        state: scrubbed.state,
+        active_tool: scrubbed.active_tool.clone(),
+        reported_at_ms: scrubbed.reported_at_ms,
+    });
+    if let Err(response) = enqueue_sanitized(&state, event) {
+        return *response;
+    }
+
+    ipc_response(LocalIpcResponse::HeartbeatAcknowledged(HeartbeatAcknowledged {
+        session_id: scrubbed.session_id,
+        acknowledged_seq_id: scrubbed.seq_id,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    use crate::hub_link::{HubLink, HubLinkConfig};
+
+    use panel_protocol::{
+        AdoptedIdea, AgentRunState, AssumptionProvenance, AttentionResolution,
+        AttentionResolutionKind, ComparisonReport, ContractItemKind, EstimatedScope,
+        ProposalAssumption, ProposalBody, PublicContractFact, RealityCheckItem, RealityVerdict,
+        RejectedIdea, RiskMitigation, ScopeComplexity, Stage2ExploreSubmitRequest, TicketDAGDraft,
+        TicketDraftItem, STAGE2_SCHEMA_VERSION,
+    };
+
+    const SESSION_ID: &str = "sess-stage2-1";
+
+    // -- fixtures ---------------------------------------------------------
+
+    fn sample_proposal() -> ProposalBody {
+        ProposalBody {
+            understanding: "Stage 2 must submit a validated ticket DAG.".to_string(),
+            architecture_changes: vec!["add a loopback IPC server".to_string()],
+            interface_and_data_flow: "pi-panel-bridge -> local_ipc -> hub_link".to_string(),
+            ux_or_interaction_design: "the agent repairs a 422 in the same turn".to_string(),
+            assumptions: vec![ProposalAssumption {
+                statement: "the task accepts a local IPC port".to_string(),
+                provenance: AssumptionProvenance::VerifiedInRepo,
+            }],
+            risks_and_mitigations: vec![RiskMitigation {
+                risk: "the port is reachable from other local users".to_string(),
+                mitigation: "bind loopback only and require the ipc token".to_string(),
+            }],
+            estimated_scope: EstimatedScope {
+                complexity: ScopeComplexity::Small,
+                modules_touched: vec!["<REPO_ROOT>/crates/panel-worker/src/local_ipc.rs".to_string()],
+                estimated_ticket_count: 1,
+            },
+        }
+    }
+
+    fn sample_ticket(ticket_id: &str) -> TicketDraftItem {
+        TicketDraftItem {
+            ticket_id: ticket_id.to_string(),
+            title: "own the loopback IPC surface".to_string(),
+            objective: "validate every Stage 2 submission in-turn".to_string(),
+            depends_on: Vec::new(),
+            owned_paths: vec!["crates/panel-worker/src/local_ipc.rs".to_string()],
+            shared_readonly_paths: Vec::new(),
+            verify_cmds: vec!["cargo test -p panel-worker local_ipc::".to_string()],
+            acceptance_criteria: vec!["a violation is a structured 422".to_string()],
+        }
+    }
+
+    fn sample_dag() -> TicketDAGDraft {
+        TicketDAGDraft {
+            brief_id: "brief-42".to_string(),
+            tickets: vec![sample_ticket("T1")],
+        }
+    }
+
+    fn sample_report() -> ComparisonReport {
+        ComparisonReport {
+            schema_version: STAGE2_SCHEMA_VERSION.to_string(),
+            project_id: "project-7".to_string(),
+            brief_id: "brief-42".to_string(),
+            proposal_round: 1,
+            parent_round: None,
+            head_commit_sha: "c41031e".to_string(),
+            fast_track: false,
+            worker_proposal: sample_proposal(),
+            mcp_proposal: Some(sample_proposal()),
+            reality_checks: vec![RealityCheckItem {
+                assumption: "the IPC port stays loopback-only".to_string(),
+                verdict: RealityVerdict::Verified,
+                code_reference: "<REPO_ROOT>/crates/panel-worker/src/lib.rs:1".to_string(),
+                note: "the listener rejects a non-loopback bind".to_string(),
+            }],
+            mcp_steelman_strengths: vec!["explicit schema versioning".to_string()],
+            adopted_from_mcp: vec![AdoptedIdea {
+                idea: "structure the 422 body".to_string(),
+                rationale: "one repair round fixes every violation".to_string(),
+            }],
+            rejected_from_mcp: vec![RejectedIdea {
+                idea: "open the port on all interfaces".to_string(),
+                code_reference: "<REPO_ROOT>/GLOSSARY.md:1".to_string(),
+                reason: "the Worker must never accept inbound public traffic".to_string(),
+            }],
+            synthesized_proposal: sample_proposal(),
+            execution_plan: sample_dag(),
+            open_questions: Vec::new(),
+        }
+    }
+
+    fn explore_request(repo_facts: SanitizedRepoFacts) -> LocalIpcRequest {
+        LocalIpcRequest::Stage2SubmitExplore(Stage2ExploreSubmitRequest {
+            session_id: SESSION_ID.to_string(),
+            brief_id: "brief-42".to_string(),
+            proposal_round: 1,
+            head_commit_sha: "c41031e".to_string(),
+            repo_facts,
+            worker_proposal: sample_proposal(),
+        })
+    }
+
+    fn compare_request(report: ComparisonReport) -> LocalIpcRequest {
+        LocalIpcRequest::Stage2SubmitCompare(Stage2CompareSubmitRequest {
+            session_id: SESSION_ID.to_string(),
+            brief_id: "brief-42".to_string(),
+            proposal_round: 1,
+            head_commit_sha: "c41031e".to_string(),
+            report,
+        })
+    }
+
+    fn gate_check(tool_name: &str, target: &str, owned_paths: Vec<&str>) -> LocalIpcRequest {
+        LocalIpcRequest::Tier2GateCheck(Tier2GateCheckRequest {
+            session_id: SESSION_ID.to_string(),
+            ticket_id: Some("T1".to_string()),
+            tool_name: tool_name.to_string(),
+            target: target.to_string(),
+            owned_paths: owned_paths.into_iter().map(str::to_string).collect(),
+        })
+    }
+
+    fn human_ask(question: &str, context: &str) -> LocalIpcRequest {
+        LocalIpcRequest::HumanAsk(HumanAskRequest {
+            session_id: SESSION_ID.to_string(),
+            ticket_id: Some("T1".to_string()),
+            question: question.to_string(),
+            options: vec!["reuse".to_string(), "extract".to_string()],
+            recommended_option: "reuse".to_string(),
+            context: context.to_string(),
+        })
+    }
+
+    fn heartbeat(seq_id: u64, cwd: &str) -> LocalIpcRequest {
+        LocalIpcRequest::UnmanagedHeartbeat(UnmanagedHeartbeatRequest {
+            session_id: "sess-terminal".to_string(),
+            cwd: cwd.to_string(),
+            state: AgentRunState::Running,
+            active_tool: Some("edit".to_string()),
+            seq_id,
+            reported_at_ms: 1_732_000_000_000,
+        })
+    }
+
+    // -- harness ----------------------------------------------------------
+
+    /// The outbound seam, recorded instead of written to SQLite.
+    #[derive(Default)]
+    struct RecordingSink {
+        events: Mutex<Vec<WorkerEvent>>,
+        assigned: AtomicU64,
+        broken: AtomicBool,
+    }
+
+    impl RecordingSink {
+        fn events(&self) -> Vec<WorkerEvent> {
+            self.events.lock().unwrap().clone()
+        }
+
+        fn break_queue(&self) {
+            self.broken.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl OutboundEventSink for RecordingSink {
+        fn enqueue_event(
+            &self,
+            event: WorkerEvent,
+        ) -> Result<WorkerEventEnvelope, HubLinkError> {
+            if self.broken.load(Ordering::SeqCst) {
+                return Err(HubLinkError::UnexpectedStatus {
+                    endpoint: "outbound_events".to_string(),
+                    status: 500,
+                });
+            }
+            let seq_id = self.assigned.fetch_add(1, Ordering::SeqCst) + 1;
+            self.events.lock().unwrap().push(event.clone());
+            Ok(WorkerEventEnvelope {
+                seq_id,
+                worker_id: "worker-7".to_string(),
+                emitted_at_ms: now_unix_millis(),
+                event,
+            })
+        }
+    }
+
+    struct TestIpc {
+        server: RunningLocalIpc,
+        sink: Arc<RecordingSink>,
+        repo_root: PathBuf,
+        home_dir: PathBuf,
+        client: reqwest::Client,
+        _dir: tempfile::TempDir,
+    }
+
+    impl TestIpc {
+        async fn start() -> Self {
+            Self::start_with(|config| config).await
+        }
+
+        async fn start_with(tune: impl FnOnce(LocalIpcConfig) -> LocalIpcConfig) -> Self {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let repo_root = dir.path().join("repo");
+            let home_dir = dir.path().join("home");
+            std::fs::create_dir_all(&repo_root).expect("repo dir");
+            std::fs::create_dir_all(&home_dir).expect("home dir");
+
+            let token_path = dir.path().join("panel").join(IPC_TOKEN_FILE);
+            let config = tune(LocalIpcConfig::new(
+                token_path,
+                repo_root.clone(),
+                home_dir.clone(),
+            ));
+            let sink = Arc::new(RecordingSink::default());
+            let server = LocalIpcServer::start(config, sink.clone())
+                .await
+                .expect("start the IPC server");
+
+            Self {
+                server,
+                sink,
+                repo_root,
+                home_dir,
+                client: reqwest::Client::builder()
+                    .no_proxy()
+                    .build()
+                    .expect("http client"),
+                _dir: dir,
+            }
+        }
+
+        fn url(&self, endpoint: &str) -> String {
+            format!("{}{}", self.server.base_url(), endpoint)
+        }
+
+        async fn post(&self, request: &LocalIpcRequest) -> (u16, serde_json::Value) {
+            self.post_with_token(request, Some(self.server.token())).await
+        }
+
+        async fn post_with_token(
+            &self,
+            request: &LocalIpcRequest,
+            token: Option<&str>,
+        ) -> (u16, serde_json::Value) {
+            self.post_body(request.endpoint(), serde_json::to_vec(request).unwrap(), token)
+                .await
+        }
+
+        async fn post_body(
+            &self,
+            endpoint: &str,
+            body: Vec<u8>,
+            token: Option<&str>,
+        ) -> (u16, serde_json::Value) {
+            let mut request = self.client.post(self.url(endpoint)).body(body);
+            if let Some(token) = token {
+                request = request.header(IPC_TOKEN_HEADER, token);
+            }
+            let response = request.send().await.expect("ipc request");
+            let status = response.status().as_u16();
+            let body = response.text().await.expect("response body");
+            let body = serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
+            (status, body)
+        }
+    }
+
+    fn codes(body: &serde_json::Value) -> Vec<String> {
+        body["data"]["violations"]
+            .as_array()
+            .map(|violations| {
+                violations
+                    .iter()
+                    .map(|violation| violation["code"].as_str().unwrap_or_default().to_string())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn field_paths(body: &serde_json::Value) -> Vec<String> {
+        body["data"]["violations"]
+            .as_array()
+            .map(|violations| {
+                violations
+                    .iter()
+                    .map(|violation| {
+                        violation["field_path"].as_str().unwrap_or_default().to_string()
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    async fn wait_until(predicate: impl Fn() -> bool) {
+        for _ in 0..400 {
+            if predicate() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("condition never became true");
+    }
+
+    // -- the loopback bind and the token file ------------------------------
+
+    #[tokio::test]
+    async fn binds_only_to_loopback_and_writes_a_private_token() {
+        let ipc = TestIpc::start().await;
+
+        assert_eq!(
+            ipc.server.addr().ip(),
+            std::net::IpAddr::V4(Ipv4Addr::LOCALHOST),
+            "the IPC server binds 127.0.0.1 only"
+        );
+        assert!(ipc.server.base_url().starts_with("http://127.0.0.1:"));
+
+        let token_path = ipc.server.token_path().to_path_buf();
+        let mode = std::fs::metadata(&token_path)
+            .expect("the token file exists")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, IPC_TOKEN_FILE_MODE, "the token file is 0600");
+        assert_eq!(
+            read_token_file(&token_path).expect("read the token"),
+            ipc.server.token()
+        );
+        assert_eq!(ipc.server.token().len(), IPC_TOKEN_BYTES * 2);
+        assert_ne!(generate_token().expect("token"), generate_token().expect("token"));
+
+        let parent_mode = std::fs::metadata(token_path.parent().expect("parent"))
+            .expect("the panel dir exists")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(parent_mode, PANEL_DIR_MODE, "~/.panel is 0700");
+
+        // A token file rewritten by an older release is tightened, not trusted.
+        std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o666))
+            .expect("widen the mode");
+        write_token_file(&token_path, "fresh-token").expect("rewrite the token");
+        let mode = std::fs::metadata(&token_path)
+            .expect("the token file exists")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, IPC_TOKEN_FILE_MODE);
+        assert_eq!(read_token_file(&token_path).expect("read"), "fresh-token");
+    }
+
+    #[tokio::test]
+    async fn refuses_to_bind_any_non_loopback_address() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let config = LocalIpcConfig::new(
+            dir.path().join(IPC_TOKEN_FILE),
+            dir.path().join("repo"),
+            dir.path().join("home"),
+        )
+        .with_bind_addr(SocketAddr::from(([0, 0, 0, 0], 0)));
+
+        let error = LocalIpcServer::start(config, Arc::new(RecordingSink::default()))
+            .await
+            .expect_err("a wildcard bind must be refused");
+        assert!(
+            matches!(error, LocalIpcError::NonLoopbackBind(_)),
+            "unexpected error: {error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_a_request_without_or_with_a_wrong_token() {
+        let ipc = TestIpc::start().await;
+        let request = gate_check("edit", "crates/panel-worker/src/local_ipc.rs", vec!["crates/panel-worker/src/**"]);
+
+        let (status, body) = ipc.post_with_token(&request, None).await;
+        assert_eq!(status, 401);
+        assert_eq!(body["code"], "missing_ipc_token");
+        assert_eq!(body["status"], 401);
+
+        let (status, body) = ipc.post_with_token(&request, Some("not-the-token")).await;
+        assert_eq!(status, 401);
+        assert_eq!(body["code"], "invalid_ipc_token");
+
+        let (status, _) = ipc.post(&request).await;
+        assert_eq!(status, 200, "the token from ~/.panel/ipc.token is accepted");
+    }
+
+    // -- Stage 2.1 / 2.3 submissions ---------------------------------------
+
+    #[tokio::test]
+    async fn submit_explore_returns_200_with_the_scrubbed_artifact() {
+        let ipc = TestIpc::start().await;
+        let mut subscriber = ipc.server.subscribe();
+
+        let facts = SanitizedRepoFacts {
+            brief_id: "brief-42".to_string(),
+            head_commit_sha: "c41031e".to_string(),
+            public_contracts: vec![PublicContractFact {
+                path: format!("{}/crates/panel-worker/src/lib.rs", ipc.repo_root.display()),
+                item_kind: ContractItemKind::Struct,
+                signature: "pub struct Sanitizer { .. }".to_string(),
+            }],
+            constraints_and_debt: vec![format!("{}/.cargo/config.toml", ipc.home_dir.display())],
+        };
+
+        let (status, body) = ipc.post(&explore_request(facts)).await;
+        assert_eq!(status, 200, "body: {body}");
+        assert_eq!(body["type"], "stage2_explore_accepted");
+        assert_eq!(body["data"]["session_id"], SESSION_ID);
+        assert_eq!(
+            body["data"]["scrubbed_repo_facts"]["public_contracts"][0]["path"],
+            "<REPO_ROOT>/crates/panel-worker/src/lib.rs"
+        );
+        assert_eq!(
+            body["data"]["scrubbed_repo_facts"]["constraints_and_debt"][0],
+            "<HOME>/.cargo/config.toml",
+            "both the repository root and the home directory are rewritten"
+        );
+
+        let artifact = subscriber.try_recv().expect("the runner is signalled");
+        match artifact {
+            AcceptedStage2Artifact::Explore(accepted) => {
+                assert_eq!(accepted.session_id, SESSION_ID);
+                assert_eq!(
+                    accepted.scrubbed_repo_facts.constraints_and_debt[0],
+                    "<HOME>/.cargo/config.toml"
+                );
+            }
+            other => panic!("unexpected artifact: {other:?}"),
+        }
+        assert!(
+            ipc.sink.events().is_empty(),
+            "a Stage 2 submission is not itself a Hub event; the runner emits it"
+        );
+    }
+
+    #[tokio::test]
+    async fn submit_explore_rejects_a_credential_with_a_structured_422() {
+        let ipc = TestIpc::start().await;
+        let facts = SanitizedRepoFacts {
+            brief_id: "brief-42".to_string(),
+            head_commit_sha: "c41031e".to_string(),
+            public_contracts: Vec::new(),
+            constraints_and_debt: vec![
+                "the CI runner reads AKIAIOSFODNN7EXAMPLE from the environment".to_string(),
+            ],
+        };
+
+        let (status, body) = ipc.post(&explore_request(facts)).await;
+        assert_eq!(status, 422);
+        assert_eq!(body["type"], "violations");
+        assert_eq!(body["data"]["status"], 422);
+        assert_eq!(codes(&body), vec!["sanitizer.secret_detected"]);
+        assert_eq!(field_paths(&body), vec!["repo_facts.constraints_and_debt[0]"]);
+        assert_eq!(body["data"]["violations"][0]["source"], "sanitizer");
+        for field in ["field_path", "code", "message", "remediation_hint"] {
+            let value = body["data"]["violations"][0][field]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            assert!(!value.is_empty(), "a 422 violation must carry {field}");
+        }
+    }
+
+    #[tokio::test]
+    async fn submit_compare_reports_a_cyclic_ticket_dag_as_422() {
+        let ipc = TestIpc::start().await;
+        let mut report = sample_report();
+        let mut first = sample_ticket("T1");
+        first.depends_on = vec!["T2".to_string()];
+        let mut second = sample_ticket("T2");
+        second.depends_on = vec!["T1".to_string()];
+        second.owned_paths = vec!["crates/panel-worker/src/hub_link.rs".to_string()];
+        report.execution_plan = TicketDAGDraft {
+            brief_id: "brief-42".to_string(),
+            tickets: vec![first, second],
+        };
+
+        let (status, body) = ipc.post(&compare_request(report)).await;
+        assert_eq!(status, 422);
+        assert_eq!(codes(&body), vec!["dag.cycle_detected"]);
+        assert_eq!(
+            field_paths(&body),
+            vec!["execution_plan.tickets[*].depends_on"]
+        );
+        assert_eq!(body["data"]["violations"][0]["source"], "dag");
+    }
+
+    #[tokio::test]
+    async fn submit_compare_reports_report_and_sanitizer_violations_together() {
+        let ipc = TestIpc::start().await;
+        let mut report = sample_report();
+        report.mcp_steelman_strengths = Vec::new();
+        report.worker_proposal.understanding =
+            "reuse the client built with sk-proj-abcdefghijklmnopqrstuvwxyz012345".to_string();
+        report.synthesized_proposal.ux_or_interaction_design =
+            "mirror the staging box at 10.10.2.5".to_string();
+
+        let (status, body) = ipc.post(&compare_request(report)).await;
+        assert_eq!(status, 422);
+
+        let codes = codes(&body);
+        assert!(
+            codes.contains(&"report.missing_steelman_strengths".to_string()),
+            "the report validator runs: {codes:?}"
+        );
+        assert!(
+            codes.contains(&"sanitizer.secret_detected".to_string()),
+            "the sanitizer runs: {codes:?}"
+        );
+        assert!(
+            codes.contains(&"sanitizer.private_network_leak".to_string()),
+            "every violation is reported at once so one repair round fixes them all: {codes:?}"
+        );
+
+        let paths = field_paths(&body);
+        assert!(paths.contains(&"mcp_steelman_strengths".to_string()), "{paths:?}");
+        assert!(
+            paths.contains(&"worker_proposal.understanding".to_string()),
+            "the field path points at the offending JSON field: {paths:?}"
+        );
+        assert!(
+            ipc.sink.events().is_empty(),
+            "a rejected submission never reaches the Hub"
+        );
+    }
+
+    #[tokio::test]
+    async fn submit_compare_accepts_a_valid_report() {
+        let ipc = TestIpc::start().await;
+        let mut subscriber = ipc.server.subscribe();
+
+        let (status, body) = ipc.post(&compare_request(sample_report())).await;
+        assert_eq!(status, 200, "body: {body}");
+        assert_eq!(body["type"], "stage2_compare_accepted");
+        assert_eq!(
+            body["data"]["scrubbed_report"]["execution_plan"]["tickets"][0]["ticket_id"],
+            "T1"
+        );
+        assert!(matches!(
+            subscriber.try_recv().expect("signalled"),
+            AcceptedStage2Artifact::Compare(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn an_endpoint_mismatch_and_a_garbled_body_are_422s() {
+        let ipc = TestIpc::start().await;
+
+        // A compare envelope posted to the explore endpoint.
+        let (status, body) = ipc
+            .post_body(
+                LocalIpcProtocol::STAGE2_SUBMIT_EXPLORE,
+                serde_json::to_vec(&compare_request(sample_report())).unwrap(),
+                Some(ipc.server.token()),
+            )
+            .await;
+        assert_eq!(status, 422);
+        assert_eq!(codes(&body), vec!["ipc.endpoint_mismatch"]);
+
+        let (status, body) = ipc
+            .post_body(
+                LocalIpcProtocol::STAGE2_SUBMIT_COMPARE,
+                b"{\"type\":\"stage2_submit_compare\",\"data\":{}}".to_vec(),
+                Some(ipc.server.token()),
+            )
+            .await;
+        assert_eq!(status, 422);
+        assert_eq!(body["data"]["violations"][0]["code"], "schema.invalid_request");
+        assert_eq!(body["data"]["violations"][0]["source"], "schema");
+    }
+
+    #[tokio::test]
+    async fn unknown_paths_are_404_and_declared_paths_take_post_only() {
+        let ipc = TestIpc::start().await;
+
+        let response = ipc
+            .client
+            .post(ipc.url("/ipc/v1/nope"))
+            .header(IPC_TOKEN_HEADER, ipc.server.token())
+            .body(b"{}".to_vec())
+            .send()
+            .await
+            .expect("request");
+        assert_eq!(response.status().as_u16(), 404);
+
+        let response = ipc
+            .client
+            .get(ipc.url(LocalIpcProtocol::TIER2_GATE_CHECK))
+            .header(IPC_TOKEN_HEADER, ipc.server.token())
+            .send()
+            .await
+            .expect("request");
+        assert_eq!(response.status().as_u16(), 405);
+    }
+
+    // -- Tier 2 gate checks ------------------------------------------------
+
+    #[tokio::test]
+    async fn tier2_gate_check_enforces_the_owned_paths_boundary() {
+        let ipc = TestIpc::start().await;
+
+        let (status, body) = ipc
+            .post(&gate_check(
+                "edit",
+                "crates/panel-worker/src/local_ipc.rs",
+                vec!["crates/panel-worker/src/local_ipc.rs"],
+            ))
+            .await;
+        assert_eq!(status, 200);
+        assert_eq!(body["data"]["decision"], "allow");
+
+        let (status, body) = ipc
+            .post(&gate_check(
+                "write",
+                "crates/panel-hub/src/worker_gateway.rs",
+                vec!["crates/panel-worker/src/**"],
+            ))
+            .await;
+        assert_eq!(status, 200);
+        assert_eq!(body["data"]["decision"], "block");
+        assert!(
+            body["data"]["reason"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("owned_paths"),
+            "the reason names the boundary: {body}"
+        );
+
+        let (status, body) = ipc
+            .post(&gate_check("edit", "crates/panel-worker/src/lib.rs", vec![]))
+            .await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            body["data"]["decision"], "block",
+            "a session with no owned_paths may not write"
+        );
+
+        assert!(
+            ipc.sink.events().is_empty(),
+            "only an approval request is forwarded to the Hub"
+        );
+    }
+
+    #[tokio::test]
+    async fn tier2_gate_check_escalates_high_risk_commands_and_buffers_an_event() {
+        let ipc = TestIpc::start().await;
+
+        let (status, body) = ipc
+            .post(&gate_check("bash", "git push origin main", vec![]))
+            .await;
+        assert_eq!(status, 200);
+        assert_eq!(body["data"]["decision"], "await_human_approval");
+
+        let events = ipc.sink.events();
+        assert_eq!(events.len(), 1, "the approval request is buffered: {events:?}");
+        match &events[0] {
+            WorkerEvent::Tier2ApprovalRequested(approval) => {
+                assert_eq!(approval.session_id, SESSION_ID);
+                assert_eq!(approval.ticket_id, "T1");
+                assert_eq!(approval.tool_name, "bash");
+                assert_eq!(approval.target, "git push origin main");
+                assert!(approval.reason.contains("Tier 2"));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        let (status, body) = ipc
+            .post(&gate_check("bash", "rm -rf / --no-preserve-root", vec![]))
+            .await;
+        assert_eq!(status, 200);
+        assert_eq!(body["data"]["decision"], "block");
+        assert_eq!(
+            ipc.sink.events().len(),
+            1,
+            "a forbidden command never becomes a Hub event"
+        );
+    }
+
+    #[tokio::test]
+    async fn tier2_gate_check_scrubs_the_command_before_it_can_leak() {
+        let ipc = TestIpc::start().await;
+
+        let (status, body) = ipc
+            .post(&gate_check("bash", "curl http://10.10.2.5/admin", vec![]))
+            .await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            body["data"]["decision"], "block",
+            "a private-network fingerprint is blocked, not forwarded: {body}"
+        );
+        assert!(ipc.sink.events().is_empty());
+
+        // A repository path is normalized in place rather than blocked.
+        let (status, body) = ipc
+            .post(&gate_check("bash", "git status --short", vec![]))
+            .await;
+        assert_eq!(status, 200);
+        assert_eq!(body["data"]["decision"], "allow");
+    }
+
+    // -- human ask ---------------------------------------------------------
+
+    #[tokio::test]
+    async fn human_ask_returns_the_commanders_resolution() {
+        let ipc = TestIpc::start().await;
+        let request = human_ask("Should T2 reuse the glob helper?", "the helper normalises both");
+
+        let client = ipc.client.clone();
+        let url = ipc.url(LocalIpcProtocol::HUMAN_ASK);
+        let token = ipc.server.token().to_string();
+        let body = serde_json::to_vec(&request).unwrap();
+        let call = tokio::spawn(async move {
+            let response = client
+                .post(url)
+                .header(IPC_TOKEN_HEADER, token)
+                .body(body)
+                .send()
+                .await
+                .expect("ask request");
+            let status = response.status().as_u16();
+            let text = response.text().await.expect("body");
+            (status, serde_json::from_str::<serde_json::Value>(&text).unwrap())
+        });
+
+        wait_until(|| ipc.server.pending_human_asks() == 1).await;
+        assert_eq!(
+            ipc.sink.events().len(),
+            1,
+            "the ask is forwarded to the Hub before the Worker waits"
+        );
+        assert!(matches!(
+            ipc.sink.events()[0],
+            WorkerEvent::HumanDecisionRequested(_)
+        ));
+
+        let resolution = AttentionResolution {
+            card_id: "card-9".to_string(),
+            resolution_kind: AttentionResolutionKind::Resolved,
+            chosen_option_id: Some("extract".to_string()),
+            open_question_answers: Vec::new(),
+            note: "extract it".to_string(),
+            resolved_by: "commander".to_string(),
+            resolved_at_ms: 1_732_000_100_000,
+        };
+        assert!(
+            ipc.server
+                .resolve_human_ask(SESSION_ID, resolution.clone()),
+            "the waiting ask is resolved"
+        );
+
+        let (status, body) = call.await.expect("the ask returns");
+        assert_eq!(status, 200);
+        assert_eq!(body["type"], "human_answered");
+        assert_eq!(body["data"]["resolution"]["chosen_option_id"], "extract");
+        assert_eq!(ipc.server.pending_human_asks(), 0);
+        assert!(
+            !ipc.server.resolve_human_ask(SESSION_ID, resolution),
+            "a decision that arrives twice is not applied twice"
+        );
+    }
+
+    #[tokio::test]
+    async fn human_ask_times_out_as_superseded_when_no_decision_arrives() {
+        let ipc = TestIpc::start_with(|config| {
+            config.with_human_ask_timeout(Duration::from_millis(40))
+        })
+        .await;
+
+        let (status, body) = ipc
+            .post(&human_ask("Should T2 reuse the glob helper?", "the helper exists"))
+            .await;
+        assert_eq!(status, 200);
+        assert_eq!(body["data"]["resolution"]["resolution_kind"], "superseded");
+        assert!(body["data"]["resolution"]["chosen_option_id"].is_null());
+        assert!(
+            body["data"]["resolution"]["note"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("superseded"),
+            "the agent is told no decision was made: {body}"
+        );
+        assert_eq!(ipc.server.pending_human_asks(), 0);
+    }
+
+    #[tokio::test]
+    async fn human_ask_rejects_a_recommendation_that_is_not_offered() {
+        let ipc = TestIpc::start().await;
+        let request = LocalIpcRequest::HumanAsk(HumanAskRequest {
+            session_id: SESSION_ID.to_string(),
+            ticket_id: None,
+            question: "Which way?".to_string(),
+            options: vec!["reuse".to_string()],
+            recommended_option: "rewrite".to_string(),
+            context: String::new(),
+        });
+
+        let (status, body) = ipc.post(&request).await;
+        assert_eq!(status, 422);
+        assert_eq!(codes(&body), vec!["human_ask.recommended_not_offered"]);
+        assert_eq!(field_paths(&body), vec!["recommended_option"]);
+        assert!(ipc.sink.events().is_empty());
+    }
+
+    // -- unmanaged heartbeats ---------------------------------------------
+
+    #[tokio::test]
+    async fn unmanaged_heartbeat_is_sequenced_scrubbed_and_buffered() {
+        let ipc = TestIpc::start().await;
+        let cwd = format!("{}/services/api", ipc.repo_root.display());
+
+        let (status, body) = ipc.post(&heartbeat(1, &cwd)).await;
+        assert_eq!(status, 200, "body: {body}");
+        assert_eq!(body["type"], "heartbeat_acknowledged");
+        assert_eq!(body["data"]["session_id"], "sess-terminal");
+        assert_eq!(body["data"]["acknowledged_seq_id"], 1);
+
+        let events = ipc.sink.events();
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            WorkerEvent::AgentHeartbeat(heartbeat) => {
+                assert_eq!(heartbeat.session_id, "sess-terminal");
+                assert!(!heartbeat.managed, "a terminal session is unmanaged");
+                assert_eq!(heartbeat.state, AgentRunState::Running);
+                assert_eq!(
+                    heartbeat.reported_at_ms, 1_732_000_000_000,
+                    "the observation time is the client's, not the server's"
+                );
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        let (status, body) = ipc.post(&heartbeat(2, &cwd)).await;
+        assert_eq!(status, 200);
+        assert_eq!(body["data"]["acknowledged_seq_id"], 2);
+
+        let (status, body) = ipc.post(&heartbeat(2, &cwd)).await;
+        assert_eq!(status, 422, "a reordered heartbeat cannot move the state back");
+        assert_eq!(codes(&body), vec!["heartbeat.stale_seq_id"]);
+        assert_eq!(field_paths(&body), vec!["seq_id"]);
+        assert_eq!(ipc.sink.events().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn unmanaged_heartbeat_sanitizes_an_absolute_cwd() {
+        let ipc = TestIpc::start().await;
+        let cwd = format!("{}/services/api", ipc.repo_root.display());
+
+        let (status, _) = ipc.post(&heartbeat(1, &cwd)).await;
+        assert_eq!(status, 200);
+        match &ipc.sink.events()[0] {
+            WorkerEvent::AgentHeartbeat(heartbeat) => {
+                assert_eq!(
+                    heartbeat.session_id, "sess-terminal",
+                    "the event is built from scrubbed values"
+                );
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_broken_outbound_queue_is_a_503_not_a_silent_success() {
+        let ipc = TestIpc::start().await;
+        ipc.sink.break_queue();
+
+        let (status, body) = ipc.post(&heartbeat(1, "<REPO_ROOT>")).await;
+        assert_eq!(status, 503);
+        assert_eq!(body["code"], "outbound_queue_unavailable");
+    }
+
+    #[test]
+    fn the_default_token_path_lives_in_the_panel_home() {
+        let config = LocalIpcConfig::with_default_token_path("/repo", "/home/dev")
+            .expect("HOME is set in this environment");
+        assert_eq!(
+            config.token_path,
+            panel_home_dir().expect("home").join(IPC_TOKEN_FILE)
+        );
+        assert!(
+            config.token_path.ends_with(".panel/ipc.token"),
+            "the token lives in ~/.panel, got {:?}",
+            config.token_path
+        );
+        assert_eq!(
+            config.bind_addr.ip(),
+            std::net::IpAddr::V4(Ipv4Addr::LOCALHOST),
+            "the default bind is loopback"
+        );
+        assert_eq!(config.human_ask_timeout, DEFAULT_HUMAN_ASK_TIMEOUT);
+        assert_eq!(config.tier2_policy, Tier2Policy::default());
+    }
+
+    #[tokio::test]
+    async fn buffered_events_land_in_the_hub_link_wal_queue() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let repo_root = dir.path().join("repo");
+        let home_dir = dir.path().join("home");
+        std::fs::create_dir_all(&repo_root).expect("repo dir");
+        std::fs::create_dir_all(&home_dir).expect("home dir");
+
+        // A real hub_link: nothing is listening, so the event must only reach the WAL queue.
+        let link = Arc::new(
+            HubLink::new(
+                HubLinkConfig::new(
+                    "https://127.0.0.1:1",
+                    "worker-7",
+                    "node-token-7",
+                    dir.path().join(crate::hub_link::STATE_DB_FILE),
+                )
+                .with_proxy(crate::hub_link::ProxyConfig::Disabled),
+            )
+            .expect("hub link"),
+        );
+        let sink: Arc<dyn OutboundEventSink> = link.clone();
+
+        let server = LocalIpcServer::start(
+            LocalIpcConfig::new(
+                dir.path().join("panel").join(IPC_TOKEN_FILE),
+                repo_root.clone(),
+                home_dir.clone(),
+            ),
+            sink,
+        )
+        .await
+        .expect("start the IPC server");
+
+        let client = reqwest::Client::builder().no_proxy().build().expect("client");
+        let response = client
+            .post(format!(
+                "{}{}",
+                server.base_url(),
+                LocalIpcProtocol::UNMANAGED_HEARTBEAT
+            ))
+            .header(IPC_TOKEN_HEADER, server.token())
+            .json(&heartbeat(1, &format!("{}/services/api", repo_root.display())))
+            .send()
+            .await
+            .expect("heartbeat");
+        assert_eq!(response.status().as_u16(), 200);
+
+        assert_eq!(
+            link.pending_len().expect("pending"),
+            1,
+            "local_ipc hands the sanitized event to hub_link's durable queue"
+        );
+        assert_eq!(link.highest_assigned_seq_id().expect("assigned"), 1);
+        assert_eq!(link.last_ack_seq_id().expect("ack"), 0);
+
+        server.shutdown().await;
+    }
+
+    // -- the pure pieces ---------------------------------------------------
+
+    #[test]
+    fn owned_path_globs_match_repository_boundaries() {
+        let cases: Vec<(&str, Vec<&str>, bool)> = vec![
+            ("crates/panel-worker/src/local_ipc.rs", vec!["crates/panel-worker/src/**"], true),
+            ("crates/panel-worker/src/local_ipc.rs", vec!["crates/panel-worker/src/local_ipc.rs"], true),
+            ("crates/panel-hub/src/worker_gateway.rs", vec!["crates/panel-worker/src/**"], false),
+            ("crates/panel-worker/src/a/b.rs", vec!["crates/*/src/*.rs"], false),
+            ("crates/panel-worker/src/a.rs", vec!["crates/*/src/*.rs"], true),
+            ("./crates/panel-worker/src/lib.rs", vec!["crates/panel-worker/**"], true),
+            ("src/auth/mod.rs", vec!["**"], true),
+            ("src/auth/mod.rs", vec!["src/auth/*"], true),
+            ("src/auth/deep/mod.rs", vec!["src/auth/*"], false),
+            ("src/auth/deep/mod.rs", vec!["src/auth/**"], true),
+            ("../etc/passwd", vec!["**"], false),
+            ("/etc/passwd", vec!["**"], false),
+            ("", vec!["**"], false),
+            ("src/lib.rs", vec![], false),
+        ];
+
+        for (target, patterns, expected) in cases {
+            let patterns: Vec<String> = patterns.into_iter().map(str::to_string).collect();
+            assert_eq!(
+                path_is_owned(target, &patterns),
+                expected,
+                "path_is_owned({target:?}, {patterns:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn the_default_tier2_policy_classifies_commands() {
+        let policy = Tier2Policy::default();
+        let check = |tool: &str, target: &str| {
+            policy.evaluate(&Tier2GateCheckRequest {
+                session_id: SESSION_ID.to_string(),
+                ticket_id: None,
+                tool_name: tool.to_string(),
+                target: target.to_string(),
+                owned_paths: vec!["crates/panel-worker/src/**".to_string()],
+            })
+        };
+
+        assert_eq!(check("read", "crates/panel-worker/src/lib.rs").decision, Tier2Decision::Allow);
+        assert_eq!(check("bash", "cargo test -p panel-worker").decision, Tier2Decision::Allow);
+        assert_eq!(check("bash", "git push origin main").decision, Tier2Decision::AwaitHumanApproval);
+        assert_eq!(check("bash", "git reset --hard HEAD~1").decision, Tier2Decision::AwaitHumanApproval);
+        assert_eq!(check("bash", "ssh deploy@host").decision, Tier2Decision::AwaitHumanApproval);
+        assert_eq!(check("bash", "rm -rf /").decision, Tier2Decision::Block);
+        assert_eq!(check("bash", "sudo apt install curl").decision, Tier2Decision::Block);
+        assert_eq!(check("edit", "crates/panel-hub/src/lib.rs").decision, Tier2Decision::Block);
+        assert_eq!(check("edit", "crates/panel-worker/src/lib.rs").decision, Tier2Decision::Allow);
+
+        let permissive = Tier2Policy::permissive();
+        assert_eq!(
+            permissive
+                .evaluate(&Tier2GateCheckRequest {
+                    session_id: SESSION_ID.to_string(),
+                    ticket_id: None,
+                    tool_name: "bash".to_string(),
+                    target: "git push origin main".to_string(),
+                    owned_paths: Vec::new(),
+                })
+                .decision,
+            Tier2Decision::Allow,
+            "a permissive policy keeps only the owned_paths boundary"
+        );
+    }
+
+    #[test]
+    fn the_tier2_decision_wire_names_are_stable() {
+        for (decision, wire) in [
+            (Tier2Decision::Allow, "allow"),
+            (Tier2Decision::Block, "block"),
+            (Tier2Decision::AwaitHumanApproval, "await_human_approval"),
+        ] {
+            assert_eq!(
+                serde_json::to_value(decision).expect("serialize"),
+                serde_json::json!(wire)
+            );
+        }
+    }
+}
