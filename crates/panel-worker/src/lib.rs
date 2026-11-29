@@ -22,6 +22,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -32,8 +33,8 @@ pub mod sanitizer;
 
 pub use baseline_scanner::{BaselineScanError, BaselineScanner};
 pub use hub_link::{
-    backoff_delay, HubLink, HubLinkConfig, HubLinkError, HubLinkState, OutboundEventQueue,
-    OutboundEventSink, ProxyConfig, WorkerGatewayEndpoints,
+    backoff_delay, EmitOutcome, HubLink, HubLinkConfig, HubLinkError, HubLinkState,
+    OutboundEventQueue, OutboundEventSink, ProxyConfig, WorkerGatewayEndpoints,
 };
 pub use local_ipc::{
     LocalIpcConfig, LocalIpcError, LocalIpcServer, RunningLocalIpc, Tier2Decision, Tier2Policy,
@@ -49,7 +50,15 @@ pub use sanitizer::{
 /// keep the IPC token or the offline event buffer, so callers must treat that as fatal rather
 /// than silently falling back to the current directory.
 pub fn panel_home_dir() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
+    panel_home_dir_from(std::env::var_os("HOME"))
+}
+
+/// [`panel_home_dir`] against an explicit `HOME` value.
+///
+/// The environment lookup is split out so both branches — a real home and a `HOME`-less process —
+/// are testable without mutating the test process's environment.
+pub fn panel_home_dir_from(home: Option<OsString>) -> Option<PathBuf> {
+    let home = home?;
     if home.is_empty() {
         return None;
     }

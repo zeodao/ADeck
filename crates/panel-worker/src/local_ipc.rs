@@ -54,7 +54,7 @@ pub use panel_protocol::Tier2Decision;
 pub use panel_protocol::IPC_TOKEN_HEADER;
 
 use crate::hub_link::{HubLinkError, OutboundEventSink};
-use crate::sanitizer::{Sanitizer, SanitizerError};
+use crate::sanitizer::{Sanitizer, SanitizerError, HOME_PLACEHOLDER, REPO_ROOT_PLACEHOLDER};
 use crate::{now_unix_millis, panel_home_dir};
 
 /// The file name of the IPC token inside `~/.panel`.
@@ -77,6 +77,18 @@ pub const DEFAULT_HUMAN_ASK_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// The largest `SanitizedRepoFacts` payload Stage 2.1 may submit (24 KB, per `GLOSSARY.md` §3).
 pub const MAX_SANITIZED_FACTS_BYTES: usize = 24 * 1024;
+
+/// How many accepted Stage 2 artifacts the runner-subscriber channel buffers.
+pub const ACCEPTED_ARTIFACT_CHANNEL_CAPACITY: usize = 32;
+
+/// How many `human/ask` registrations the ask-id channel buffers.
+pub const HUMAN_ASK_CHANNEL_CAPACITY: usize = 32;
+
+/// How many unmanaged sessions the heartbeat ledger tracks before it starts evicting.
+pub const MAX_TRACKED_HEARTBEAT_SESSIONS: usize = 1024;
+
+/// How long a heartbeat session stays in the ledger after its last report.
+pub const HEARTBEAT_SESSION_TTL: Duration = Duration::from_secs(3600);
 
 /// Tools that write to the working tree, and therefore must stay inside `owned_paths`.
 pub const WRITE_TOOLS: &[&str] = &["edit", "write", "create", "multiedit", "apply_patch", "insert"];
@@ -147,6 +159,8 @@ pub enum IpcErrorCode {
     InvalidIpcToken,
     /// The outbound WAL queue refused the event.
     OutboundQueueUnavailable,
+    /// No `explore_compare_runner` is waiting, so an accepted Stage 2 artifact would be lost.
+    NoArtifactSubscriber,
 }
 
 // ---------------------------------------------------------------------------
@@ -345,12 +359,26 @@ impl Tier2Verdict {
     }
 }
 
-/// True when the repository-relative `target` matches at least one `owned_paths` glob.
+/// True when `target` matches at least one `owned_paths` glob.
 ///
 /// `*` and `?` match inside one path segment, `**` matches zero or more whole segments, and an
 /// absolute path or a `..` escape is never owned.
+///
+/// A sanitizer-normalized target is accepted: `GLOSSARY.md` §5 says repository paths travel as
+/// `<REPO_ROOT>/…`, so the placeholder is stripped before the match instead of being treated as an
+/// escape out of the repository. That keeps an in-bounds absolute write path (which the sanitizer
+/// rewrites to `<REPO_ROOT>/crates/...`) allowed rather than falsely blocked.
 pub fn path_is_owned(target: &str, owned_paths: &[String]) -> bool {
-    let normalized = target.trim().trim_start_matches("./");
+    let trimmed = target.trim();
+    if trimmed.starts_with(HOME_PLACEHOLDER) {
+        // A `<HOME>`-normalized path is outside the repository by construction.
+        return false;
+    }
+    let normalized = match trimmed.strip_prefix(REPO_ROOT_PLACEHOLDER) {
+        // `<REPO_ROOT>/crates/x` is the normalized spelling of the in-repo path `crates/x`.
+        Some(rest) => rest.trim_start_matches('/').trim_start_matches("./"),
+        None => trimmed.trim_start_matches("./"),
+    };
     if normalized.is_empty()
         || normalized.starts_with('/')
         || normalized.split('/').any(|segment| segment == "..")
@@ -416,38 +444,156 @@ fn segment_matches(segment: &str, pattern: &str) -> bool {
 // Decisions
 // ---------------------------------------------------------------------------
 
-/// The rendezvous between a waiting `/ipc/v1/human/ask` and the Commander's `DecisionReply`.
-#[derive(Debug, Default)]
+/// The rendezvous between waiting `/ipc/v1/human/ask` requests and the Commander's
+/// `DecisionReply`.
+///
+/// Waiters are keyed by an ask id, not by session, so a second ask from one session cannot
+/// silently replace the first waiter. A resolution for a session goes to that session's oldest
+/// open ask (FIFO); the ask-id channel lets a caller observe registration without polling.
+#[derive(Debug)]
 struct DecisionInbox {
-    pending: Mutex<HashMap<String, oneshot::Sender<AttentionResolution>>>,
+    pending: Mutex<DecisionPending>,
+    ask_events: broadcast::Sender<u64>,
+}
+
+#[derive(Debug, Default)]
+struct DecisionPending {
+    next_ask_id: u64,
+    waiters: std::collections::BTreeMap<u64, (String, oneshot::Sender<AttentionResolution>)>,
+}
+
+impl Default for DecisionInbox {
+    fn default() -> Self {
+        Self {
+            pending: Mutex::new(DecisionPending::default()),
+            ask_events: broadcast::channel(HUMAN_ASK_CHANNEL_CAPACITY).0,
+        }
+    }
 }
 
 impl DecisionInbox {
-    fn register(&self, session_id: &str) -> oneshot::Receiver<AttentionResolution> {
+    fn register(&self, session_id: &str) -> (u64, oneshot::Receiver<AttentionResolution>) {
         let (sender, receiver) = oneshot::channel();
-        self.lock().insert(session_id.to_string(), sender);
-        receiver
+        let ask_id = {
+            let mut pending = self.lock();
+            pending.next_ask_id += 1;
+            let ask_id = pending.next_ask_id;
+            pending
+                .waiters
+                .insert(ask_id, (session_id.to_string(), sender));
+            ask_id
+        };
+        // Announced outside the lock: a receiver must never be able to re-enter this type.
+        let _ = self.ask_events.send(ask_id);
+        (ask_id, receiver)
     }
 
+    /// Delivers `resolution` to the oldest open ask of `session_id`.
     fn resolve(&self, session_id: &str, resolution: AttentionResolution) -> bool {
-        match self.lock().remove(session_id) {
-            Some(sender) => sender.send(resolution).is_ok(),
+        let waiter = {
+            let mut pending = self.lock();
+            let ask_id = pending
+                .waiters
+                .iter()
+                .find(|(_, (owner, _))| owner == session_id)
+                .map(|(ask_id, _)| *ask_id);
+            ask_id.and_then(|ask_id| pending.waiters.remove(&ask_id))
+        };
+        match waiter {
+            Some((_, sender)) => sender.send(resolution).is_ok(),
             None => false,
         }
     }
 
-    fn forget(&self, session_id: &str) {
-        self.lock().remove(session_id);
+    fn forget(&self, ask_id: u64) {
+        self.lock().waiters.remove(&ask_id);
     }
 
     fn waiting(&self) -> usize {
-        self.lock().len()
+        self.lock().waiters.len()
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, oneshot::Sender<AttentionResolution>>> {
+    fn subscribe(&self) -> broadcast::Receiver<u64> {
+        self.ask_events.subscribe()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, DecisionPending> {
         self.pending
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+/// The per-session heartbeat ledger behind `POST /ipc/v1/unmanaged/heartbeat`.
+///
+/// Two jobs at once: reject a heartbeat whose `seq_id` does not advance, and keep the ledger
+/// bounded so a long-lived daemon cannot accumulate one entry per session id forever. Entries
+/// older than [`HEARTBEAT_SESSION_TTL`] are dropped first, then the oldest reports are evicted
+/// until the ledger fits under [`MAX_TRACKED_HEARTBEAT_SESSIONS`].
+///
+/// The trade-off is deliberate: an evicted session loses its sequence history, so a stall it
+/// already reported is accepted again — bounded memory matters more than remembering a session
+/// that has been silent for an hour.
+#[derive(Debug, Default)]
+struct HeartbeatLedger {
+    last_seen: HashMap<String, HeartbeatMark>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct HeartbeatMark {
+    seq_id: u64,
+    reported_at_ms: i64,
+}
+
+impl HeartbeatLedger {
+    /// Records a heartbeat, or reports the `seq_id` already recorded for the session.
+    fn record(
+        &mut self,
+        session_id: &str,
+        seq_id: u64,
+        reported_at_ms: i64,
+    ) -> Result<(), u64> {
+        if let Some(mark) = self.last_seen.get(session_id) {
+            if seq_id <= mark.seq_id {
+                return Err(mark.seq_id);
+            }
+        }
+        self.last_seen.insert(
+            session_id.to_string(),
+            HeartbeatMark {
+                seq_id,
+                reported_at_ms,
+            },
+        );
+        self.prune(reported_at_ms);
+        Ok(())
+    }
+
+    /// Drops stale sessions, then the oldest ones, until the ledger is back under its cap.
+    fn prune(&mut self, now_ms: i64) {
+        if self.last_seen.len() <= MAX_TRACKED_HEARTBEAT_SESSIONS {
+            return;
+        }
+        let ttl_ms = HEARTBEAT_SESSION_TTL.as_millis().min(i64::MAX as u128) as i64;
+        self.last_seen
+            .retain(|_, mark| now_ms.saturating_sub(mark.reported_at_ms) < ttl_ms);
+        while self.last_seen.len() > MAX_TRACKED_HEARTBEAT_SESSIONS {
+            let oldest = self
+                .last_seen
+                .iter()
+                .min_by_key(|(_, mark)| mark.reported_at_ms)
+                .map(|(session_id, _)| session_id.clone());
+            match oldest {
+                Some(session_id) => {
+                    self.last_seen.remove(&session_id);
+                }
+                None => break,
+            }
+        }
+    }
+
+    fn tracked(&self) -> usize {
+        self.last_seen.len()
     }
 }
 
@@ -503,7 +649,17 @@ impl LocalIpcConfig {
         repo_root: impl Into<PathBuf>,
         home_dir: impl Into<PathBuf>,
     ) -> Option<Self> {
-        let token_path = panel_home_dir()?.join(IPC_TOKEN_FILE);
+        Self::with_default_token_path_in(panel_home_dir(), repo_root, home_dir)
+    }
+
+    /// [`Self::with_default_token_path`] against an explicit panel directory, so both the "has a
+    /// `HOME`" and the "`HOME`-less process" branches are testable.
+    pub fn with_default_token_path_in(
+        panel_dir: Option<PathBuf>,
+        repo_root: impl Into<PathBuf>,
+        home_dir: impl Into<PathBuf>,
+    ) -> Option<Self> {
+        let token_path = panel_dir?.join(IPC_TOKEN_FILE);
         Some(Self::new(token_path, repo_root, home_dir))
     }
 
@@ -539,7 +695,7 @@ struct IpcState {
     outbound: Arc<dyn OutboundEventSink>,
     decisions: Arc<DecisionInbox>,
     accepted: broadcast::Sender<AcceptedStage2Artifact>,
-    heartbeats: Arc<Mutex<HashMap<String, u64>>>,
+    heartbeats: Arc<Mutex<HeartbeatLedger>>,
     human_ask_timeout: Duration,
 }
 
@@ -549,6 +705,7 @@ pub struct RunningLocalIpc {
     token: String,
     token_path: PathBuf,
     decisions: Arc<DecisionInbox>,
+    heartbeats: Arc<Mutex<HeartbeatLedger>>,
     accepted: broadcast::Sender<AcceptedStage2Artifact>,
     shutdown: Option<oneshot::Sender<()>>,
     join: tokio::task::JoinHandle<()>,
@@ -601,6 +758,25 @@ impl RunningLocalIpc {
         self.decisions.waiting()
     }
 
+    /// How many unmanaged sessions the heartbeat ledger currently tracks.
+    ///
+    /// The ledger is bounded by [`MAX_TRACKED_HEARTBEAT_SESSIONS`]; this accessor is how the
+    /// daemon's diagnostics (and the bound's own test) observe it.
+    pub fn tracked_heartbeat_sessions(&self) -> usize {
+        self.heartbeats
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .tracked()
+    }
+
+    /// Subscribes to the ask ids of newly registered `/ipc/v1/human/ask` requests.
+    ///
+    /// The daemon uses it to log an incoming ask; a test uses it to wait for registration
+    /// deterministically instead of polling `pending_human_asks`.
+    pub fn subscribe_human_asks(&self) -> broadcast::Receiver<u64> {
+        self.decisions.subscribe()
+    }
+
     /// Subscribes to the accepted Stage 2 artifacts, for `explore_compare_runner`.
     pub fn subscribe(&self) -> broadcast::Receiver<AcceptedStage2Artifact> {
         self.accepted.subscribe()
@@ -645,8 +821,9 @@ impl LocalIpcServer {
             source,
         })?;
 
-        let (accepted_tx, _) = broadcast::channel(32);
+        let (accepted_tx, _) = broadcast::channel(ACCEPTED_ARTIFACT_CHANNEL_CAPACITY);
         let decisions = Arc::new(DecisionInbox::default());
+        let heartbeats = Arc::new(Mutex::new(HeartbeatLedger::default()));
         let state = IpcState {
             token: Arc::new(token.clone()),
             sanitizer: config.sanitizer,
@@ -654,7 +831,7 @@ impl LocalIpcServer {
             outbound,
             decisions: Arc::clone(&decisions),
             accepted: accepted_tx.clone(),
-            heartbeats: Arc::new(Mutex::new(HashMap::new())),
+            heartbeats: Arc::clone(&heartbeats),
             human_ask_timeout: config.human_ask_timeout,
         };
 
@@ -673,6 +850,7 @@ impl LocalIpcServer {
             token,
             token_path: config.token_path,
             decisions,
+            heartbeats,
             accepted: accepted_tx,
             shutdown: Some(shutdown_tx),
             join,
@@ -709,7 +887,7 @@ async fn require_token(State(state): State<IpcState>, request: Request, next: Ne
                 IPC_TOKEN_HEADER
             ),
         ),
-        Some(presented) if presented != state.token.as_str() => error_response(
+        Some(presented) if !tokens_match(presented, state.token.as_str()) => error_response(
             StatusCode::UNAUTHORIZED,
             IpcErrorCode::InvalidIpcToken,
             format!(
@@ -719,6 +897,23 @@ async fn require_token(State(state): State<IpcState>, request: Request, next: Ne
         ),
         Some(_) => next.run(request).await,
     }
+}
+
+/// Compares the presented token with the daemon's, without an early exit on the first mismatch.
+///
+/// `panel_protocol::ipc` sanctions comparing the header verbatim, and this still does; the XOR
+/// accumulation only removes the timing signal that a byte-by-byte `!=` leaks over a 256-bit
+/// shared secret. The lengths are compared first because they are the one thing a local attacker
+/// can already observe from the token file's size-independent format.
+fn tokens_match(presented: &str, expected: &str) -> bool {
+    let presented = presented.as_bytes();
+    let expected = expected.as_bytes();
+    let mut difference = presented.len() ^ expected.len();
+    for (index, expected_byte) in expected.iter().enumerate() {
+        let presented_byte = presented.get(index).copied().unwrap_or_default();
+        difference |= usize::from(presented_byte ^ expected_byte);
+    }
+    difference == 0
 }
 
 fn error_response(status: StatusCode, code: IpcErrorCode, message: String) -> Response {
@@ -897,9 +1092,12 @@ async fn handle_explore(state: IpcState, request: Stage2ExploreSubmitRequest) ->
         scrubbed_repo_facts: repo_facts,
         scrubbed_worker_proposal: proposal,
     };
-    let _ = state
-        .accepted
-        .send(AcceptedStage2Artifact::Explore(Arc::new(accepted.clone())));
+    if let Err(response) = publish_accepted(
+        &state,
+        AcceptedStage2Artifact::Explore(Arc::new(accepted.clone())),
+    ) {
+        return *response;
+    }
     ipc_response(LocalIpcResponse::Stage2ExploreAccepted(accepted))
 }
 
@@ -986,9 +1184,12 @@ async fn handle_compare(state: IpcState, request: Stage2CompareSubmitRequest) ->
         session_id: request.session_id,
         scrubbed_report: report,
     };
-    let _ = state
-        .accepted
-        .send(AcceptedStage2Artifact::Compare(Arc::new(accepted.clone())));
+    if let Err(response) = publish_accepted(
+        &state,
+        AcceptedStage2Artifact::Compare(Arc::new(accepted.clone())),
+    ) {
+        return *response;
+    }
     ipc_response(LocalIpcResponse::Stage2CompareAccepted(accepted))
 }
 
@@ -1026,9 +1227,11 @@ async fn handle_gate_check(state: IpcState, request: Tier2GateCheckRequest) -> R
         return validation_response(Some(request.session_id), violations);
     }
 
-    // The gate check is a policy *decision*, not a submission: a command that carries a
+    // The gate check is a policy *decision*, not a submission, so a command that carries a
     // credential or a private-network fingerprint is blocked outright (it must never become an
-    // outbound event), while path normalization is applied transparently.
+    // outbound event). Paths are still scrubbed first: `path_is_owned` strips the `<REPO_ROOT>`
+    // placeholder again, so an in-repo absolute path keeps matching the ticket's globs instead of
+    // being reported as out of bounds.
     let mut scrubbed = request.clone();
     let leaks = scrub_artifact(&state.sanitizer, "", &mut scrubbed);
     if !leaks.is_empty() {
@@ -1071,6 +1274,33 @@ async fn handle_gate_check(state: IpcState, request: Tier2GateCheckRequest) -> R
         decision: verdict.decision,
         reason: verdict.reason,
     }))
+}
+
+/// Hands an accepted Stage 2 artifact to the waiting `explore_compare_runner`.
+///
+/// A channel with no receiver means the submission would be acknowledged and then dropped, so
+/// that case answers `503` instead of a `200 OK` the Work PC cannot honour.
+fn publish_accepted(
+    state: &IpcState,
+    artifact: AcceptedStage2Artifact,
+) -> Result<(), Box<Response>> {
+    if state.accepted.receiver_count() == 0 {
+        return Err(Box::new(error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            IpcErrorCode::NoArtifactSubscriber,
+            format!(
+                "no explore_compare_runner is waiting for a Stage 2 artifact, so the submission would be lost;                  retry once the runner has subscribed to the worker's local_ipc channel on {}",
+                IPC_TOKEN_HEADER
+            ),
+        )));
+    }
+    state.accepted.send(artifact).map(|_| ()).map_err(|_| {
+        Box::new(error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            IpcErrorCode::NoArtifactSubscriber,
+            "the Stage 2 runner dropped its subscription before the artifact was delivered".to_string(),
+        ))
+    })
 }
 
 /// Buffers one outbound event, which must already be built from scrubbed values.
@@ -1145,7 +1375,7 @@ async fn handle_human_ask(state: IpcState, request: HumanAskRequest) -> Response
         return validation_response(Some(request.session_id), violations);
     }
 
-    let receiver = state.decisions.register(&scrubbed.session_id);
+    let (ask_id, receiver) = state.decisions.register(&scrubbed.session_id);
     let event = WorkerEvent::HumanDecisionRequested(
         HumanDecisionRequestedEvent {
             session_id: scrubbed.session_id.clone(),
@@ -1160,14 +1390,14 @@ async fn handle_human_ask(state: IpcState, request: HumanAskRequest) -> Response
         },
     );
     if let Err(response) = enqueue_sanitized(&state, event) {
-        state.decisions.forget(&scrubbed.session_id);
+        state.decisions.forget(ask_id);
         return *response;
     }
 
     let resolution = match tokio::time::timeout(state.human_ask_timeout, receiver).await {
         Ok(Ok(resolution)) => resolution,
         Ok(Err(_)) | Err(_) => {
-            state.decisions.forget(&scrubbed.session_id);
+            state.decisions.forget(ask_id);
             unanswered_resolution(&scrubbed.session_id, state.human_ask_timeout)
         }
     };
@@ -1233,21 +1463,18 @@ async fn handle_heartbeat(state: IpcState, request: UnmanagedHeartbeatRequest) -
         return validation_response(Some(request.session_id), violations);
     }
 
-    let stale = {
+    let recorded = {
         let mut heartbeats = state
             .heartbeats
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let previous = heartbeats.get(&scrubbed.session_id).copied();
-        match previous {
-            Some(previous) if scrubbed.seq_id <= previous => Some(previous),
-            _ => {
-                heartbeats.insert(scrubbed.session_id.clone(), scrubbed.seq_id);
-                None
-            }
-        }
+        heartbeats.record(
+            &scrubbed.session_id,
+            scrubbed.seq_id,
+            scrubbed.reported_at_ms,
+        )
     };
-    if let Some(previous) = stale {
+    if let Err(previous) = recorded {
         return validation_response(
             Some(scrubbed.session_id.clone()),
             vec![schema_violation(
@@ -1575,14 +1802,30 @@ mod tests {
             .unwrap_or_default()
     }
 
-    async fn wait_until(predicate: impl Fn() -> bool) {
-        for _ in 0..400 {
-            if predicate() {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        panic!("condition never became true");
+    /// Posts `request` as one detached HTTP call, so the test can answer it while it waits.
+    fn spawn_post(
+        ipc: &TestIpc,
+        request: &LocalIpcRequest,
+    ) -> tokio::task::JoinHandle<(u16, serde_json::Value)> {
+        let client = ipc.client.clone();
+        let url = ipc.url(request.endpoint());
+        let token = ipc.server.token().to_string();
+        let body = serde_json::to_vec(request).expect("serialise the request");
+        tokio::spawn(async move {
+            let response = client
+                .post(url)
+                .header(IPC_TOKEN_HEADER, token)
+                .body(body)
+                .send()
+                .await
+                .expect("ipc request");
+            let status = response.status().as_u16();
+            let text = response.text().await.expect("response body");
+            (
+                status,
+                serde_json::from_str::<serde_json::Value>(&text).unwrap_or(serde_json::Value::Null),
+            )
+        })
     }
 
     // -- the loopback bind and the token file ------------------------------
@@ -1828,6 +2071,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_stage2_submission_without_a_waiting_runner_is_a_503() {
+        let ipc = TestIpc::start().await;
+
+        let (status, body) = ipc.post(&compare_request(sample_report())).await;
+        assert_eq!(
+            status, 503,
+            "an accepted artifact nobody is waiting for would be lost: {body}"
+        );
+        assert_eq!(body["code"], "no_artifact_subscriber");
+        assert_eq!(body["status"], 503);
+
+        // Once a runner subscribes the same submission succeeds.
+        let mut subscriber = ipc.server.subscribe();
+        let (status, _) = ipc.post(&compare_request(sample_report())).await;
+        assert_eq!(status, 200);
+        assert!(matches!(
+            subscriber.try_recv().expect("delivered"),
+            AcceptedStage2Artifact::Compare(_)
+        ));
+    }
+
+    #[tokio::test]
     async fn an_endpoint_mismatch_and_a_garbled_body_are_422s() {
         let ipc = TestIpc::start().await;
 
@@ -1983,31 +2248,57 @@ mod tests {
         assert_eq!(body["data"]["decision"], "allow");
     }
 
+    #[tokio::test]
+    async fn tier2_gate_check_allows_an_absolute_in_repo_write_path() {
+        let ipc = TestIpc::start().await;
+        let owned = vec!["crates/panel-worker/src/**"];
+
+        // The bridge reports what the tool sees: an absolute path inside the repository.
+        let absolute = format!(
+            "{}/crates/panel-worker/src/local_ipc.rs",
+            ipc.repo_root.display()
+        );
+        let (status, body) = ipc.post(&gate_check("edit", &absolute, owned.clone())).await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            body["data"]["decision"], "allow",
+            "an in-bounds absolute path must not be blocked: {body}"
+        );
+        assert!(ipc.sink.events().is_empty());
+
+        // A path the sanitizer already normalized stays in bounds too.
+        let (status, body) = ipc
+            .post(&gate_check(
+                "edit",
+                "<REPO_ROOT>/crates/panel-worker/src/lib.rs",
+                owned.clone(),
+            ))
+            .await;
+        assert_eq!(status, 200);
+        assert_eq!(body["data"]["decision"], "allow", "{body}");
+
+        // An absolute path outside the ticket's globs is still blocked.
+        let outside = format!("{}/crates/panel-hub/src/lib.rs", ipc.repo_root.display());
+        let (status, body) = ipc.post(&gate_check("edit", &outside, owned)).await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            body["data"]["decision"], "block",
+            "an absolute path outside owned_paths is still out of bounds: {body}"
+        );
+    }
+
     // -- human ask ---------------------------------------------------------
 
     #[tokio::test]
     async fn human_ask_returns_the_commanders_resolution() {
         let ipc = TestIpc::start().await;
         let request = human_ask("Should T2 reuse the glob helper?", "the helper normalises both");
+        let mut asks = ipc.server.subscribe_human_asks();
 
-        let client = ipc.client.clone();
-        let url = ipc.url(LocalIpcProtocol::HUMAN_ASK);
-        let token = ipc.server.token().to_string();
-        let body = serde_json::to_vec(&request).unwrap();
-        let call = tokio::spawn(async move {
-            let response = client
-                .post(url)
-                .header(IPC_TOKEN_HEADER, token)
-                .body(body)
-                .send()
-                .await
-                .expect("ask request");
-            let status = response.status().as_u16();
-            let text = response.text().await.expect("body");
-            (status, serde_json::from_str::<serde_json::Value>(&text).unwrap())
-        });
-
-        wait_until(|| ipc.server.pending_human_asks() == 1).await;
+        let call = spawn_post(&ipc, &request);
+        // Deterministic sync: the inbox announces the ask id, so the test never polls.
+        asks.recv().await.expect("the ask is registered");
+        assert_eq!(ipc.server.pending_human_asks(), 1);
         assert_eq!(
             ipc.sink.events().len(),
             1,
@@ -2042,6 +2333,49 @@ mod tests {
             !ipc.server.resolve_human_ask(SESSION_ID, resolution),
             "a decision that arrives twice is not applied twice"
         );
+    }
+
+    #[tokio::test]
+    async fn two_concurrent_asks_from_one_session_are_both_answered() {
+        let ipc = TestIpc::start().await;
+        let mut asks = ipc.server.subscribe_human_asks();
+
+        let first = spawn_post(&ipc, &human_ask("Reuse the helper?", "the helper exists"));
+        asks.recv().await.expect("the first ask is registered");
+        let second = spawn_post(&ipc, &human_ask("Extract instead?", "the helper is narrow"));
+        asks.recv().await.expect("the second ask is registered");
+        assert_eq!(
+            ipc.server.pending_human_asks(),
+            2,
+            "the second ask must not overwrite the first waiter"
+        );
+
+        let resolution = |option: &str| AttentionResolution {
+            card_id: format!("card-{option}"),
+            resolution_kind: AttentionResolutionKind::Resolved,
+            chosen_option_id: Some(option.to_string()),
+            open_question_answers: Vec::new(),
+            note: String::new(),
+            resolved_by: "commander".to_string(),
+            resolved_at_ms: 1_732_000_100_000,
+        };
+        assert!(ipc.server.resolve_human_ask(SESSION_ID, resolution("reuse")));
+        assert!(ipc.server.resolve_human_ask(SESSION_ID, resolution("extract")));
+
+        let mut answered = Vec::new();
+        for call in [first, second] {
+            let (status, body) = call.await.expect("the ask returns");
+            assert_eq!(status, 200, "body: {body}");
+            answered.push(
+                body["data"]["resolution"]["chosen_option_id"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
+            );
+        }
+        answered.sort();
+        assert_eq!(answered, vec!["extract", "reuse"]);
+        assert_eq!(ipc.server.pending_human_asks(), 0);
     }
 
     #[tokio::test]
@@ -2126,6 +2460,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_heartbeat_ledger_stays_bounded_and_evicts_the_oldest_session() {
+        let ipc = TestIpc::start().await;
+
+        let mut ledger = HeartbeatLedger::default();
+        for index in 0..(MAX_TRACKED_HEARTBEAT_SESSIONS + 8) {
+            let session_id = format!("sess-{index:04}");
+            let reported_at_ms = 1_732_000_000_000 + index as i64;
+            ledger
+                .record(&session_id, 1, reported_at_ms)
+                .expect("a fresh session is recorded");
+        }
+
+        assert_eq!(
+            ledger.tracked(),
+            MAX_TRACKED_HEARTBEAT_SESSIONS,
+            "the ledger is capped instead of growing with every session id"
+        );
+        assert!(
+            !ledger
+                .last_seen
+                .contains_key("sess-0000"),
+            "the oldest session is the one evicted"
+        );
+        assert!(
+            ledger
+                .last_seen
+                .contains_key(&format!("sess-{:04}", MAX_TRACKED_HEARTBEAT_SESSIONS + 7)),
+            "the newest session is kept"
+        );
+        // A session that is still tracked keeps rejecting a rewound seq_id.
+        assert!(ledger.record("sess-0008", 1, 1_732_000_100_000).is_err());
+        assert_eq!(ipc.server.tracked_heartbeat_sessions(), 0);
+    }
+
+    #[test]
+    fn tokens_are_compared_in_full() {
+        let expected = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        assert!(tokens_match(expected, expected));
+        assert!(!tokens_match("", expected));
+        assert!(
+            !tokens_match(&expected[..expected.len() - 1], expected),
+            "a prefix is not a match"
+        );
+        assert!(
+            !tokens_match(&format!("{expected}0"), expected),
+            "a longer token is not a match"
+        );
+        let mut tampered = expected.to_string();
+        tampered.replace_range(63..64, "e");
+        assert!(!tokens_match(&tampered, expected), "one byte differs");
+    }
+
+    #[tokio::test]
     async fn unmanaged_heartbeat_sanitizes_an_absolute_cwd() {
         let ipc = TestIpc::start().await;
         let cwd = format!("{}/services/api", ipc.repo_root.display());
@@ -2155,16 +2542,28 @@ mod tests {
 
     #[test]
     fn the_default_token_path_lives_in_the_panel_home() {
-        let config = LocalIpcConfig::with_default_token_path("/repo", "/home/dev")
-            .expect("HOME is set in this environment");
+        let panel_dir = crate::panel_home_dir_from(Some(std::ffi::OsString::from("/home/dev")))
+            .expect("a HOME yields the panel directory");
+        assert!(
+            crate::panel_home_dir_from(None).is_none(),
+            "a HOME-less process has no panel directory to offer"
+        );
+
+        let config = LocalIpcConfig::with_default_token_path_in(Some(panel_dir), "/repo", "/home/dev")
+            .expect("a panel directory yields the default token path");
         assert_eq!(
             config.token_path,
-            panel_home_dir().expect("home").join(IPC_TOKEN_FILE)
+            PathBuf::from("/home/dev/.panel").join(IPC_TOKEN_FILE)
         );
         assert!(
             config.token_path.ends_with(".panel/ipc.token"),
             "the token lives in ~/.panel, got {:?}",
             config.token_path
+        );
+        assert_eq!(config.sanitizer.config().repo_root, PathBuf::from("/repo"));
+        assert!(
+            LocalIpcConfig::with_default_token_path_in(None, "/repo", "/home/dev").is_none(),
+            "without a HOME there is nowhere private to write the token"
         );
         assert_eq!(
             config.bind_addr.ip(),
@@ -2253,6 +2652,12 @@ mod tests {
             ("/etc/passwd", vec!["**"], false),
             ("", vec!["**"], false),
             ("src/lib.rs", vec![], false),
+            // A sanitizer-normalized target stays in bounds; GLOSSARY.md §5 makes the placeholder
+            // the canonical form of a repository path.
+            ("<REPO_ROOT>/crates/panel-worker/src/lib.rs", vec!["crates/panel-worker/**"], true),
+            ("<REPO_ROOT>/crates/panel-hub/src/lib.rs", vec!["crates/panel-worker/**"], false),
+            ("<REPO_ROOT>", vec!["**"], false),
+            ("<HOME>/.cargo/config.toml", vec!["**"], false),
         ];
 
         for (target, patterns, expected) in cases {

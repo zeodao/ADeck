@@ -14,7 +14,9 @@
 //!   (`panel-protocol::wire` documents the `(worker_id, seq_id)` dedupe).
 //! * [`HubLink`] — the lifecycle: [`HubLink::reconnect`] sends `POST /api/v1/worker/reconcile`
 //!   first and only then drains the queue in ascending `seq_id` order, [`HubLink::poll`] holds the
-//!   25s long poll, and [`HubLink::emit`] saves-then-sends.
+//!   25s long poll, [`HubLink::emit`] saves-then-sends, and [`HubLink::run`] drives the whole
+//!   `Connecting → Active → BackoffRetry` machine — concurrent long poll and periodic flush — until
+//!   a shutdown future resolves.
 //!
 //! Vocabulary follows `GLOSSARY.md` §5: the Worker keeps a **Reconcile Snapshot** of the sessions
 //! it is actually running, and replays its **WAL event buffer** in order after a reconnect.
@@ -30,6 +32,7 @@ use panel_protocol::{
 use reqwest::StatusCode;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc;
 
 use crate::{now_unix_millis, panel_home_dir};
 
@@ -73,6 +76,28 @@ pub const BACKOFF_BASE: Duration = Duration::from_millis(500);
 
 /// Backoff ceiling for the `BackoffRetry` state.
 pub const BACKOFF_CAP: Duration = Duration::from_secs(30);
+
+/// The highest exponent the backoff schedule uses, so `1u64 << exponent` never overflows and the
+/// cap is reached long before the shift stops making sense.
+pub const BACKOFF_MAX_EXPONENT: u32 = 16;
+
+/// The jitter window, as a fraction of the capped delay: `capped / BACKOFF_JITTER_DIVISOR`.
+pub const BACKOFF_JITTER_DIVISOR: u64 = 4;
+
+/// How many upload batches one reconnect drain may send before it declares the Hub stalled.
+///
+/// A compliant Hub acknowledges everything it applied, so a drain needs one batch per
+/// [`DEFAULT_FLUSH_BATCH_SIZE`] of backlog; this cap only exists to bound a pathological peer.
+pub const MAX_RECONNECT_DRAIN_BATCHES: usize = 256;
+
+/// How often the `Active` state retries the WAL queue even when no new event was emitted.
+pub const DEFAULT_FLUSH_INTERVAL: Duration = Duration::from_secs(2);
+
+/// How long `Active` pauses after the Hub answers a poll with nothing.
+///
+/// A compliant Hub holds the poll for [`DEFAULT_POLL_TIMEOUT`], so this only matters against a Hub
+/// that answers `204` immediately: without the pause the driver would spin.
+pub const POLL_IDLE_INTERVAL: Duration = Duration::from_millis(250);
 
 /// The `Authorization` scheme the Hub expects on every Worker request.
 pub const NODE_TOKEN_SCHEME: &str = "Bearer";
@@ -149,6 +174,8 @@ pub struct HubLinkConfig {
     pub connect_timeout: Duration,
     /// How many buffered events one upload batch carries.
     pub flush_batch_size: usize,
+    /// How often the `Active` state retries the WAL queue without a new event.
+    pub flush_interval: Duration,
 }
 
 impl HubLinkConfig {
@@ -169,6 +196,7 @@ impl HubLinkConfig {
             poll_timeout: DEFAULT_POLL_TIMEOUT,
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             flush_batch_size: DEFAULT_FLUSH_BATCH_SIZE,
+            flush_interval: DEFAULT_FLUSH_INTERVAL,
         }
     }
 
@@ -181,7 +209,18 @@ impl HubLinkConfig {
         worker_id: impl Into<String>,
         node_token: impl Into<String>,
     ) -> Option<Self> {
-        let state_db_path = panel_home_dir()?.join(STATE_DB_FILE);
+        Self::with_default_state_db_in(panel_home_dir(), hub_base_url, worker_id, node_token)
+    }
+
+    /// [`Self::with_default_state_db`] against an explicit panel directory, so both the "has a
+    /// `HOME`" and the "`HOME`-less process" branches are testable.
+    pub fn with_default_state_db_in(
+        panel_dir: Option<PathBuf>,
+        hub_base_url: impl Into<String>,
+        worker_id: impl Into<String>,
+        node_token: impl Into<String>,
+    ) -> Option<Self> {
+        let state_db_path = panel_dir?.join(STATE_DB_FILE);
         Some(Self::new(hub_base_url, worker_id, node_token, state_db_path))
     }
 
@@ -206,6 +245,12 @@ impl HubLinkConfig {
     /// Overrides the upload batch size.
     pub fn with_flush_batch_size(mut self, flush_batch_size: usize) -> Self {
         self.flush_batch_size = flush_batch_size.max(1);
+        self
+    }
+
+    /// Overrides how often the `Active` state retries the WAL queue.
+    pub fn with_flush_interval(mut self, flush_interval: Duration) -> Self {
+        self.flush_interval = flush_interval;
         self
     }
 }
@@ -266,6 +311,18 @@ pub enum HubLinkError {
         /// The endpoint that was attempted.
         endpoint: String,
     },
+    /// The Hub kept answering without retiring any buffered event.
+    ///
+    /// Retrying would re-post the same batch forever, so the link parks itself in
+    /// `BackoffRetry` and reports the highest `seq_id` the Hub had accepted.
+    #[error("hub stopped acknowledging buffered events at seq_id {last_accepted_seq_id}")]
+    StalledAck {
+        /// The Hub's highest accepted `seq_id` when the drain gave up.
+        last_accepted_seq_id: u64,
+    },
+    /// The command consumer was dropped, so there is nobody left to dispatch directives to.
+    #[error("the Hub command consumer was dropped; stopping the link")]
+    CommandConsumerGone,
     /// The Hub's response body did not match the wire contract.
     #[error("hub response for {endpoint} is not valid JSON: {source}")]
     Json {
@@ -314,6 +371,16 @@ pub struct FlushedBatch {
     pub events: Vec<WorkerEventEnvelope>,
     /// The Hub's new `last_ack_seq_id` after applying the batch.
     pub last_accepted_seq_id: u64,
+}
+
+/// What [`HubLink::emit`] did with one event.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EmitOutcome {
+    /// The persisted envelope, carrying the `seq_id` the Hub deduplicates by.
+    pub envelope: WorkerEventEnvelope,
+    /// True when the upload that followed the write succeeded; false when the event is only
+    /// buffered and the next reconnect will replay it.
+    pub delivered: bool,
 }
 
 /// The durable offline buffer: `WorkerEvent`s persisted with a monotonic `seq_id`.
@@ -566,13 +633,13 @@ pub trait OutboundEventSink: Send + Sync {
 /// [`now_unix_millis`] as the seed. The jitter only ever shortens the wait, so a fleet of Workers
 /// that reconnects at once spreads out instead of synchronising on the same instant.
 pub fn backoff_delay(attempt: u32, jitter_seed: u64) -> Duration {
-    let exponent = attempt.min(16);
+    let exponent = attempt.min(BACKOFF_MAX_EXPONENT);
     let base_millis = BACKOFF_BASE.as_millis() as u64;
     let cap_millis = BACKOFF_CAP.as_millis() as u64;
     let capped = base_millis
         .saturating_mul(1u64 << exponent)
         .min(cap_millis);
-    let jitter_window = capped / 4;
+    let jitter_window = capped / BACKOFF_JITTER_DIVISOR;
     let jitter = if jitter_window == 0 {
         0
     } else {
@@ -660,7 +727,9 @@ impl HubLink {
 
         builder = match config.proxy.resolve() {
             Some(url) => {
-                let proxy = reqwest::Proxy::all(&url).map_err(|error| HubLinkError::InvalidProxy {
+                // `Proxy::https` (not `::all`): the Hub is HTTPS-only by contract, so plain-HTTP
+                // requests must never be silently rerouted through the corporate proxy.
+                let proxy = reqwest::Proxy::https(&url).map_err(|error| HubLinkError::InvalidProxy {
                     url: url.clone(),
                     reason: error.to_string(),
                 })?;
@@ -883,17 +952,33 @@ impl HubLink {
         }))
     }
 
-    /// Saves `event` to the WAL queue and best-effort uploads it.
+    /// Saves `event` to the WAL queue and then uploads it.
     ///
     /// A transport failure is deliberately *not* an error here: the event is already durable and
-    /// the next [`Self::reconnect`] replays it. Only a local failure (the queue itself) is
-    /// surfaced, because that is the only case where the event is genuinely at risk.
-    pub async fn emit(&self, event: WorkerEvent) -> Result<WorkerEventEnvelope, HubLinkError> {
+    /// the next [`Self::reconnect`] replays it. Only a local failure (the queue itself) is an
+    /// error, because that is the only case where the event is genuinely at risk. The upload
+    /// result is reported in [`EmitOutcome::delivered`] rather than discarded, so a caller that
+    /// logs cannot confuse a buffered-only event with a delivered one.
+    pub async fn emit(&self, event: WorkerEvent) -> Result<EmitOutcome, HubLinkError> {
         let envelope = self.enqueue(event)?;
-        if self.flush().await.is_ok() {
-            self.set_state(HubLinkState::Active);
+        match self.flush().await {
+            // `Ok(None)` means another task had already drained the queue, i.e. the event is gone
+            // from the buffer because it was accepted.
+            Ok(_) => {
+                self.set_state(HubLinkState::Active);
+                Ok(EmitOutcome {
+                    envelope,
+                    delivered: true,
+                })
+            }
+            Err(_) => {
+                self.set_state(HubLinkState::BackoffRetry { attempt: 0 });
+                Ok(EmitOutcome {
+                    envelope,
+                    delivered: false,
+                })
+            }
         }
-        Ok(envelope)
     }
 
     /// Reconnects: reconcile first, then drain the WAL queue in ascending `seq_id` order.
@@ -912,11 +997,24 @@ impl HubLink {
         };
 
         let mut flushed = Vec::new();
-        let mut last_accepted_seq_id = None;
+        let mut last_accepted_seq_id: Option<u64> = None;
+        let mut batches = 0usize;
         loop {
             match self.flush().await {
                 Ok(Some(batch)) => {
-                    last_accepted_seq_id = Some(batch.last_accepted_seq_id);
+                    batches += 1;
+                    let accepted = batch.last_accepted_seq_id;
+                    // A Hub that answers without retiring any event would make this loop re-post
+                    // the same batch forever, so a non-advancing ack ends the drain instead.
+                    if last_accepted_seq_id.is_some_and(|previous| accepted <= previous)
+                        || batches >= MAX_RECONNECT_DRAIN_BATCHES
+                    {
+                        self.set_state(HubLinkState::BackoffRetry { attempt: 0 });
+                        return Err(HubLinkError::StalledAck {
+                            last_accepted_seq_id: accepted,
+                        });
+                    }
+                    last_accepted_seq_id = Some(accepted);
                     flushed.extend(batch.events);
                 }
                 Ok(None) => break,
@@ -933,6 +1031,91 @@ impl HubLink {
             flushed,
             last_accepted_seq_id,
         })
+    }
+
+    /// Runs the `hub_link` lifecycle until `shutdown` resolves.
+    ///
+    /// `Connecting` (reconcile, then drain the WAL queue) → `Active` (the 25-second long poll and
+    /// the periodic flush run concurrently) → `BackoffRetry` (exponential backoff with jitter) →
+    /// `Connecting` again. Polled directives are delivered on `commands` so the caller keeps
+    /// ownership of dispatch; a slow consumer applies backpressure to the poll instead of
+    /// pausing the flush loop, which is the behaviour an offline buffer needs.
+    pub async fn run<F>(&self, commands: mpsc::Sender<HubCommandEnvelope>, shutdown: F)
+    where
+        F: std::future::Future<Output = ()>,
+    {
+        tokio::pin!(shutdown);
+        let mut attempt: u32 = 0;
+
+        loop {
+            let connected = tokio::select! {
+                _ = &mut shutdown => return,
+                outcome = self.reconnect() => outcome,
+            };
+
+            let failure = match connected {
+                Ok(_) => {
+                    attempt = 0;
+                    tokio::select! {
+                        _ = &mut shutdown => return,
+                        failure = self.serve_until_failure(&commands) => failure,
+                    }
+                }
+                Err(error) => error,
+            };
+
+            // Nobody is left to dispatch directives to, so retrying would only keep polling a Hub
+            // whose answers have nowhere to go.
+            if matches!(failure, HubLinkError::CommandConsumerGone) {
+                return;
+            }
+
+            // `BackoffRetry`: grow the delay with every consecutive failure, then try again.
+            attempt = attempt.saturating_add(1);
+            self.set_state(HubLinkState::BackoffRetry { attempt });
+            let delay = backoff_delay(attempt, now_unix_millis().max(0) as u64);
+            tokio::select! {
+                _ = &mut shutdown => return,
+                _ = tokio::time::sleep(delay) => {}
+            }
+        }
+    }
+
+    /// `Active`: the long poll and the periodic flush loop, whichever fails first.
+    ///
+    /// Returns the failure that ended the `Active` state, so the driver can enter `BackoffRetry`.
+    async fn serve_until_failure(&self, commands: &mpsc::Sender<HubCommandEnvelope>) -> HubLinkError {
+        loop {
+            let failure = tokio::select! {
+                polled = self.poll() => match polled {
+                    Ok(directives) => {
+                        if directives.is_empty() {
+                            tokio::time::sleep(POLL_IDLE_INTERVAL).await;
+                        }
+                        for directive in directives {
+                            if commands.send(directive).await.is_err() {
+                                return HubLinkError::CommandConsumerGone;
+                            }
+                        }
+                        continue;
+                    }
+                    Err(error) => error,
+                },
+                flushed = self.flush_periodically() => match flushed {
+                    Err(error) => error,
+                    Ok(()) => continue,
+                },
+            };
+            return failure;
+        }
+    }
+
+    /// Drains the WAL queue every [`HubLinkConfig::flush_interval`], batch by batch.
+    async fn flush_periodically(&self) -> Result<(), HubLinkError> {
+        loop {
+            tokio::time::sleep(self.config.flush_interval).await;
+            while self.flush().await?.is_some() {}
+        }
     }
 
     /// `GET /api/v1/worker/poll?timeout_s=25`: the long poll for pending Hub commands.
@@ -976,7 +1159,7 @@ mod tests {
     use super::*;
 
     use std::net::SocketAddr;
-    use std::sync::atomic::{AtomicU16, Ordering};
+    use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
     use std::sync::Arc;
 
     use axum::body::Bytes;
@@ -1075,6 +1258,8 @@ mod tests {
         events_status: AtomicU16,
         reconcile_status: AtomicU16,
         poll_status: AtomicU16,
+        /// When non-zero, the stub acknowledges at most this `seq_id` (a Hub that lags behind).
+        events_ack_ceiling: AtomicU64,
         poll_commands: Mutex<Vec<HubCommandEnvelope>>,
     }
 
@@ -1142,12 +1327,20 @@ mod tests {
                     .lock()
                     .unwrap()
                     .extend(batch.events.iter().map(|event| event.seq_id));
+                let highest = batch.highest_seq_id().unwrap_or(0);
+                let ceiling = stub.events_ack_ceiling.load(Ordering::SeqCst);
                 let ack = WorkerEventsAck {
-                    last_accepted_seq_id: batch.highest_seq_id().unwrap_or(0),
+                    last_accepted_seq_id: if ceiling == 0 {
+                        highest
+                    } else {
+                        highest.min(ceiling)
+                    },
                 };
                 (HttpStatus::OK, Json(ack)).into_response()
             }
             ("GET", WorkerGatewayEndpoints::POLL) => {
+                // A real Hub holds the long poll; without this pause a `204` would spin the driver.
+                tokio::time::sleep(Duration::from_millis(10)).await;
                 if stub.status_or(&stub.poll_status, 204) == 204 {
                     return HttpStatus::NO_CONTENT.into_response();
                 }
@@ -1448,7 +1641,14 @@ mod tests {
         .expect("offline link");
         let mut assigned = Vec::new();
         for ticket in ["T1", "T2", "T3"] {
-            assigned.push(offline.emit(sample_status_event(ticket)).await.expect("emit").seq_id);
+            assigned.push(
+                offline
+                    .emit(sample_status_event(ticket))
+                    .await
+                    .expect("emit")
+                    .envelope
+                    .seq_id,
+            );
         }
         assert_eq!(assigned, vec![1, 2, 3]);
         assert_eq!(offline.pending_len().expect("count"), 3);
@@ -1541,6 +1741,132 @@ mod tests {
             "a retry re-sends the same identities, which is what makes ingestion idempotent"
         );
         assert_eq!(hub.accepted_seq_ids(), vec![1, 2]);
+    }
+
+    #[tokio::test]
+    async fn reconnect_gives_up_when_the_hub_acks_behind_the_queue() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let hub = StubHub::spawn().await;
+        let link = hub.link(dir.path(), NODE_TOKEN);
+
+        for ticket in ["T1", "T2", "T3"] {
+            link.enqueue(sample_status_event(ticket)).expect("enqueue");
+        }
+        // A Hub that keeps accepting the batch but only ever retires seq_id 1.
+        hub.stub.events_ack_ceiling.store(1, Ordering::SeqCst);
+
+        let error = link
+            .reconnect()
+            .await
+            .expect_err("a non-advancing ack must end the drain instead of re-posting forever");
+        assert!(
+            matches!(
+                error,
+                HubLinkError::StalledAck {
+                    last_accepted_seq_id: 1
+                }
+            ),
+            "unexpected error: {error:?}"
+        );
+
+        let uploads = hub
+            .requests()
+            .iter()
+            .filter(|request| request.is("POST", WorkerGatewayEndpoints::EVENTS))
+            .count();
+        assert!(
+            uploads <= 2,
+            "the drain stops on the first repeat ack, but sent {uploads} batches"
+        );
+        assert_eq!(
+            link.pending_len().expect("count"),
+            2,
+            "nothing is lost: the unacknowledged events stay buffered"
+        );
+        assert!(
+            matches!(link.state(), HubLinkState::BackoffRetry { .. }),
+            "a stalled hub parks the link in backoff, got {:?}",
+            link.state()
+        );
+    }
+
+    #[tokio::test]
+    async fn the_lifecycle_driver_drains_the_queue_and_delivers_directives() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let hub = StubHub::spawn().await;
+        let link = HubLink::new(
+            hub.config(dir.path(), NODE_TOKEN).with_flush_interval(Duration::from_millis(10)),
+        )
+        .expect("hub link");
+
+        for ticket in ["T1", "T2"] {
+            link.enqueue(sample_status_event(ticket)).expect("enqueue");
+        }
+        hub.stub.poll_status.store(200, Ordering::SeqCst);
+        hub.stub
+            .poll_commands
+            .lock()
+            .unwrap()
+            .push(sample_command("cmd-1"));
+
+        let (commands_tx, mut commands_rx) = tokio::sync::mpsc::channel(8);
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let driver = tokio::spawn(async move {
+            link.run(commands_tx, async move {
+                let _ = shutdown_rx.await;
+            })
+            .await;
+        });
+
+        // The polled directive arrives without polling the stub from the test.
+        let directive = tokio::time::timeout(Duration::from_secs(5), commands_rx.recv())
+            .await
+            .expect("the driver polls the Hub")
+            .expect("the directive is delivered");
+        assert_eq!(directive.cmd_id, "cmd-1");
+        assert_eq!(
+            hub.accepted_seq_ids(),
+            vec![1, 2],
+            "the driver drains the WAL queue during its Connecting step"
+        );
+
+        let _ = shutdown_tx.send(());
+        tokio::time::timeout(Duration::from_secs(5), driver)
+            .await
+            .expect("the driver stops when shutdown resolves")
+            .expect("the driver task joined");
+    }
+
+    #[tokio::test]
+    async fn the_lifecycle_driver_backs_off_instead_of_spinning_on_a_dead_hub() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let link = HubLink::new(
+            HubLinkConfig::new(
+                unused_base_url(),
+                WORKER_ID,
+                NODE_TOKEN,
+                dir.path().join(STATE_DB_FILE),
+            )
+            .with_proxy(ProxyConfig::Disabled),
+        )
+        .expect("offline link");
+        link.enqueue(sample_status_event("T1")).expect("enqueue");
+
+        let (commands_tx, _commands_rx) = tokio::sync::mpsc::channel(1);
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let driver = tokio::spawn(async move {
+            link.run(commands_tx, async move {
+                let _ = shutdown_rx.await;
+            })
+            .await;
+        });
+
+        // Shutdown must be observed while the first backoff sleep is still pending.
+        let _ = shutdown_tx.send(());
+        tokio::time::timeout(Duration::from_secs(5), driver)
+            .await
+            .expect("shutdown interrupts the backoff sleep")
+            .expect("the driver task joined");
     }
 
     #[tokio::test]
@@ -1811,18 +2137,39 @@ mod tests {
 
     #[test]
     fn the_default_state_db_lives_in_the_panel_home() {
-        let config = HubLinkConfig::with_default_state_db("https://hub.example.com", WORKER_ID, NODE_TOKEN)
-            .expect("HOME is set in this environment");
+        let panel_dir = crate::panel_home_dir_from(Some(std::ffi::OsString::from("/home/dev")))
+            .expect("a HOME yields the panel directory");
+        assert_eq!(panel_dir, PathBuf::from("/home/dev/.panel"));
+        assert!(
+            crate::panel_home_dir_from(None).is_none(),
+            "a HOME-less process has no panel directory to offer"
+        );
+
+        let config = HubLinkConfig::with_default_state_db_in(
+            Some(panel_dir),
+            "https://hub.example.com",
+            WORKER_ID,
+            NODE_TOKEN,
+        )
+        .expect("a panel directory yields the default state db");
         assert_eq!(
             config.state_db_path,
-            crate::panel_home_dir()
-                .expect("HOME is set")
-                .join(STATE_DB_FILE)
+            PathBuf::from("/home/dev/.panel").join(STATE_DB_FILE)
         );
         assert!(
             config.state_db_path.ends_with(format!(".panel/{STATE_DB_FILE}")),
             "the offline buffer lives in ~/.panel, got {:?}",
             config.state_db_path
+        );
+        assert!(
+            HubLinkConfig::with_default_state_db_in(
+                None,
+                "https://hub.example.com",
+                WORKER_ID,
+                NODE_TOKEN
+            )
+            .is_none(),
+            "without a HOME there is nowhere durable to buffer events"
         );
         assert_eq!(config.poll_timeout, DEFAULT_POLL_TIMEOUT);
         assert_eq!(config.proxy, ProxyConfig::FromEnvironment);
@@ -1830,18 +2177,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn emit_persists_before_it_sends() {
+    async fn emit_persists_before_it_sends_and_reports_whether_it_left_the_workstation() {
         let dir = tempfile::tempdir().expect("temp dir");
         let hub = StubHub::spawn().await;
         let link = hub.link(dir.path(), NODE_TOKEN);
 
-        let envelope = link.emit(sample_status_event("T1")).await.expect("emit");
-        assert_eq!(envelope.seq_id, 1);
+        let delivered = link.emit(sample_status_event("T1")).await.expect("emit");
+        assert_eq!(delivered.envelope.seq_id, 1);
+        assert!(delivered.delivered, "a reachable Hub accepts the upload");
         assert_eq!(link.pending_len().expect("count"), 0);
         assert_eq!(hub.accepted_seq_ids(), vec![1]);
         assert_eq!(link.state(), HubLinkState::Active);
 
-        // An offline emit keeps the event: durability does not depend on delivery.
+        // An offline emit keeps the event and says so: durability does not depend on delivery,
+        // but the caller is never told a buffered event was delivered.
         let offline = HubLink::new(
             HubLinkConfig::new(
                 unused_base_url(),
@@ -1852,7 +2201,17 @@ mod tests {
             .with_proxy(ProxyConfig::Disabled),
         )
         .expect("offline link");
-        offline.emit(sample_status_event("T2")).await.expect("emit");
+        let buffered = offline.emit(sample_status_event("T2")).await.expect("emit");
+        assert!(
+            !buffered.delivered,
+            "an offline upload must not be reported as delivered"
+        );
+        assert_eq!(buffered.envelope.seq_id, 1);
         assert_eq!(offline.pending_len().expect("count"), 1);
+        assert!(
+            matches!(offline.state(), HubLinkState::BackoffRetry { .. }),
+            "a failed upload parks the link in backoff, got {:?}",
+            offline.state()
+        );
     }
 }
