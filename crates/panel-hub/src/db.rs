@@ -433,8 +433,10 @@ pub struct Stage2Freeze<'a> {
     pub round: u32,
     /// The accepted (optionally Commander-adjusted) ticket graph, stored as the frozen spec.
     pub draft: &'a TicketDAGDraft,
-    /// The instantiated tickets and the status each one starts in.
-    pub tickets: &'a [(TicketSpec, TicketStatus)],
+    /// The instantiated tickets. Every one starts [`TicketStatus::Pending`]; the scheduler's
+    /// topological step ([`Db::mark_tickets_ready`]) is what readies the roots, so a frozen graph has
+    /// exactly one path from "recorded" to "dispatchable".
+    pub tickets: &'a [TicketSpec],
     /// The Commander's approval, recorded on the card in the same transaction.
     pub resolution: &'a AttentionResolution,
     /// Timestamp stamped on the resolved card.
@@ -474,17 +476,6 @@ pub struct EnterAcceptStage<'a> {
     pub bundle: &'a AcceptanceBundle,
     /// The `Stage4SignOff` card the acceptance opens.
     pub card: &'a AttentionCard,
-}
-
-/// One recomputed `attention_cards` ranking, written back by [`Db::record_attention_ranking`].
-#[derive(Debug, Clone, PartialEq)]
-pub struct AttentionRanking {
-    /// The card being ranked.
-    pub card_id: String,
-    /// Its freshly computed ROI score.
-    pub priority_score: f64,
-    /// Its Quick Batch group, when the card is homogeneous with an open sibling.
-    pub batch_group_id: Option<String>,
 }
 
 /// One Stage 2.1 upload to claim.
@@ -1577,7 +1568,9 @@ impl Db {
     ///
     /// The inbox ranks what this returns; a decided or superseded card is never in it, which is
     /// what makes `GET /api/v1/attention-inbox` "only `Open` cards" by construction rather than by
-    /// the handler filtering.
+    /// the handler filtering. The stored `priority_score`/`batch_group_id` columns are the
+    /// create-time values: the ranking is recomputed on every read (it depends on how long a card has
+    /// waited), so it is never written back and a read never writes.
     pub async fn open_attention_cards(&self) -> Result<Vec<AttentionCard>> {
         let rows = sqlx::query(
             "SELECT payload_json, status, resolved_at_ms FROM attention_cards \
@@ -1602,31 +1595,6 @@ impl Db {
         .fetch_all(&self.pool)
         .await?;
         rows.iter().map(card_from_row).collect()
-    }
-
-    /// Write a fresh ROI ranking back onto the cards it was computed from.
-    ///
-    /// The score is recomputed on every inbox read (it depends on how long a card has waited), so
-    /// this is a cache of the last computation rather than a source of truth: the typed columns
-    /// exist so an operator (or a later SQL report) can see what the console saw.
-    pub async fn record_attention_ranking(&self, rankings: &[AttentionRanking]) -> Result<()> {
-        if rankings.is_empty() {
-            return Ok(());
-        }
-        let mut tx = self.pool.begin().await?;
-        for ranking in rankings {
-            sqlx::query(
-                "UPDATE attention_cards SET priority_score = ?, batch_group_id = ? \
-                 WHERE card_id = ?",
-            )
-            .bind(ranking.priority_score)
-            .bind(&ranking.batch_group_id)
-            .bind(&ranking.card_id)
-            .execute(&mut *tx)
-            .await?;
-        }
-        tx.commit().await?;
-        Ok(())
     }
 
     /// Resolve several cards in one transaction; returns how many were still `Open`.
@@ -1655,10 +1623,14 @@ impl Db {
     ///
     /// Approval means four things at once, and a Hub that recorded three of them would be stuck:
     /// the brief reaches [`Stage2SubState::SpecFrozen`], the project advances to
-    /// [`WorkflowStage::Implement`], every ticket of the accepted `TicketDAGDraft` exists with the
-    /// status the scheduler derived, and the Commander's card is closed. The brief write is a
-    /// compare-and-set on `(stage2_substate, active_round)` so a re-delivered approval loses to the
-    /// first one instead of instantiating a second graph.
+    /// [`WorkflowStage::Implement`], every ticket of the accepted `TicketDAGDraft` exists, and the
+    /// Commander's card is closed. The brief write is a compare-and-set on
+    /// `(stage2_substate, active_round)` so a re-delivered approval loses to the first one instead of
+    /// instantiating a second graph.
+    ///
+    /// The callers apply the M1 guards (`Stage2SubState::can_transition_to`,
+    /// `WorkflowStage::can_transition_to`) before calling in; the `WHERE` clauses below narrow to the
+    /// same edges so a write that skipped the guard still cannot land an illegal transition.
     pub async fn freeze_stage2_spec(&self, freeze: Stage2Freeze<'_>) -> Result<bool> {
         let draft_json = serde_json::to_string(freeze.draft).map_err(|source| DbError::Json {
             column: "briefs.frozen_spec_json",
@@ -1693,7 +1665,7 @@ impl Db {
             .execute(&mut *tx)
             .await?;
 
-        for (spec, status) in freeze.tickets {
+        for spec in freeze.tickets {
             let depends_on_json =
                 serde_json::to_string(&spec.depends_on).map_err(|source| DbError::Json {
                     column: "tickets.depends_on_json",
@@ -1713,7 +1685,7 @@ impl Db {
             .bind(freeze.brief_id)
             .bind(depends_on_json)
             .bind(spec_json)
-            .bind(wire(status, "tickets.status")?)
+            .bind(wire(&TicketStatus::Pending, "tickets.status")?)
             .execute(&mut *tx)
             .await?;
         }
@@ -1810,6 +1782,11 @@ impl Db {
     ///
     /// Two concurrent `TicketSucceeded` events (T2 and T3 both unlocking T4) can both decide T4 is
     /// dispatchable; the compare-and-set on `Pending` is what makes exactly one of them dispatch it.
+    ///
+    /// The caller applies `TicketStatus::can_transition_to(Ready)` to every ticket it names — the
+    /// scheduler's topological step does — and the `WHERE status = 'pending'` below narrows to the
+    /// same edge, so this remains the storage half of a guarded transition rather than a second
+    /// transition matrix.
     pub async fn mark_tickets_ready(
         &self,
         brief_id: &str,

@@ -10,7 +10,7 @@
 //! | Route | Shape |
 //! | :--- | :--- |
 //! | `GET /api/v1/worker/poll?timeout_s=25` | `200 [HubCommandEnvelope, …]` or `204 No Content` |
-//! | `POST /api/v1/worker/events` | `WorkerEventBatch` → [`EventsAccepted`] |
+//! | `POST /api/v1/worker/events` | `WorkerEventBatch` → [`EventsAccepted`], then the applied events go to the workflow runtime |
 //! | `POST /api/v1/worker/reconcile` | `ReconcileSnapshot` → `ReconcileDirective` |
 //!
 //! # Why a long poll and not a WebSocket
@@ -65,7 +65,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use panel_protocol::wire::{
     ActiveSessionReport, HubCommand, HubCommandEnvelope, ReconcileDirective, ReconcileSnapshot,
-    SessionScope, WorkerEventBatch,
+    SessionScope, WorkerEventBatch, WorkerEventEnvelope,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -463,7 +463,8 @@ pub async fn poll_commands(
     }
 }
 
-/// `POST /api/v1/worker/events`: retire acknowledged commands and ingest the batch's events.
+/// `POST /api/v1/worker/events`: retire acknowledged commands, ingest the batch's events, and hand
+/// the ones this batch applied to the workflow runtime.
 pub async fn submit_events(
     State(state): State<AppState>,
     node: WorkerNode,
@@ -481,8 +482,53 @@ pub async fn submit_events(
             .expect("a mismatched envelope always yields a rejection");
     }
     match state.gateway.ingest(&batch).await {
-        Ok(accepted) => (StatusCode::OK, Json(accepted)).into_response(),
+        Ok(accepted) => {
+            dispatch_workflow_events(&state, &batch, &accepted).await;
+            (StatusCode::OK, Json(accepted)).into_response()
+        }
         Err(err) => err.into_response(),
+    }
+}
+
+/// Hand every event this batch *applied* to the workflow runtime, in ascending `seq_id` order.
+///
+/// [`WorkerGateway::ingest`] owns delivery and `(worker_id, seq_id)` idempotency; the runtime owns
+/// what each event means ([`crate::web_api::WebRuntime::apply_event`], which routes Stage 2 events
+/// to the [`crate::workflow_engine::WorkflowEngine`] and Stage 3/4 events to the
+/// [`crate::web_api::TicketScheduler`]). Only the events whose `seq_id` this batch actually applied
+/// are replayed into it, so a retried batch cannot advance a stage twice.
+///
+/// A workflow error is logged rather than returned as a response status. The batch is already
+/// durably ingested and `workers.last_ack_seq_id` has already moved past these events, so a `4xx`
+/// or `5xx` here would make the Worker retry a batch the Hub must then *ignore* as a duplicate —
+/// the event could never be re-applied. Each stage step is a compare-and-set, so a step that fails
+/// leaves its state unchanged and recoverable by the next event for that brief.
+///
+/// The dispatch is inline, so the Worker's `200` means "ingested *and* acted on": batches apply in
+/// arrival order and no test or operator has to wait for a background task to see a stage move. The
+/// only slow step inside it is Stage 2.2's `solution-mcp` submission, bounded by
+/// [`crate::mcp_client::McpCallPolicy`]; the minutes-long part of that job is driven in the
+/// background by [`crate::workflow_engine::WorkflowEngine::spawn_driver`].
+async fn dispatch_workflow_events(
+    state: &AppState,
+    batch: &WorkerEventBatch,
+    accepted: &EventsAccepted,
+) {
+    let mut applied: Vec<&WorkerEventEnvelope> = batch
+        .events
+        .iter()
+        .filter(|envelope| accepted.applied_seq_ids.contains(&envelope.seq_id))
+        .collect();
+    applied.sort_by_key(|envelope| envelope.seq_id);
+
+    for envelope in applied {
+        if let Err(error) = state.web.apply_event(&envelope.event).await {
+            eprintln!(
+                "panel-hub: ingested worker event `{}` seq {} but could not apply it: {error}",
+                envelope.event.event_kind(),
+                envelope.seq_id
+            );
+        }
     }
 }
 
@@ -540,6 +586,7 @@ mod tests {
 
     use super::*;
     use crate::auth::AuthConfig;
+    use crate::web_api::HubEvent;
     use crate::{db as storage, router, Db};
     use axum::body::Body;
     use axum::http::{header, Request};
@@ -1089,6 +1136,62 @@ mod tests {
             vec![explore.cmd_id, ticket.cmd_id]
         );
         assert!(decided.reenqueue_commands.is_empty());
+    }
+
+    /// The events route is the only production entry point into the workflow runtime.
+    ///
+    /// `ingest` owns delivery and idempotency; this pins the second half of `POST /worker/events` —
+    /// that an event the Hub has just ingested is also *acted on*, so the Stage 3/4 machine is not
+    /// reachable only from tests. Telemetry is the cheapest observable: the runtime re-publishes it
+    /// on the SSE bus, which the assertion below subscribes to.
+    #[tokio::test]
+    async fn ingested_events_reach_the_workflow_runtime() {
+        let h = harness().await;
+        let mut frames = h.state.events.subscribe();
+
+        let (status, body) = post_events(&h, &batch(&h, &[], &[1])).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(accepted(body).applied_seq_ids, vec![1]);
+
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(5), frames.recv())
+            .await
+            .expect("the runtime publishes a frame")
+            .expect("the bus is open");
+        match frame {
+            HubEvent::AgentTelemetry { heartbeat } => {
+                assert_eq!(heartbeat.session_id, "sess-agent");
+                assert!(heartbeat.managed);
+            }
+            other => panic!("expected the telemetry frame, got {other:?}"),
+        }
+    }
+
+    /// A re-delivered batch is not replayed into the runtime either.
+    #[tokio::test]
+    async fn a_duplicate_event_batch_does_not_reach_the_runtime_twice() {
+        let h = harness().await;
+        let mut frames = h.state.events.subscribe();
+
+        let first = batch(&h, &[], &[1, 2]);
+        let (status, body) = post_events(&h, &first).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (status, body) = post_events(&h, &first).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(accepted(body).applied_seq_ids.is_empty());
+
+        for _ in 0..2 {
+            let frame = tokio::time::timeout(std::time::Duration::from_secs(5), frames.recv())
+                .await
+                .expect("two frames")
+                .expect("the bus is open");
+            assert!(matches!(frame, HubEvent::AgentTelemetry { .. }));
+        }
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), frames.recv())
+                .await
+                .is_err(),
+            "the retried batch published nothing"
+        );
     }
 
     #[test]

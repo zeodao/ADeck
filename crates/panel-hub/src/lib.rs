@@ -314,10 +314,19 @@ impl AppState {
 
     /// Attach the `solution-mcp` client the Stage 2 decisions need, returning the updated state.
     ///
-    /// `panel-hub`'s binary calls this with the deployment's `BlindMcpClient`; a Hub built only for
-    /// Stage 3/4 work (and every test that does not exercise Stage 2 decisions) can skip it.
+    /// The Hub binary attaches it from `PANEL_HUB_SOLUTION_MCP_URL` + `PANEL_HUB_SOLUTION_MCP_TOKEN`
+    /// when both are configured; a Hub without them (and every test that does not decide a Stage 2
+    /// card) leaves it off, and only then does a Stage 2 decision answer
+    /// [`HubError::Stage2EngineUnavailable`].
     pub fn with_stage2_engine(mut self, mcp: BlindMcpClient) -> Self {
         self.web = Arc::new((*self.web).clone().attach_stage2_engine(mcp));
+        self
+    }
+
+    /// Replace the Stage 3/4 scheduler's policy: the Stage 4 target branch and the Phase A/B retry
+    /// budget. The binary sets the branch from `PANEL_HUB_TARGET_BRANCH`.
+    pub fn with_scheduler_config(mut self, config: SchedulerConfig) -> Self {
+        self.web = Arc::new((*self.web).clone().with_scheduler_config(config));
         self
     }
 

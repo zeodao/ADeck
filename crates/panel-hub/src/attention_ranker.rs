@@ -24,6 +24,32 @@
 //! so a week-old card cannot outrank a fresh gate that unblocks the larger half of the DAG — it
 //! only guarantees an old card is never buried forever.
 //!
+//! ## Reconciliation with the module spec
+//!
+//! `docs/specs/m2-panel-hub.md` §Implementation Decisions 1 writes the same score as
+//! `(W_block × N_downstream) + W_stage + W_quick/max(1, T_est_sec) + W_biz + min(W_age_max, α × T_wait_min)`,
+//! with `W_stage`, `W_quick` and `W_biz` as constants. This module implements the *card-scoped* form
+//! of it, and the difference is deliberate:
+//!
+//! * `AttentionPriorityFactors` carries a `stage_weight`, a `quick_win_speed` and a
+//!   `business_priority` **per card**, so the spec's constant weights are the multipliers of those
+//!   factors ([`RankerWeights`]). A constant-only `+ W_stage` cannot satisfy ticket 07's AC4, which
+//!   requires the order to react to cards having different stage weights.
+//! * `quick_win_speed` is the already-inverted decision-speed term: the stage that opens a card
+//!   estimates how long the decision takes and stores `W_quick / max(1, T_est_sec)` there, so the
+//!   ranker needs no per-kind duration table. The value is 1.0 for a one-second confirmation and
+//!   0.2 for a Stage 4 review.
+//!
+//! The spec text is a read-only reference for this ticket and no `docs/adr/` exists to record the
+//! departure, so the reconciliation lives here.
+//!
+//! ## Module-map note
+//!
+//! `docs/architecture.md` assigns the `Implement`-stage topological unlock to `workflow_engine` and
+//! the `N_downstream` count to it as well. Ticket 07's owned paths put both in this crate's
+//! `web_api::TicketScheduler` and here ([`TicketGraph`]); correcting `docs/architecture.md` is a
+//! follow-up outside this ticket's paths, so the map is restated in the modules that own the code.
+//!
 //! # Quick Batch
 //!
 //! Homogeneous `Tier 1` binary/enum cards — same project, same `AttentionKind`, same ordered
@@ -31,6 +57,11 @@
 //! with a single click (`POST /api/v1/attention-inbox/batch-resolve`). A group needs at least two
 //! open members: a lone binary card is just a card, and a `Tier 2` card is never batched because
 //! high-risk operations require individual review (`GLOSSARY.md` §5).
+//!
+//! Membership is also filtered by the caller ([`AttentionRanker::with_batch_filter`]), because a
+//! batch resolves in one transaction and can therefore only carry decisions whose whole effect is
+//! "record the answer". The `web_api` decision router installs that rule; this module only enforces
+//! it.
 //!
 //! # The DAG algebra
 //!
@@ -128,17 +159,21 @@ pub struct AttentionInbox {
     pub batches: Vec<QuickBatch>,
 }
 
-impl AttentionInbox {
-    /// The card ids in inbox order.
-    pub fn card_ids(&self) -> Vec<String> {
-        self.cards.iter().map(|card| card.card_id.clone()).collect()
-    }
-}
+/// Which cards a single Quick Batch click may resolve.
+///
+/// The `web_api` decision router owns the answer (an option that advances a state machine cannot be
+/// applied by the batch's one transaction), so the ranker keeps it as a pluggable rule and groups
+/// nothing but what the caller declares batchable.
+pub type BatchFilter = fn(&AttentionCard) -> bool;
 
 /// The ROI ranker: turns open cards into a deterministic inbox order.
-#[derive(Debug, Clone, Copy, PartialEq)]
+///
+/// `PartialEq`/`Eq` compare the weights only: two rankers are the same ranker when they rank the
+/// same way, whatever function pointer the batch rule happened to be built from.
+#[derive(Debug, Clone, Copy)]
 pub struct AttentionRanker {
     weights: RankerWeights,
+    batchable: BatchFilter,
 }
 
 impl Default for AttentionRanker {
@@ -147,15 +182,27 @@ impl Default for AttentionRanker {
     }
 }
 
+impl PartialEq for AttentionRanker {
+    fn eq(&self, other: &Self) -> bool {
+        self.weights == other.weights
+    }
+}
+
+impl Eq for AttentionRanker {}
+
 impl AttentionRanker {
-    /// A ranker using `weights`.
+    /// A ranker using `weights` that groups every homogeneous `Tier 1` card.
     pub fn new(weights: RankerWeights) -> Self {
-        Self { weights }
+        Self {
+            weights,
+            batchable: |_| true,
+        }
     }
 
-    /// The weights in force.
-    pub fn weights(&self) -> RankerWeights {
-        self.weights
+    /// Restrict Quick Batch membership to the cards `batchable` accepts.
+    pub fn with_batch_filter(mut self, batchable: BatchFilter) -> Self {
+        self.batchable = batchable;
+        self
     }
 
     /// Rank `cards` as of `now_ms`, recomputing every score from the clock and the DAG.
@@ -187,7 +234,7 @@ impl AttentionRanker {
                 .then_with(|| a.card_id.cmp(&b.card_id))
         });
 
-        let mut batches = quick_batches(&ranked);
+        let mut batches = quick_batches(&ranked, self.batchable);
         // A card's group is whatever this read computed, never what a previous read wrote back.
         for card in &mut ranked {
             card.batch_group_id = None;
@@ -223,27 +270,30 @@ impl AttentionRanker {
 
 /// How many tickets `card` transitively blocks.
 ///
-/// A ticket-scoped card unblocks its transitive dependents. A brief-scoped card (a `Stage 2` gate,
-/// a `Stage 4` sign-off) gates the whole DAG, so it is worth every ticket in it. Without a graph the
-/// card's own count stands: the stage that opened it knew the shape of the plan it was asking about.
+/// A ticket-scoped card unblocks its transitive dependents. A `Stage2SpecGate` gates the whole DAG,
+/// so it is worth every ticket in it — the module spec scopes the count to "any ticket or Stage 2
+/// gate", which is exactly these two shapes. Anything else ticket-less (a `Stage4SignOff`, a
+/// `DegradedRecovery`) blocks no ticket and keeps the count the stage that opened it computed, so a
+/// sign-off never advertises unlock leverage it does not have.
 fn downstream_blocked(card: &AttentionCard, graphs: &BTreeMap<String, TicketGraph>) -> u32 {
     let Some(graph) = graphs.get(&card.brief_id).filter(|graph| !graph.is_empty()) else {
         return card.priority.downstream_blocked_count;
     };
     match card.ticket_id.as_deref() {
         Some(ticket_id) => graph.transitive_downstream(ticket_id),
-        None => graph.len() as u32,
+        None if card.kind == AttentionKind::Stage2SpecGate => graph.len() as u32,
+        None => card.priority.downstream_blocked_count,
     }
 }
 
 /// Group the ranked cards into Quick Batches and stamp each member's `batch_group_id`.
 ///
 /// `cards` is in inbox order, so a batch's `card_ids` are too.
-fn quick_batches(cards: &[AttentionCard]) -> Vec<QuickBatch> {
+fn quick_batches(cards: &[AttentionCard], batchable: BatchFilter) -> Vec<QuickBatch> {
     let mut groups: BTreeMap<String, QuickBatch> = BTreeMap::new();
 
     for card in cards {
-        if card.tier != AttentionTier::TierOne || card.options.len() < 2 {
+        if card.tier != AttentionTier::TierOne || card.options.len() < 2 || !batchable(card) {
             continue;
         }
         let group_id = batch_group_id(card);
@@ -325,6 +375,18 @@ impl TicketGraph {
             }
         }
         graph
+    }
+
+    /// Build the graph of a brief from its `tickets` rows.
+    ///
+    /// The scheduler and the inbox both need this exact mapping, so it lives beside the graph rather
+    /// than being rebuilt at every call site.
+    pub fn from_tickets(tickets: &[crate::db::TicketRow]) -> Self {
+        Self::from_dependencies(
+            tickets
+                .iter()
+                .map(|row| (row.ticket_id.clone(), row.depends_on.clone())),
+        )
     }
 
     /// How many tickets the graph holds.
@@ -421,6 +483,15 @@ mod tests {
         }
     }
 
+    /// The card ids of `inbox`, in ranked order.
+    fn ids(inbox: &AttentionInbox) -> Vec<String> {
+        inbox
+            .cards
+            .iter()
+            .map(|card| card.card_id.clone())
+            .collect()
+    }
+
     fn factors(downstream_blocked_count: u32, stage_weight: f32) -> AttentionPriorityFactors {
         AttentionPriorityFactors {
             downstream_blocked_count,
@@ -513,21 +584,37 @@ mod tests {
         );
     }
 
+    /// Ranking is order-independent: the same cards handed over in any order rank identically.
+    ///
+    /// This is what makes the inbox reproducible for `panel-web` and for two Hub processes at once;
+    /// the scores are compared bit for bit, so a hidden `HashMap` iteration order or a floating-point
+    /// summation that depended on arrival order would fail here.
     #[test]
-    fn the_score_is_deterministic_for_the_same_inputs() {
-        let weights = RankerWeights::default();
-        let factors = AttentionPriorityFactors {
-            downstream_blocked_count: 7,
-            stage_weight: 2.0,
-            quick_win_speed: 0.5,
-            business_priority: 0.25,
-            wait_age_ms: 0,
-        };
+    fn the_inbox_does_not_depend_on_the_order_the_cards_arrive_in() {
+        let ranker = AttentionRanker::default();
+        let mut graphs = BTreeMap::new();
+        graphs.insert("brief-diamond".to_string(), diamond());
 
-        assert_eq!(
-            weights.score(&factors, 90_000).to_bits(),
-            weights.score(&factors, 90_000).to_bits()
-        );
+        let cards = vec![
+            card("leveraged", "brief-diamond", factors(3, 1.5)),
+            card("aged", "brief-unknown", factors(0, 1.5)),
+            card("staged", "brief-diamond", factors(1, 3.0)),
+        ];
+        let forward = ranker.rank(cards.clone(), &graphs, 90_000);
+        let reversed = ranker.rank(cards.into_iter().rev().collect::<Vec<_>>(), &graphs, 90_000);
+
+        assert_eq!(ids(&forward), ids(&reversed));
+        let left: Vec<u64> = forward
+            .cards
+            .iter()
+            .map(|card| card.priority_score.to_bits())
+            .collect();
+        let right: Vec<u64> = reversed
+            .cards
+            .iter()
+            .map(|card| card.priority_score.to_bits())
+            .collect();
+        assert_eq!(left, right, "the scores are bit-identical");
     }
 
     // -- inbox ordering ----------------------------------------------------
@@ -545,7 +632,7 @@ mod tests {
             0,
         );
 
-        assert_eq!(inbox.card_ids(), vec!["high", "mid", "low"]);
+        assert_eq!(ids(&inbox), vec!["high", "mid", "low"]);
         assert!(
             inbox.cards[0].priority_score > inbox.cards[1].priority_score
                 && inbox.cards[1].priority_score > inbox.cards[2].priority_score,
@@ -563,7 +650,7 @@ mod tests {
 
         let inbox = ranker.rank(vec![staged, waited], &BTreeMap::new(), 0);
         assert_eq!(
-            inbox.card_ids(),
+            ids(&inbox),
             vec!["staged", "waited"],
             "equal leverage, so the heavier stage wins"
         );
@@ -575,7 +662,7 @@ mod tests {
         old.created_at_ms = 0;
         let inbox = ranker.rank(vec![fresh, old], &BTreeMap::new(), 3_600_000);
         assert_eq!(
-            inbox.card_ids(),
+            ids(&inbox),
             vec!["old", "fresh"],
             "the card that waited an hour outranks the identical fresh one"
         );
@@ -603,7 +690,7 @@ mod tests {
             0,
         );
 
-        assert_eq!(inbox.card_ids(), vec!["open"]);
+        assert_eq!(ids(&inbox), vec!["open"]);
     }
 
     #[test]
@@ -643,6 +730,46 @@ mod tests {
             inbox.cards[0].card_id, "gate",
             "the gate outranks every ticket card"
         );
+    }
+
+    #[test]
+    fn a_stage4_sign_off_blocks_no_ticket_even_when_the_dag_is_frozen() {
+        let ranker = AttentionRanker::default();
+        let mut graphs = BTreeMap::new();
+        graphs.insert("brief-diamond".to_string(), diamond());
+        let mut sign_off = card("sign-off", "brief-diamond", factors(0, 3.0));
+        sign_off.kind = AttentionKind::Stage4SignOff;
+        sign_off.tier = AttentionTier::TierTwo;
+
+        let inbox = ranker.rank(vec![sign_off], &graphs, 0);
+
+        assert_eq!(
+            inbox.cards[0].priority.downstream_blocked_count, 0,
+            "a sign-off blocks nothing, so it must not inherit the graph's size"
+        );
+    }
+
+    #[test]
+    fn a_batch_filter_keeps_engine_owned_decisions_out_of_quick_batches() {
+        let cards = vec![
+            card("owned-a", "brief-1", factors(1, 1.5)),
+            card("owned-b", "brief-1", factors(1, 1.5)),
+        ];
+
+        let open = AttentionRanker::default().rank(cards.clone(), &BTreeMap::new(), 0);
+        assert_eq!(open.batches.len(), 1, "homogeneous cards batch by default");
+
+        let filtered = AttentionRanker::default()
+            .with_batch_filter(|_| false)
+            .rank(cards, &BTreeMap::new(), 0);
+        assert!(
+            filtered.batches.is_empty(),
+            "a filter excludes every card it rejects from every group"
+        );
+        assert!(filtered
+            .cards
+            .iter()
+            .all(|card| card.batch_group_id.is_none()));
     }
 
     // -- Quick Batch -------------------------------------------------------
