@@ -10,9 +10,15 @@ import type {
   AttentionKind,
   AttentionOption,
   AttentionTier,
+  ComparisonReport,
+  OpenQuestion,
+  ProposalBody,
+  RealityCheckItem,
   RepoBaselineFacts,
   RequirementBrief,
   Stage2SubState,
+  TicketDAGDraft,
+  TicketDraftItem,
   TicketSpec,
   TicketStatus,
 } from "../../../../schemas/typescript/panel-protocol";
@@ -203,3 +209,131 @@ export function cardWith(
 
 /** Re-exported so a test can name a stage sub-state without a second import. */
 export type { Stage2SubState, TicketStatus };
+
+/** A `ProposalBody`: the shape all three Stage 2 proposals share. */
+export function proposalBody(overrides: Partial<ProposalBody> = {}): ProposalBody {
+  return {
+    architecture_changes: ["add packages/panel-web/src/views/SpecStudio.tsx"],
+    assumptions: [
+      { provenance: "verified_in_repo", statement: "the Hub streams SSE on /api/v1/events/stream" },
+    ],
+    estimated_scope: {
+      complexity: "medium",
+      estimated_ticket_count: 2,
+      modules_touched: ["packages/panel-web"],
+    },
+    interface_and_data_flow: "views read PanelState; the client posts one decision per card",
+    risks_and_mitigations: [
+      { risk: "a superseded round keeps rendering", mitigation: "gate the report on the sub-state" },
+    ],
+    understanding: "the console needs a conclusion-first Stage 2 review screen",
+    ux_or_interaction_design: "conclusion first, raw proposals behind a drawer",
+    ...overrides,
+  };
+}
+
+/** One `OpenQuestion` the report makes mandatory before the spec can be frozen. */
+export function openQuestion(overrides: Partial<OpenQuestion> = {}): OpenQuestion {
+  return {
+    mandatory: true,
+    options: ["own proposal", "external proposal"],
+    question: "Which proposal owns the DAG?",
+    question_id: "q-owner",
+    ...overrides,
+  };
+}
+
+/** One `RealityCheckItem`; `verdict` is what the stat bar counts. */
+export function realityCheck(
+  overrides: Partial<RealityCheckItem> = {},
+): RealityCheckItem {
+  return {
+    assumption: "the Hub exposes one resolve route",
+    code_reference: "<REPO_ROOT>/crates/panel-hub/src/web_api.rs:2248",
+    note: "the route exists and routes Stage 2 options",
+    verdict: "verified",
+    ...overrides,
+  };
+}
+
+/** One `TicketDraftItem` of a Stage 2 `TicketDAGDraft`. */
+export function ticketDraftItem(overrides: Partial<TicketDraftItem> = {}): TicketDraftItem {
+  return {
+    acceptance_criteria: ["the view renders"],
+    depends_on: [],
+    objective: "deliver the Spec Studio",
+    owned_paths: ["packages/panel-web/src/views/SpecStudio.tsx"],
+    shared_readonly_paths: [],
+    ticket_id: "T1",
+    title: "Spec Studio view",
+    verify_cmds: ["pnpm --filter panel-web test SpecStudio"],
+    ...overrides,
+  };
+}
+
+/** A two-ticket `TicketDAGDraft`, `T2` depending on `T1`. */
+export function ticketDagDraft(overrides: Partial<TicketDAGDraft> = {}): TicketDAGDraft {
+  return {
+    brief_id: "brief-1",
+    tickets: [
+      ticketDraftItem(),
+      ticketDraftItem({
+        depends_on: ["T1"],
+        objective: "wire the view into the shell",
+        owned_paths: ["packages/panel-web/src/App.tsx"],
+        ticket_id: "T2",
+        title: "Shell wiring",
+        verify_cmds: ["pnpm --filter panel-web typecheck"],
+      }),
+    ],
+    ...overrides,
+  };
+}
+
+/** A `ComparisonReport`: the Stage 2.3 artifact the Spec Studio reviews. */
+export function comparisonReport(overrides: Partial<ComparisonReport> = {}): ComparisonReport {
+  return {
+    adopted_from_mcp: [
+      { idea: "render the reality checks as one stat bar", rationale: "cheapest first read" },
+    ],
+    brief_id: "brief-1",
+    execution_plan: ticketDagDraft(),
+    fast_track: false,
+    head_commit_sha: "958c7b4",
+    mcp_proposal: proposalBody({ understanding: "MCP: split review from authoring" }),
+    mcp_steelman_strengths: ["it names the round boundary explicitly"],
+    open_questions: [
+      openQuestion(),
+      openQuestion({
+        options: ["drawer", "second screen"],
+        question: "Where do the raw proposals live?",
+        question_id: "q-drawer",
+      }),
+    ],
+    parent_round: null,
+    project_id: "project-1",
+    proposal_round: 1,
+    reality_checks: [
+      realityCheck(),
+      realityCheck({
+        assumption: "every Stage 2 option is a batch member",
+        verdict: "conflict",
+      }),
+      realityCheck({
+        assumption: "the console may read private source",
+        verdict: "infeasible",
+      }),
+    ],
+    rejected_from_mcp: [
+      {
+        code_reference: "<REPO_ROOT>/crates/panel-hub/src/web_api.rs:1899",
+        idea: "post each Stage 2 decision to its own route",
+        reason: "the Hub owns exactly one resolve route",
+      },
+    ],
+    schema_version: "1",
+    synthesized_proposal: proposalBody(),
+    worker_proposal: proposalBody({ understanding: "Worker: one screen with tabs" }),
+    ...overrides,
+  };
+}
