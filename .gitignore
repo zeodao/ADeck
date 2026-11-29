@@ -1,3 +1,9 @@
 # >>> pi-matt-implement-flow runtime state (ledger / event stream / notes) >>>
 .pi/matt-implement/
 # <<< pi-matt-implement-flow runtime state <<<
+
+# local issue tracker truth layer (read from the main repo; worktree coders get absolute paths)
+.scratch/
+
+# Rust build output
+target/
