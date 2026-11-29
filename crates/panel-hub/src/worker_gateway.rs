@@ -32,8 +32,19 @@
 //! * **Worker → Hub**: the Worker stamps a monotonic `seq_id` on every event *before* persisting
 //!   it locally, so a retried batch re-sends the same numbers. Ingestion advances
 //!   `workers.last_ack_seq_id` and applies only `seq_id > last_ack_seq_id`, in ascending order,
-//!   inside one SQLite transaction that also marks `ack_cmd_ids`. An overlapping retry
-//!   (`[1, 2, 3]` then `[2, 3, 4]`) therefore applies each event exactly once.
+//!   inside one SQLite transaction that also marks `ack_cmd_ids` **and writes one
+//!   `worker_event_log` row per accepted event**. An overlapping retry (`[1, 2, 3]` then
+//!   `[2, 3, 4]`) therefore applies each event exactly once.
+//!
+//! # Acked means applied, or owed
+//!
+//! The spec's "apply the state machine transitions inside the ingest transaction" cannot be taken
+//! literally: applying an event can call `solution-mcp` over HTTP and publish SSE frames, and holding
+//! SQLite's single write lock across a remote call would stall the whole Hub. Ingestion therefore
+//! commits the ack *and* the ledger row together, and [`apply_pending_events`] turns ledger rows into
+//! state afterwards — after every batch, on reconcile, and at Hub boot. A row is closed only once its
+//! effect committed, so an acknowledged event is never lost between the two steps; see
+//! `docs/adr/0001-ingested-events-are-applied-through-a-durable-ledger.md`.
 //!
 //! # Reconcile
 //!

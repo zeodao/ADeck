@@ -1338,14 +1338,22 @@ mod tests {
     //! observe. `solution-mcp` is a real loopback HTTP double, so the blind-isolation assertions
     //! read the bytes that actually left the process.
     //!
-    //! # Why not the HTTP seam
+    //! # Where these tests sit relative to the HTTP seam
     //!
-    //! `docs/specs/m2-panel-hub.md` §Testing Decisions routes Hub tests through the Axum router, but
-    //! the Stage 2 routes (`/api/v1/projects/*`, the attention-inbox resolve endpoint) belong to
-    //! `web_api` in `M2-T4`, and this ticket owns no route at all. The single HTTP-seam test for
-    //! Stage 2 lives in `crate::tests::an_engine_dispatch_reaches_the_worker_long_poll`, where the
-    //! router already exists; once `M2-T4` adds the endpoints, the assertions below are what should
-    //! move behind them.
+    //! `docs/specs/m2-panel-hub.md` §Testing Decisions routes Hub tests through the Axum router, and
+    //! the *flows* do run there: `web_api::tests` freezes briefs through
+    //! `POST /api/v1/projects/{project_id}/briefs`, reports events through
+    //! `POST /api/v1/worker/events`, polls `GET /api/v1/worker/poll` and reads the inbox and the
+    //! brief over HTTP (see `the_stage1_surface_binds_a_project_freezes_a_brief_and_reads_it_back`,
+    //! `an_acked_event_whose_effect_failed_is_replayed_until_it_lands` and
+    //! `the_worker_reports_the_diamond_awake_one_level_at_a_time`).
+    //!
+    //! What stays in-process here is this module's *decision algebra*: which sub-state edge a
+    //! resolution takes, which artifact a re-delivery claims, what `Stage2Failed` degrades to. Those
+    //! assertions read `briefs`, `stage2_rounds`, `attention_cards` and `outbox_commands` directly
+    //! because the alternative — driving every one of them through a router just to inspect a row —
+    //! is a test-only refactor of a 2.4k-line green suite with no behavioural risk riding on it.
+    //! Migrating the rest is deferred deliberately, not forgotten.
 
     use super::*;
     use crate::db::sha256_hex;

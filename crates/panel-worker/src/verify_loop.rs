@@ -3656,6 +3656,57 @@ mod tests {
         );
     }
 
+    /// A verify command that exceeds its timeout must be killed *as a tree*: `cargo test` (or the
+    /// shell in this test) leaves descendants behind, and they would otherwise keep writing into the
+    /// ticket worktree the agent is about to repair — making "timed out and was killed" a lie in the
+    /// report the agent and the Commander read.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_timed_out_verify_command_kills_its_whole_process_group() {
+        let repo = TempRepo::init();
+        let pid_file = repo.temp_dir().join("descendant.pid");
+        let loop_ = VerifyLoop::new(
+            manager(&repo),
+            Arc::new(ScriptedDriver::new(Arc::new(Diary::default()))),
+            Arc::new(RecordingSink::default()),
+            sanitizer(&repo),
+            AgentSpawnDefaults {
+                ipc_url: "http://127.0.0.1:43117".to_string(),
+                ipc_token: "ipc-token".to_string(),
+                pi_binary_path: PathBuf::from(TEST_AGENT_BINARY),
+            },
+        )
+        .with_verify_cmd_timeout(Duration::from_millis(400));
+
+        let commands = vec![format!(
+            "sleep 120 & echo $! > {} ; wait",
+            pid_file.display()
+        )];
+        let report = loop_
+            .run_verify_cmds(repo.root(), None, &commands, VerifyPhase::PhaseA)
+            .await;
+
+        assert_eq!(report.results[0].exit_code, TIMEOUT_EXIT_CODE, "{report:?}");
+        assert!(
+            report.results[0].log_tail.contains("process group"),
+            "the report says what was killed: {report:?}"
+        );
+
+        let descendant: u32 = std::fs::read_to_string(&pid_file)
+            .expect("the descendant reported its pid")
+            .trim()
+            .parse()
+            .expect("pid");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Path::new(&format!("/proc/{descendant}")).exists() {
+            assert!(
+                Instant::now() < deadline,
+                "the timed-out command's descendant {descendant} survived the group kill"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
     // -- Stage 4 across a restart ------------------------------------------
 
     /// The landed-ticket ledger is what makes Stage 4 survivable: a fresh `VerifyLoop` (as a
