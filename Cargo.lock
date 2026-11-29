@@ -1396,6 +1396,7 @@ version = "0.1.0"
 dependencies = [
  "argon2",
  "axum",
+ "http-body-util",
  "panel-protocol",
  "rand 0.9.5",
  "reqwest",
@@ -1406,6 +1407,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "tokio-stream",
  "tower",
 ]
 
@@ -2456,6 +2458,7 @@ dependencies = [
  "futures-core",
  "pin-project-lite",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]
