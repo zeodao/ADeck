@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "The urgency tier of an [`AttentionCard`].",
+  "oneOf": [
+    {
+      "const": "tier_1",
+      "description": "Binary or enum confirmation; eligible for Quick Batch.",
+      "type": "string"
+    },
+    {
+      "const": "tier_2",
+      "description": "High-risk operation requiring individual review.",
+      "type": "string"
+    }
+  ],
+  "title": "AttentionTier"
+}

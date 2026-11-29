@@ -42,7 +42,7 @@ pub enum ProtocolError {
 /// Declares a state-machine enum whose wire spelling has exactly one source of truth.
 ///
 /// Each variant is declared as `Variant => "wire_name"`; that literal feeds the serde tag, the
-/// JSON Schema, and [`as_str`](WireStateNames::as_str) alike, so the JSON contract and the error
+/// JSON Schema, and [`as_str`](WorkflowStage::as_str) alike, so the JSON contract and the error
 /// text rendered by [`ProtocolError::InvalidStateTransition`] cannot drift apart.
 macro_rules! wire_state_enum {
     (

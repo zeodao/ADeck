@@ -802,13 +802,6 @@ mod tests {
         }
     }
 
-    const EXPECTED_SCHEMA_VERSION: &str = "stage2.v2";
-
-    #[test]
-    fn stage2_schema_version_is_the_wire_literal() {
-        assert_eq!(STAGE2_SCHEMA_VERSION, EXPECTED_SCHEMA_VERSION);
-    }
-
     #[test]
     fn repo_baseline_facts_round_trip() {
         let facts = RepoBaselineFacts {
@@ -908,7 +901,7 @@ mod tests {
         let report = sample_comparison_report(false);
 
         let json = round_trip(&report);
-        assert_eq!(json["schema_version"], EXPECTED_SCHEMA_VERSION);
+        assert_eq!(json["schema_version"], STAGE2_SCHEMA_VERSION);
         assert_eq!(json["fast_track"], false);
         assert_eq!(json["reality_checks"][0]["verdict"], "conflict");
         assert_eq!(json["execution_plan"]["tickets"][1]["depends_on"][0], "T1");

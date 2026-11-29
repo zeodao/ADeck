@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "What kind of human decision an [`AttentionCard`] requests.",
+  "oneOf": [
+    {
+      "const": "stage2_spec_gate",
+      "description": "Approve, reject, or refine the Stage 2 spec and ticket DAG.",
+      "type": "string"
+    },
+    {
+      "const": "stage3_blocked_question",
+      "description": "Answer a Stage 3 blocked question or Tier 2 gate.",
+      "type": "string"
+    },
+    {
+      "const": "tier2_approval_gate",
+      "description": "Approve a Tier 2 high-risk operation.",
+      "type": "string"
+    },
+    {
+      "const": "stage4_sign_off",
+      "description": "Sign off the Stage 4 [`AcceptanceBundle`].",
+      "type": "string"
+    },
+    {
+      "const": "degraded_recovery",
+      "description": "Recover from a degraded external `solution-mcp`.",
+      "type": "string"
+    }
+  ],
+  "title": "AttentionKind"
+}

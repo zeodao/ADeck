@@ -400,12 +400,12 @@ impl ViolationEntry {
                 ),
             ),
             DagValidationError::EmptyVerifyCommands { ticket_id } => (
-                format!("execution_plan.tickets[{ticket_id}].verify_cmds"),
+                "execution_plan.tickets[*].verify_cmds".to_string(),
                 "dag.empty_verify_cmds",
                 format!("give {ticket_id} at least one non-blank verification command"),
             ),
             DagValidationError::EmptyOwnedPaths { ticket_id } => (
-                format!("execution_plan.tickets[{ticket_id}].owned_paths"),
+                "execution_plan.tickets[*].owned_paths".to_string(),
                 "dag.empty_owned_paths",
                 format!("give {ticket_id} at least one owned_paths glob"),
             ),
@@ -500,16 +500,6 @@ impl IpcValidationErrorResponse {
             session_id,
             violations,
         }
-    }
-
-    /// How many fields the agent must fix.
-    pub fn violation_count(&self) -> usize {
-        self.violations.len()
-    }
-
-    /// True when there is nothing to repair, which an endpoint should never return as a `422`.
-    pub fn is_empty(&self) -> bool {
-        self.violations.is_empty()
     }
 }
 
@@ -986,7 +976,20 @@ mod tests {
             ticket_id: "T4".to_string(),
         });
         assert_eq!(empty.code, "dag.empty_verify_cmds");
-        assert!(empty.field_path.contains("verify_cmds"));
+        assert_eq!(
+            empty.field_path, "execution_plan.tickets[*].verify_cmds",
+            "every field_path is a parseable JSON path, so wildcards stay `[*]`"
+        );
+
+        let unbounded = ViolationEntry::from_dag_error(&DagValidationError::EmptyOwnedPaths {
+            ticket_id: "T4".to_string(),
+        });
+        assert_eq!(unbounded.code, "dag.empty_owned_paths");
+        assert_eq!(
+            unbounded.field_path, "execution_plan.tickets[*].owned_paths",
+            "the offending ticket is named in the hint, not inside the path"
+        );
+        assert!(unbounded.remediation_hint.contains("T4"));
     }
 
     #[test]
@@ -1016,20 +1019,6 @@ mod tests {
         );
         assert_eq!(nested.code, "dag.empty_tickets");
         assert_eq!(nested.field_path, "execution_plan.tickets");
-    }
-
-    #[test]
-    fn a_422_body_summarises_how_many_fields_must_be_fixed() {
-        let mut response = IpcValidationErrorResponse::new(
-            Some("sess-9".to_string()),
-            vec![sample_violation(), sample_violation()],
-        );
-        assert_eq!(response.violation_count(), 2);
-        assert!(!response.is_empty());
-
-        response.violations.clear();
-        assert!(response.is_empty());
-        assert_eq!(response.violation_count(), 0);
     }
 
     #[test]

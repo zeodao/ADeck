@@ -1,0 +1,42 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "The ranking inputs behind an [`AttentionCard`]'s `priority_score`.",
+  "properties": {
+    "business_priority": {
+      "description": "Weight of the user's business priority.",
+      "format": "float",
+      "type": "number"
+    },
+    "downstream_blocked_count": {
+      "description": "Total transitively downstream tickets this decision unblocks.",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "quick_win_speed": {
+      "description": "Weight of how fast this decision is to make.",
+      "format": "float",
+      "type": "number"
+    },
+    "stage_weight": {
+      "description": "Weight of the workflow stage the decision unblocks.",
+      "format": "float",
+      "type": "number"
+    },
+    "wait_age_ms": {
+      "description": "How long the card has been open, in milliseconds.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    }
+  },
+  "required": [
+    "downstream_blocked_count",
+    "stage_weight",
+    "quick_win_speed",
+    "business_priority",
+    "wait_age_ms"
+  ],
+  "title": "AttentionPriorityFactors",
+  "type": "object"
+}

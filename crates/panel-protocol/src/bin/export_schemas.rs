@@ -28,7 +28,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use panel_protocol::{
-    AcceptanceBundle, ActiveSessionReport, AgentRunState, AttentionCard, AttentionResolution,
+    AcceptanceBundle, ActiveSessionReport, AgentRunState, AttentionCard, AttentionKind,
+    AttentionPriorityFactors, AttentionResolution, AttentionStatus, AttentionTier,
     ComparisonReport, ContractDiffSummary, GetSolutionStatusArgs, GetSolutionStatusResult,
     HubCommand, HubCommandEnvelope, IpcValidationErrorResponse, LocalIpcRequest, LocalIpcResponse,
     ProposalBody, ReconcileDirective, ReconcileSnapshot, RefineSolutionArgs, RefineSolutionResult,
@@ -144,7 +145,11 @@ fn schema_roots() -> Vec<(&'static str, Value)> {
         "AcceptanceBundle" => AcceptanceBundle,
         "ContractDiffSummary" => ContractDiffSummary,
         "AttentionCard" => AttentionCard,
+        "AttentionKind" => AttentionKind,
+        "AttentionPriorityFactors" => AttentionPriorityFactors,
         "AttentionResolution" => AttentionResolution,
+        "AttentionStatus" => AttentionStatus,
+        "AttentionTier" => AttentionTier,
         // State machines.
         "WorkflowStage" => WorkflowStage,
         "Stage2SubState" => Stage2SubState,
@@ -684,6 +689,10 @@ mod tests {
             "LocalIpcResponse.schema.json",
             "IpcValidationErrorResponse.schema.json",
             "AttentionCard.schema.json",
+            "AttentionKind.schema.json",
+            "AttentionPriorityFactors.schema.json",
+            "AttentionStatus.schema.json",
+            "AttentionTier.schema.json",
             "AcceptanceBundle.schema.json",
             TYPESCRIPT_FILE_NAME,
         ] {

@@ -125,7 +125,7 @@ flowchart TB
   * 定义四阶段工作流状态枚举（含 Stage 2 子状态 `WorkerExploring` / `McpSolving` / `WorkerComparing` / `WaitDecision` / `SpecFrozen` / `FailedDegraded` 与 Stage 3 工票状态 `Pending` / `Ready` / `Running` / `VerifyingTicket` / `MergingIntegration` / `Succeeded` / `Blocked` / `Failed`）。
   * 定义项目基线与 Stage 2 双方案契约：`RepoBaselineFacts`、`RequirementBrief`、`SanitizedRepoFacts`、`WorkerProposal`、`McpProposal`、`TicketDAGDraft`、`ComparisonReport`。
   * 定义 Stage 3/4 执行与验收契约：`TicketSpec`、`VerifyReport`、`AcceptanceBundle`。
-  * 定义 Worker 上下行指令帧（`HubCommandEnvelope` / `WorkerEventEnvelope`，含单调 `seq_id`、`ack_seq_id` 与 `ReconcileSnapshot`）。
+  * 定义 Worker 上下行指令帧（`HubCommandEnvelope` / `WorkerEventEnvelope`，含单调 `seq_id`、`ack_cmd_ids` 与 `ReconcileSnapshot`）。
   * 定义 `AttentionCard` 及其优先级打分输入结构、`solution-mcp` 工具入参/出参结构，并提供 JSON Schema 导出器供 Rust 与 TypeScript 双端编译期/运行期校验。
 * **详细规范**：参见 [m1-panel-protocol.md](file:///home/zd/panel/docs/specs/m1-panel-protocol.md)。
 

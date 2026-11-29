@@ -52,7 +52,7 @@ pub enum DagValidationError {
         /// The ticket missing its verification gate.
         ticket_id: String,
     },
-    /// A ticket declares no owned path pattern.
+    /// A ticket declares no owned path pattern, or one of them is blank.
     #[error("ticket {ticket_id} has no owned_paths")]
     EmptyOwnedPaths {
         /// The ticket missing its modification boundary.
@@ -166,7 +166,9 @@ impl TicketDAGDraft {
                 });
             }
 
-            if ticket.owned_paths.is_empty() {
+            if ticket.owned_paths.is_empty()
+                || ticket.owned_paths.iter().any(|glob| glob.trim().is_empty())
+            {
                 return Err(DagValidationError::EmptyOwnedPaths {
                     ticket_id: ticket.ticket_id.clone(),
                 });
@@ -619,6 +621,25 @@ mod tests {
                 ticket_id: "T2".to_string(),
             })
         );
+    }
+
+    #[test]
+    fn whitespace_only_owned_path_is_rejected() {
+        for patterns in [
+            vec!["crates/a/src/**", "   "],
+            vec!["\t"],
+            vec!["crates/a/src/**", ""],
+        ] {
+            let graph = draft(vec![ticket("T1", &[], &patterns)]);
+
+            assert_eq!(
+                graph.validate(),
+                Err(DagValidationError::EmptyOwnedPaths {
+                    ticket_id: "T1".to_string(),
+                }),
+                "owned_paths {patterns:?} contain no usable glob"
+            );
+        }
     }
 
     #[test]

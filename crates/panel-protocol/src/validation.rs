@@ -109,27 +109,35 @@ impl ComparisonReport {
 /// The repository-relative path of a `<REPO_ROOT>/path[:start[-end]]` citation.
 ///
 /// Returns `None` when the citation does not point at repository content: a bare
-/// `<REPO_ROOT>/` with no path, a path that normalizes to nothing, or a citation with no
-/// `<REPO_ROOT>/` prefix at all.
+/// `<REPO_ROOT>/` with no path, a path that normalizes to nothing, a citation with no
+/// `<REPO_ROOT>/` prefix at all, a path that escapes the repository root through a `..`
+/// segment, or a `:` suffix that is not a line number or `start-end` line span (the parser
+/// cannot tell a non-numeric suffix from a path that leaves the repository).
 fn repo_root_path(reference: &str) -> Option<&str> {
     let rest = reference.trim().strip_prefix(REPO_ROOT_PREFIX)?;
-    let path = strip_line_range(rest)
-        .trim_end_matches('/')
-        .trim_start_matches("./");
 
-    if path.is_empty() || path == "." {
+    let path = match rest.split_once(':') {
+        Some((path, range)) => {
+            if !is_line_range(range) {
+                return None;
+            }
+            path
+        }
+        None => rest,
+    };
+
+    let path = path.trim_end_matches('/').trim_start_matches("./");
+
+    if path.is_empty() || path == "." || escapes_repo_root(path) {
         None
     } else {
         Some(path)
     }
 }
 
-/// Drops a trailing `:line` or `:start-end` suffix from a citation.
-fn strip_line_range(citation: &str) -> &str {
-    match citation.rsplit_once(':') {
-        Some((path, range)) if is_line_range(range) => path,
-        _ => citation,
-    }
+/// True when any `/`-separated segment of `path` walks back out of the repository.
+fn escapes_repo_root(path: &str) -> bool {
+    path.split('/').any(|segment| segment == "..")
 }
 
 /// True when `range` is a line number or a `start-end` line span.
@@ -352,6 +360,50 @@ mod tests {
                 idea: "run every ticket at once".to_string(),
             })
         );
+    }
+
+    #[test]
+    fn rejection_with_a_citation_that_escapes_the_repo_root_is_rejected() {
+        for citation in [
+            "<REPO_ROOT>/../../etc/passwd",
+            "<REPO_ROOT>/../etc/passwd",
+            "<REPO_ROOT>/src/../../etc/passwd:1-3",
+            "<REPO_ROOT>/..",
+        ] {
+            let mut evasive = report(false);
+            evasive.rejected_from_mcp[0].code_reference = citation.to_string();
+
+            assert_eq!(
+                evasive.validate(),
+                Err(ReportValidationError::RejectionMissingCodeReference {
+                    index: 0,
+                    idea: "run every ticket at once".to_string(),
+                }),
+                "citation {citation} does not cite repository content"
+            );
+        }
+    }
+
+    #[test]
+    fn rejection_with_a_non_numeric_line_suffix_is_rejected() {
+        for citation in [
+            "<REPO_ROOT>/src/main.rs:abc",
+            "<REPO_ROOT>/src/main.rs:12-",
+            "<REPO_ROOT>/src/main.rs:12-30-40",
+            "<REPO_ROOT>/src/main.rs:",
+        ] {
+            let mut evasive = report(false);
+            evasive.rejected_from_mcp[0].code_reference = citation.to_string();
+
+            assert_eq!(
+                evasive.validate(),
+                Err(ReportValidationError::RejectionMissingCodeReference {
+                    index: 0,
+                    idea: "run every ticket at once".to_string(),
+                }),
+                "citation {citation} carries a suffix that is not a line range"
+            );
+        }
     }
 
     #[test]
