@@ -31,12 +31,12 @@ use panel_protocol::{
     AcceptanceBundle, ActiveSessionReport, AgentRunState, AttentionCard, AttentionKind,
     AttentionPriorityFactors, AttentionResolution, AttentionStatus, AttentionTier,
     ComparisonReport, ContractDiffSummary, EventsAccepted, GetSolutionStatusArgs,
-    GetSolutionStatusResult,
-    HubCommand, HubCommandEnvelope, IpcValidationErrorResponse, LocalIpcRequest, LocalIpcResponse,
-    ProposalBody, ReconcileDirective, ReconcileSnapshot, RefineSolutionArgs, RefineSolutionResult,
-    RepoBaselineFacts, RequirementBrief, SanitizedRepoFacts, Stage2SubState, SubmitSolutionArgs,
-    SubmitSolutionResult, TicketDAGDraft, TicketSpec, TicketStatus, VerifyReport, WorkerEvent,
-    WorkerEventBatch, WorkerEventEnvelope, WorkflowStage, WIRE_TAG_KEY,
+    GetSolutionStatusResult, HubCommand, HubCommandEnvelope, IpcValidationErrorResponse,
+    LocalIpcRequest, LocalIpcResponse, ProposalBody, ReconcileDirective, ReconcileSnapshot,
+    RefineSolutionArgs, RefineSolutionResult, RepoBaselineFacts, RequirementBrief,
+    SanitizedRepoFacts, Stage2SubState, SubmitSolutionArgs, SubmitSolutionResult, TicketDAGDraft,
+    TicketSpec, TicketStatus, VerifyReport, WorkerEvent, WorkerEventBatch, WorkerEventEnvelope,
+    WorkflowStage, WIRE_TAG_KEY,
 };
 use schemars::generate::SchemaSettings;
 use schemars::JsonSchema;

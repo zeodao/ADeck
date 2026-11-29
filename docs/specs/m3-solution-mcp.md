@@ -18,7 +18,7 @@
 ## Solution
 
 构建独立的 Rust MCP 服务 `solution-mcp`，配对轻量无状态的 Python Antigravity SDK Runner：
-1. **独立域 C Bearer Token 鉴权与并发配额（`token_auth`）**：维护独立于 `panel-hub` 的 MCP Token 校验器，支持每 Token 最大并发任务数限制（超出返回 `429 Too Many Requests`）与调用审计日志。
+1. **独立域 C Bearer Token 鉴权与并发配额（`token_auth`）**：维护独立于 `panel-hub` 的 MCP Token 校验器，支持每 Token 最大并发任务数限制（超出返回 `429 Too Many Requests`）。**逐次调用的持久化审计日志不随首发交付**：本服务刻意不持有数据库，可观测手段为进程级诊断输出与 `JobManager` 的任务记录（见 `docs/adr/0004-mcp-invocation-audit-is-not-shipped.md`）。
 2. **异步 Job 状态机与超时进程组回收（`job_manager` & `mcp_server`）**：通过标准 JSON-RPC / Streamable HTTP 暴露三个 MCP 工具：
    * `submit_solution`：校验入参并立即创建异步任务返回 `{ task_id, status: "queued" }`；
    * `get_solution_status`：查询任务进度（`queued` / `running` / `succeeded` / `failed`）及最终通过 `ProposalBody` Schema 校验的 `McpProposal`；

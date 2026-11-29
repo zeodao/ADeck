@@ -120,12 +120,13 @@ impl BaselineScanner {
 
     /// Scans `repo_root`, returning facts that already passed the [`Sanitizer`].
     pub fn scan(&self, repo_root: &Path) -> Result<RepoBaselineFacts, BaselineScanError> {
-        let root = repo_root
-            .canonicalize()
-            .map_err(|source| BaselineScanError::RepoRootUnavailable {
-                path: repo_root.display().to_string(),
-                source,
-            })?;
+        let root =
+            repo_root
+                .canonicalize()
+                .map_err(|source| BaselineScanError::RepoRootUnavailable {
+                    path: repo_root.display().to_string(),
+                    source,
+                })?;
 
         let head_commit_sha = self.head_commit_sha(&root)?;
         let files = self.tracked_files(&root)?;
@@ -147,11 +148,11 @@ impl BaselineScanner {
     fn head_commit_sha(&self, root: &Path) -> Result<String, BaselineScanError> {
         match git_output(root, &["rev-parse", "HEAD"]) {
             Ok(output) => Ok(output.trim().to_string()),
-            Err(BaselineScanError::GitCommandFailed { .. }) => Err(
-                BaselineScanError::NotAGitRepository {
+            Err(BaselineScanError::GitCommandFailed { .. }) => {
+                Err(BaselineScanError::NotAGitRepository {
                     path: root.display().to_string(),
-                },
-            ),
+                })
+            }
             Err(other) => Err(other),
         }
     }
@@ -160,7 +161,13 @@ impl BaselineScanner {
     fn tracked_files(&self, root: &Path) -> Result<Vec<PathBuf>, BaselineScanError> {
         let raw = git_output(
             root,
-            &["ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+            &[
+                "ls-files",
+                "-z",
+                "--cached",
+                "--others",
+                "--exclude-standard",
+            ],
         )?;
         let mut files: Vec<PathBuf> = raw
             .split('\0')
@@ -267,9 +274,11 @@ fn path_is_skipped(relative: &Path) -> bool {
 }
 
 fn read_manifest(root: &Path, relative: &Path) -> Result<String, BaselineScanError> {
-    fs::read_to_string(root.join(relative)).map_err(|source| BaselineScanError::ManifestUnreadable {
-        path: relative.display().to_string(),
-        source,
+    fs::read_to_string(root.join(relative)).map_err(|source| {
+        BaselineScanError::ManifestUnreadable {
+            path: relative.display().to_string(),
+            source,
+        }
     })
 }
 
@@ -294,8 +303,7 @@ fn discover_modules(
 
     let mut modules = Vec::new();
     for (relative_dir, manifests) in by_dir {
-        if relative_dir.as_os_str().is_empty() && is_workspace_only_root(root, &manifests, files)
-        {
+        if relative_dir.as_os_str().is_empty() && is_workspace_only_root(root, &manifests, files) {
             // The repository root only aggregates members; the members are the modules.
             continue;
         }
@@ -317,10 +325,10 @@ fn is_workspace_only_root(
     manifests: &BTreeMap<ManifestKind, PathBuf>,
     files: &[PathBuf],
 ) -> bool {
-    if files
-        .iter()
-        .any(|file| file.file_name().is_some_and(|name| name == "pnpm-workspace.yaml"))
-    {
+    if files.iter().any(|file| {
+        file.file_name()
+            .is_some_and(|name| name == "pnpm-workspace.yaml")
+    }) {
         return true;
     }
     let Some(cargo_manifest) = manifests.get(&ManifestKind::Cargo) else {
@@ -338,7 +346,9 @@ fn module_summary(root: &Path, record: &ModuleRecord) -> Result<String, Baseline
     let text = read_manifest(root, manifest)?;
     let description = match kind {
         ManifestKind::Cargo => toml_string_value(&text, &["package"], "description"),
-        ManifestKind::PyProject => toml_string_value(&text, &["project", "tool.poetry"], "description"),
+        ManifestKind::PyProject => {
+            toml_string_value(&text, &["project", "tool.poetry"], "description")
+        }
         ManifestKind::PackageJson => serde_json::from_str::<serde_json::Value>(&text)
             .ok()
             .and_then(|json| json["description"].as_str().map(str::to_string)),
@@ -530,11 +540,7 @@ fn has_file_named(files: &[PathBuf], name: &str) -> bool {
         .any(|file| file.file_name().is_some_and(|candidate| candidate == name))
 }
 
-fn detect_tech_stack(
-    root: &Path,
-    files: &[PathBuf],
-    modules: &[ModuleRecord],
-) -> Vec<String> {
+fn detect_tech_stack(root: &Path, files: &[PathBuf], modules: &[ModuleRecord]) -> Vec<String> {
     let mut stack: BTreeSet<String> = BTreeSet::new();
 
     let has_cargo = modules
@@ -648,10 +654,10 @@ fn detect_commands(root: &Path, files: &[PathBuf], modules: &[ModuleRecord]) -> 
     let cargo_workspace = root_manifest_text(root, files, ManifestKind::Cargo)
         .is_some_and(|text| text.contains("[workspace]"));
 
-    if files
-        .iter()
-        .any(|file| file.to_str().is_some_and(|path| path == "scripts/test-all.sh"))
-    {
+    if files.iter().any(|file| {
+        file.to_str()
+            .is_some_and(|path| path == "scripts/test-all.sh")
+    }) {
         push("bash scripts/test-all.sh".to_string());
     }
 
@@ -666,10 +672,7 @@ fn detect_commands(root: &Path, files: &[PathBuf], modules: &[ModuleRecord]) -> 
     }
 
     let packages = package_manifests(root, modules);
-    let scripts: BTreeSet<String> = packages
-        .iter()
-        .flat_map(package_script_names)
-        .collect();
+    let scripts: BTreeSet<String> = packages.iter().flat_map(package_script_names).collect();
     let pnpm_workspace = has_file_named(files, "pnpm-workspace.yaml");
     if pnpm_workspace {
         for script in ["build", "test", "typecheck"] {
@@ -747,7 +750,14 @@ mod tests {
             run_git(&self.root, &["add", "-A"]);
             run_git(
                 &self.root,
-                &["-c", "commit.gpgsign=false", "commit", "-q", "-m", "fixture"],
+                &[
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit",
+                    "-q",
+                    "-m",
+                    "fixture",
+                ],
             );
             git_output(&self.root, &["rev-parse", "HEAD"])
                 .expect("rev-parse")
@@ -798,12 +808,18 @@ mod tests {
         fixture.write("crates/core/src/lib.rs", "pub fn core() {}\n");
         fixture.write("crates/app/src/main.rs", "fn main() {}\n");
         fixture.write("apps/web/package.json", "{\n  \"name\": \"web\",\n  \"version\": \"0.1.0\",\n  \"scripts\": {\"build\": \"vite build\", \"test\": \"vitest run\"},\n  \"devDependencies\": {\"typescript\": \"^5.6.0\", \"react\": \"^19.0.0\"}\n}\n");
-        fixture.write("scripts/test-all.sh", "#!/usr/bin/env bash\nset -euo pipefail\n");
+        fixture.write(
+            "scripts/test-all.sh",
+            "#!/usr/bin/env bash\nset -euo pipefail\n",
+        );
         fixture.write(
             "README.md",
             "# panel\n\nInternal mirror lives at 10.10.2.5 and the registry is registry.corp.internal.\n",
         );
-        fixture.write("target/ignored/Cargo.toml", "[package]\nname = \"ignored\"\n");
+        fixture.write(
+            "target/ignored/Cargo.toml",
+            "[package]\nname = \"ignored\"\n",
+        );
         fixture.write(".gitignore", "target/\n");
         fixture.commit();
         fixture

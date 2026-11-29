@@ -42,7 +42,7 @@
    * **外网区（Hub 侧，可公网访问）**：运行 B/S 管控面板（`panel-hub` + `panel-web`）与方案生成 MCP 服务（`solution-mcp`），具备外网与强模型访问能力，**不接触企业私有业务实现源码**。
    * **内网/工作电脑区（Worker 侧，Linux / WSL）**：运行本地执行守护进程（`panel-worker`）与编码 Agent（首发 `pi`），持有本地代码库与构建测试环境，**仅主动出站连接外网 Hub**，不开放入站端口；所有出站数据强制经过三层确定性 `sanitizer`（密钥凭证层、路径与内网指纹层、控制流实现源码块拦截层）。
 4. **L1/L2 职责分明的实时状态感知**：
-   * **L2（`PiDriver` via `pi --mode rpc`）**：托管会话的**唯一生命周期与状态流权威通道**（进程管控、`stdin/stdout` JSONL 事件流、单调递增 `seq_id`）。
+   * **L2（`PiDriver` via `pi --mode rpc`）**：托管会话的**唯一生命周期与状态流权威通道**（进程管控、`stdin/stdout` JSONL 事件流）。JSONL 事件流本身**不携带 `seq_id`**：单调递增的 `seq_id` 属于 `panel-protocol` 的 `WorkerEventEnvelope`，由 `hub_link` 在事件持久化进本地 WAL 队列时分配，是 Hub 侧 `(worker_id, seq_id)` 幂等去重的唯一序列（见 `docs/adr/0002-event-sequence-lives-at-the-upload-boundary.md`）。
    * **L1（`pi-panel-bridge` Extension）**：在托管会话中负责**注入控制面结构化工具**（如 Stage 2 产物提交工具、人工求助工具）与 Tier 2 高危工具同步拦截（不重复推送普通生命周期事件，避免双通道竞态）；在非托管手动终端会话中负责完整状态与心跳上报。
 5. **企业代理友好的标准通信**：
    * 工作电脑默认采用 `HTTPS POST + HTTPS Long-Polling`（服务端轮询超时固定为 **`25s`**，低于企业代理 30~60s 空闲断连阈值），`WSS` 作为可选加速模式。
@@ -133,18 +133,18 @@ flowchart TB
 * **定位**：全局状态机引擎、认证中心、注意力排序器与 Worker 通信网关。
 * **核心职责**：
   * `auth`：三域凭证管理（Web 用户 Argon2id + Cookie Session；Worker `Node Token`；MCP 调用端配置）。
-  * `workflow_engine`：驱动项目从 `Discuss` → `Specify`（支持标准双盲对比流与 `fast_track` 单方案快车道）→ `Implement`（基于 `TicketDAGDraft` 的依赖拓扑解锁与派发）→ `Accept` 的状态迁移与持久化。
-  * `attention_ranker`：计算所有待决 `AttentionCard` 的动态优先级分并支持同构 Tier 1 事项的 Quick Batch 批量决策。
+  * `workflow_engine`：驱动项目从 `Discuss` → `Specify`（支持标准双盲对比流与 `fast_track` 单方案快车道）→ `Accept` 的 Stage 1/Stage 2 状态迁移与持久化。
+  * `attention_ranker`：计算所有待决 `AttentionCard` 的动态优先级分、提供 `TicketGraph` DAG 代数（传递下游阻塞数 $N_{\text{downstream}}$ 与就绪工票计算）并支持同构 Tier 1 事项的 Quick Batch 批量决策。
+  * `web_api`：面向 `panel-web` 提供 REST API 与 SSE 实时增量事件流；其 `TicketScheduler` 拥有 Stage 3 `Implement` 阶段的 `SpecFrozen` 工票图实例化、拓扑解锁与 `DispatchTicket` 派发，以及 Stage 4 签收。**`Implement` 阶段的解锁与派发不在 `workflow_engine`**（该模块只负责 Stage 2 决策）。
   * `worker_gateway`：提供 `25s` HTTPS Long-Polling 指令下发、事件批量接收（按 `(worker_id, seq_id)` 幂等去重）与断线重连 `ReconcileSnapshot` 状态对齐。
   * `mcp_client`：调用 `solution-mcp`，**在编译期签名与运行期载荷层面强制隔离 `WorkerProposal`**。
-  * `web_api`：面向 `panel-web` 提供 REST API 与 SSE 实时增量事件流。
 * **详细规范**：参见 [m2-panel-hub.md](file:///home/zd/panel/docs/specs/m2-panel-hub.md)。
 
 ### M3：`solution-mcp`（Rust MCP 服务 + 可插拔方案后端，外网侧）
 * **定位**：受独立 Bearer Token 保护的外网高阶方案生成 MCP 服务。
 * **核心职责**：
   * `mcp_server`：暴露 `submit_solution`、`get_solution_status`、`refine_solution` 三个 MCP 工具。
-  * `token_auth`：独立 Bearer Token 鉴权、配额限流与调用审计。
+  * `token_auth`：独立 Bearer Token 鉴权与配额限流。**逐次调用的持久化审计日志尚未实现**：目前的观测手段是进程级诊断输出（鉴权失败、配额拒绝、任务状态迁移）与 `JobManager` 内的任务记录，`token_auth` 只校验摘要而不再持久化 `token_id`（见 `docs/adr/0004-mcp-invocation-audit-is-not-shipped.md`）。
   * `job_manager`：异步任务队列与超时管控，防止强推理长耗时拖垮 HTTP 连接。
   * `solution_backend`：定义 `SolutionBackend` Trait；首发实现 `AntigravitySdkBackend`（通过受控子进程协议调用 Python Antigravity SDK Runner，仅依据 `RequirementBrief` + `SanitizedRepoFacts` 独立生成显式标注 `inferred` 假设的 `McpProposal`），并支持切换 `LlmApiBackend` 或 `MockBackend`。
 * **详细规范**：参见 [m3-solution-mcp.md](file:///home/zd/panel/docs/specs/m3-solution-mcp.md)。
@@ -246,7 +246,7 @@ sequenceDiagram
 | :--- | :--- | :--- | :--- |
 | **域 A：Web 用户态** | `panel-web` ↔ `panel-hub` | `HttpOnly; Secure; SameSite=Lax` Cookie + CSRF Token | Argon2id 密码哈希、登录失败速率限制、登出即失效 |
 | **域 B：Worker 节点态** | `panel-worker` ↔ `panel-hub` | HTTP Header `Authorization: Bearer <node_token>` | 按工作电脑签发（如 `work-wsl-01`），仅存 SHA-256 哈希，面板可一键吊销 |
-| **域 C：MCP 服务态** | `panel-hub` / 外部 Caller → `solution-mcp` | HTTP Header `Authorization: Bearer <mcp_token>` | 独立签发、支持配额与调用审计，与前两域完全隔离 |
+| **域 C：MCP 服务态** | `panel-hub` / 外部 Caller → `solution-mcp` | HTTP Header `Authorization: Bearer <mcp_token>` | 独立签发、支持配额限流，与前两域完全隔离（逐次调用的审计日志见 ADR-0004，尚未随首发交付） |
 | **本地附加域：Worker IPC** | `pi-panel-bridge` (L1) ↔ `panel-worker` | `127.0.0.1` + Header `X-Panel-Ipc-Token` | 守护进程启动时生成 `0600` 权限 `~/.panel/ipc.token`，防本地其他进程伪造 |
 
 ---

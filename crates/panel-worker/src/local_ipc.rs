@@ -38,7 +38,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
 use panel_protocol::{
-    AttentionResolution, AttentionResolutionKind, AgentHeartbeatEvent, HeartbeatAcknowledged,
+    AgentHeartbeatEvent, AttentionResolution, AttentionResolutionKind, HeartbeatAcknowledged,
     HumanAskAnswer, HumanAskRequest, HumanDecisionRequestedEvent, IpcValidationErrorResponse,
     LocalIpcProtocol, LocalIpcRequest, LocalIpcResponse, SanitizedRepoFacts, Stage2CompareAccepted,
     Stage2CompareSubmitRequest, Stage2ExploreAccepted, Stage2ExploreSubmitRequest,
@@ -91,7 +91,14 @@ pub const MAX_TRACKED_HEARTBEAT_SESSIONS: usize = 1024;
 pub const HEARTBEAT_SESSION_TTL: Duration = Duration::from_secs(3600);
 
 /// Tools that write to the working tree, and therefore must stay inside `owned_paths`.
-pub const WRITE_TOOLS: &[&str] = &["edit", "write", "create", "multiedit", "apply_patch", "insert"];
+pub const WRITE_TOOLS: &[&str] = &[
+    "edit",
+    "write",
+    "create",
+    "multiedit",
+    "apply_patch",
+    "insert",
+];
 
 /// Tools whose `target` is a shell command line.
 pub const SHELL_TOOLS: &[&str] = &["bash", "shell", "exec", "run_command"];
@@ -547,12 +554,7 @@ struct HeartbeatMark {
 
 impl HeartbeatLedger {
     /// Records a heartbeat, or reports the `seq_id` already recorded for the session.
-    fn record(
-        &mut self,
-        session_id: &str,
-        seq_id: u64,
-        reported_at_ms: i64,
-    ) -> Result<(), u64> {
+    fn record(&mut self, session_id: &str, seq_id: u64, reported_at_ms: i64) -> Result<(), u64> {
         if let Some(mark) = self.last_seen.get(session_id) {
             if seq_id <= mark.seq_id {
                 return Err(mark.seq_id);
@@ -754,11 +756,7 @@ impl RunningLocalIpc {
     ///
     /// Returns `false` when the ask already timed out, so the caller can record that the decision
     /// arrived too late instead of assuming it was applied.
-    pub fn resolve_human_ask(
-        &self,
-        session_id: &str,
-        resolution: AttentionResolution,
-    ) -> bool {
+    pub fn resolve_human_ask(&self, session_id: &str, resolution: AttentionResolution) -> bool {
         self.decisions.resolve(session_id, resolution)
     }
 
@@ -825,10 +823,12 @@ impl LocalIpcServer {
                 addr: config.bind_addr,
                 source,
             })?;
-        let addr = listener.local_addr().map_err(|source| LocalIpcError::Bind {
-            addr: config.bind_addr,
-            source,
-        })?;
+        let addr = listener
+            .local_addr()
+            .map_err(|source| LocalIpcError::Bind {
+                addr: config.bind_addr,
+                source,
+            })?;
 
         let (accepted_tx, _) = broadcast::channel(ACCEPTED_ARTIFACT_CHANNEL_CAPACITY);
         let decisions = Arc::new(DecisionInbox::default());
@@ -1007,10 +1007,9 @@ fn ipc_response(response: LocalIpcResponse) -> Response {
 }
 
 fn validation_response(session_id: Option<String>, violations: Vec<ViolationEntry>) -> Response {
-    ipc_response(LocalIpcResponse::Violations(IpcValidationErrorResponse::new(
-        session_id,
-        violations,
-    )))
+    ipc_response(LocalIpcResponse::Violations(
+        IpcValidationErrorResponse::new(session_id, violations),
+    ))
 }
 
 fn schema_violation(
@@ -1079,11 +1078,7 @@ fn require_text(rules: &[RequiredText<'_>]) -> Vec<ViolationEntry> {
 ///
 /// The prefix matters: the agent has to be told *where in the submitted request body* the problem
 /// is (`worker_proposal.understanding`), not just inside the nested struct (`understanding`).
-fn scrub_artifact<T>(
-    sanitizer: &Sanitizer,
-    prefix: &str,
-    artifact: &mut T,
-) -> Vec<ViolationEntry>
+fn scrub_artifact<T>(sanitizer: &Sanitizer, prefix: &str, artifact: &mut T) -> Vec<ViolationEntry>
 where
     T: Serialize + DeserializeOwned,
 {
@@ -1139,7 +1134,11 @@ async fn handle_explore(state: IpcState, request: Stage2ExploreSubmitRequest) ->
 
     let mut repo_facts = request.repo_facts.clone();
     let mut proposal = request.worker_proposal.clone();
-    violations.extend(scrub_artifact(&state.sanitizer, "repo_facts", &mut repo_facts));
+    violations.extend(scrub_artifact(
+        &state.sanitizer,
+        "repo_facts",
+        &mut repo_facts,
+    ));
     violations.extend(scrub_artifact(
         &state.sanitizer,
         "worker_proposal",
@@ -1202,7 +1201,9 @@ fn validate_explore_envelope(request: &Stage2ExploreSubmitRequest) -> Vec<Violat
 }
 
 fn facts_size_violation(facts: &SanitizedRepoFacts) -> Vec<ViolationEntry> {
-    let size = serde_json::to_string(facts).map(|json| json.len()).unwrap_or(0);
+    let size = serde_json::to_string(facts)
+        .map(|json| json.len())
+        .unwrap_or(0);
     if size <= MAX_SANITIZED_FACTS_BYTES {
         return Vec::new();
     }
@@ -1309,18 +1310,16 @@ async fn handle_gate_check(state: IpcState, request: Tier2GateCheckRequest) -> R
     let verdict = state.policy.evaluate(&scrubbed);
 
     if verdict.needs_approval() {
-        let event = WorkerEvent::Tier2ApprovalRequested(
-            Tier2ApprovalRequestedEvent {
-                session_id: scrubbed.session_id.clone(),
-                ticket_id: scrubbed
-                    .ticket_id
-                    .clone()
-                    .unwrap_or_else(|| UNBOUND_TICKET.to_string()),
-                tool_name: scrubbed.tool_name.clone(),
-                target: scrubbed.target.clone(),
-                reason: verdict.reason.clone(),
-            },
-        );
+        let event = WorkerEvent::Tier2ApprovalRequested(Tier2ApprovalRequestedEvent {
+            session_id: scrubbed.session_id.clone(),
+            ticket_id: scrubbed
+                .ticket_id
+                .clone()
+                .unwrap_or_else(|| UNBOUND_TICKET.to_string()),
+            tool_name: scrubbed.tool_name.clone(),
+            target: scrubbed.target.clone(),
+            reason: verdict.reason.clone(),
+        });
         if let Err(response) = enqueue_sanitized(&state, event) {
             return *response;
         }
@@ -1355,7 +1354,8 @@ fn publish_accepted(
         Box::new(error_response(
             StatusCode::SERVICE_UNAVAILABLE,
             IpcErrorCode::NoArtifactSubscriber,
-            "the Stage 2 runner dropped its subscription before the artifact was delivered".to_string(),
+            "the Stage 2 runner dropped its subscription before the artifact was delivered"
+                .to_string(),
         ))
     })
 }
@@ -1400,7 +1400,11 @@ async fn handle_human_ask(state: IpcState, request: HumanAskRequest) -> Response
             "offer at least one option the Commander can choose",
         ));
     }
-    if request.options.iter().any(|option| option.trim().is_empty()) {
+    if request
+        .options
+        .iter()
+        .any(|option| option.trim().is_empty())
+    {
         violations.push(schema_violation(
             "options",
             "human_ask.blank_option",
@@ -1432,19 +1436,17 @@ async fn handle_human_ask(state: IpcState, request: HumanAskRequest) -> Response
     }
 
     let (ask_id, receiver) = state.decisions.register(&scrubbed.session_id);
-    let event = WorkerEvent::HumanDecisionRequested(
-        HumanDecisionRequestedEvent {
-            session_id: scrubbed.session_id.clone(),
-            ticket_id: scrubbed
-                .ticket_id
-                .clone()
-                .unwrap_or_else(|| UNBOUND_TICKET.to_string()),
-            question: scrubbed.question.clone(),
-            options: scrubbed.options.clone(),
-            recommended_option: scrubbed.recommended_option.clone(),
-            context: scrubbed.context.clone(),
-        },
-    );
+    let event = WorkerEvent::HumanDecisionRequested(HumanDecisionRequestedEvent {
+        session_id: scrubbed.session_id.clone(),
+        ticket_id: scrubbed
+            .ticket_id
+            .clone()
+            .unwrap_or_else(|| UNBOUND_TICKET.to_string()),
+        question: scrubbed.question.clone(),
+        options: scrubbed.options.clone(),
+        recommended_option: scrubbed.recommended_option.clone(),
+        context: scrubbed.context.clone(),
+    });
     if let Err(response) = enqueue_sanitized(&state, event) {
         state.decisions.forget(ask_id);
         return *response;
@@ -1555,10 +1557,12 @@ async fn handle_heartbeat(state: IpcState, request: UnmanagedHeartbeatRequest) -
         return *response;
     }
 
-    ipc_response(LocalIpcResponse::HeartbeatAcknowledged(HeartbeatAcknowledged {
-        session_id: scrubbed.session_id,
-        acknowledged_seq_id: scrubbed.seq_id,
-    }))
+    ipc_response(LocalIpcResponse::HeartbeatAcknowledged(
+        HeartbeatAcknowledged {
+            session_id: scrubbed.session_id,
+            acknowledged_seq_id: scrubbed.seq_id,
+        },
+    ))
 }
 
 #[cfg(test)]
@@ -1597,7 +1601,9 @@ mod tests {
             }],
             estimated_scope: EstimatedScope {
                 complexity: ScopeComplexity::Small,
-                modules_touched: vec!["<REPO_ROOT>/crates/panel-worker/src/local_ipc.rs".to_string()],
+                modules_touched: vec![
+                    "<REPO_ROOT>/crates/panel-worker/src/local_ipc.rs".to_string()
+                ],
                 estimated_ticket_count: 1,
             },
         }
@@ -1730,10 +1736,7 @@ mod tests {
     }
 
     impl OutboundEventSink for RecordingSink {
-        fn enqueue_event(
-            &self,
-            event: WorkerEvent,
-        ) -> Result<WorkerEventEnvelope, HubLinkError> {
+        fn enqueue_event(&self, event: WorkerEvent) -> Result<WorkerEventEnvelope, HubLinkError> {
             if self.broken.load(Ordering::SeqCst) {
                 return Err(HubLinkError::UnexpectedStatus {
                     endpoint: "outbound_events".to_string(),
@@ -1801,7 +1804,8 @@ mod tests {
         }
 
         async fn post(&self, request: &LocalIpcRequest) -> (u16, serde_json::Value) {
-            self.post_with_token(request, Some(self.server.token())).await
+            self.post_with_token(request, Some(self.server.token()))
+                .await
         }
 
         async fn post_with_token(
@@ -1809,8 +1813,12 @@ mod tests {
             request: &LocalIpcRequest,
             token: Option<&str>,
         ) -> (u16, serde_json::Value) {
-            self.post_body(request.endpoint(), serde_json::to_vec(request).unwrap(), token)
-                .await
+            self.post_body(
+                request.endpoint(),
+                serde_json::to_vec(request).unwrap(),
+                token,
+            )
+            .await
         }
 
         async fn post_body(
@@ -1850,7 +1858,10 @@ mod tests {
                 violations
                     .iter()
                     .map(|violation| {
-                        violation["field_path"].as_str().unwrap_or_default().to_string()
+                        violation["field_path"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_string()
                     })
                     .collect()
             })
@@ -1908,7 +1919,10 @@ mod tests {
             ipc.server.token()
         );
         assert_eq!(ipc.server.token().len(), IPC_TOKEN_BYTES * 2);
-        assert_ne!(generate_token().expect("token"), generate_token().expect("token"));
+        assert_ne!(
+            generate_token().expect("token"),
+            generate_token().expect("token")
+        );
 
         let parent_mode = std::fs::metadata(token_path.parent().expect("parent"))
             .expect("the panel dir exists")
@@ -1952,7 +1966,11 @@ mod tests {
     #[tokio::test]
     async fn rejects_a_request_without_or_with_a_wrong_token() {
         let ipc = TestIpc::start().await;
-        let request = gate_check("edit", "crates/panel-worker/src/local_ipc.rs", vec!["crates/panel-worker/src/**"]);
+        let request = gate_check(
+            "edit",
+            "crates/panel-worker/src/local_ipc.rs",
+            vec!["crates/panel-worker/src/**"],
+        );
 
         let (status, body) = ipc.post_with_token(&request, None).await;
         assert_eq!(status, 401);
@@ -2033,7 +2051,10 @@ mod tests {
         assert_eq!(body["type"], "violations");
         assert_eq!(body["data"]["status"], 422);
         assert_eq!(codes(&body), vec!["sanitizer.secret_detected"]);
-        assert_eq!(field_paths(&body), vec!["repo_facts.constraints_and_debt[0]"]);
+        assert_eq!(
+            field_paths(&body),
+            vec!["repo_facts.constraints_and_debt[0]"]
+        );
         assert_eq!(body["data"]["violations"][0]["source"], "sanitizer");
         for field in ["field_path", "code", "message", "remediation_hint"] {
             let value = body["data"]["violations"][0][field]
@@ -2096,7 +2117,10 @@ mod tests {
         );
 
         let paths = field_paths(&body);
-        assert!(paths.contains(&"mcp_steelman_strengths".to_string()), "{paths:?}");
+        assert!(
+            paths.contains(&"mcp_steelman_strengths".to_string()),
+            "{paths:?}"
+        );
         assert!(
             paths.contains(&"worker_proposal.understanding".to_string()),
             "the field path points at the offending JSON field: {paths:?}"
@@ -2179,7 +2203,10 @@ mod tests {
             )
             .await;
         assert_eq!(status, 422);
-        assert_eq!(body["data"]["violations"][0]["code"], "schema.invalid_request");
+        assert_eq!(
+            body["data"]["violations"][0]["code"],
+            "schema.invalid_request"
+        );
         assert_eq!(body["data"]["violations"][0]["source"], "schema");
     }
 
@@ -2241,7 +2268,11 @@ mod tests {
         );
 
         let (status, body) = ipc
-            .post(&gate_check("edit", "crates/panel-worker/src/lib.rs", vec![]))
+            .post(&gate_check(
+                "edit",
+                "crates/panel-worker/src/lib.rs",
+                vec![],
+            ))
             .await;
         assert_eq!(status, 200);
         assert_eq!(
@@ -2266,7 +2297,11 @@ mod tests {
         assert_eq!(body["data"]["decision"], "await_human_approval");
 
         let events = ipc.sink.events();
-        assert_eq!(events.len(), 1, "the approval request is buffered: {events:?}");
+        assert_eq!(
+            events.len(),
+            1,
+            "the approval request is buffered: {events:?}"
+        );
         match &events[0] {
             WorkerEvent::Tier2ApprovalRequested(approval) => {
                 assert_eq!(approval.session_id, SESSION_ID);
@@ -2322,7 +2357,9 @@ mod tests {
             "{}/crates/panel-worker/src/local_ipc.rs",
             ipc.repo_root.display()
         );
-        let (status, body) = ipc.post(&gate_check("edit", &absolute, owned.clone())).await;
+        let (status, body) = ipc
+            .post(&gate_check("edit", &absolute, owned.clone()))
+            .await;
         assert_eq!(status, 200);
         assert_eq!(
             body["data"]["decision"], "allow",
@@ -2356,7 +2393,10 @@ mod tests {
     #[tokio::test]
     async fn human_ask_returns_the_commanders_resolution() {
         let ipc = TestIpc::start().await;
-        let request = human_ask("Should T2 reuse the glob helper?", "the helper normalises both");
+        let request = human_ask(
+            "Should T2 reuse the glob helper?",
+            "the helper normalises both",
+        );
         let mut asks = ipc.server.subscribe_human_asks();
 
         let call = spawn_post(&ipc, &request);
@@ -2383,8 +2423,7 @@ mod tests {
             resolved_at_ms: 1_732_000_100_000,
         };
         assert!(
-            ipc.server
-                .resolve_human_ask(SESSION_ID, resolution.clone()),
+            ipc.server.resolve_human_ask(SESSION_ID, resolution.clone()),
             "the waiting ask is resolved"
         );
 
@@ -2423,8 +2462,12 @@ mod tests {
             resolved_by: "commander".to_string(),
             resolved_at_ms: 1_732_000_100_000,
         };
-        assert!(ipc.server.resolve_human_ask(SESSION_ID, resolution("reuse")));
-        assert!(ipc.server.resolve_human_ask(SESSION_ID, resolution("extract")));
+        assert!(ipc
+            .server
+            .resolve_human_ask(SESSION_ID, resolution("reuse")));
+        assert!(ipc
+            .server
+            .resolve_human_ask(SESSION_ID, resolution("extract")));
 
         let mut answered = Vec::new();
         for call in [first, second] {
@@ -2444,13 +2487,15 @@ mod tests {
 
     #[tokio::test]
     async fn human_ask_times_out_as_superseded_when_no_decision_arrives() {
-        let ipc = TestIpc::start_with(|config| {
-            config.with_human_ask_timeout(Duration::from_millis(40))
-        })
-        .await;
+        let ipc =
+            TestIpc::start_with(|config| config.with_human_ask_timeout(Duration::from_millis(40)))
+                .await;
 
         let (status, body) = ipc
-            .post(&human_ask("Should T2 reuse the glob helper?", "the helper exists"))
+            .post(&human_ask(
+                "Should T2 reuse the glob helper?",
+                "the helper exists",
+            ))
             .await;
         assert_eq!(status, 200);
         assert_eq!(body["data"]["resolution"]["resolution_kind"], "superseded");
@@ -2517,7 +2562,10 @@ mod tests {
         assert_eq!(body["data"]["acknowledged_seq_id"], 2);
 
         let (status, body) = ipc.post(&heartbeat(2, &cwd)).await;
-        assert_eq!(status, 422, "a reordered heartbeat cannot move the state back");
+        assert_eq!(
+            status, 422,
+            "a reordered heartbeat cannot move the state back"
+        );
         assert_eq!(codes(&body), vec!["heartbeat.stale_seq_id"]);
         assert_eq!(field_paths(&body), vec!["seq_id"]);
         assert_eq!(ipc.sink.events().len(), 2);
@@ -2542,9 +2590,7 @@ mod tests {
             "the ledger is capped instead of growing with every session id"
         );
         assert!(
-            !ledger
-                .last_seen
-                .contains_key("sess-0000"),
+            !ledger.last_seen.contains_key("sess-0000"),
             "the oldest session is the one evicted"
         );
         assert!(
@@ -2622,8 +2668,9 @@ mod tests {
             "a HOME-less process has no panel directory to offer"
         );
 
-        let config = LocalIpcConfig::with_default_token_path_in(Some(panel_dir), "/repo", "/home/dev")
-            .expect("a panel directory yields the default token path");
+        let config =
+            LocalIpcConfig::with_default_token_path_in(Some(panel_dir), "/repo", "/home/dev")
+                .expect("a panel directory yields the default token path");
         assert_eq!(
             config.token_path,
             PathBuf::from("/home/dev/.panel").join(IPC_TOKEN_FILE)
@@ -2681,7 +2728,10 @@ mod tests {
         .await
         .expect("start the IPC server");
 
-        let client = reqwest::Client::builder().no_proxy().build().expect("client");
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("client");
         let response = client
             .post(format!(
                 "{}{}",
@@ -2689,7 +2739,10 @@ mod tests {
                 LocalIpcProtocol::UNMANAGED_HEARTBEAT
             ))
             .header(IPC_TOKEN_HEADER, server.token())
-            .json(&heartbeat(1, &format!("{}/services/api", repo_root.display())))
+            .json(&heartbeat(
+                1,
+                &format!("{}/services/api", repo_root.display()),
+            ))
             .send()
             .await
             .expect("heartbeat");
@@ -2711,12 +2764,36 @@ mod tests {
     #[test]
     fn owned_path_globs_match_repository_boundaries() {
         let cases: Vec<(&str, Vec<&str>, bool)> = vec![
-            ("crates/panel-worker/src/local_ipc.rs", vec!["crates/panel-worker/src/**"], true),
-            ("crates/panel-worker/src/local_ipc.rs", vec!["crates/panel-worker/src/local_ipc.rs"], true),
-            ("crates/panel-hub/src/worker_gateway.rs", vec!["crates/panel-worker/src/**"], false),
-            ("crates/panel-worker/src/a/b.rs", vec!["crates/*/src/*.rs"], false),
-            ("crates/panel-worker/src/a.rs", vec!["crates/*/src/*.rs"], true),
-            ("./crates/panel-worker/src/lib.rs", vec!["crates/panel-worker/**"], true),
+            (
+                "crates/panel-worker/src/local_ipc.rs",
+                vec!["crates/panel-worker/src/**"],
+                true,
+            ),
+            (
+                "crates/panel-worker/src/local_ipc.rs",
+                vec!["crates/panel-worker/src/local_ipc.rs"],
+                true,
+            ),
+            (
+                "crates/panel-hub/src/worker_gateway.rs",
+                vec!["crates/panel-worker/src/**"],
+                false,
+            ),
+            (
+                "crates/panel-worker/src/a/b.rs",
+                vec!["crates/*/src/*.rs"],
+                false,
+            ),
+            (
+                "crates/panel-worker/src/a.rs",
+                vec!["crates/*/src/*.rs"],
+                true,
+            ),
+            (
+                "./crates/panel-worker/src/lib.rs",
+                vec!["crates/panel-worker/**"],
+                true,
+            ),
             ("src/auth/mod.rs", vec!["**"], true),
             ("src/auth/mod.rs", vec!["src/auth/*"], true),
             ("src/auth/deep/mod.rs", vec!["src/auth/*"], false),
@@ -2727,8 +2804,16 @@ mod tests {
             ("src/lib.rs", vec![], false),
             // A sanitizer-normalized target stays in bounds; GLOSSARY.md §5 makes the placeholder
             // the canonical form of a repository path.
-            ("<REPO_ROOT>/crates/panel-worker/src/lib.rs", vec!["crates/panel-worker/**"], true),
-            ("<REPO_ROOT>/crates/panel-hub/src/lib.rs", vec!["crates/panel-worker/**"], false),
+            (
+                "<REPO_ROOT>/crates/panel-worker/src/lib.rs",
+                vec!["crates/panel-worker/**"],
+                true,
+            ),
+            (
+                "<REPO_ROOT>/crates/panel-hub/src/lib.rs",
+                vec!["crates/panel-worker/**"],
+                false,
+            ),
             ("<REPO_ROOT>", vec!["**"], false),
             ("<HOME>/.cargo/config.toml", vec!["**"], false),
         ];
@@ -2756,15 +2841,39 @@ mod tests {
             })
         };
 
-        assert_eq!(check("read", "crates/panel-worker/src/lib.rs").decision, Tier2Decision::Allow);
-        assert_eq!(check("bash", "cargo test -p panel-worker").decision, Tier2Decision::Allow);
-        assert_eq!(check("bash", "git push origin main").decision, Tier2Decision::AwaitHumanApproval);
-        assert_eq!(check("bash", "git reset --hard HEAD~1").decision, Tier2Decision::AwaitHumanApproval);
-        assert_eq!(check("bash", "ssh deploy@host").decision, Tier2Decision::AwaitHumanApproval);
+        assert_eq!(
+            check("read", "crates/panel-worker/src/lib.rs").decision,
+            Tier2Decision::Allow
+        );
+        assert_eq!(
+            check("bash", "cargo test -p panel-worker").decision,
+            Tier2Decision::Allow
+        );
+        assert_eq!(
+            check("bash", "git push origin main").decision,
+            Tier2Decision::AwaitHumanApproval
+        );
+        assert_eq!(
+            check("bash", "git reset --hard HEAD~1").decision,
+            Tier2Decision::AwaitHumanApproval
+        );
+        assert_eq!(
+            check("bash", "ssh deploy@host").decision,
+            Tier2Decision::AwaitHumanApproval
+        );
         assert_eq!(check("bash", "rm -rf /").decision, Tier2Decision::Block);
-        assert_eq!(check("bash", "sudo apt install curl").decision, Tier2Decision::Block);
-        assert_eq!(check("edit", "crates/panel-hub/src/lib.rs").decision, Tier2Decision::Block);
-        assert_eq!(check("edit", "crates/panel-worker/src/lib.rs").decision, Tier2Decision::Allow);
+        assert_eq!(
+            check("bash", "sudo apt install curl").decision,
+            Tier2Decision::Block
+        );
+        assert_eq!(
+            check("edit", "crates/panel-hub/src/lib.rs").decision,
+            Tier2Decision::Block
+        );
+        assert_eq!(
+            check("edit", "crates/panel-worker/src/lib.rs").decision,
+            Tier2Decision::Allow
+        );
 
         let permissive = Tier2Policy::permissive();
         assert_eq!(

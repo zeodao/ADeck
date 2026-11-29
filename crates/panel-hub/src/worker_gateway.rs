@@ -391,10 +391,7 @@ impl WorkerGateway {
             keep_waiting_cmd_ids,
             reenqueue_commands,
             last_ack_seq_id: self.db.last_ack_seq_id(worker_id).await?,
-            replayed_seq_ids: pending
-                .iter()
-                .map(|envelope| envelope.seq_id)
-                .collect(),
+            replayed_seq_ids: pending.iter().map(|envelope| envelope.seq_id).collect(),
             decided_at_ms: now_ms(),
         })
     }
@@ -597,23 +594,25 @@ fn worker_mismatch(node: &WorkerNode, claimed: &str) -> Option<Response> {
 #[cfg(test)]
 mod tests {
     //! `docs/specs/m2-panel-hub.md` Testing Decisions §1 routes every Hub test through the Axum
-    //! router seam, and every test below drives the gateway over HTTP only.
+    //! router seam, and every test below drives the gateway over HTTP only — including the parts
+    //! that used to reach into the process:
     //!
-    //! Two things step behind that seam on purpose:
+    //! * the Worker credential is issued through `POST /api/v1/admin/worker-tokens`, the route an
+    //!   operator uses, not by writing `workers` directly;
+    //! * the runtime's side effects are observed on `GET /api/v1/events/stream`, the SSE channel
+    //!   `panel-web` reads, not on the in-process bus.
     //!
-    //! * The outbox is filled through [`WorkerGateway::enqueue_command`] — the exact entry point
-    //!   `workflow_engine` (M2-T3) and the ticket scheduler (M2-T4) will call. There is no
-    //!   "enqueue" endpoint, because the Worker never enqueues: the Hub does.
-    //! * The `seq_id`-versus-`last_ack_seq_id` invariant is asserted through the batch response's
-    //!   `applied_seq_ids` / `ignored_seq_ids`, which is precisely how a retrying Worker observes
-    //!   it.
+    //! One thing steps behind that seam on purpose: the outbox is filled through
+    //! [`WorkerGateway::enqueue_command`] — the exact entry point `workflow_engine` (M2-T3) and the
+    //! ticket scheduler (M2-T4) call. There is no "enqueue" endpoint, because the Worker never
+    //! enqueues: the Hub does.
 
     use super::*;
-    use crate::auth::AuthConfig;
-    use crate::web_api::HubEvent;
-    use crate::{db as storage, router, Db};
+    use crate::auth::{AuthConfig, CSRF_HEADER};
+    use crate::{bootstrap_admin_user, router, Db};
     use axum::body::Body;
     use axum::http::{header, Request};
+    use axum::response::Response;
     use axum::Router;
     use panel_protocol::domain::{RequirementBrief, TicketSpec};
     use panel_protocol::state::AgentRunState;
@@ -625,12 +624,17 @@ mod tests {
     use serde_json::Value;
     use tower::ServiceExt;
 
+    const USERNAME: &str = "commander";
+    const PASSWORD: &str = "correct-horse-battery-staple";
+
     struct Harness {
         _dir: tempfile::TempDir,
         state: AppState,
         app: Router,
         worker_id: String,
         node_token: String,
+        cookie: String,
+        csrf: String,
     }
 
     async fn harness() -> Harness {
@@ -639,6 +643,9 @@ mod tests {
             .await
             .expect("open database");
         database.init().await.expect("init schema");
+        bootstrap_admin_user(&database, USERNAME, PASSWORD)
+            .await
+            .expect("commander account");
         let state = AppState::new(database, AuthConfig::default());
         let mut harness = Harness {
             _dir: dir,
@@ -646,7 +653,12 @@ mod tests {
             state,
             worker_id: String::new(),
             node_token: String::new(),
+            cookie: String::new(),
+            csrf: String::new(),
         };
+        let (cookie, csrf) = harness.login().await;
+        harness.cookie = cookie;
+        harness.csrf = csrf;
         let (worker_id, node_token) = harness.register_worker("work-wsl-01").await;
         harness.worker_id = worker_id;
         harness.node_token = node_token;
@@ -654,16 +666,84 @@ mod tests {
     }
 
     impl Harness {
-        /// Register another Worker on the same Hub, returning `(worker_id, node_token)`.
-        async fn register_worker(&self, name: &str) -> (String, String) {
-            let node_token = format!("node_{}", crate::random_hex(16));
-            let worker_id = self
-                .state
-                .db
-                .insert_worker(name, &storage::sha256_hex(&node_token))
+        /// `POST /api/v1/auth/login`: the session every Web-session route needs.
+        async fn login(&self) -> (String, String) {
+            let request = Request::builder()
+                .method("POST")
+                .uri("/api/v1/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_string(&json!({ "username": USERNAME, "password": PASSWORD }))
+                        .expect("login body"),
+                ))
+                .expect("request");
+            let response = self.app.clone().oneshot(request).await.expect("route");
+            assert_eq!(response.status(), StatusCode::OK);
+            let cookie = response
+                .headers()
+                .get(header::SET_COOKIE)
+                .expect("set-cookie")
+                .to_str()
+                .expect("ascii cookie")
+                .split(';')
+                .next()
+                .and_then(|pair| pair.split_once('='))
+                .map(|(name, value)| format!("{name}={value}"))
+                .expect("session token");
+            let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
                 .await
-                .expect("register worker");
-            (worker_id, node_token)
+                .expect("body");
+            let body: Value = serde_json::from_slice(&bytes).expect("login answer");
+            let csrf = body["csrf_token"].as_str().expect("csrf").to_string();
+            (cookie, csrf)
+        }
+
+        /// Register another Worker on the same Hub through the admin route an operator uses,
+        /// returning `(worker_id, node_token)`.
+        async fn register_worker(&self, name: &str) -> (String, String) {
+            let request = Request::builder()
+                .method("POST")
+                .uri("/api/v1/admin/worker-tokens")
+                .header(header::COOKIE, &self.cookie)
+                .header(CSRF_HEADER, &self.csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_string(&json!({ "name": name })).expect("token body"),
+                ))
+                .expect("request");
+            let response = self.app.clone().oneshot(request).await.expect("route");
+            assert_eq!(response.status(), StatusCode::CREATED);
+            let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .expect("body");
+            let body: Value = serde_json::from_slice(&bytes).expect("token answer");
+            (
+                body["worker_id"].as_str().expect("worker id").to_string(),
+                body["node_token"].as_str().expect("node token").to_string(),
+            )
+        }
+
+        /// `GET /api/v1/events/stream`: the SSE response `panel-web` consumes.
+        async fn open_event_stream(&self) -> Response {
+            let request = Request::builder()
+                .method("GET")
+                .uri("/api/v1/events/stream")
+                .header(header::COOKIE, &self.cookie)
+                .body(Body::empty())
+                .expect("request");
+            let response = self.app.clone().oneshot(request).await.expect("route");
+            assert_eq!(response.status(), StatusCode::OK);
+            let content_type = response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default()
+                .to_string();
+            assert!(
+                content_type.starts_with("text/event-stream"),
+                "the console subscribes to SSE: {content_type}"
+            );
+            response
         }
 
         async fn enqueue(&self, command: HubCommand) -> HubCommandEnvelope {
@@ -1166,35 +1246,28 @@ mod tests {
     ///
     /// `ingest` owns delivery and idempotency; this pins the second half of `POST /worker/events` —
     /// that an event the Hub has just ingested is also *acted on*, so the Stage 3/4 machine is not
-    /// reachable only from tests. Telemetry is the cheapest observable: the runtime re-publishes it
-    /// on the SSE bus, which the assertion below subscribes to.
+    /// reachable only from tests. Telemetry is the cheapest observable: the runtime re-publishes it,
+    /// and the console sees it as a frame on `GET /api/v1/events/stream`.
     #[tokio::test]
     async fn ingested_events_reach_the_workflow_runtime() {
         let h = harness().await;
-        let mut frames = h.state.events.subscribe();
+        let mut stream = h.open_event_stream().await.into_body();
 
         let (status, body) = post_events(&h, &batch(&h, &[], &[1])).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(accepted(body).applied_seq_ids, vec![1]);
 
-        let frame = tokio::time::timeout(std::time::Duration::from_secs(5), frames.recv())
-            .await
-            .expect("the runtime publishes a frame")
-            .expect("the bus is open");
-        match frame {
-            HubEvent::AgentTelemetry { heartbeat } => {
-                assert_eq!(heartbeat.session_id, "sess-agent");
-                assert!(heartbeat.managed);
-            }
-            other => panic!("expected the telemetry frame, got {other:?}"),
-        }
+        let (name, frame) = next_frame(&mut stream).await;
+        assert_eq!(name, "agent_telemetry");
+        assert_eq!(frame["data"]["heartbeat"]["session_id"], "sess-agent");
+        assert_eq!(frame["data"]["heartbeat"]["managed"], true);
     }
 
     /// A re-delivered batch is not replayed into the runtime either.
     #[tokio::test]
     async fn a_duplicate_event_batch_does_not_reach_the_runtime_twice() {
         let h = harness().await;
-        let mut frames = h.state.events.subscribe();
+        let mut stream = h.open_event_stream().await.into_body();
 
         let first = batch(&h, &[], &[1, 2]);
         let (status, body) = post_events(&h, &first).await;
@@ -1204,18 +1277,54 @@ mod tests {
         assert!(accepted(body).applied_seq_ids.is_empty());
 
         for _ in 0..2 {
-            let frame = tokio::time::timeout(std::time::Duration::from_secs(5), frames.recv())
-                .await
-                .expect("two frames")
-                .expect("the bus is open");
-            assert!(matches!(frame, HubEvent::AgentTelemetry { .. }));
+            let (name, _frame) = next_frame(&mut stream).await;
+            assert_eq!(name, "agent_telemetry");
         }
         assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(50), frames.recv())
+            tokio::time::timeout(Duration::from_millis(150), next_frame(&mut stream))
                 .await
                 .is_err(),
             "the retried batch published nothing"
         );
+    }
+
+    /// The next SSE frame's event name and JSON payload, skipping keep-alive comments.
+    async fn next_frame(stream: &mut axum::body::Body) -> (String, Value) {
+        use http_body_util::BodyExt;
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "no SSE frame arrived before the deadline"
+            );
+            let frame = tokio::time::timeout(remaining, stream.frame())
+                .await
+                .expect("a frame arrives before the deadline");
+            let Some(frame) = frame else {
+                panic!("the event stream closed early");
+            };
+            let frame = frame.expect("body frame");
+            let Ok(data) = frame.into_data() else {
+                continue;
+            };
+            let text = String::from_utf8(data.to_vec()).expect("utf-8 SSE frame");
+            let mut name = None;
+            let mut payload = String::new();
+            for line in text.lines() {
+                if let Some(rest) = line.strip_prefix("event: ") {
+                    name = Some(rest.trim().to_string());
+                } else if let Some(rest) = line.strip_prefix("data: ") {
+                    payload.push_str(rest);
+                }
+            }
+            if let Some(name) = name {
+                let body: Value =
+                    serde_json::from_str(&payload).expect("an SSE data field is JSON");
+                return (name, body);
+            }
+        }
     }
 
     #[test]

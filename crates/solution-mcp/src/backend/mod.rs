@@ -173,7 +173,9 @@ mod tests {
 
     #[tokio::test]
     async fn empty_assumptions_on_the_first_attempt_are_repaired_by_the_single_retry() {
-        let backend = Arc::new(MockSolutionBackend::new(MockMode::EmptyAssumptionsThenValid));
+        let backend = Arc::new(MockSolutionBackend::new(
+            MockMode::EmptyAssumptionsThenValid,
+        ));
         let manager = manager_over(Arc::clone(&backend));
 
         let queued = manager.submit(sample_brief(), sample_repo_facts(), permit());
@@ -181,7 +183,9 @@ mod tests {
 
         assert_eq!(finished.status, McpJobStatus::Succeeded);
         let feedback = backend.schema_error_feedback();
-        let retry = feedback[1].as_deref().expect("the retry carries a diagnostic");
+        let retry = feedback[1]
+            .as_deref()
+            .expect("the retry carries a diagnostic");
         assert!(
             retry.contains("assumptions"),
             "the retry names the empty assumptions invariant: {retry}"

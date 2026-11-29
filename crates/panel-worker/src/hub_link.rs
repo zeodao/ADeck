@@ -50,7 +50,12 @@ impl WorkerGatewayEndpoints {
 
     /// The long-poll path with its ceiling rendered, e.g. `?timeout_s=25`.
     pub fn poll_path(timeout: Duration) -> String {
-        format!("{}?{}={}", Self::POLL, Self::POLL_TIMEOUT_PARAM, timeout.as_secs())
+        format!(
+            "{}?{}={}",
+            Self::POLL,
+            Self::POLL_TIMEOUT_PARAM,
+            timeout.as_secs()
+        )
     }
 }
 
@@ -88,6 +93,14 @@ pub const BACKOFF_JITTER_DIVISOR: u64 = 4;
 /// A compliant Hub acknowledges everything it applied, so a drain needs one batch per
 /// [`DEFAULT_FLUSH_BATCH_SIZE`] of backlog; this cap only exists to bound a pathological peer.
 pub const MAX_RECONNECT_DRAIN_BATCHES: usize = 256;
+
+/// How many batches one `Active` flush burst may send before it waits for the next interval.
+///
+/// `flush()` answers `Ok(Some(batch))` whenever the POST succeeded, even if the Hub's ack retired
+/// nothing, so an unguarded `while let Ok(Some(_))` re-posts the same batch for as long as the peer
+/// keeps answering `200`. The same bound as the reconnect drain applies: the burst ends, and the
+/// loop retries after [`DEFAULT_FLUSH_INTERVAL`] instead of spinning.
+pub const MAX_ACTIVE_FLUSH_BATCHES: usize = MAX_RECONNECT_DRAIN_BATCHES;
 
 /// How often the `Active` state retries the WAL queue even when no new event was emitted.
 pub const DEFAULT_FLUSH_INTERVAL: Duration = Duration::from_secs(2);
@@ -134,10 +147,12 @@ impl ProxyConfig {
         match self {
             ProxyConfig::Disabled => None,
             ProxyConfig::Explicit(url) => non_empty(url.clone()),
-            ProxyConfig::FromEnvironment => ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
-                .iter()
-                .filter_map(|key| lookup(key))
-                .find_map(non_empty),
+            ProxyConfig::FromEnvironment => {
+                ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
+                    .iter()
+                    .filter_map(|key| lookup(key))
+                    .find_map(non_empty)
+            }
         }
     }
 }
@@ -220,7 +235,12 @@ impl HubLinkConfig {
         node_token: impl Into<String>,
     ) -> Option<Self> {
         let state_db_path = panel_dir?.join(STATE_DB_FILE);
-        Some(Self::new(hub_base_url, worker_id, node_token, state_db_path))
+        Some(Self::new(
+            hub_base_url,
+            worker_id,
+            node_token,
+            state_db_path,
+        ))
     }
 
     /// Trusts an additional PEM root certificate, for a TLS-inspecting corporate gateway.
@@ -483,10 +503,11 @@ impl OutboundEventQueue {
             emitted_at_ms,
             event,
         };
-        let envelope_json = serde_json::to_string(&envelope).map_err(|source| HubLinkError::Json {
-            endpoint: "outbound_events".to_string(),
-            source,
-        })?;
+        let envelope_json =
+            serde_json::to_string(&envelope).map_err(|source| HubLinkError::Json {
+                endpoint: "outbound_events".to_string(),
+                source,
+            })?;
         transaction.execute(
             "UPDATE outbound_events SET envelope_json = ?1 WHERE seq_id = ?2",
             params![envelope_json, seq_id as i64],
@@ -620,6 +641,30 @@ pub struct ReconcileOutcome {
     pub last_accepted_seq_id: Option<u64>,
 }
 
+/// One `Active` flush burst: how many batches it has sent and where the Hub's ack stood.
+///
+/// The burst exists to drain a backlog quickly, and it has exactly three exits — the queue is empty
+/// (`flush()` answered `Ok(None)`), the Hub's acknowledged position stopped advancing, or
+/// [`MAX_ACTIVE_FLUSH_BATCHES`] batches went out. This type is that policy, so it is testable
+/// without a peer that misbehaves on demand.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct FlushBurst {
+    batches: usize,
+    previous_ack: Option<u64>,
+}
+
+impl FlushBurst {
+    /// Record one accepted batch; `false` means the burst is over.
+    fn record(&mut self, last_accepted_seq_id: u64) -> bool {
+        self.batches += 1;
+        let stalled = self
+            .previous_ack
+            .is_some_and(|previous| last_accepted_seq_id <= previous);
+        self.previous_ack = Some(last_accepted_seq_id);
+        !stalled && self.batches < MAX_ACTIVE_FLUSH_BATCHES
+    }
+}
+
 /// The outbound seam `local_ipc` uses to persist a sanitized event before it is transmitted.
 ///
 /// The method is synchronous and must not block on the network: the guarantee is *durability*, not
@@ -638,9 +683,7 @@ pub fn backoff_delay(attempt: u32, jitter_seed: u64) -> Duration {
     let exponent = attempt.min(BACKOFF_MAX_EXPONENT);
     let base_millis = BACKOFF_BASE.as_millis() as u64;
     let cap_millis = BACKOFF_CAP.as_millis() as u64;
-    let capped = base_millis
-        .saturating_mul(1u64 << exponent)
-        .min(cap_millis);
+    let capped = base_millis.saturating_mul(1u64 << exponent).min(cap_millis);
     let jitter_window = capped / BACKOFF_JITTER_DIVISOR;
     let jitter = if jitter_window == 0 {
         0
@@ -705,7 +748,9 @@ impl HubLink {
     }
 
     fn lock<'a, T>(&self, mutex: &'a Mutex<T>) -> MutexGuard<'a, T> {
-        mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        mutex
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     fn lock_queue(&self) -> MutexGuard<'_, OutboundEventQueue> {
@@ -739,10 +784,11 @@ impl HubLink {
             Some(url) => {
                 // `Proxy::https` (not `::all`): the Hub is HTTPS-only by contract, so plain-HTTP
                 // requests must never be silently rerouted through the corporate proxy.
-                let proxy = reqwest::Proxy::https(&url).map_err(|error| HubLinkError::InvalidProxy {
-                    url: url.clone(),
-                    reason: error.to_string(),
-                })?;
+                let proxy =
+                    reqwest::Proxy::https(&url).map_err(|error| HubLinkError::InvalidProxy {
+                        url: url.clone(),
+                        reason: error.to_string(),
+                    })?;
                 builder.proxy(proxy)
             }
             // Explicitly opt out: an inherited `HTTPS_PROXY` must not silently reroute a link an
@@ -830,7 +876,10 @@ impl HubLink {
         let worker_id = self.config.worker_id.clone();
         let (reported_seq_id, last_ack_seq_id) = {
             let queue = self.lock_queue();
-            (queue.highest_assigned_seq_id()?, queue.last_ack_seq_id(&worker_id)?)
+            (
+                queue.highest_assigned_seq_id()?,
+                queue.last_ack_seq_id(&worker_id)?,
+            )
         };
         Ok(ReconcileSnapshot {
             worker_id,
@@ -865,19 +914,13 @@ impl HubLink {
     // -- requests ----------------------------------------------------------
 
     fn request(&self, method: reqwest::Method, endpoint: &str) -> reqwest::RequestBuilder {
-        self.http
-            .request(method, self.url(endpoint))
-            .header(
-                reqwest::header::AUTHORIZATION,
-                format!("{NODE_TOKEN_SCHEME} {}", self.config.node_token),
-            )
+        self.http.request(method, self.url(endpoint)).header(
+            reqwest::header::AUTHORIZATION,
+            format!("{NODE_TOKEN_SCHEME} {}", self.config.node_token),
+        )
     }
 
-    fn ensure_status(
-        &self,
-        endpoint: &str,
-        status: StatusCode,
-    ) -> Result<(), HubLinkError> {
+    fn ensure_status(&self, endpoint: &str, status: StatusCode) -> Result<(), HubLinkError> {
         if status.is_success() {
             return Ok(());
         }
@@ -1125,12 +1168,25 @@ impl HubLink {
     }
 
     /// Drains the WAL queue every [`HubLinkConfig::flush_interval`], batch by batch.
+    ///
+    /// The inner burst is bounded like `reconnect`'s drain: it stops when the queue is empty, when a
+    /// batch does not advance the Hub's acknowledged position, or after
+    /// [`MAX_ACTIVE_FLUSH_BATCHES`] batches. Without one of those three exits a lagging Hub — one that
+    /// answers `200` but retires nothing — would keep this loop re-posting the same batch with no
+    /// sleep at all, which is a spin in the only always-on upload path.
     async fn flush_loop(&self) -> HubLinkError {
         loop {
             tokio::time::sleep(self.config.flush_interval).await;
+            let mut burst = FlushBurst::default();
             loop {
                 match self.flush().await {
-                    Ok(Some(_)) => continue,
+                    Ok(Some(batch)) => {
+                        if !burst.record(batch.last_accepted_seq_id) {
+                            // Either the Hub stopped retiring events, or the burst hit its bound:
+                            // both mean "wait for the next interval", never "re-post now".
+                            break;
+                        }
+                    }
                     Ok(None) => break,
                     Err(error) => return error,
                 }
@@ -1348,7 +1404,10 @@ mod tests {
             ("POST", WorkerGatewayEndpoints::RECONCILE) => {
                 let status = stub.status_or(&stub.reconcile_status, 200);
                 if status != 200 {
-                    return (HttpStatus::from_u16(status).unwrap(), Json(json!({"error": "nope"})))
+                    return (
+                        HttpStatus::from_u16(status).unwrap(),
+                        Json(json!({"error": "nope"})),
+                    )
                         .into_response();
                 }
                 let snapshot: ReconcileSnapshot = serde_json::from_value(
@@ -1370,7 +1429,10 @@ mod tests {
                 let status = stub.status_or(&stub.events_status, 200);
                 let batch = batch_of(&recorded_body.unwrap_or_else(|| json!({"events": []})));
                 if status != 200 {
-                    return (HttpStatus::from_u16(status).unwrap(), Json(json!({"error": "nope"})))
+                    return (
+                        HttpStatus::from_u16(status).unwrap(),
+                        Json(json!({"error": "nope"})),
+                    )
                         .into_response();
                 }
                 stub.accepted_seq_ids
@@ -1407,7 +1469,11 @@ mod tests {
                 let commands = stub.poll_commands.lock().unwrap().clone();
                 (HttpStatus::OK, Json(commands)).into_response()
             }
-            _ => (HttpStatus::NOT_FOUND, Json(json!({"error": "unknown endpoint"}))).into_response(),
+            _ => (
+                HttpStatus::NOT_FOUND,
+                Json(json!({"error": "unknown endpoint"})),
+            )
+                .into_response(),
         }
     }
 
@@ -1440,7 +1506,9 @@ mod tests {
             .expect("build the TLS config");
 
             let (stub, signals) = HubStub::new();
-            let app = Router::new().fallback(any(stub_handler)).with_state(Arc::clone(&stub));
+            let app = Router::new()
+                .fallback(any(stub_handler))
+                .with_state(Arc::clone(&stub));
 
             let handle = axum_server::Handle::<SocketAddr>::new();
             let server = axum_server::tls_rustls::from_tcp_rustls(listener, tls)
@@ -1463,9 +1531,7 @@ mod tests {
         }
 
         fn authority(&self) -> String {
-            self.base_url
-                .trim_start_matches("https://")
-                .to_string()
+            self.base_url.trim_start_matches("https://").to_string()
         }
 
         fn config(&self, dir: &Path, node_token: &str) -> HubLinkConfig {
@@ -1499,7 +1565,10 @@ mod tests {
 
         /// Waits for the next accepted upload and returns its `seq_id`s.
         async fn wait_for_upload(&self) -> Vec<u64> {
-            match self.wait_for(|signal| matches!(signal, StubSignal::Upload(_))).await {
+            match self
+                .wait_for(|signal| matches!(signal, StubSignal::Upload(_)))
+                .await
+            {
                 StubSignal::Upload(seq_ids) => seq_ids,
                 other => panic!("unexpected signal: {other:?}"),
             }
@@ -1537,8 +1606,8 @@ mod tests {
         let ca_pem = ca_cert.pem();
 
         let leaf_key = rcgen::KeyPair::generate().expect("leaf key");
-        let mut leaf_params = rcgen::CertificateParams::new(vec!["localhost".to_string()])
-            .expect("leaf parameters");
+        let mut leaf_params =
+            rcgen::CertificateParams::new(vec!["localhost".to_string()]).expect("leaf parameters");
         leaf_params
             .distinguished_name
             .push(rcgen::DnType::CommonName, "localhost");
@@ -1561,7 +1630,9 @@ mod tests {
 
     impl ConnectProxy {
         async fn spawn() -> Self {
-            let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind proxy");
+            let listener = TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .expect("bind proxy");
             let addr = listener.local_addr().expect("proxy addr");
             let connects: Arc<Mutex<Vec<String>>> = Arc::default();
             let recorded = Arc::clone(&connects);
@@ -1746,7 +1817,11 @@ mod tests {
         let outcome = link.reconnect().await.expect("reconnect");
 
         let requests = hub.requests();
-        assert_eq!(requests.len(), 2, "one reconcile then one upload: {requests:#?}");
+        assert_eq!(
+            requests.len(),
+            2,
+            "one reconcile then one upload: {requests:#?}"
+        );
         assert!(
             requests[0].is("POST", WorkerGatewayEndpoints::RECONCILE),
             "reconcile must be the first request after a reconnect"
@@ -1761,7 +1836,11 @@ mod tests {
         assert!(snapshot.active_sessions.is_empty());
 
         let batch = batch_of(&requests[1].body.clone().expect("batch body"));
-        assert_eq!(sequence(&batch.events), vec![1, 2, 3], "events flush in seq order");
+        assert_eq!(
+            sequence(&batch.events),
+            vec![1, 2, 3],
+            "events flush in seq order"
+        );
         assert_eq!(hub.accepted_seq_ids(), vec![1, 2, 3], "no event is lost");
 
         assert_eq!(sequence(&outcome.flushed), vec![1, 2, 3]);
@@ -1795,16 +1874,14 @@ mod tests {
         hub.stub.events_status.store(500, Ordering::SeqCst);
         let error = link.flush().await.expect_err("a 500 must surface");
         assert!(
-            matches!(
-                error,
-                HubLinkError::UnexpectedStatus {
-                    status: 500,
-                    ..
-                }
-            ),
+            matches!(error, HubLinkError::UnexpectedStatus { status: 500, .. }),
             "unexpected error: {error:?}"
         );
-        assert_eq!(link.pending_len().expect("count"), 2, "a rejected batch stays buffered");
+        assert_eq!(
+            link.pending_len().expect("count"),
+            2,
+            "a rejected batch stays buffered"
+        );
 
         hub.stub.events_status.store(200, Ordering::SeqCst);
         let accepted = link.flush().await.expect("flush").expect("a batch");
@@ -1881,7 +1958,8 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let hub = StubHub::spawn().await;
         let link = HubLink::new(
-            hub.config(dir.path(), NODE_TOKEN).with_flush_interval(Duration::from_millis(10)),
+            hub.config(dir.path(), NODE_TOKEN)
+                .with_flush_interval(Duration::from_millis(10)),
         )
         .expect("hub link");
 
@@ -2018,7 +2096,10 @@ mod tests {
         let link = hub.link(dir.path(), NODE_TOKEN);
 
         hub.stub.reconcile_status.store(401, Ordering::SeqCst);
-        let error = link.reconnect().await.expect_err("a revoked token must fail");
+        let error = link
+            .reconnect()
+            .await
+            .expect_err("a revoked token must fail");
         assert!(
             matches!(error, HubLinkError::Unauthorized { .. }),
             "unexpected error: {error:?}"
@@ -2082,7 +2163,9 @@ mod tests {
                 .with_proxy(ProxyConfig::Explicit(proxy.url())),
         )
         .expect("proxied link");
-        link.reconcile().await.expect("the proxied request reaches the Hub");
+        link.reconcile()
+            .await
+            .expect("the proxied request reaches the Hub");
 
         assert_eq!(
             proxy.connects(),
@@ -2131,7 +2214,8 @@ mod tests {
             "the uppercase spelling wins when both are set"
         );
         assert_eq!(
-            ProxyConfig::FromEnvironment.resolve_with(env(vec![("https_proxy", "http://lower:3128")])),
+            ProxyConfig::FromEnvironment
+                .resolve_with(env(vec![("https_proxy", "http://lower:3128")])),
             Some("http://lower:3128".to_string()),
             "the lowercase spelling is honoured on its own"
         );
@@ -2252,7 +2336,8 @@ mod tests {
         let directive = link.reconcile().await.expect("reconcile");
         assert_eq!(directive.worker_id, WORKER_ID);
         let sent: ReconcileSnapshot =
-            serde_json::from_value(hub.requests()[0].body.clone().expect("snapshot")).expect("snapshot");
+            serde_json::from_value(hub.requests()[0].body.clone().expect("snapshot"))
+                .expect("snapshot");
         assert_eq!(sent.active_sessions, snapshot.active_sessions);
         assert_eq!(sent.reported_seq_id, snapshot.reported_seq_id);
     }
@@ -2281,6 +2366,40 @@ mod tests {
         assert!(backoff_delay(40, 9_999) <= BACKOFF_CAP);
     }
 
+    /// The `Active` flush burst has three exits, and a peer that stops retiring events must hit one:
+    /// otherwise `flush_loop` re-posts the same batch with no sleep at all.
+    #[test]
+    fn an_active_flush_burst_stops_when_the_hub_stops_retiring_events() {
+        let mut burst = FlushBurst::default();
+        assert!(
+            burst.record(3),
+            "the first accepted batch continues the burst"
+        );
+        assert!(
+            !burst.record(3),
+            "an ack that did not advance ends the burst instead of re-posting"
+        );
+
+        let mut advancing = FlushBurst::default();
+        for seq_id in 1..=10 {
+            assert!(
+                advancing.record(seq_id),
+                "a progressing ack continues the burst"
+            );
+        }
+
+        let mut bounded = FlushBurst::default();
+        let mut sent = 0;
+        while bounded.record(sent as u64 + 1) {
+            sent += 1;
+            assert!(
+                sent <= MAX_ACTIVE_FLUSH_BATCHES,
+                "the burst is bounded even when every ack advances"
+            );
+        }
+        assert_eq!(sent, MAX_ACTIVE_FLUSH_BATCHES - 1);
+    }
+
     #[test]
     fn the_default_state_db_lives_in_the_panel_home() {
         let panel_dir = crate::panel_home_dir_from(Some(std::ffi::OsString::from("/home/dev")))
@@ -2303,7 +2422,9 @@ mod tests {
             PathBuf::from("/home/dev/.panel").join(STATE_DB_FILE)
         );
         assert!(
-            config.state_db_path.ends_with(format!(".panel/{STATE_DB_FILE}")),
+            config
+                .state_db_path
+                .ends_with(format!(".panel/{STATE_DB_FILE}")),
             "the offline buffer lives in ~/.panel, got {:?}",
             config.state_db_path
         );
@@ -2356,7 +2477,7 @@ mod tests {
         assert_eq!(
             offline.state(),
             HubLinkState::Connecting,
-            "only the lifecycle driver owns the state, so a concurrent emit cannot reset the              driver's backoff counter"
+            "only the lifecycle driver owns the state, so a concurrent emit cannot reset the driver's backoff counter"
         );
     }
 

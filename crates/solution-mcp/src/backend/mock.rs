@@ -136,9 +136,10 @@ pub fn mock_proposal_body() -> ProposalBody {
     ProposalBody {
         understanding: "Expose a blind proposal endpoint over the MCP surface".to_string(),
         architecture_changes: vec![
-            "supervise one Antigravity Python Runner subprocess per job".to_string(),
+            "supervise one Antigravity Python Runner subprocess per job".to_string()
         ],
-        interface_and_data_flow: "hub submits a brief, polls task_id, reads the proposal".to_string(),
+        interface_and_data_flow: "hub submits a brief, polls task_id, reads the proposal"
+            .to_string(),
         ux_or_interaction_design: "no new UI; the Stage 2 studio shows both proposals".to_string(),
         assumptions: vec![
             ProposalAssumption {
@@ -146,8 +147,7 @@ pub fn mock_proposal_body() -> ProposalBody {
                 provenance: AssumptionProvenance::VerifiedInRepo,
             },
             ProposalAssumption {
-                statement: "the external host can reach the Antigravity model endpoint"
-                    .to_string(),
+                statement: "the external host can reach the Antigravity model endpoint".to_string(),
                 provenance: AssumptionProvenance::Inferred,
             },
         ],
@@ -192,7 +192,10 @@ mod tests {
     async fn malformed_then_valid_recovers_on_the_second_call() {
         let backend = MockSolutionBackend::new(MockMode::MalformedThenValid);
 
-        let first = backend.generate_proposal(&input(), None).await.expect("answers");
+        let first = backend
+            .generate_proposal(&input(), None)
+            .await
+            .expect("answers");
         assert!(
             serde_json::from_str::<McpProposal>(&first).is_err(),
             "the first call is deliberately truncated"
@@ -219,7 +222,10 @@ mod tests {
     async fn empty_assumptions_then_valid_recovers_on_the_second_call() {
         let backend = MockSolutionBackend::new(MockMode::EmptyAssumptionsThenValid);
 
-        let first = backend.generate_proposal(&input(), None).await.expect("answers");
+        let first = backend
+            .generate_proposal(&input(), None)
+            .await
+            .expect("answers");
         let empty: McpProposal = serde_json::from_str(&first).expect("still well-formed JSON");
         assert!(empty.body.assumptions.is_empty());
 
@@ -255,7 +261,10 @@ mod tests {
         )
         .await;
 
-        assert!(attempt.is_err(), "the double hangs until its supervisor gives up");
+        assert!(
+            attempt.is_err(),
+            "the double hangs until its supervisor gives up"
+        );
         assert_eq!(backend.calls(), 1);
     }
 
@@ -268,6 +277,9 @@ mod tests {
         assert_eq!(backend.proposal(), body);
         let raw = valid_document(&backend.proposal());
         let document: McpProposal = serde_json::from_str(&raw).expect("a tag plus a body");
-        assert_eq!(document.body.understanding, "a different reading of the brief");
+        assert_eq!(
+            document.body.understanding,
+            "a different reading of the brief"
+        );
     }
 }

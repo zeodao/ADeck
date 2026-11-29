@@ -150,8 +150,9 @@ impl AntigravitySdkBackend {
                 );
             }
         }
-        serde_json::to_vec(&payload)
-            .map_err(|error| BackendError::Transport(format!("could not encode the input: {error}")))
+        serde_json::to_vec(&payload).map_err(|error| {
+            BackendError::Transport(format!("could not encode the input: {error}"))
+        })
     }
 }
 
@@ -265,7 +266,10 @@ async fn read_to_string(mut pipe: impl AsyncReadExt + Unpin) -> std::io::Result<
 }
 
 /// Waits for one reader, giving up (and reporting) if a descendant is holding the pipe open.
-async fn finish(reader: JoinHandle<std::io::Result<String>>, pipe: &str) -> Result<String, BackendError> {
+async fn finish(
+    reader: JoinHandle<std::io::Result<String>>,
+    pipe: &str,
+) -> Result<String, BackendError> {
     match tokio::time::timeout(STDIO_GRACE, reader).await {
         Ok(Ok(Ok(text))) => Ok(text),
         Ok(Ok(Err(error))) => Err(BackendError::Transport(format!(
@@ -407,7 +411,10 @@ mod tests {
 
         let document: McpProposal = serde_json::from_str(&raw).expect("a source-tagged proposal");
         assert_eq!(document.source, ProposalSource::SolutionMcp);
-        assert!(!document.body.assumptions.is_empty(), "assumptions are mandatory");
+        assert!(
+            !document.body.assumptions.is_empty(),
+            "assumptions are mandatory"
+        );
         assert!(
             document
                 .body
@@ -434,8 +441,14 @@ mod tests {
     async fn the_dry_run_mode_is_deterministic_across_runs() {
         let backend = mock_runner();
 
-        let first = backend.generate_proposal(&sample_input(), None).await.expect("answers");
-        let second = backend.generate_proposal(&sample_input(), None).await.expect("answers");
+        let first = backend
+            .generate_proposal(&sample_input(), None)
+            .await
+            .expect("answers");
+        let second = backend
+            .generate_proposal(&sample_input(), None)
+            .await
+            .expect("answers");
 
         assert_eq!(first, second, "the mock mode is a deterministic dry run");
     }
@@ -444,7 +457,10 @@ mod tests {
     async fn the_dry_run_mode_can_exercise_the_repair_loop() {
         let backend = mock_runner().with_env("AGY_RUNNER_MOCK_FAIL", "empty-assumptions");
 
-        let first = backend.generate_proposal(&sample_input(), None).await.expect("answers");
+        let first = backend
+            .generate_proposal(&sample_input(), None)
+            .await
+            .expect("answers");
         let diagnostic = validate_output(&first).expect_err("the dry run emits a refusal first");
 
         let repaired = backend
@@ -473,7 +489,10 @@ mod tests {
             .await
             .expect("the fixture read the whole input document");
 
-        assert!(raw.contains("brief-42"), "the whole brief reached the runner: {raw}");
+        assert!(
+            raw.contains("brief-42"),
+            "the whole brief reached the runner: {raw}"
+        );
         assert!(
             raw.contains("panel-protocol/src/wire.rs"),
             "so did the sanitized facts: {raw}"
@@ -489,7 +508,10 @@ mod tests {
         );
 
         let raw = backend
-            .generate_proposal(&sample_input(), Some("proposal.assumptions must not be empty"))
+            .generate_proposal(
+                &sample_input(),
+                Some("proposal.assumptions must not be empty"),
+            )
             .await
             .expect("the fixture answers");
 
@@ -512,7 +534,10 @@ mod tests {
             .await
             .expect("the fixture answers");
 
-        assert!(raw.contains("false"), "a first attempt carries no feedback: {raw}");
+        assert!(
+            raw.contains("false"),
+            "a first attempt carries no feedback: {raw}"
+        );
     }
 
     #[tokio::test]
@@ -595,7 +620,10 @@ mod tests {
         let finished = tokio::time::timeout(Duration::from_secs(20), async {
             loop {
                 let status = manager.status(&queued.task_id).expect("the task is known");
-                if matches!(status.status, McpJobStatus::Succeeded | McpJobStatus::Failed) {
+                if matches!(
+                    status.status,
+                    McpJobStatus::Succeeded | McpJobStatus::Failed
+                ) {
                     return status;
                 }
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -634,7 +662,10 @@ mod tests {
             diagnostic.contains("antigravity sdk is not installed"),
             "the runner's stderr is quoted back: {diagnostic}"
         );
-        assert!(diagnostic.contains('3'), "the exit status is named: {diagnostic}");
+        assert!(
+            diagnostic.contains('3'),
+            "the exit status is named: {diagnostic}"
+        );
     }
 
     #[tokio::test]

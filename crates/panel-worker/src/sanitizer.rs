@@ -347,9 +347,8 @@ static PEM_PRIVATE_KEY: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 /// Credentials embedded in a URL authority: `scheme://user:password@host`.
-static URL_BASIC_AUTH: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"://[^/\s:@]+:[^/\s@]+@").expect("valid basic-auth regex")
-});
+static URL_BASIC_AUTH: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"://[^/\s:@]+:[^/\s@]+@").expect("valid basic-auth regex"));
 
 /// `.env`-style assignment; the name must look secret-bearing and the value literal-like.
 static ENV_ASSIGNMENT: LazyLock<Regex> = LazyLock::new(|| {
@@ -373,25 +372,32 @@ const SECRET_KEY_FRAGMENTS: &[&str] = &[
 
 /// Values that are obviously not secrets, so a `.env` match is not reported.
 const NON_SECRET_VALUES: &[&str] = &[
-    "true", "false", "null", "none", "nil", "undefined", "changeme", "placeholder", "todo",
+    "true",
+    "false",
+    "null",
+    "none",
+    "nil",
+    "undefined",
+    "changeme",
+    "placeholder",
+    "todo",
 ];
 
 /// IPv4 dotted quad candidate.
-static IPV4: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b").expect("valid IP regex"));
+static IPV4: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b").expect("valid IP regex")
+});
 
 /// Host-like token: labels joined by dots, plus dashes and underscores.
-static HOST_LIKE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"[A-Za-z0-9][A-Za-z0-9._-]*").expect("valid host regex")
-});
+static HOST_LIKE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[A-Za-z0-9][A-Za-z0-9._-]*").expect("valid host regex"));
 
 /// Corporate internal top-level labels blocked by L2.
 const INTERNAL_SUFFIXES: &[&str] = &["internal", "corp", "local"];
 
 /// Keywords that make a line inside a brace body an implementation statement.
-const CONTROL_FLOW_KEYWORDS: &[&str] = &[
-    "if", "else", "while", "loop", "match", "switch", "return",
-];
+const CONTROL_FLOW_KEYWORDS: &[&str] =
+    &["if", "else", "while", "loop", "match", "switch", "return"];
 
 /// First token of a type/contract declaration, after attributes and modifiers.
 static CONTRACT_DECL: LazyLock<Regex> = LazyLock::new(|| {
@@ -458,7 +464,13 @@ fn dotenv_secret(text: &str) -> Option<String> {
         if !looks_like_secret_value(value.as_str()) {
             continue;
         }
-        return Some(captures.get(0).expect("whole assignment").as_str().to_string());
+        return Some(
+            captures
+                .get(0)
+                .expect("whole assignment")
+                .as_str()
+                .to_string(),
+        );
     }
     None
 }
@@ -484,10 +496,8 @@ static TOKEN_CANDIDATE: LazyLock<Regex> = LazyLock::new(|| {
 
 /// Canonical UUID shape (`550e8400-e29b-41d4-a716-446655440000`): an identifier, not a secret.
 static UUID: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$",
-    )
-    .expect("valid UUID regex")
+    Regex::new(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+        .expect("valid UUID regex")
 });
 
 /// Long, dense, non-hex tokens are treated as opaque credentials.
@@ -509,9 +519,8 @@ fn looks_like_opaque_token(token: &str) -> bool {
     if !(20..=256).contains(&length) {
         return false;
     }
-    let is_opaque_char = |c: char| {
-        c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+' | '/' | '=' | '.')
-    };
+    let is_opaque_char =
+        |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+' | '/' | '=' | '.');
     if !token.chars().all(is_opaque_char) {
         return false;
     }
@@ -591,9 +600,11 @@ fn is_internal_domain(host: &str) -> bool {
     }
     let suffix = labels[labels.len() - 1].to_ascii_lowercase();
     INTERNAL_SUFFIXES.contains(&suffix.as_str())
-        && labels
-            .iter()
-            .all(|label| label.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')))
+        && labels.iter().all(|label| {
+            label
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        })
 }
 
 struct ImplementationBlock {
@@ -601,7 +612,21 @@ struct ImplementationBlock {
     snippet_head: String,
 }
 
+/// Every contiguous implementation run in `text`, each longer than `max_impl_lines` and containing
+/// at least one execution marker.
+///
+/// A body that arrives as an escaped JSON string (`"fn x() {\n let mut … \n}"`) is *not* a single
+/// line: the literal `\n` sequences are line breaks in the payload the model produced, so they are
+/// normalized before the scan. Without that, a >15-line straight-line body pasted into a single JSON
+/// string would score as one line and pass the redline.
 fn implementation_blocks(text: &str, max_impl_lines: usize) -> Vec<ImplementationBlock> {
+    let normalized;
+    let text = if !text.contains('\n') && text.contains("\\n") {
+        normalized = text.replace("\\r\\n", "\n").replace("\\n", "\n");
+        normalized.as_str()
+    } else {
+        text
+    };
     if !text.contains('\n') {
         return Vec::new();
     }
@@ -667,13 +692,23 @@ fn flush_block(
     *run_has_control_flow = false;
 }
 
-/// True when `line` executes code: a control-flow keyword, a `for` loop, or an `.await` point.
+/// True when `line` is an implementation statement rather than contract syntax.
 ///
-/// `for<'a> Fn(&'a str)` is a Rust higher-ranked trait bound — a contract binding, not a loop — so
-/// a `for` immediately followed by `<` is not counted. A bare `?` is deliberately not a marker
-/// either: TypeScript optional members (`name?: string`) are contract syntax, not implementation.
+/// The marker set is the one `docs/specs/m4-panel-worker.md` §"L3 Control-Flow Implementation Block
+/// Classifier" names: the control-flow keywords, `.await`, a `?` propagation operator, and the
+/// statement forms `let mut ` / `const `. Three of those are narrowed so contract syntax stays
+/// exempt:
+///
+/// * `for<'a> Fn(&'a str)` is a higher-ranked trait bound, not a loop, so `for` followed by `<` does
+///   not count;
+/// * `name?: string` is a TypeScript optional member, so `?` followed by `:` does not count;
+/// * a `const` declaration at type level (`const MAX: u32 = 15;`) is skipped by
+///   [`CONTRACT_DECL`], and the marker only fires on `const` inside a brace body.
 fn has_control_flow(line: &str) -> bool {
-    if line.contains(".await") {
+    if line.contains(".await") || contains_propagation_operator(line) {
+        return true;
+    }
+    if line.contains("let mut ") || line.contains("const ") {
         return true;
     }
     if CONTROL_FLOW_KEYWORDS
@@ -686,6 +721,31 @@ fn has_control_flow(line: &str) -> bool {
         Some(at) => !line[at + "for".len()..].trim_start().starts_with('<'),
         None => false,
     }
+}
+
+/// Whether `line` applies a `?` operator (`foo()?`, `value?;`) rather than declaring an optional
+/// member (`name?: string`), a ternary (`a ? b : c`), or a Rust lifetime bound (`&'a T`).
+fn contains_propagation_operator(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    for (at, byte) in bytes.iter().enumerate() {
+        if *byte != b'?' {
+            continue;
+        }
+        let after = line[at + 1..].trim_start();
+        let before = line[..at].trim_end();
+        let applied_to_value = before.chars().next_back().is_some_and(|previous| {
+            previous.is_alphanumeric() || matches!(previous, '_' | ')' | ']')
+        });
+        let statement_continues = after.is_empty()
+            || after.starts_with(';')
+            || after.starts_with(',')
+            || after.starts_with(')')
+            || after.starts_with('}');
+        if applied_to_value && statement_continues {
+            return true;
+        }
+    }
+    false
 }
 
 /// Finds `keyword` as a whole word, returning its byte offset.
@@ -783,8 +843,7 @@ fn replace_path(text: &str, root: &std::path::Path, placeholder: &str) -> String
         let start = cursor + offset;
         let end = start + needle.len();
         out.push_str(&text[cursor..start]);
-        if is_boundary(text[..start].chars().next_back())
-            && is_boundary(text[end..].chars().next())
+        if is_boundary(text[..start].chars().next_back()) && is_boundary(text[end..].chars().next())
         {
             out.push_str(placeholder);
         } else {
@@ -823,11 +882,13 @@ mod tests {
         }
     }
 
-    fn single_violation<T: Serialize + DeserializeOwned>(
-        payload: &mut T,
-    ) -> SanitizerViolation {
+    fn single_violation<T: Serialize + DeserializeOwned>(payload: &mut T) -> SanitizerViolation {
         let violations = violations_of(payload);
-        assert_eq!(violations.len(), 1, "expected exactly one violation: {violations:?}");
+        assert_eq!(
+            violations.len(),
+            1,
+            "expected exactly one violation: {violations:?}"
+        );
         violations.into_iter().next().unwrap()
     }
 
@@ -902,7 +963,10 @@ mod tests {
         let sanitizer = Sanitizer::new(SanitizerConfig::new("/srv/panel", HOME));
         assert_eq!(sanitizer.scrub_str("/srv/panelista/x"), "/srv/panelista/x");
         assert_eq!(sanitizer.scrub_str("/srv/panel"), "<REPO_ROOT>");
-        assert_eq!(sanitizer.scrub_str("see /srv/panel/x:12"), "see <REPO_ROOT>/x:12");
+        assert_eq!(
+            sanitizer.scrub_str("see /srv/panel/x:12"),
+            "see <REPO_ROOT>/x:12"
+        );
         assert_eq!(
             sanitizer.scrub_str("/home/alice/.ssh/id_ed25519"),
             "<HOME>/.ssh/id_ed25519"
@@ -1013,7 +1077,8 @@ mod tests {
 
     #[test]
     fn l1_detects_url_basic_auth_credentials() {
-        let mut payload = envelope_with("clone https://deploy:hunter2@git.internal.example/repo.git");
+        let mut payload =
+            envelope_with("clone https://deploy:hunter2@git.internal.example/repo.git");
         match single_violation(&mut payload) {
             SanitizerViolation::SecretDetected { rule_name, .. } => {
                 assert_eq!(rule_name, "url_basic_auth")
@@ -1089,8 +1154,7 @@ mod tests {
             let mut payload = envelope_with(&format!("mirror at {host}/v2"));
             match single_violation(&mut payload) {
                 SanitizerViolation::PrivateNetworkLeak {
-                    matched_host_or_ip,
-                    ..
+                    matched_host_or_ip, ..
                 } => assert_eq!(matched_host_or_ip, host),
                 other => panic!("expected PrivateNetworkLeak for {host}, got {other:?}"),
             }
@@ -1294,7 +1358,10 @@ pub async fn settle(orders: &[Order], queue: &mut Queue, cap: u64) -> Result<Sum
                 snippet_head,
             } => {
                 assert_eq!(field_path, EVIDENCE_PATH);
-                assert!(line_count > DEFAULT_MAX_IMPL_LINES, "line_count was {line_count}");
+                assert!(
+                    line_count > DEFAULT_MAX_IMPL_LINES,
+                    "line_count was {line_count}"
+                );
                 assert!(
                     snippet_head.contains("let mut total"),
                     "snippet_head was {snippet_head}"
@@ -1302,6 +1369,85 @@ pub async fn settle(orders: &[Order], queue: &mut Queue, cap: u64) -> Result<Sum
             }
             other => panic!("expected ImplementationCodeBlock, got {other:?}"),
         }
+    }
+
+    /// The m4 spec's marker list includes `?`, `let mut ` and `const `: a >15-line straight-line
+    /// body that only propagates errors and rebinds local state is still business implementation.
+    #[test]
+    fn l3_counts_the_spec_markers_even_without_control_flow() {
+        let mut lines =
+            vec!["pub fn settle(queue: &mut Queue) -> Result<u64, Error> {".to_string()];
+        for index in 0..18 {
+            lines.push(format!("    let mut slot{index} = queue.take()?;"));
+        }
+        lines.push("    Ok(1)".to_string());
+        lines.push("}".to_string());
+        let body = format!("```rust\n{}\n```", lines.join("\n"));
+
+        let mut payload = envelope_with(&body);
+        let violation = single_violation(&mut payload);
+        assert!(
+            matches!(
+                violation,
+                SanitizerViolation::ImplementationCodeBlock { ref snippet_head, line_count, .. }
+                    if snippet_head.contains("let mut slot0") && line_count > DEFAULT_MAX_IMPL_LINES
+            ),
+            "expected an implementation-block violation, got {violation:?}"
+        );
+
+        // The same body without any statement marker is a long list of calls, not an implementation
+        // block, so a generator-style payload is not a false positive.
+        let plain = (0..20)
+            .map(|index| format!("    queue.accept(Item::new({index}));"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut allowed = envelope_with(&format!(
+            "```rust\npub fn seed(queue: &mut Queue) {{\n{plain}\n}}\n```"
+        ));
+        assert!(violations_of(&mut allowed).is_empty());
+    }
+
+    /// Contract syntax keeps its exemption: a TypeScript optional member is not a `?` propagation,
+    /// and a `for<'a>` bound is not a loop.
+    #[test]
+    fn l3_does_not_count_optional_members_or_higher_ranked_bounds() {
+        let mut lines = vec!["interface Order {".to_string()];
+        for index in 0..20 {
+            lines.push(format!("  field{index}?: string;"));
+        }
+        lines.push("}".to_string());
+        lines.push("type Mapper = fn(for<'a> &'a str) -> usize;".to_string());
+        let body = format!("```typescript\n{}\n```", lines.join("\n"));
+
+        let mut payload = envelope_with(&body);
+        assert!(
+            violations_of(&mut payload).is_empty(),
+            "a contract with optional members and an HRTB stays contract syntax: {:?}",
+            violations_of(&mut payload)
+        );
+    }
+
+    /// A body that reaches the gate as a single JSON string with escaped newlines is still a >15-line
+    /// implementation block, not one line.
+    #[test]
+    fn l3_counts_a_body_whose_newlines_are_escaped() {
+        let mut lines = vec!["fn settle() -> Result<(), Error> {".to_string()];
+        for index in 0..18 {
+            lines.push(format!("    let row{index} = load({index})?;"));
+        }
+        lines.push("    Ok(())".to_string());
+        lines.push("}".to_string());
+        let escaped = lines.join("\\n");
+
+        let mut payload = envelope_with(&escaped);
+        let violation = single_violation(&mut payload);
+        assert!(
+            matches!(
+                violation,
+                SanitizerViolation::ImplementationCodeBlock { .. }
+            ),
+            "an escaped-newline body is scanned line by line, got {violation:?}"
+        );
     }
 
     #[test]
@@ -1314,7 +1460,8 @@ pub async fn settle(orders: &[Order], queue: &mut Queue, cap: u64) -> Result<Sum
 
     #[test]
     fn a_raised_l3_threshold_lets_a_longer_body_through() {
-        let permissive = Sanitizer::new(SanitizerConfig::new(REPO_ROOT, HOME).with_max_impl_lines(64));
+        let permissive =
+            Sanitizer::new(SanitizerConfig::new(REPO_ROOT, HOME).with_max_impl_lines(64));
         let mut payload = envelope_with(IMPLEMENTATION_BLOCK);
         permissive
             .scrub_and_validate(&mut payload)
@@ -1361,6 +1508,9 @@ pub async fn settle(orders: &[Order], queue: &mut Queue, cap: u64) -> Result<Sum
             .map(SanitizerViolation::code)
             .collect();
         assert!(codes.contains(&"sanitizer.secret_detected"), "{codes:?}");
-        assert!(codes.contains(&"sanitizer.private_network_leak"), "{codes:?}");
+        assert!(
+            codes.contains(&"sanitizer.private_network_leak"),
+            "{codes:?}"
+        );
     }
 }

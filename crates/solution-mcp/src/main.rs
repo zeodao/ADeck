@@ -113,8 +113,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tokens.register(config);
     }
 
-    let backend: Arc<dyn SolutionBackend> =
-        Arc::new(backend_from_env(|name| std::env::var(name).ok(), job_timeout)?);
+    let backend: Arc<dyn SolutionBackend> = Arc::new(backend_from_env(
+        |name| std::env::var(name).ok(),
+        job_timeout,
+    )?);
     if tokens.is_empty() {
         eprintln!(
             "solution-mcp: no SOLUTION_MCP_TOKENS configured; every request will be rejected \
@@ -163,11 +165,11 @@ async fn shutdown_signal() {
 mod tests {
     use std::time::Duration;
 
-    use solution_mcp::backend::AntigravitySdkBackend;
-    use solution_mcp::job_manager::JobManager;
     use panel_protocol::{
         AssumptionProvenance, McpJobStatus, RequirementBrief, SanitizedRepoFacts,
     };
+    use solution_mcp::backend::AntigravitySdkBackend;
+    use solution_mcp::job_manager::JobManager;
     use solution_mcp::token_auth::{McpTokenConfig, TokenRegistry};
 
     use super::*;
@@ -259,7 +261,11 @@ mod tests {
         let manager = JobManager::new(Arc::clone(&backend), Duration::from_secs(60));
 
         let mut registry = TokenRegistry::new();
-        registry.register(McpTokenConfig::from_plaintext("hub-client-a", "mcp_live_test_token", 1));
+        registry.register(McpTokenConfig::from_plaintext(
+            "hub-client-a",
+            "mcp_live_test_token",
+            1,
+        ));
         let permit = registry
             .authenticate(Some("Bearer mcp_live_test_token"))
             .expect("the test token is registered")
@@ -310,7 +316,8 @@ mod tests {
     /// configuration assertable.
     #[test]
     fn the_backend_reports_its_runner_script() {
-        let backend = AntigravitySdkBackend::with_python_runner("/tmp/runner.py", Duration::from_secs(1));
+        let backend =
+            AntigravitySdkBackend::with_python_runner("/tmp/runner.py", Duration::from_secs(1));
         assert_eq!(backend.program().to_string_lossy(), "python3");
         assert_eq!(backend.runner_script(), Some("/tmp/runner.py"));
     }

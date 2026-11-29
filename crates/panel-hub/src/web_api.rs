@@ -30,8 +30,16 @@
 //! After that, the graph is the scheduler. Every `TicketSucceeded` re-reads `tickets`, asks
 //! [`TicketGraph::dispatchable`] which `Pending` tickets now have only `Succeeded` dependencies,
 //! enqueues `HubCommand::DispatchTicket` for each of them, and flips them `Pending → Ready`. The
-//! `Pending → Ready` write is a compare-and-set, so two arms of a diamond that land at the same
-//! instant cannot dispatch the sink twice.
+//! `Pending → Ready` write is a compare-and-set, so the *ticket state* cannot move twice.
+//!
+//! The directive is enqueued **before** that compare-and-set, on purpose: a `Ready` ticket with no
+//! directive behind it has no recovery path, while a duplicate directive is absorbed at the other end
+//! — `panel-worker::verify_loop` recognises a ticket it has already landed from its durable
+//! landed-ticket ledger and re-reports `TicketSucceeded` instead of implementing it twice, and the
+//! Hub's `Succeeded` transition is itself a compare-and-set. So two arms of a diamond that land
+//! simultaneously can enqueue two `DispatchTicket`s for the sink, and the sink ends up running it
+//! once. (The Hub has no outbox idempotency key yet; the Worker-side ledger is what makes the
+//! duplicate harmless.)
 //!
 //! # Stage 4
 //!
@@ -1539,10 +1547,7 @@ impl WebRuntime {
     /// Every stage step is a compare-and-set ([`crate::db::Db::claim_stage2_explore`],
     /// [`crate::db::Db::transition_ticket`], …), so re-applying an event whose first attempt
     /// partially succeeded is safe: the halves that landed are refused and the rest proceed.
-    pub async fn apply_pending(
-        &self,
-        gateway: &WorkerGateway,
-    ) -> Result<Vec<u64>, HubError> {
+    pub async fn apply_pending(&self, gateway: &WorkerGateway) -> Result<Vec<u64>, HubError> {
         let pending = gateway.all_pending_events().await?;
         let mut applied = Vec::new();
         let mut first_error: Option<HubError> = None;
@@ -2767,10 +2772,7 @@ mod tests {
             assert_eq!(status, StatusCode::CREATED, "{body}");
             assert_eq!(body["worker_id"], json!(self.worker_id));
             assert_eq!(body["current_stage"], json!("discuss"));
-            body["project_id"]
-                .as_str()
-                .expect("project id")
-                .to_string()
+            body["project_id"].as_str().expect("project id").to_string()
         }
 
         /// Freeze `brief` through `POST /api/v1/projects/{project_id}/briefs`, then take the
@@ -3770,9 +3772,7 @@ mod tests {
             "a repository with no uploaded baseline carries none: {listed}"
         );
 
-        let (status, detail) = h
-            .get_json(&format!("/api/v1/projects/{project_id}"))
-            .await;
+        let (status, detail) = h.get_json(&format!("/api/v1/projects/{project_id}")).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(detail["project"]["project_id"], json!(project_id));
         assert_eq!(detail["briefs"], json!([]), "no brief is frozen yet");
@@ -3801,9 +3801,7 @@ mod tests {
         assert_eq!(brief["open_cards"], json!([]));
 
         // Freezing advanced the project one Stage 1 step, which the project read model exposes.
-        let (status, detail) = h
-            .get_json(&format!("/api/v1/projects/{project_id}"))
-            .await;
+        let (status, detail) = h.get_json(&format!("/api/v1/projects/{project_id}")).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(detail["project"]["current_stage"], json!("specify"));
     }

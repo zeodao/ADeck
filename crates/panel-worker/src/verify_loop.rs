@@ -97,6 +97,7 @@ use panel_protocol::{
     TicketSpec, TicketStatus, TicketStatusChangedEvent, TicketSucceededEvent, VerifyCmdResult,
     VerifyPhase, VerifyReport, WorkerEvent, WorkerEventEnvelope,
 };
+use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 use tokio::sync::{broadcast, OwnedMutexGuard};
 
@@ -428,7 +429,11 @@ impl TicketRunRequest {
 }
 
 /// A ticket that passed Phase A and Phase B and now sits inside `panel/<brief_id>/integration`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Serialized to `<worktrees>/<project_id>/<brief_id>/tickets/<ticket_id>.json` the moment Phase B
+/// lands it: Stage 4 has to know which tickets already landed even if the daemon was restarted in
+/// between, so the record is durable rather than process-local.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TicketVerification {
     /// The ticket that landed.
     pub ticket_id: String,
@@ -920,6 +925,68 @@ impl VerifyLoop {
         format!("{project_id}/{brief_id}")
     }
 
+    /// The durable per-brief directory holding one JSON record per landed ticket.
+    ///
+    /// Under the daemon's own worktree root, never inside the developer's repository: the record is
+    /// `panel-worker` state, exactly like the offline event queue.
+    pub fn ticket_ledger_dir(&self, project_id: &str, brief_id: &str) -> PathBuf {
+        self.worktrees
+            .worktrees_dir()
+            .join(project_id)
+            .join(brief_id)
+            .join("tickets")
+    }
+
+    /// Persist one landed ticket, so Stage 4 can reconstruct the requirement after a restart.
+    ///
+    /// The record is written *after* Phase B moved the integration pointer and before the ticket
+    /// reports `Succeeded`, so a crash in between leaves a ticket that is on the branch and in the
+    /// ledger — the conservative direction: a Stage 4 bundle is built from landed work, and a
+    /// re-dispatched ticket re-lands idempotently.
+    fn persist_landed_ticket(
+        &self,
+        project_id: &str,
+        brief_id: &str,
+        landed: &TicketVerification,
+    ) -> std::io::Result<PathBuf> {
+        let dir = self.ticket_ledger_dir(project_id, brief_id);
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join(format!("{}.json", landed.ticket_id));
+        let body = serde_json::to_string_pretty(landed)
+            .map_err(|error| std::io::Error::other(error.to_string()))?;
+        std::fs::write(&path, body)?;
+        Ok(path)
+    }
+
+    /// Every landed ticket of one requirement, read back from the durable ledger.
+    ///
+    /// This is the restart path: the in-memory progress map is empty in a fresh process, while the
+    /// integration branch still carries the tickets the previous process landed.
+    pub fn persisted_tickets(&self, project_id: &str, brief_id: &str) -> Vec<TicketVerification> {
+        let dir = self.ticket_ledger_dir(project_id, brief_id);
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return Vec::new();
+        };
+        let mut landed: Vec<TicketVerification> = entries
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
+            .filter_map(|entry| std::fs::read_to_string(entry.path()).ok())
+            .filter_map(|body| serde_json::from_str::<TicketVerification>(&body).ok())
+            .collect();
+        landed.sort_by(|left, right| left.ticket_id.cmp(&right.ticket_id));
+        landed
+    }
+
+    /// Forget a requirement's durable ledger, for an explicit fresh Stage 3 run.
+    pub fn clear_ticket_ledger(&self, project_id: &str, brief_id: &str) -> std::io::Result<()> {
+        let dir = self.ticket_ledger_dir(project_id, brief_id);
+        match std::fs::remove_dir_all(&dir) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
     // -- Stage 3 ---------------------------------------------------------
 
     /// Open (or resume) `panel/<brief_id>/integration` for a requirement.
@@ -960,6 +1027,69 @@ impl VerifyLoop {
         })
     }
 
+    /// Start a **fresh** Stage 3 run: reset the integration branch to `base_commit_sha` and forget
+    /// every landed-ticket record.
+    ///
+    /// [`Self::start_stage3`] resumes a requirement — the branch keeps the tickets an earlier run
+    /// merged, and the ledger keeps their records. That is right after a daemon restart and wrong
+    /// when the Commander deliberately re-runs a requirement: the abandoned run's commits would
+    /// otherwise be stacked under the new one and land inside Stage 4's diff. This entry point is the
+    /// "or resets" half of `M4-T4` AC1, and it clears the ledger in the same step so Stage 4 cannot
+    /// accept a ticket the branch no longer contains.
+    pub async fn restart_stage3(
+        &self,
+        request: &Stage3Request,
+    ) -> Result<Stage3Start, VerifyLoopError> {
+        if request.project_id.trim().is_empty() || request.brief_id.trim().is_empty() {
+            return Err(VerifyLoopError::InvalidRequest(
+                "restart_stage3 needs a project_id and a brief_id".to_string(),
+            ));
+        }
+        let branch = self.worktrees.integration_branch(&request.brief_id)?;
+        let existing = self
+            .git()
+            .execute(
+                self.worktrees.repo_root(),
+                &[
+                    "rev-parse",
+                    "--verify",
+                    "--quiet",
+                    &format!("refs/heads/{branch}"),
+                ],
+            )
+            .await?
+            .status
+            .success()
+            .then(|| format!("refs/heads/{branch}"));
+        let expected_head = match &existing {
+            Some(reference) => Some(self.git().run(&["rev-parse", &reference.clone()]).await?),
+            None => None,
+        };
+        let integration_branch = self
+            .worktrees
+            .reset_integration_branch(
+                &request.brief_id,
+                &request.base_commit_sha,
+                expected_head.as_deref(),
+            )
+            .await?;
+        self.clear_ticket_ledger(&request.project_id, &request.brief_id)
+            .map_err(|error| {
+                VerifyLoopError::InvalidRequest(format!(
+                    "the landed-ticket ledger could not be cleared: {error}"
+                ))
+            })?;
+        self.progress
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&Self::progress_key(&request.project_id, &request.brief_id));
+        Ok(Stage3Start {
+            integration_branch,
+            base_commit_sha: request.base_commit_sha.clone(),
+            integration_head_sha: request.base_commit_sha.clone(),
+        })
+    }
+
     /// Implement one ticket and land it in the integration branch.
     ///
     /// The full lifecycle is `Running → VerifyingTicket → MergingIntegration → Succeeded`, with both
@@ -974,6 +1104,29 @@ impl VerifyLoop {
     ) -> Result<TicketVerification, VerifyLoopError> {
         request.validate()?;
         let ticket = request.ticket.clone();
+
+        // A re-delivered `DispatchTicket` is answered from the durable ledger instead of being
+        // implemented twice: the Hub hands a command out until its `cmd_id` is retired, and the
+        // unlock path deliberately enqueues before its compare-and-set, so the same ticket can
+        // arrive twice. Re-reporting the landing is idempotent on the Hub (its transition is a
+        // compare-and-set) and re-running the agent would duplicate work that is already merged.
+        if let Some(landed) = self
+            .persisted_tickets(&request.project_id, &ticket.brief_id)
+            .into_iter()
+            .find(|landed| landed.ticket_id == ticket.ticket_id)
+        {
+            eprintln!(
+                "panel-worker: ticket {} already landed as {}; re-reporting instead of re-running it",
+                ticket.ticket_id, landed.integration_commit_sha
+            );
+            self.emit(WorkerEvent::TicketSucceeded(TicketSucceededEvent {
+                ticket_id: ticket.ticket_id.clone(),
+                integration_commit_sha: landed.integration_commit_sha.clone(),
+                verify_report: landed.phase_b.clone(),
+            }))?;
+            return Ok(landed);
+        }
+
         let expected_branch = self.worktrees.integration_branch(&ticket.brief_id)?;
         if !ticket.integration_branch.is_empty() && ticket.integration_branch != expected_branch {
             return Err(VerifyLoopError::InvalidRequest(format!(
@@ -1122,7 +1275,7 @@ impl VerifyLoop {
                         &ticket.ticket_id,
                         vec![phase_a_report.clone(), report.clone()],
                     );
-                    return Ok(TicketVerification {
+                    let landed = TicketVerification {
                         ticket_id: ticket.ticket_id.clone(),
                         integration_commit_sha,
                         phase_a: phase_a_report,
@@ -1130,7 +1283,19 @@ impl VerifyLoop {
                         repair_attempts: repairs,
                         worktree_path: worktree_path.to_path_buf(),
                         worktree_teardown_failure,
-                    });
+                    };
+                    // Durable before it is returned: Stage 4 must see this ticket even if the daemon
+                    // restarts between here and the sign-off, and the ledger is the only record the
+                    // next process can read.
+                    if let Err(error) =
+                        self.persist_landed_ticket(&request.project_id, &ticket.brief_id, &landed)
+                    {
+                        eprintln!(
+                            "panel-worker: ticket {} landed but its ledger record could not be                              written: {error}",
+                            landed.ticket_id
+                        );
+                    }
+                    return Ok(landed);
                 }
                 failure => {
                     let diagnosis = self.phase_b_diagnosis(ticket, &integration_branch, &failure);
@@ -1414,13 +1579,32 @@ impl VerifyLoop {
         let mut results = Vec::new();
         for command in cmds {
             let started = Instant::now();
-            let run = Command::new("sh")
+            let mut command_process = Command::new("sh");
+            command_process
                 .arg("-c")
                 .arg(command)
                 .current_dir(cwd)
                 .env("GIT_TERMINAL_PROMPT", "0")
                 .stdin(Stdio::null())
-                .output();
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                // A verify command is a whole process tree (`cargo test` spawns rustc, the test
+                // binary and whatever the test itself runs). The timeout below must kill the *tree*,
+                // which needs its own process group, and the leader must be killed on drop as well so
+                // an abandoned `output()` future cannot leave anything behind.
+                .kill_on_drop(true);
+            #[cfg(unix)]
+            command_process.process_group(0);
+            // `spawn` + `wait_with_output` rather than `output()`, because the timeout branch needs
+            // the group id to kill the tree; `output()` keeps the pid to itself.
+            let spawn = command_process.spawn();
+            let group_id = spawn.as_ref().ok().and_then(tokio::process::Child::id);
+            let run = async {
+                match spawn {
+                    Ok(child) => child.wait_with_output().await,
+                    Err(error) => Err(error),
+                }
+            };
             let (exit_code, raw) = match tokio::time::timeout(self.verify_cmd_timeout, run).await {
                 Ok(Ok(output)) => {
                     let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
@@ -1434,13 +1618,22 @@ impl VerifyLoop {
                     (output.status.code().unwrap_or(-1), combined)
                 }
                 Ok(Err(error)) => (127, format!("command could not be spawned: {error}")),
-                Err(_) => (
-                    TIMEOUT_EXIT_CODE,
-                    format!(
-                        "command timed out after {:?} and was killed",
-                        self.verify_cmd_timeout
-                    ),
-                ),
+                Err(_) => {
+                    // The `wait_with_output` future was dropped by the timeout, so `kill_on_drop`
+                    // already signalled the leader. Every descendant it forked is reachable only
+                    // through the group, so the group is what has to die for "and was killed" to be
+                    // true of the whole tree instead of just `sh`.
+                    if let Some(group_id) = group_id {
+                        crate::drivers::process_group::terminate_process_group(group_id);
+                    }
+                    (
+                        TIMEOUT_EXIT_CODE,
+                        format!(
+                            "command timed out after {:?} and was killed, including its process group",
+                            self.verify_cmd_timeout
+                        ),
+                    )
+                }
             };
             let log_tail =
                 self.scrubbed_text(&tail_of(&raw, self.log_tail_lines, LOG_TAIL_MAX_BYTES));
@@ -1732,22 +1925,44 @@ impl VerifyLoop {
     }
 
     /// The Phase A and Phase B evidence of every expected ticket, in ticket-id order.
+    ///
+    /// Two sources, and the durable one wins: the in-memory progress map covers the tickets this
+    /// process landed, and the per-brief ledger covers the ones an earlier process landed before it
+    /// restarted ([`Self::persisted_tickets`]). Reading only the map — as this method used to — made
+    /// Stage 4 answer `TicketsIncomplete` forever after a restart while the Hub's own DB-driven gate
+    /// believed the brief was acceptable.
     fn completed_ticket_reports(
         &self,
         request: &Stage4Request,
     ) -> Result<Vec<VerifyReport>, VerifyLoopError> {
+        let mut records: BTreeMap<String, Vec<VerifyReport>> = self
+            .persisted_tickets(&request.project_id, &request.brief_id)
+            .into_iter()
+            .map(|landed| {
+                (
+                    landed.ticket_id.clone(),
+                    vec![landed.phase_a.clone(), landed.phase_b.clone()],
+                )
+            })
+            .collect();
+
         let progress = self
             .progress
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let landed = progress
-            .get(&Self::progress_key(&request.project_id, &request.brief_id))
-            .cloned()
-            .unwrap_or_default();
+        if let Some(in_memory) =
+            progress.get(&Self::progress_key(&request.project_id, &request.brief_id))
+        {
+            for (ticket_id, reports) in &in_memory.reports {
+                records.insert(ticket_id.clone(), reports.clone());
+            }
+        }
+        drop(progress);
+
         let missing: Vec<String> = request
             .expected_ticket_ids
             .iter()
-            .filter(|ticket_id| !landed.reports.contains_key(*ticket_id))
+            .filter(|ticket_id| !records.contains_key(*ticket_id))
             .cloned()
             .collect();
         if !missing.is_empty() {
@@ -1756,7 +1971,11 @@ impl VerifyLoop {
                 missing,
             });
         }
-        Ok(landed.reports.into_values().flatten().collect())
+        Ok(records
+            .into_iter()
+            .filter(|(ticket_id, _)| request.expected_ticket_ids.contains(ticket_id))
+            .flat_map(|(_, reports)| reports)
+            .collect())
     }
 
     /// Run the Stage 4 commands on a detached checkout of the integration branch.
@@ -3388,6 +3607,210 @@ mod tests {
             "a failed ticket's worktree is kept so its work can be inspected"
         );
         assert_eq!(diary.aborts(), 1);
+    }
+
+    /// A re-delivered `DispatchTicket` for a ticket that already landed is answered from the ledger
+    /// instead of being implemented a second time (the Hub's unlock path enqueues before its
+    /// compare-and-set, so a duplicate directive is possible by design).
+    #[tokio::test]
+    async fn a_redispatched_ticket_is_reported_from_the_ledger_not_reimplemented() {
+        let repo = TempRepo::init();
+        let diary = Arc::new(Diary::default());
+        let sink = Arc::new(RecordingSink::default());
+        let driver = ScriptedDriver::new(Arc::clone(&diary)).with_steps(
+            "T1",
+            vec![Step::write(vec![("README.md", "baseline\nusage\n")])],
+        );
+        let loop_ = verify_loop(&repo, driver, Arc::clone(&sink));
+        loop_
+            .start_stage3(&stage3_request(&repo))
+            .await
+            .expect("start");
+        let first = loop_
+            .run_ticket(TicketRunRequest::new(
+                PROJECT_ID,
+                ticket("T1", &["README.md"], &["grep -q usage README.md"]),
+            ))
+            .await
+            .expect("T1 lands");
+        let spawns_after_first = diary.spawns.lock().unwrap().len();
+
+        let again = loop_
+            .run_ticket(TicketRunRequest::new(
+                PROJECT_ID,
+                ticket("T1", &["README.md"], &["grep -q usage README.md"]),
+            ))
+            .await
+            .expect("the duplicate directive is answered from the ledger");
+
+        assert_eq!(again, first);
+        assert_eq!(
+            diary.spawns.lock().unwrap().len(),
+            spawns_after_first,
+            "no second agent session is spawned for a ticket that already landed"
+        );
+        assert_eq!(
+            sink.succeeded().len(),
+            2,
+            "the duplicate re-reports TicketSucceeded, which the Hub's CAS absorbs"
+        );
+    }
+
+    // -- Stage 4 across a restart ------------------------------------------
+
+    /// The landed-ticket ledger is what makes Stage 4 survivable: a fresh `VerifyLoop` (as a
+    /// restarted daemon builds) has an empty progress map but still finds the tickets the previous
+    /// process landed, instead of answering `TicketsIncomplete` forever.
+    #[tokio::test]
+    async fn stage4_accepts_after_a_restart_from_the_persisted_ticket_ledger() {
+        let repo = TempRepo::init();
+        let diary = Arc::new(Diary::default());
+        let sink = Arc::new(RecordingSink::default());
+        let driver = ScriptedDriver::new(Arc::clone(&diary)).with_steps(
+            "T1",
+            vec![Step::write(vec![(
+                "crates/demo/src/lib.rs",
+                "pub fn base() -> u64 {\n    1\n}\n\npub fn extra() -> u32 {\n    2\n}\n",
+            )])],
+        );
+        let first = verify_loop(&repo, driver, Arc::clone(&sink));
+        first
+            .start_stage3(&stage3_request(&repo))
+            .await
+            .expect("start");
+        first
+            .run_ticket(TicketRunRequest::new(
+                PROJECT_ID,
+                ticket(
+                    "T1",
+                    &["crates/demo/**"],
+                    &["grep -q 'pub fn extra' crates/demo/src/lib.rs"],
+                ),
+            ))
+            .await
+            .expect("T1 lands");
+
+        // The ledger record is durable and names the landed commit.
+        let branch_head = repo.git(&["rev-parse", &format!("refs/heads/{INTEGRATION}")]);
+        let persisted = first.persisted_tickets(PROJECT_ID, BRIEF_ID);
+        assert_eq!(persisted.len(), 1, "{persisted:?}");
+        assert_eq!(persisted[0].ticket_id, "T1");
+        assert_eq!(persisted[0].integration_commit_sha, branch_head);
+        assert!(first.ticket_ledger_dir(PROJECT_ID, BRIEF_ID).exists());
+
+        // A restart: same worktrees, same repository, a brand-new loop with no in-memory progress.
+        let restarted = verify_loop(
+            &repo,
+            ScriptedDriver::new(Arc::clone(&diary)),
+            Arc::new(RecordingSink::default()),
+        );
+        assert!(
+            restarted
+                .completed_ticket_reports(&Stage4Request {
+                    project_id: PROJECT_ID.to_string(),
+                    brief_id: BRIEF_ID.to_string(),
+                    target_branch: "main".to_string(),
+                    global_acceptance_cmds: vec![],
+                    expected_ticket_ids: vec!["T1".to_string()],
+                })
+                .is_ok(),
+            "the restarted loop reconstructs T1's evidence from the ledger"
+        );
+
+        let acceptance = restarted
+            .stage4_accept(Stage4Request {
+                project_id: PROJECT_ID.to_string(),
+                brief_id: BRIEF_ID.to_string(),
+                target_branch: "main".to_string(),
+                global_acceptance_cmds: vec![
+                    "grep -q 'pub fn extra' crates/demo/src/lib.rs".to_string()
+                ],
+                expected_ticket_ids: vec!["T1".to_string()],
+            })
+            .await
+            .expect("the restarted daemon still accepts the requirement");
+        assert_eq!(
+            acceptance.bundle.ticket_reports.len(),
+            2,
+            "Phase A and Phase B"
+        );
+        assert!(acceptance
+            .bundle
+            .ticket_reports
+            .iter()
+            .all(|report| report.passed));
+
+        // A ticket the restarted process never landed is still refused.
+        assert!(matches!(
+            restarted
+                .stage4_accept(Stage4Request {
+                    project_id: PROJECT_ID.to_string(),
+                    brief_id: BRIEF_ID.to_string(),
+                    target_branch: "main".to_string(),
+                    global_acceptance_cmds: vec![],
+                    expected_ticket_ids: vec!["T1".to_string(), "T2".to_string()],
+                })
+                .await,
+            Err(VerifyLoopError::TicketsIncomplete { missing, .. }) if missing == vec!["T2".to_string()]
+        ));
+    }
+
+    /// AC 1 says Stage 3 "creates **or resets**" the integration branch: a deliberate re-run starts
+    /// from the current base instead of stacking the abandoned run's commits, and the ledger is
+    /// cleared with it so Stage 4 cannot accept work the branch no longer contains.
+    #[tokio::test]
+    async fn restarting_stage3_resets_the_branch_and_clears_the_landed_ledger() {
+        let repo = TempRepo::init();
+        let base = repo.head_sha();
+        let diary = Arc::new(Diary::default());
+        let sink = Arc::new(RecordingSink::default());
+        let driver = ScriptedDriver::new(Arc::clone(&diary)).with_steps(
+            "T1",
+            vec![Step::write(vec![("README.md", "baseline\nusage\n")])],
+        );
+        let loop_ = verify_loop(&repo, driver, Arc::clone(&sink));
+        loop_
+            .start_stage3(&stage3_request(&repo))
+            .await
+            .expect("start");
+        loop_
+            .run_ticket(TicketRunRequest::new(
+                PROJECT_ID,
+                ticket("T1", &["README.md"], &["grep -q usage README.md"]),
+            ))
+            .await
+            .expect("T1 lands");
+        let landed_head = repo.git(&["rev-parse", &format!("refs/heads/{INTEGRATION}")]);
+        assert_ne!(landed_head, base);
+        assert_eq!(loop_.persisted_tickets(PROJECT_ID, BRIEF_ID).len(), 1);
+
+        let started = loop_
+            .restart_stage3(&stage3_request(&repo))
+            .await
+            .expect("the fresh run starts");
+
+        assert_eq!(started.integration_head_sha, base);
+        assert_eq!(
+            repo.git(&["rev-parse", &format!("refs/heads/{INTEGRATION}")]),
+            base,
+            "the abandoned run's commits are no longer on the integration branch"
+        );
+        assert!(
+            loop_.persisted_tickets(PROJECT_ID, BRIEF_ID).is_empty(),
+            "the ledger is cleared with the branch, so Stage 4 cannot accept stale tickets"
+        );
+        assert!(matches!(
+            loop_
+                .stage4_accept(Stage4Request {
+                    project_id: PROJECT_ID.to_string(),
+                    brief_id: BRIEF_ID.to_string(),
+                    target_branch: "main".to_string(),
+                    global_acceptance_cmds: vec![],
+                    expected_ticket_ids: vec!["T1".to_string()],
+                })
+                .await,
+            Err(VerifyLoopError::TicketsIncomplete { .. })
+        ));
     }
 
     // -- Stage 4 -----------------------------------------------------------

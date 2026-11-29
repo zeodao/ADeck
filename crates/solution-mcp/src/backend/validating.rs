@@ -142,10 +142,7 @@ mod tests {
     fn rejects_a_document_without_a_source_tag() {
         let mut value: serde_json::Value =
             serde_json::from_str(&valid_document()).expect("valid JSON");
-        value
-            .as_object_mut()
-            .expect("an object")
-            .remove("source");
+        value.as_object_mut().expect("an object").remove("source");
 
         let diagnostic = validate_output(&value.to_string()).expect_err("the tag is mandatory");
         assert!(
@@ -272,7 +269,9 @@ mod tests {
             _schema_error_feedback: Option<&str>,
         ) -> Result<String, BackendError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            Err(BackendError::Transport("the runner could not be spawned".to_string()))
+            Err(BackendError::Transport(
+                "the runner could not be spawned".to_string(),
+            ))
         }
     }
 

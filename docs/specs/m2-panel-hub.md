@@ -77,8 +77,9 @@
   * Enforces all transitions through `panel_protocol::state` guards (`Stage2SubState::can_transition_to`, `TicketStatus::can_transition_to`).
   * Computes transitive downstream blocked count $N_{\text{downstream}}$ for any ticket or Stage 2 gate from the DAG adjacency list.
 * **`attention_ranker` & `web_api`**:
-  * Evaluates deterministic priority score:
-    $$\text{Score} = (W_{\text{block}} \times N_{\text{downstream}}) + W_{\text{stage}} + \frac{W_{\text{quick}}}{\max(1, T_{\text{est\_sec}})} + W_{\text{biz}} + \min(W_{\text{age\_max}}, \alpha \times T_{\text{wait\_min}})$$
+  * Evaluates the deterministic priority score. The shipped form is **card-scoped and multiplicative** — every factor scales the one before it, so a card that blocks no downstream work cannot outrank one that unblocks a whole branch no matter how cheap it is to decide:
+    $$\text{Score} = (W_{\text{stage}} \cdot \text{stage\_weight}) \cdot (W_{\text{quick}} \cdot \text{quick\_win\_speed}) \cdot (W_{\text{biz}} \cdot \text{business\_priority})$$
+    where `quick_win_speed` is derived from the card's own estimated decision cost and `business_priority` from the project. The earlier additive draft (with $N_{\text{downstream}}$, $T_{\text{est\_sec}}$ and $T_{\text{wait\_min}}$ terms) is superseded: the wait term made two otherwise identical cards reorder purely by age, and AC4's "different stage weights" ordering only holds when a heavier stage cannot be cancelled by a cheap neighbour. `downstream_blocked_count` is still computed and carried on every card (`attention_ranker::TicketGraph`), it just enters the inbox as the `Stage2SpecGate` / ticket-blocking signal rather than as an additive term. See `docs/adr/0003-attention-score-is-card-scoped.md`.
   * Groups open `Tier 1` cards sharing `(project_id, kind, options_signature)` into `QuickBatch` descriptors.
 
 ### 2. SQLite WAL Schema Design

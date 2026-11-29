@@ -983,14 +983,12 @@ impl Db {
         let mut last_ack_seq_id = previous_last_ack_seq_id;
         for envelope in sorted_events(events) {
             if envelope.seq_id > last_ack_seq_id {
-                let payload_json = serde_json::to_string(&envelope.event).map_err(|source| {
-                    DbError::Json {
+                let payload_json =
+                    serde_json::to_string(&envelope.event).map_err(|source| DbError::Json {
                         column: "worker_event_log.payload_json",
                         source,
-                    }
-                })?;
-                insert_worker_event_tx(&mut tx, worker_id, envelope, &payload_json, now_ms)
-                    .await?;
+                    })?;
+                insert_worker_event_tx(&mut tx, worker_id, envelope, &payload_json, now_ms).await?;
                 applied_seq_ids.push(envelope.seq_id);
                 last_ack_seq_id = envelope.seq_id;
             } else {

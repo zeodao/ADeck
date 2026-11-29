@@ -174,7 +174,13 @@ impl Stage2RunRequest {
     ) -> Self {
         Self {
             round_kind: Stage2RoundKind::Compare,
-            ..Self::explore(project_id, brief_id, proposal_round, head_commit_sha, prompt)
+            ..Self::explore(
+                project_id,
+                brief_id,
+                proposal_round,
+                head_commit_sha,
+                prompt,
+            )
         }
     }
 
@@ -620,7 +626,7 @@ mod tests {
     use tokio::sync::Notify;
 
     use super::*;
-    use crate::hub_link::{OutboundEventSink, HubLinkError};
+    use crate::hub_link::{HubLinkError, OutboundEventSink};
     use crate::local_ipc::{LocalIpcConfig, LocalIpcServer, IPC_TOKEN_FILE, IPC_TOKEN_HEADER};
 
     const BRIEF_ID: &str = "brief-42";
@@ -839,7 +845,12 @@ mod tests {
 
     impl Diary {
         fn spawn(&self) -> SpawnConfig {
-            self.spawns.lock().unwrap().first().cloned().expect("a spawn")
+            self.spawns
+                .lock()
+                .unwrap()
+                .first()
+                .cloned()
+                .expect("a spawn")
         }
 
         fn probes(&self) -> Vec<Probe> {
@@ -1161,7 +1172,10 @@ mod tests {
         ));
         let runner = harness.runner(driver, Duration::from_secs(30));
 
-        let outcome = runner.run(request.clone()).await.expect("the round succeeds");
+        let outcome = runner
+            .run(request.clone())
+            .await
+            .expect("the round succeeds");
 
         // The agent was spawned for exactly this round, inside the snapshot, wired to local_ipc.
         let spawn = diary.spawn();
@@ -1203,13 +1217,15 @@ mod tests {
         let events = harness.sink.events();
         assert_eq!(events.len(), 1, "exactly one completion event");
         let WorkerEvent::Stage2ExploreCompleted(event) = &events[0] else {
-            panic!("expected a Stage2ExploreCompleted event, got {:?}", events[0]);
+            panic!(
+                "expected a Stage2ExploreCompleted event, got {:?}",
+                events[0]
+            );
         };
         assert_eq!(event.brief_id, BRIEF_ID);
         assert_eq!(event.proposal_round, 1);
         assert_eq!(
-            event.repo_facts.public_contracts[0].path,
-            "<REPO_ROOT>/src/lib.rs",
+            event.repo_facts.public_contracts[0].path, "<REPO_ROOT>/src/lib.rs",
             "the local_ipc gate rewrote the repository root"
         );
         assert_eq!(outcome.event, events[0]);
@@ -1244,7 +1260,10 @@ mod tests {
         ));
         let runner = harness.runner(driver, Duration::from_secs(30));
 
-        let outcome = runner.run(request.clone()).await.expect("the round succeeds");
+        let outcome = runner
+            .run(request.clone())
+            .await
+            .expect("the round succeeds");
 
         assert_eq!(
             diary.spawn().profile,
@@ -1256,7 +1275,10 @@ mod tests {
         assert_eq!(diary.submissions()[0].0, 200);
         let events = harness.sink.events();
         let WorkerEvent::Stage2CompareCompleted(event) = &events[0] else {
-            panic!("expected a Stage2CompareCompleted event, got {:?}", events[0]);
+            panic!(
+                "expected a Stage2CompareCompleted event, got {:?}",
+                events[0]
+            );
         };
         assert_eq!(event.brief_id, BRIEF_ID);
         assert_eq!(event.proposal_round, 2);
@@ -1275,7 +1297,10 @@ mod tests {
         let head = harness.repo.head_sha();
         let request = explore_request(&head);
         let diary = Arc::new(Diary::default());
-        let driver = Arc::new(ScriptedDriver::new(Step::EndWithoutSubmit, Arc::clone(&diary)));
+        let driver = Arc::new(ScriptedDriver::new(
+            Step::EndWithoutSubmit,
+            Arc::clone(&diary),
+        ));
         let runner = harness.runner(driver, Duration::from_secs(30));
 
         let error = runner
@@ -1304,7 +1329,10 @@ mod tests {
             "a dead session reports Stage2Failed so the Hub can open its recovery card: {:?}",
             harness.sink.events()
         );
-        assert!(!harness.snapshot_path(1).exists(), "the snapshot is reclaimed");
+        assert!(
+            !harness.snapshot_path(1).exists(),
+            "the snapshot is reclaimed"
+        );
         assert_eq!(diary.aborts(), 1);
     }
 
@@ -1320,7 +1348,10 @@ mod tests {
             "compare the proposals and decompose the ticket DAG",
         );
         let diary = Arc::new(Diary::default());
-        let driver = Arc::new(ScriptedDriver::new(Step::EndWithoutSubmit, Arc::clone(&diary)));
+        let driver = Arc::new(ScriptedDriver::new(
+            Step::EndWithoutSubmit,
+            Arc::clone(&diary),
+        ));
         // A failure summary that quotes the repository path must leave as `<REPO_ROOT>/…`: the report
         // is an outbound payload and earns the same L2 rewriting as every completion.
         let runner = harness
@@ -1412,7 +1443,10 @@ mod tests {
         harness.repo.write("notes.md", "uncommitted scratch\n");
         diary.gate.notify_one();
 
-        let outcome = run.await.expect("the run task joins").expect("the round succeeds");
+        let outcome = run
+            .await
+            .expect("the run task joins")
+            .expect("the round succeeds");
 
         // The exploration saw HEAD, not the developer's in-progress edit.
         let probes = diary.probes();
@@ -1471,7 +1505,10 @@ mod tests {
             .expect("lock the snapshot parent");
         diary.gate.notify_one();
 
-        let outcome = run.await.expect("the run task joins").expect("the round completed");
+        let outcome = run
+            .await
+            .expect("the run task joins")
+            .expect("the round completed");
         std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755))
             .expect("unlock the snapshot parent");
 
@@ -1494,7 +1531,10 @@ mod tests {
             .create_readonly_snapshot(PROJECT_ID, &head, 1)
             .await
             .expect("the leftover snapshot is reclaimed");
-        reclaimed.release().await.expect("release the reclaimed snapshot");
+        reclaimed
+            .release()
+            .await
+            .expect("release the reclaimed snapshot");
     }
 
     #[tokio::test]
@@ -1503,7 +1543,10 @@ mod tests {
         let head = harness.repo.head_sha();
         let request = explore_request(&head);
         let diary = Arc::new(Diary::default());
-        let driver = Arc::new(ScriptedDriver::new(Step::EndWithoutSubmit, Arc::clone(&diary)));
+        let driver = Arc::new(ScriptedDriver::new(
+            Step::EndWithoutSubmit,
+            Arc::clone(&diary),
+        ));
         // A server whose accepted-artifact channel is already closed: no submission can ever arrive,
         // and the deterministic `biased` ordering reports that rather than the session-ended race.
         let runner = ExploreCompareRunner::new(
@@ -1515,12 +1558,18 @@ mod tests {
         )
         .with_timeout(Duration::from_secs(30));
 
-        let error = runner.run(request).await.expect_err("no artifact can arrive");
+        let error = runner
+            .run(request)
+            .await
+            .expect_err("no artifact can arrive");
         assert!(
             matches!(error, Stage2RunError::ArtifactPipelineClosed),
             "unexpected error: {error:?}"
         );
-        assert!(!harness.snapshot_path(1).exists(), "the snapshot is reclaimed");
+        assert!(
+            !harness.snapshot_path(1).exists(),
+            "the snapshot is reclaimed"
+        );
         assert!(
             matches!(
                 harness.sink.events().as_slice(),
@@ -1542,11 +1591,8 @@ mod tests {
             Step::Submit(Box::new(harness.explore_submission(&request))),
             Arc::clone(&diary),
         ));
-        let runner = harness.runner_with_sink(
-            driver,
-            Arc::new(BrokenSink),
-            Duration::from_secs(30),
-        );
+        let runner =
+            harness.runner_with_sink(driver, Arc::new(BrokenSink), Duration::from_secs(30));
 
         let error = runner
             .run(request)
@@ -1556,7 +1602,11 @@ mod tests {
             matches!(error, Stage2RunError::Outbound(_)),
             "unexpected error: {error:?}"
         );
-        assert_eq!(diary.submissions()[0].0, 200, "the submission itself was accepted");
+        assert_eq!(
+            diary.submissions()[0].0,
+            200,
+            "the submission itself was accepted"
+        );
         assert!(
             !harness.snapshot_path(1).exists(),
             "the snapshot is reclaimed even when the queue refuses the event"
@@ -1568,18 +1618,29 @@ mod tests {
         let harness = Harness::start().await;
         let head = harness.repo.head_sha();
         let diary = Arc::new(Diary::default());
-        let driver = Arc::new(ScriptedDriver::new(Step::EndWithoutSubmit, Arc::clone(&diary)));
+        let driver = Arc::new(ScriptedDriver::new(
+            Step::EndWithoutSubmit,
+            Arc::clone(&diary),
+        ));
         let runner = harness.runner(driver, Duration::from_secs(30));
 
         let error = runner
-            .run(Stage2RunRequest::explore(PROJECT_ID, BRIEF_ID, 1, &head, "  "))
+            .run(Stage2RunRequest::explore(
+                PROJECT_ID, BRIEF_ID, 1, &head, "  ",
+            ))
             .await
             .expect_err("an empty prompt cannot run");
         assert!(
             matches!(error, Stage2RunError::InvalidRequest(_)),
             "unexpected error: {error:?}"
         );
-        assert!(diary.spawns.lock().unwrap().is_empty(), "no session was spawned");
-        assert!(!harness.snapshot_path(1).exists(), "no snapshot was created");
+        assert!(
+            diary.spawns.lock().unwrap().is_empty(),
+            "no session was spawned"
+        );
+        assert!(
+            !harness.snapshot_path(1).exists(),
+            "no snapshot was created"
+        );
     }
 }

@@ -48,13 +48,13 @@ use crate::drivers::PiDriver;
 use crate::explore_compare_runner::{ExploreCompareRunner, Stage2RunRequest};
 use crate::hub_link::{HubLink, HubLinkConfig, HubLinkError, OutboundEventSink};
 use crate::local_ipc::{LocalIpcConfig, LocalIpcError, RunningLocalIpc};
+use crate::panel_home_dir;
 use crate::sanitizer::{Sanitizer, SanitizerConfig};
 use crate::verify_loop::{
     AgentSpawnDefaults, Stage3Request, Stage4Acceptance, Stage4Request, TicketRunRequest,
     VerifyLoop, VerifyLoopError,
 };
 use crate::worktree_mgr::{WorktreeError, WorktreeManager};
-use crate::panel_home_dir;
 use panel_protocol::FinalizeAcceptanceCommand;
 
 /// The Hub base URL, e.g. `https://hub.example.com`.
@@ -167,9 +167,17 @@ impl DaemonConfig {
         Ok(Self {
             hub_base_url: required(&lookup, HUB_URL_ENV, "the Hub this Worker reports to")?,
             worker_id: required(&lookup, WORKER_ID_ENV, "the Hub deduplicates by this id")?,
-            node_token: required(&lookup, NODE_TOKEN_ENV, "every Worker route authenticates by it")?,
+            node_token: required(
+                &lookup,
+                NODE_TOKEN_ENV,
+                "every Worker route authenticates by it",
+            )?,
             repo_root,
-            project_id: required(&lookup, PROJECT_ID_ENV, "events are attributed to a project")?,
+            project_id: required(
+                &lookup,
+                PROJECT_ID_ENV,
+                "events are attributed to a project",
+            )?,
             pi_binary_path: PathBuf::from(required(
                 &lookup,
                 PI_BINARY_ENV,
@@ -219,7 +227,10 @@ impl DaemonConfig {
         let home = self.repo_root.parent().map(Path::to_path_buf)?;
         Some(
             LocalIpcConfig::new(self.ipc_token_path(), self.repo_root.clone(), home)
-                .with_bind_addr(std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, self.ipc_port))),
+                .with_bind_addr(std::net::SocketAddr::from((
+                    std::net::Ipv4Addr::LOCALHOST,
+                    self.ipc_port,
+                ))),
         )
     }
 
@@ -368,6 +379,17 @@ impl Daemon {
             )
             .with_sanitizer(sanitizer.clone()),
         );
+        // The WSL `/mnt/<drive>` guard is a startup check, not a per-round one: a repository on a 9P
+        // Windows mount slows every worktree add and every `cargo`/`pnpm` build the daemon starts, so
+        // the Commander is told once, in a structured line, before the first Stage 2 round.
+        if let Some(warning) = worktrees.report_wsl_warning() {
+            eprintln!(
+                "panel-worker: repository is on the WSL 9P mount {} ({})",
+                warning.mount_root.display(),
+                warning.remediation
+            );
+        }
+
         let verify = Arc::new(VerifyLoop::new(
             worktrees,
             driver,
@@ -600,11 +622,7 @@ impl Daemon {
     }
 
     /// Open the requirement's integration branch and run one ticket in the background.
-    async fn spawn_ticket(
-        &self,
-        stage3: Stage3Request,
-        ticket: panel_protocol::TicketSpec,
-    ) {
+    async fn spawn_ticket(&self, stage3: Stage3Request, ticket: panel_protocol::TicketSpec) {
         let session_id = format!("stage3-{}-{}", ticket.brief_id, ticket.ticket_id);
         let verify = Arc::clone(&self.verify);
         let sessions = Arc::clone(&self.sessions);
@@ -752,7 +770,10 @@ mod tests {
             (PI_BINARY_ENV, "/usr/local/bin/pi"),
             (HUB_CA_CERT_ENV, "/etc/ssl/corp.pem"),
             (IPC_PORT_ENV, "43117"),
-            (ACCEPTANCE_CMDS_ENV, "cargo test --workspace, cargo clippy -D warnings"),
+            (
+                ACCEPTANCE_CMDS_ENV,
+                "cargo test --workspace, cargo clippy -D warnings",
+            ),
         ]))
         .expect("a fully configured daemon");
 
@@ -769,7 +790,10 @@ mod tests {
         );
         let link = config.hub_link_config();
         assert_eq!(link.hub_base_url, "https://hub.example.com");
-        assert_eq!(link.custom_ca_cert_path, Some(PathBuf::from("/etc/ssl/corp.pem")));
+        assert_eq!(
+            link.custom_ca_cert_path,
+            Some(PathBuf::from("/etc/ssl/corp.pem"))
+        );
         assert_eq!(link.poll_timeout, crate::hub_link::DEFAULT_POLL_TIMEOUT);
         assert_eq!(config.target_branch, "main");
 
@@ -812,7 +836,10 @@ mod tests {
         assert!(explore.contains("PANEL_SESSION_ID"));
 
         let compare = stage2_compare_prompt(&brief, &proposal, None);
-        assert!(compare.contains("fast track"), "no external proposal means fast track");
+        assert!(
+            compare.contains("fast track"),
+            "no external proposal means fast track"
+        );
         assert!(compare.contains("the Hub needs a blind second opinion"));
         assert!(compare.contains("/ipc/v1/stage2/submit-compare"));
 
@@ -897,7 +924,9 @@ mod tests {
     fn queued_events(link: &Arc<HubLink>) -> Vec<panel_protocol::WorkerEventEnvelope> {
         let worker_id = link.config().worker_id.clone();
         let queue = link.queue();
-        queue.pending(&worker_id, 64).expect("the WAL queue is readable")
+        queue
+            .pending(&worker_id, 64)
+            .expect("the WAL queue is readable")
     }
 
     fn run_git(repo: &Path, args: &[&str]) {

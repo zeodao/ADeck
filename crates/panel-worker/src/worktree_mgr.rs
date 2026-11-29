@@ -349,7 +349,8 @@ fn validate_identifier(field: &'static str, value: &str) -> Result<(), WorktreeE
         Err(WorktreeError::InvalidArgument {
             field,
             value: value.to_string(),
-            detail: "use 1+ of [A-Za-z0-9._-], and do not start with '.', so the identifier                      cannot escape the worktree directory or produce an ambiguous branch name"
+            detail: "use 1+ of [A-Za-z0-9._-], and do not start with '.', so the identifier \
+                     cannot escape the worktree directory or produce an ambiguous branch name"
                 .to_string(),
         })
     }
@@ -380,12 +381,11 @@ async fn git(repo_root: &Path, git_program: &Path, args: &[&str]) -> Result<Stri
 }
 
 fn path_arg(path: &Path) -> Result<&str, WorktreeError> {
-    path.to_str()
-        .ok_or_else(|| WorktreeError::InvalidArgument {
-            field: "path",
-            value: path.to_string_lossy().into_owned(),
-            detail: "the path is not valid UTF-8, so it cannot be passed as a git argument".to_string(),
-        })
+    path.to_str().ok_or_else(|| WorktreeError::InvalidArgument {
+        field: "path",
+        value: path.to_string_lossy().into_owned(),
+        detail: "the path is not valid UTF-8, so it cannot be passed as a git argument".to_string(),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -423,7 +423,10 @@ impl WorktreeManager {
     }
 
     /// A manager with an explicit worktree root, which is how tests keep `$HOME` untouched.
-    pub fn with_worktrees_dir(repo_root: impl Into<PathBuf>, worktrees_dir: impl Into<PathBuf>) -> Self {
+    pub fn with_worktrees_dir(
+        repo_root: impl Into<PathBuf>,
+        worktrees_dir: impl Into<PathBuf>,
+    ) -> Self {
         Self {
             repo_root: repo_root.into(),
             worktrees_dir: worktrees_dir.into(),
@@ -526,7 +529,49 @@ impl WorktreeManager {
             return Ok(branch);
         }
         self.resolve_commit(base_sha).await?;
-        git(&self.repo_root, &self.git_program, &["branch", &branch, base_sha]).await?;
+        git(
+            &self.repo_root,
+            &self.git_program,
+            &["branch", &branch, base_sha],
+        )
+        .await?;
+        Ok(branch)
+    }
+
+    /// Point `panel/<brief_id>/integration` at `base_sha`, creating **or resetting** it.
+    ///
+    /// `M4-T4` AC1 says Stage 3 "creates or resets" the requirement's integration branch, and the
+    /// two operations are different intents: [`Self::ensure_integration_branch`] resumes a run
+    /// (never discarding landed tickets), while this one starts a fresh run at the current base. A
+    /// reset is a compare-and-swap of the ref, so it cannot lose a commit that landed between the
+    /// caller reading the branch and this call — the caller's `expected_head` is the guard.
+    pub async fn reset_integration_branch(
+        &self,
+        brief_id: &str,
+        base_sha: &str,
+        expected_head: Option<&str>,
+    ) -> Result<String, WorktreeError> {
+        let branch = self.integration_branch(brief_id)?;
+        let reference = format!("refs/heads/{branch}");
+        self.resolve_commit(base_sha).await?;
+        match expected_head {
+            Some(expected) => {
+                git(
+                    &self.repo_root,
+                    &self.git_program,
+                    &["update-ref", &reference, base_sha, expected],
+                )
+                .await?;
+            }
+            None => {
+                git(
+                    &self.repo_root,
+                    &self.git_program,
+                    &["update-ref", &reference, base_sha],
+                )
+                .await?;
+            }
+        }
         Ok(branch)
     }
 
@@ -584,8 +629,12 @@ impl WorktreeManager {
         self.prepare_worktree_dir(&path).await?;
         let path_str = path_arg(&path)?;
         if self.branch_exists(&format!("refs/heads/{branch}")).await? {
-            git(&self.repo_root, &self.git_program, &["worktree", "add", path_str, &branch])
-                .await?;
+            git(
+                &self.repo_root,
+                &self.git_program,
+                &["worktree", "add", path_str, &branch],
+            )
+            .await?;
         } else {
             let base = self.integration_branch(brief_id)?;
             git(
@@ -655,8 +704,7 @@ impl WorktreeManager {
     /// Make `path` available for a fresh `git worktree add`, reclaiming a leftover from a crash.
     async fn prepare_worktree_dir(&self, path: &Path) -> Result<(), WorktreeError> {
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|source| WorktreeError::io(parent, source))?;
+            std::fs::create_dir_all(parent).map_err(|source| WorktreeError::io(parent, source))?;
         }
         if !path.exists() {
             return Ok(());
@@ -962,10 +1010,7 @@ mod tests {
         assert_eq!(warning.code, WSL_MNT_WARNING_CODE);
         assert_eq!(warning.mount_root, PathBuf::from("/mnt/c"));
         assert_eq!(warning.drive_letter, 'c');
-        assert_eq!(
-            warning.repo_path,
-            PathBuf::from("/mnt/c/Users/alice/repo")
-        );
+        assert_eq!(warning.repo_path, PathBuf::from("/mnt/c/Users/alice/repo"));
         assert!(
             warning.message.contains("9P") && warning.message.contains("lock"),
             "the warning must name the 9P performance and locking risk: {}",
@@ -976,7 +1021,10 @@ mod tests {
             "the remediation must point at the native filesystem: {}",
             warning.remediation
         );
-        assert_eq!(warning.wsl_kernel, is_wsl_kernel(&read_proc_version().unwrap_or_default()));
+        assert_eq!(
+            warning.wsl_kernel,
+            is_wsl_kernel(&read_proc_version().unwrap_or_default())
+        );
 
         // The daemon logs it, so it has to survive JSON encoding as a structured event.
         let json = serde_json::to_value(&warning).expect("warning serializes");
@@ -987,14 +1035,20 @@ mod tests {
         assert_eq!(detect_wsl_mnt_path(Path::new("/home/alice/src/repo")), None);
 
         // The daemon's entry point is the manager, which reports the guard for its bound repo.
-        let bound = WorktreeManager::with_worktrees_dir("/mnt/c/Users/alice/repo", "/tmp/worktrees");
-        assert_eq!(bound.wsl_warning().map(|warning| warning.mount_root), Some(PathBuf::from("/mnt/c")));
+        let bound =
+            WorktreeManager::with_worktrees_dir("/mnt/c/Users/alice/repo", "/tmp/worktrees");
+        assert_eq!(
+            bound.wsl_warning().map(|warning| warning.mount_root),
+            Some(PathBuf::from("/mnt/c"))
+        );
         let native = WorktreeManager::with_worktrees_dir("/home/alice/src/repo", "/tmp/worktrees");
         assert_eq!(native.wsl_warning(), None);
 
         // The daemon's startup hook reports it; the record itself is asserted above.
         assert_eq!(
-            bound.report_wsl_warning().map(|warning| warning.drive_letter),
+            bound
+                .report_wsl_warning()
+                .map(|warning| warning.drive_letter),
             Some('c')
         );
         assert_eq!(native.report_wsl_warning(), None);
@@ -1004,7 +1058,10 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&line).expect("one JSON object");
         assert_eq!(parsed["code"], WSL_MNT_WARNING_CODE);
         assert_eq!(parsed["repo_path"], "/mnt/c/Users/alice/repo");
-        assert!(!line.contains('\n'), "one line, so a log record stays one record");
+        assert!(
+            !line.contains('\n'),
+            "one line, so a log record stays one record"
+        );
     }
 
     #[test]
@@ -1013,12 +1070,22 @@ mod tests {
         // hide a Windows mount from the guard.
         for (path, expected) in [
             ("/mnt/c/Users/alice/repo", "/mnt/c/Users/alice/repo"),
-            ("/mnt/c/./Users/../Users/alice/repo", "/mnt/c/Users/alice/repo"),
-            ("/mnt/c/Users/alice/repo/../../alice/repo", "/mnt/c/Users/alice/repo"),
+            (
+                "/mnt/c/./Users/../Users/alice/repo",
+                "/mnt/c/Users/alice/repo",
+            ),
+            (
+                "/mnt/c/Users/alice/repo/../../alice/repo",
+                "/mnt/c/Users/alice/repo",
+            ),
         ] {
             let warning = detect_wsl_mnt_path(Path::new(path))
                 .unwrap_or_else(|| panic!("{path} must be flagged"));
-            assert_eq!(warning.repo_path, PathBuf::from(expected), "canonical {path}");
+            assert_eq!(
+                warning.repo_path,
+                PathBuf::from(expected),
+                "canonical {path}"
+            );
             assert_eq!(warning.mount_root, PathBuf::from("/mnt/c"));
         }
         assert_eq!(
@@ -1055,7 +1122,9 @@ mod tests {
             "worktrees live under ~/.panel/worktrees"
         );
         assert_eq!(
-            manager.snapshot_path("project-7", 2).expect("snapshot path"),
+            manager
+                .snapshot_path("project-7", 2)
+                .expect("snapshot path"),
             panel_home
                 .join("worktrees")
                 .join("project-7")
@@ -1070,10 +1139,7 @@ mod tests {
             manager
                 .ticket_worktree_path("project-7", "b1", "T1")
                 .expect("ticket path"),
-            panel_home
-                .join("worktrees")
-                .join("project-7")
-                .join("b1-T1"),
+            panel_home.join("worktrees").join("project-7").join("b1-T1"),
             "Stage 3 worktrees are <worktrees>/<project_id>/<brief_id>-<ticket_id>"
         );
         assert_eq!(
@@ -1094,7 +1160,10 @@ mod tests {
             assert!(
                 matches!(
                     manager.snapshot_path(project_id, 1),
-                    Err(WorktreeError::InvalidArgument { field: "project_id", .. })
+                    Err(WorktreeError::InvalidArgument {
+                        field: "project_id",
+                        ..
+                    })
                 ),
                 "project_id {project_id:?} must be rejected"
             );
@@ -1105,7 +1174,10 @@ mod tests {
         ));
         assert!(matches!(
             manager.ticket_worktree_path("project-7", "b1", "../../etc"),
-            Err(WorktreeError::InvalidArgument { field: "ticket_id", .. })
+            Err(WorktreeError::InvalidArgument {
+                field: "ticket_id",
+                ..
+            })
         ));
     }
 
@@ -1150,7 +1222,9 @@ mod tests {
         assert!(write_bits_cleared(&guard.path().join("src")));
         let create = std::fs::write(guard.path().join("new-file.txt"), "nope");
         assert_eq!(
-            create.expect_err("creating a file in a read-only snapshot must fail").kind(),
+            create
+                .expect_err("creating a file in a read-only snapshot must fail")
+                .kind(),
             std::io::ErrorKind::PermissionDenied,
             "the OS must deny the write, not a policy check"
         );
@@ -1197,18 +1271,27 @@ mod tests {
             .file_type()
             .is_symlink());
         assert_eq!(
-            std::fs::metadata(&outside).expect("outside mode").permissions().mode(),
+            std::fs::metadata(&outside)
+                .expect("outside mode")
+                .permissions()
+                .mode(),
             outside_mode_before,
             "chmod -R a-w must not reach a symlink target outside the snapshot"
         );
 
         guard.release().await.expect("release");
         assert_eq!(
-            std::fs::metadata(&outside).expect("outside mode").permissions().mode(),
+            std::fs::metadata(&outside)
+                .expect("outside mode")
+                .permissions()
+                .mode(),
             outside_mode_before,
             "and restoring the write bits must not reach it either"
         );
-        assert_eq!(std::fs::read_to_string(&outside).expect("outside content"), "developer-owned\n");
+        assert_eq!(
+            std::fs::read_to_string(&outside).expect("outside content"),
+            "developer-owned\n"
+        );
     }
 
     #[tokio::test]
@@ -1231,7 +1314,10 @@ mod tests {
             .release()
             .await
             .expect_err("the teardown cannot succeed while the parent is locked");
-        assert!(matches!(error, WorktreeError::Git { .. }), "unexpected: {error:?}");
+        assert!(
+            matches!(error, WorktreeError::Git { .. }),
+            "unexpected: {error:?}"
+        );
         std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755))
             .expect("unlock the snapshot parent");
 
@@ -1260,7 +1346,10 @@ mod tests {
             .create_readonly_snapshot("project-7", &head, 1)
             .await
             .expect_err("a missing git must fail loudly");
-        assert!(matches!(error, WorktreeError::Io { .. }), "unexpected: {error:?}");
+        assert!(
+            matches!(error, WorktreeError::Io { .. }),
+            "unexpected: {error:?}"
+        );
     }
 
     #[tokio::test]
@@ -1498,13 +1587,22 @@ mod tests {
             .create_ticket_worktree("project-7", "b1", "T1")
             .await
             .expect_err("no integration branch exists yet");
-        assert!(matches!(error, WorktreeError::Git { .. }), "unexpected: {error:?}");
+        assert!(
+            matches!(error, WorktreeError::Git { .. }),
+            "unexpected: {error:?}"
+        );
 
         manager
             .ensure_integration_branch("b1", &base)
             .await
             .expect("integration branch");
-        repo.git(&["commit", "--allow-empty", "--quiet", "-m", "integration work"]);
+        repo.git(&[
+            "commit",
+            "--allow-empty",
+            "--quiet",
+            "-m",
+            "integration work",
+        ]);
         let integration = repo.head_sha();
         repo.git(&["branch", "-f", "panel/b1/integration", &integration]);
 
