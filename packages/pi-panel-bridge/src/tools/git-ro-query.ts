@@ -41,7 +41,17 @@ export const FORBIDDEN_FLAG_PREFIXES = [
   "-C",
 ] as const;
 
-/** Characters that would only matter to a shell — and that prove the caller expected one. */
+/**
+ * Characters refused in any argument, because a shell would act on them.
+ *
+ * This is deliberately coarse: no shell is involved (`git_ro_query` passes an argv array to
+ * `spawn`), so these are not *dangerous* here — they are the signature of a caller who thought it
+ * was writing a shell command, and refusing them keeps one rule instead of a per-subcommand
+ * argument grammar. The cost is real and accepted: a legitimate read such as
+ * `log --grep='a|b'`, or a `pathspec` containing `&`, is refused rather than parsed. A finer gate
+ * would need to know which arguments are patterns; until someone needs it, over-refusing is the
+ * safe side of the trade, so the answer to such a query is "pass the token itself", not a rewrite.
+ */
 export const SHELL_METACHARACTERS = [";", "|", "&", "$", "`", ">", "<", "\n", "\r", "\\"] as const;
 
 /** how much stdout the model sees before the answer is truncated */

@@ -3,7 +3,7 @@
 - Status: accepted
 - Date: 2026-07-15
 - Amends `docs/specs/m5-panel-web.md` (§Implementation Decisions §1 frame list, §2 unmanaged tag,
-  §Solution §3 item 3 and §4 item 2)
+  §Solution §3 item 3, §4 item 2 and §5 item 2, §Testing Decisions §2 Stage 3/4 good test)
 
 ## Context
 
@@ -34,11 +34,13 @@ The four facts the board and the monitor need, and where each one actually comes
    connected when it was published; the REST read also serves the reload case exactly.
 
 2. **`retry_count` is rendered from the Hub's row, never invented.** The board prints
-   `retry {ticket.retry_count} / {spec.max_verify_retries}`. The column is currently written only when
-   the DAG is frozen, so a Phase A repair the Worker counted in its own landed-ticket ledger does not
-   appear here yet. That is a *Hub ingest* gap, not a console gap: the fix is for
-   `WorkerEvent::TicketStatusChanged`/`TicketSucceeded` to carry the Worker's repair count and for the
-   Hub to write it, which belongs to M2/M4, and the console needs no change when it lands.
+   `retry {ticket.retry_count} / {spec.max_verify_retries}`. The column was written only when the DAG
+   was frozen, so a Phase A repair the Worker counted in its own landed-ticket ledger did not appear
+   here. That was a *Hub ingest* gap, not a console gap, and the M4→M2 ingest named here now exists:
+   `TicketStatusChangedEvent::repair_count` carries the Worker's count on the two retry edges
+   (`VerifyingTicket → Running`, `MergingIntegration → Running`) and nothing else, and
+   `Db::transition_ticket` writes it into `tickets.retry_count` only when it is present, so a
+   repair-free (or replayed) report can never reset the number. The console still needed no change.
 
 3. **The WSL warning is hidden, not faked, until the wire exists.** The advertised
    `worker_warning` frame has no `HubEvent` variant, and `docs/specs/m5-panel-web.md` §Implementation
@@ -56,27 +58,41 @@ The four facts the board and the monitor need, and where each one actually comes
    is honestly missing one input. `WSL_MNT_WARNING_CODE` stays exported so the frame's producer and
    this view agree on the code the day it lands.
 
-4. **`Unmanaged · Terminal <cwd>` cannot be spelled yet.** `docs/specs/m5-panel-web.md` §Implementation
+4. **A session ended while the console was offline leaves a phantom.** `SseStore::loadSnapshot`
+   re-reads cards, projects, briefs, rounds and tickets on every (re)connect, but *not* the agent
+   fleet: the Hub persists no session list and exposes no fleet read route (`crates/panel-hub/src/
+   lib.rs`, the web island), and `session_ended` is the only frame that ever removes a row from
+   `agentFleetById`. So a `session_ended` the console missed is a row it keeps until the page reloads.
+   The heal this ADR cannot ask for needs a Hub-side fact first: a persisted (or replayed) record of
+   live sessions plus a `GET` route over it, added to the route table in `crates/panel-hub/src/lib.rs`
+   — which is M2's surface, not the console's. Until it lands, `api/sse_store.ts` says so instead of
+   claiming a whole-projection heal.
+
+5. **`Unmanaged · Terminal <cwd>` cannot be spelled yet.** `docs/specs/m5-panel-web.md` §Implementation
    Decisions §2 asks for the session's working directory in the unmanaged tag; `AgentHeartbeatEvent`
    carries `active_tool`, `managed`, `reported_at_ms`, `session_id` and `state` and nothing else. The
    L1 bridge knows the `cwd` (`config.cwd`) but no field carries it, so the tag reads
    `Unmanaged · Terminal`. The missing field and the missing frame in (3) are the same kind of gap and
-   should land together, because both are "the daemon knows something the protocol has no slot for".
+   should land together, because both are "the daemon knows something the protocol has no slot for",
+   and the fleet heal in (4) is the third: all three are Hub- or protocol-side facts the console
+   cannot reach.
 
 ## Consequences
 
 - Ticket 19's AC2 (`AcceptanceBundle` rendered, `Sign-off & Merge` enabled) is reachable in the
   shipped console, and is tested at both seams: `panel-hub`'s route test and the shell's
   `AppNavigation` test over a live `SseStore`.
-- Ticket 19's AC1 retry counter is honest: the number is the Hub's persisted one. Until M2 writes it,
-  a repaired ticket reads `retry 0 / 3` because that is what the Hub recorded — visible gap, no
-  fabricated agreement.
+- Ticket 19's AC1 retry counter is honest: the number is the Hub's persisted one, and with
+  `repair_count` ingested it now advances on every Phase A/B repair the Worker actually spent.
 - Ticket 19's AC3 WSL banner is *not* achieved end to end. The view and its input type are ready, the
   producer is not. This ADR is that gap's record; the wiring above is the definition of done.
 - The M5 spec's frame list is corrected (see the erratum under §Implementation Decisions §1) so the
   next reader does not implement `acceptance_bundle_ready` or `worker_warning` against a Hub that does
   not publish them, and its `worker_proposal_issues` field is marked absent from
-  `ComparisonReport`.
+  `ComparisonReport`. The same erratum is repeated where §Solution §5 and §Testing Decisions §2 still
+  promise the banner and the frame.
+- The console's snapshot heal is described for what it is: everything the Hub can be re-read for,
+  minus the agent fleet, which has no read route to heal from (decision 4).
 - A rejected alternative was to have the console poll the inbox and the brief detail for the bundle
   too: it would show the bundle for *any* brief with one, including a brief whose sign-off was already
   resolved, which is exactly the stale-card problem `docs/specs/m5-panel-web.md` §Problem Statement §3

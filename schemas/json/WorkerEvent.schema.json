@@ -1146,6 +1146,16 @@
           "$ref": "#/$defs/TicketStatus",
           "description": "The state it left."
         },
+        "repair_count": {
+          "default": null,
+          "description": "How many Phase A/B repair rounds the Worker has spent on this ticket so far.\n\nPresent on a repair edge (`VerifyingTicket → Running`, `MergingIntegration → Running`), which\nis the only moment a repair actually happens; absent elsewhere, so a report that carries no\nrepair can never reset the count the Hub already records (`tickets.retry_count`).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "ticket_id": {
           "description": "The ticket that moved.",
           "type": "string"

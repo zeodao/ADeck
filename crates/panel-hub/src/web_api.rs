@@ -445,8 +445,8 @@ pub struct TicketResponse {
     pub spec: TicketSpec,
     /// How many self-repair rounds the Hub has recorded for the ticket
     /// (`tickets.retry_count`, `GLOSSARY.md` §4 Phase A). The console reads this instead of guessing
-    /// a count per node; the Worker's own Phase A counter reaches it once the Hub writes the column
-    /// on a repair, which is the M4→M2 follow-up recorded in `docs/adr/0008`.
+    /// a count per node; the number arrives on `TicketStatusChangedEvent::repair_count`, which the
+    /// Worker sends on each Phase A/B retry edge, so it is the retries that actually happened.
     pub retry_count: u32,
     /// The commit it landed as, once `Succeeded`.
     pub integration_commit_sha: Option<String>,
@@ -690,6 +690,9 @@ impl TicketScheduler {
                 next: event.to,
                 verify_report: event.verify_report.as_ref(),
                 integration_commit_sha: None,
+                // A repair edge carries the count the Worker just spent; anything else leaves the
+                // column alone, so the number only advances on a repair and never resets.
+                retry_count: event.repair_count,
             })
             .await?;
         if !moved {
@@ -729,6 +732,7 @@ impl TicketScheduler {
                 next: TicketStatus::Succeeded,
                 verify_report: Some(&event.verify_report),
                 integration_commit_sha: Some(&event.integration_commit_sha),
+                retry_count: None,
             })
             .await?;
         if !moved {
@@ -763,6 +767,7 @@ impl TicketScheduler {
                 next: TicketStatus::Failed,
                 verify_report: None,
                 integration_commit_sha: None,
+                retry_count: None,
             })
             .await?;
         if !moved {
@@ -842,6 +847,7 @@ impl TicketScheduler {
                     next: TicketStatus::Blocked,
                     verify_report: None,
                     integration_commit_sha: None,
+                    retry_count: None,
                 })
                 .await?;
             if moved {
@@ -1148,24 +1154,86 @@ impl TicketScheduler {
         Ok(TicketGraph::from_tickets(&self.db.tickets(brief_id).await?))
     }
 
-    /// Record `resolution` on `card`, or report that it was no longer open.
+    /// Record `resolution` on `card`, resume the ticket it un-blocked, or report that the card was no
+    /// longer open.
+    ///
+    /// `Blocked → Running` is the Hub's own edge and no report will ever bring it: the Worker's
+    /// session that asked is still alive, waiting inside its `/ipc/v1/human/ask`, and simply
+    /// continues once the answer arrives — it does not re-announce itself as running. So resolving a
+    /// card bound to a `Blocked` ticket resumes the row here, in the same transaction as the
+    /// resolution, and the frame it publishes is what the board and the inbox see. Without it an
+    /// answered escalation would leave the ticket `Blocked` for good (every later report of it would
+    /// be dropped against a status the Worker had already left), which is the second half of the
+    /// escalation path's `Ready → Running → Blocked → Running` lifecycle.
+    ///
+    /// A card that is not bound to a `Blocked` ticket (a Stage 2 gate, a sign-off, a question about a
+    /// ticket already past it) resolves exactly as before and returns no frames.
     async fn record_resolution(
         &self,
         card: &AttentionCard,
         resolution: &AttentionResolution,
-    ) -> Result<(), HubError> {
-        let resolved = self
+    ) -> Result<Vec<HubEvent>, HubError> {
+        let blocked = self.blocked_ticket_of(card).await?;
+        let resumes = match &blocked {
+            Some(row) => {
+                row.status
+                    .can_transition_to(TicketStatus::Running)
+                    .map_err(HubError::Transition)?;
+                vec![TicketTransition {
+                    brief_id: &row.brief_id,
+                    ticket_id: &row.ticket_id,
+                    expected: TicketStatus::Blocked,
+                    next: TicketStatus::Running,
+                    verify_report: None,
+                    integration_commit_sha: None,
+                    retry_count: None,
+                }]
+            }
+            None => Vec::new(),
+        };
+        let (resolved, resumed) = self
             .db
-            .resolve_attention_card(resolution, resolution.resolved_at_ms)
+            .resolve_attention_cards_resuming_tickets(
+                std::slice::from_ref(resolution),
+                resolution.resolved_at_ms,
+                &resumes,
+            )
             .await?;
-        if resolved {
-            Ok(())
-        } else {
-            Err(HubError::CardNotOpen {
+        if resolved == 0 {
+            return Err(HubError::CardNotOpen {
                 card_id: card.card_id.clone(),
                 status: status_name(card.status),
-            })
+            });
         }
+        Ok(resumed
+            .into_iter()
+            .map(|(brief_id, ticket_id)| HubEvent::TicketStatusChanged {
+                brief_id,
+                ticket_id,
+                from: TicketStatus::Blocked,
+                to: TicketStatus::Running,
+            })
+            .collect())
+    }
+
+    /// The stored ticket `card` blocks, i.e. its own ticket when that row is `Blocked`.
+    ///
+    /// A card names a ticket only when a Stage 3 agent asked (`GLOSSARY.md` §5 Agent Ask Identity),
+    /// and the row is `Blocked` only while that question is the one holding it. Anything else — a
+    /// resolved-out row, a ticket that moved on — is not resumed by this resolution. Public to the
+    /// crate because the single-card route and the Quick Batch route both need the answer.
+    pub(crate) async fn blocked_ticket_of(
+        &self,
+        card: &AttentionCard,
+    ) -> Result<Option<TicketRow>, HubError> {
+        let Some(ticket_id) = card.ticket_id.as_deref() else {
+            return Ok(None);
+        };
+        Ok(self
+            .rows_of(ticket_id)
+            .await?
+            .into_iter()
+            .find(|row| row.brief_id == card.brief_id && row.status == TicketStatus::Blocked))
     }
 
     /// The project `brief_id` belongs to.
@@ -1410,10 +1478,17 @@ fn resolve_route(card: &AttentionCard, option_id: &str) -> ResolveRoute {
 
 /// Whether every option of `card` is a plain Commander answer the batch may record in one write.
 ///
-/// This is the Quick Batch eligibility rule, and it is the same routing rule the single-card path
-/// uses: a batch is one transaction, so it can only carry decisions whose whole effect is "record the
-/// answer, reply to the Worker". A Stage 2 option advances the round, and a Stage 4 option lands a
-/// branch — both are individual decisions, and neither is ever offered as a batch member.
+/// This is the *routability* half of the Quick Batch eligibility rule, and it is the same routing
+/// rule the single-card path uses: a batch is one transaction, so it can only carry decisions whose
+/// whole effect is "record the answer, reply to the Worker". A Stage 2 option advances the round, and
+/// a Stage 4 option lands a branch — both are individual decisions, so neither is ever offered as a
+/// batch member.
+///
+/// The other half is `attention_ranker::quick_batches`, which is what actually keeps a Tier 2 card
+/// out of a batch (`card.tier != AttentionTier::TierOne`, `GLOSSARY.md` §5: a high-risk operation is
+/// reviewed on its own) and drops a group with a single member. This predicate says yes to a Tier 2
+/// card whose options are all plain answers; the ranker is why such a card still reaches the
+/// Commander alone.
 fn is_batchable(card: &AttentionCard) -> bool {
     card.options
         .iter()
@@ -1955,14 +2030,39 @@ impl WebRuntime {
             resolved.push((card, resolution));
         }
 
-        // Pass two: one Commander gesture, one write.
+        // Pass two: one Commander gesture, one write — including the resumes. A batch member is a
+        // `Tier 1` card with plain options, and a Stage 3 agent's question is exactly that when it
+        // offers two answers, so the batch path owes every blocked ticket its `Blocked -> Running`
+        // edge just as the single-card path does.
         if !resolved.is_empty() {
             let resolutions: Vec<AttentionResolution> = resolved
                 .iter()
                 .map(|(_, resolution)| resolution.clone())
                 .collect();
-            self.db
-                .resolve_attention_cards(&resolutions, now_ms())
+            let mut blocked: Vec<TicketRow> = Vec::new();
+            for (card, _) in &resolved {
+                if let Some(row) = self.scheduler.blocked_ticket_of(card).await? {
+                    row.status
+                        .can_transition_to(TicketStatus::Running)
+                        .map_err(HubError::Transition)?;
+                    blocked.push(row);
+                }
+            }
+            let resumes: Vec<TicketTransition<'_>> = blocked
+                .iter()
+                .map(|row| TicketTransition {
+                    brief_id: &row.brief_id,
+                    ticket_id: &row.ticket_id,
+                    expected: TicketStatus::Blocked,
+                    next: TicketStatus::Running,
+                    verify_report: None,
+                    integration_commit_sha: None,
+                    retry_count: None,
+                })
+                .collect();
+            let (_, resumed) = self
+                .db
+                .resolve_attention_cards_resuming_tickets(&resolutions, now_ms(), &resumes)
                 .await?;
 
             let mut events = Vec::new();
@@ -1974,6 +2074,14 @@ impl WebRuntime {
                     resolution: resolution.clone(),
                 });
             }
+            events.extend(resumed.into_iter().map(|(brief_id, ticket_id)| {
+                HubEvent::TicketStatusChanged {
+                    brief_id,
+                    ticket_id,
+                    from: TicketStatus::Blocked,
+                    to: TicketStatus::Running,
+                }
+            }));
             self.publish(events);
         }
 
@@ -2020,13 +2128,17 @@ impl WebRuntime {
         card: &AttentionCard,
         resolution: &AttentionResolution,
     ) -> Result<Vec<HubEvent>, HubError> {
-        self.scheduler.record_resolution(card, resolution).await?;
+        // The record and the resume are one write; the frame ordering below is the console's: the
+        // card leaves the inbox first, then the ticket board shows the ticket running again.
+        let resumed = self.scheduler.record_resolution(card, resolution).await?;
         self.reply_to_worker(card, resolution).await?;
-        Ok(vec![HubEvent::AttentionCardResolved {
+        let mut events = vec![HubEvent::AttentionCardResolved {
             card_id: card.card_id.clone(),
             card_kind: card.kind,
             resolution: resolution.clone(),
-        }])
+        }];
+        events.extend(resumed);
+        Ok(events)
     }
 
     /// Enqueue one `HubCommand::DecisionReply` for `resolution` on `card`'s project Worker.
@@ -2584,6 +2696,23 @@ mod tests {
             from,
             to,
             verify_report: None,
+            repair_count: None,
+        })
+    }
+
+    /// A Phase A/B retry edge, which is the only report that carries a repair count.
+    fn ticket_repaired(
+        ticket_id: &str,
+        from: TicketStatus,
+        to: TicketStatus,
+        repairs: u32,
+    ) -> WorkerEvent {
+        WorkerEvent::TicketStatusChanged(TicketStatusChangedEvent {
+            ticket_id: ticket_id.to_string(),
+            from,
+            to,
+            verify_report: None,
+            repair_count: Some(repairs),
         })
     }
 
@@ -2959,6 +3088,21 @@ mod tests {
             card_id
         }
 
+        /// The `tickets.retry_count` the Hub has persisted for `ticket_id` of this harness's brief.
+        async fn ticket_retry_count(&self, ticket_id: &str) -> u64 {
+            let (status, body) = self
+                .get_json(&format!("/api/v1/briefs/{}", self.brief.brief_id))
+                .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            body["tickets"]
+                .as_array()
+                .expect("tickets")
+                .iter()
+                .find(|ticket| ticket["ticket_id"] == json!(ticket_id))
+                .and_then(|ticket| ticket["retry_count"].as_u64())
+                .unwrap_or_else(|| panic!("no stored ticket {ticket_id}: {body}"))
+        }
+
         /// The lifecycle state the Hub has stored for `ticket_id` of this harness's brief.
         async fn ticket_status(&self, ticket_id: &str) -> String {
             let (status, body) = self
@@ -3193,6 +3337,128 @@ mod tests {
             vec![("T4".to_string(), "land-t3".to_string())],
             "the sink is dispatched as soon as its last dependency succeeds"
         );
+    }
+
+    /// The Stage 3 lifecycle the escalation path rides on: dispatch leaves the row `Ready`, the
+    /// Worker's own `Ready → Running` report moves it, and every later report of the ticket is
+    /// applied — which is exactly what the Hub could not do while nothing produced that edge.
+    ///
+    /// `run_ticket` in the harness walks a ticket from wherever it already is, so this test drives
+    /// the pair the Worker emits (`verify_loop::run_ticket`) by hand instead, one report at a time.
+    #[tokio::test]
+    async fn a_dispatched_ticket_runs_then_verifies_and_unlocks_its_dependents() {
+        let h = harness().await;
+        h.approve_diamond(&h.brief).await;
+        assert_eq!(
+            h.polled_tickets().await,
+            vec![("T1".to_string(), HEAD_COMMIT.to_string())],
+            "the diamond starts at its root"
+        );
+        assert_eq!(
+            h.ticket_status("T1").await,
+            "ready",
+            "dispatch moves a ticket out of Pending and no further: nothing claims an agent is \
+             working before the Worker says so"
+        );
+
+        // The Worker reports `Ready -> Running` when the ticket's session comes up.
+        let accepted = h
+            .publish(vec![ticket_moved(
+                "T1",
+                TicketStatus::Ready,
+                TicketStatus::Running,
+            )])
+            .await;
+        assert_eq!(
+            accepted.applied_seq_ids.len(),
+            1,
+            "the start report is applied, not dropped against a status the Hub never wrote"
+        );
+        assert_eq!(h.ticket_status("T1").await, "running");
+
+        // A re-delivered start report is a replay, not a stage-machine violation.
+        h.publish(vec![ticket_moved(
+            "T1",
+            TicketStatus::Ready,
+            TicketStatus::Running,
+        )])
+        .await;
+        assert_eq!(h.ticket_status("T1").await, "running");
+
+        // Phase A, then Phase B, then the landing: each report finds the row its `from` names.
+        h.publish(vec![
+            ticket_moved("T1", TicketStatus::Running, TicketStatus::VerifyingTicket),
+            ticket_moved(
+                "T1",
+                TicketStatus::VerifyingTicket,
+                TicketStatus::MergingIntegration,
+            ),
+        ])
+        .await;
+        assert_eq!(h.ticket_status("T1").await, "merging_integration");
+
+        // `on_ticket_succeeded` resolves the row by the edge it can take; a `Ready` row would have
+        // made it an `Err(HubError::Transition)` and left the arms locked.
+        h.publish(vec![ticket_succeeded("T1", "land-t1")]).await;
+        assert_eq!(h.ticket_status("T1").await, "succeeded");
+        assert_eq!(
+            h.polled_tickets().await,
+            vec![
+                ("T2".to_string(), "land-t1".to_string()),
+                ("T3".to_string(), "land-t1".to_string()),
+            ],
+            "the landed ticket unlocks both arms of the diamond"
+        );
+    }
+
+    /// A Phase A/B repair reaches `tickets.retry_count`, so the board's `retry n / 3` is the Hub's
+    /// persisted number rather than a console guess (`docs/adr/0008` §2).
+    #[tokio::test]
+    async fn a_repair_report_advances_the_tickets_retry_count() {
+        let h = harness().await;
+        h.approve_diamond(&h.brief).await;
+        let _ = h.poll().await;
+        h.publish(vec![
+            ticket_moved("T1", TicketStatus::Ready, TicketStatus::Running),
+            ticket_moved("T1", TicketStatus::Running, TicketStatus::VerifyingTicket),
+        ])
+        .await;
+        assert_eq!(h.ticket_retry_count("T1").await, 0, "no repair yet");
+
+        // Phase A failed inside the budget: the loop spent its first repair.
+        h.publish(vec![ticket_repaired(
+            "T1",
+            TicketStatus::VerifyingTicket,
+            TicketStatus::Running,
+            1,
+        )])
+        .await;
+        assert_eq!(h.ticket_retry_count("T1").await, 1);
+
+        // A report that carries no repair never resets the column.
+        h.publish(vec![ticket_moved(
+            "T1",
+            TicketStatus::Running,
+            TicketStatus::VerifyingTicket,
+        )])
+        .await;
+        assert_eq!(h.ticket_retry_count("T1").await, 1);
+
+        // Phase B conflicted: the second repair lands on the same column.
+        h.publish(vec![ticket_moved(
+            "T1",
+            TicketStatus::VerifyingTicket,
+            TicketStatus::MergingIntegration,
+        )])
+        .await;
+        h.publish(vec![ticket_repaired(
+            "T1",
+            TicketStatus::MergingIntegration,
+            TicketStatus::Running,
+            2,
+        )])
+        .await;
+        assert_eq!(h.ticket_retry_count("T1").await, 2);
     }
 
     #[tokio::test]
@@ -3767,6 +4033,14 @@ mod tests {
 
         h.resolve_option(&card_id, AGENT_OPTIONS[0]).await;
 
+        // Answering the question un-blocks the ticket: `Blocked -> Running` is the Hub's own edge,
+        // because the session that asked simply continues and never re-announces itself.
+        assert_eq!(
+            h.ticket_status("T1").await,
+            "running",
+            "an answered escalation resumes its ticket"
+        );
+
         let replies: Vec<AttentionResolution> = h
             .poll()
             .await
@@ -3785,6 +4059,43 @@ mod tests {
             .expect("the reply echoes the ask identity");
         assert_eq!(identity.session_id, "sess-T1");
         assert_eq!(identity.ask_id.as_deref(), Some("ask-T1"));
+    }
+
+    /// The resumed row is a live one: the Worker's next report of the same ticket is applied
+    /// (`Running -> VerifyingTicket`) instead of being dropped against the `Blocked` status the Hub
+    /// would otherwise have kept for good.
+    #[tokio::test]
+    async fn an_answered_escalation_resumes_its_ticket_and_accepts_the_following_report() {
+        let h = harness().await;
+        h.approve_diamond(&h.brief).await;
+        let _ = h.poll().await;
+        let card_id = h.t1_asks(&AGENT_OPTIONS).await;
+        assert_eq!(h.ticket_status("T1").await, "blocked");
+
+        h.resolve_option(&card_id, AGENT_OPTIONS[0]).await;
+        assert_eq!(h.ticket_status("T1").await, "running");
+
+        let accepted = h
+            .publish(vec![ticket_moved(
+                "T1",
+                TicketStatus::Running,
+                TicketStatus::VerifyingTicket,
+            )])
+            .await;
+        assert_eq!(accepted.applied_seq_ids.len(), 1, "{accepted:?}");
+        assert_eq!(h.ticket_status("T1").await, "verifying_ticket");
+
+        // The whole rest of the lifecycle stays reachable from there.
+        h.publish(vec![
+            ticket_moved(
+                "T1",
+                TicketStatus::VerifyingTicket,
+                TicketStatus::MergingIntegration,
+            ),
+            ticket_succeeded("T1", "land-t1"),
+        ])
+        .await;
+        assert_eq!(h.ticket_status("T1").await, "succeeded");
     }
 
     /// A Tier 2 gate blocks a tool call rather than a registered ask, so its card names the session
@@ -3876,6 +4187,27 @@ mod tests {
             .collect();
         assert_eq!(members.len(), 2, "two homogeneous cards: {batch}");
         let excluded = members[1].clone();
+        let ticket_of: Vec<(String, String)> = inbox["cards"]
+            .as_array()
+            .expect("cards")
+            .iter()
+            .filter_map(|card| {
+                Some((
+                    card["card_id"].as_str()?.to_string(),
+                    card["ticket_id"].as_str()?.to_string(),
+                ))
+            })
+            .collect();
+        let answered_ticket = ticket_of
+            .iter()
+            .find(|(card_id, _)| *card_id == members[0])
+            .map(|(_, ticket_id)| ticket_id.clone())
+            .expect("the answered card names its ticket");
+        let excluded_ticket = ticket_of
+            .iter()
+            .find(|(card_id, _)| *card_id == excluded)
+            .map(|(_, ticket_id)| ticket_id.clone())
+            .expect("the excluded card names its ticket");
 
         // The Commander deselects the last card and confirms the rest in one click.
         let (status, body) = h
@@ -3935,6 +4267,20 @@ mod tests {
         );
         assert!(!remaining.contains(&members[0]));
         assert!(!remaining.contains(&t1_card));
+
+        // A batched question un-blocks its ticket exactly like a single one: the batch is one write
+        // that carries the `Blocked -> Running` resume of every card it resolved, and nothing for
+        // the card it left alone.
+        assert_eq!(
+            h.ticket_status(&answered_ticket).await,
+            "running",
+            "the answered member's ticket resumes"
+        );
+        assert_eq!(
+            h.ticket_status(&excluded_ticket).await,
+            "blocked",
+            "the deselected member's ticket stays blocked: its decision was not taken"
+        );
     }
 
     #[tokio::test]

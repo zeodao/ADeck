@@ -1226,12 +1226,21 @@ impl VerifyLoop {
 
     /// Implement one ticket and land it in the integration branch.
     ///
-    /// The full lifecycle is `Running → VerifyingTicket → MergingIntegration → Succeeded`, with both
-    /// repair edges (`VerifyingTicket → Running` and `MergingIntegration → Running`) taken as many
-    /// times as the ticket's budget allows. On success the worktree is gone, the integration pointer
-    /// has moved, and `TicketSucceeded` is queued; on an exhausted budget `Failed` and `TicketFailed`
-    /// are queued instead, and the ticket worktree is **kept** — the Commander escalates on the
-    /// event, and a directory that still holds the agent's work is more useful than a clean repo.
+    /// The full lifecycle is `Ready → Running → VerifyingTicket → MergingIntegration → Succeeded`,
+    /// with both repair edges (`VerifyingTicket → Running` and `MergingIntegration → Running`) taken
+    /// as many times as the ticket's budget allows. On success the worktree is gone, the integration
+    /// pointer has moved, and `TicketSucceeded` is queued; on an exhausted budget `Failed` and
+    /// `TicketFailed` are queued instead, and the ticket worktree is **kept** — the Commander
+    /// escalates on the event, and a directory that still holds the agent's work is more useful than
+    /// a clean repo.
+    ///
+    /// `Ready → Running` is reported from here, and from nowhere else: it is the one edge of the
+    /// machine that belongs to the Worker, because it is true exactly when a managed session is up
+    /// in the ticket's worktree (`docs/specs/m1-panel-protocol.md` §2: "when dispatched to a Worker
+    /// worktree"). The Hub's own writes on this ticket are `Pending → Ready` when it queues the
+    /// `DispatchTicket` and `Blocked → Running` when it answers an escalation — nothing else — so a
+    /// Hub that guessed `Running` would claim an agent is working on a directive that may still be
+    /// sitting in an outbox.
     pub async fn run_ticket(
         &self,
         request: TicketRunRequest,
@@ -1286,9 +1295,6 @@ impl VerifyLoop {
                 ticket_id: ticket.ticket_id.clone(),
                 owned_paths: ticket.owned_paths.clone(),
             },
-            // The same ticket the profile names, injected as `PANEL_TICKET_ID`: the bridge stamps it
-            // on every ask and Tier 2 gate check, and the Hub resolves the blocked ticket through it.
-            ticket_id: Some(ticket.ticket_id.clone()),
             ipc_url: self.agent.ipc_url.clone(),
             ipc_token: self.agent.ipc_token.clone(),
             pi_binary_path: self.agent.pi_binary_path.clone(),
@@ -1303,6 +1309,17 @@ impl VerifyLoop {
                 return Err(error.into());
             }
         };
+
+        // The dispatched ticket is `Running` before its agent works. That is the edge the Hub cannot
+        // take for itself (see this method's docs): it is also what lets the Hub attribute a
+        // `HumanDecisionRequested`/`Tier2ApprovalRequested` from this session to the ticket — it only
+        // blocks a `Running` row — and accept every later status report of it.
+        self.transition(
+            &ticket.ticket_id,
+            TicketStatus::Ready,
+            TicketStatus::Running,
+            None,
+        )?;
 
         let outcome = self
             .drive_ticket(
@@ -1334,6 +1351,8 @@ impl VerifyLoop {
         let prompt = stage3_prompt(ticket);
 
         let mut repairs: u32 = 0;
+        // The row is already `Running`: [`Self::run_ticket`] reported `Ready → Running` once this
+        // session came up, so the loop only walks the edges below it.
         let mut status = TicketStatus::Running;
 
         let mut message = prompt;
@@ -1364,7 +1383,12 @@ impl VerifyLoop {
                             .await);
                     }
                     repairs += 1;
-                    self.transition(&ticket.ticket_id, status, TicketStatus::Running, None)?;
+                    self.transition_after_repair(
+                        &ticket.ticket_id,
+                        status,
+                        TicketStatus::Running,
+                        repairs,
+                    )?;
                     status = TicketStatus::Running;
                     message = diagnosis;
                     kind = PromptKind::Feedback;
@@ -1444,7 +1468,12 @@ impl VerifyLoop {
                             .await);
                     }
                     repairs += 1;
-                    self.transition(&ticket.ticket_id, status, TicketStatus::Running, None)?;
+                    self.transition_after_repair(
+                        &ticket.ticket_id,
+                        status,
+                        TicketStatus::Running,
+                        repairs,
+                    )?;
                     status = TicketStatus::Running;
                     message = diagnosis;
                     kind = PromptKind::Feedback;
@@ -2461,6 +2490,34 @@ impl VerifyLoop {
         to: TicketStatus,
         report: Option<VerifyReport>,
     ) -> Result<(), VerifyLoopError> {
+        self.status_changed(ticket_id, from, to, report, None)
+    }
+
+    /// A Phase A/B retry edge (`VerifyingTicket → Running`, `MergingIntegration → Running`).
+    ///
+    /// It carries the repair the loop just spent, which is the only place a `retry_count` exists:
+    /// the Hub writes it into `tickets.retry_count` and the console renders the persisted number
+    /// (`docs/adr/0008-the-console-reads-persisted-stage-3-4-facts.md` §2). A repair-free transition
+    /// carries `None`, so a re-delivered report cannot reset a count the Hub already records.
+    fn transition_after_repair(
+        &self,
+        ticket_id: &str,
+        from: TicketStatus,
+        to: TicketStatus,
+        repairs: u32,
+    ) -> Result<(), VerifyLoopError> {
+        self.status_changed(ticket_id, from, to, None, Some(repairs))
+    }
+
+    /// The one emitter behind [`Self::transition`] and [`Self::transition_after_repair`].
+    fn status_changed(
+        &self,
+        ticket_id: &str,
+        from: TicketStatus,
+        to: TicketStatus,
+        report: Option<VerifyReport>,
+        repair_count: Option<u32>,
+    ) -> Result<(), VerifyLoopError> {
         from.can_transition_to(to)
             .map_err(|error| VerifyLoopError::IllegalTransition {
                 ticket_id: ticket_id.to_string(),
@@ -2473,6 +2530,7 @@ impl VerifyLoop {
             from,
             to,
             verify_report: report,
+            repair_count,
         }))?;
         Ok(())
     }
@@ -2682,6 +2740,17 @@ mod tests {
                 .into_iter()
                 .filter_map(|event| match event {
                     WorkerEvent::TicketFailed(failed) => Some(failed),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        /// The repair count each status report carried, in emission order.
+        fn repairs(&self) -> Vec<Option<u32>> {
+            self.events()
+                .into_iter()
+                .filter_map(|event| match event {
+                    WorkerEvent::TicketStatusChanged(changed) => Some(changed.repair_count),
                     _ => None,
                 })
                 .collect()
@@ -3384,7 +3453,7 @@ mod tests {
         );
         // The same ticket travels to the child as `PANEL_TICKET_ID`, which is the identity the L1
         // bridge stamps on an ask and the Hub resolves the blocked ticket through.
-        assert_eq!(diary.spawn_for("T1").ticket_id.as_deref(), Some("T1"));
+        assert_eq!(diary.spawn_for("T1").profile.ticket_id(), Some("T1"));
 
         // AC 2: two automatic repairs, no human card, and the diagnosis names the real cause.
         assert_eq!(verification.repair_attempts, 2);
@@ -3438,9 +3507,17 @@ mod tests {
         let events = sink.events();
         assert!(sink.failed().is_empty(), "no TicketFailed before success");
         assert_eq!(sink.succeeded().len(), 1);
+        // The escalated ticket starts where the Hub left it — `Ready`, because only the dispatcher
+        // moves a row out of `Pending` — and the Worker is what takes the `Ready -> Running` edge.
+        assert_eq!(
+            sink.transitions().first().cloned(),
+            Some(("T1".to_string(), TicketStatus::Ready, TicketStatus::Running)),
+            "a dispatched ticket is Running before its agent works"
+        );
         assert_eq!(
             sink.transitions(),
             vec![
+                ("T1".to_string(), TicketStatus::Ready, TicketStatus::Running),
                 (
                     "T1".to_string(),
                     TicketStatus::Running,
@@ -3477,6 +3554,14 @@ mod tests {
                     TicketStatus::Succeeded
                 ),
             ]
+        );
+        // Only the two repair edges carry a count, and each carries the repair it just spent: the
+        // Hub writes it into `tickets.retry_count` (ADR-0008 §2), so a repair-free report must not
+        // claim one and reset a count the Hub already recorded.
+        assert_eq!(
+            sink.repairs(),
+            vec![None, None, Some(1), None, Some(2), None, None, None],
+            "one count per repair edge, in the order the loop spent them"
         );
         assert!(matches!(
             events.last(),

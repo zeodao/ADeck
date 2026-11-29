@@ -1270,6 +1270,7 @@ mod tests {
             from: TicketStatus::Running,
             to: TicketStatus::Succeeded,
             verify_report: None,
+            repair_count: None,
         })
     }
 

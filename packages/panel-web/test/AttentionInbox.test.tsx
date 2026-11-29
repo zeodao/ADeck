@@ -40,6 +40,11 @@ const INBOX_PATH = "/api/v1/attention-inbox";
 const PROJECTS_PATH = "/api/v1/projects";
 const BATCH_PATH = "/api/v1/attention-inbox/batch-resolve";
 
+/** `POST /api/v1/attention-inbox/{card_id}/resolve` for `cardId`. */
+function resolvePath(cardId: string): string {
+  return `${INBOX_PATH}/${cardId}/resolve`;
+}
+
 /** A fixed "now" for the wait durations, so the ages are readable in a failure message. */
 const NOW = 1_700_000_100_000;
 
@@ -382,6 +387,141 @@ describe("AttentionInbox", () => {
 
       expect(screen.queryByTestId("quick-batch-bg-1")).toBeNull();
       expect(screen.getByRole("status")).toHaveTextContent(/may be out of date/i);
+    });
+  });
+
+  describe("deciding a single card", () => {
+    /** A Tier 2 gate: the Hub never batches one, so the card itself must be decidable. */
+    function tier2Card(): AttentionCard {
+      return attentionCard({
+        card_id: "card-tier2",
+        title: "Tier 2 approval: bash on Ticket 1",
+        kind: "tier2_approval_gate",
+        tier: "tier_2",
+        priority_score: 70,
+        options: [
+          { option_id: "tier2_approve", label: "Allow", description: "run it once" },
+          { option_id: "tier2_deny", label: "Refuse", description: "never run it" },
+        ],
+      });
+    }
+
+    /** The Hub's answer to one `resolveCard` call. */
+    function resolveHub(cardId: string): MockHub {
+      return new MockHub().reply("POST", resolvePath(cardId), {
+        card_id: cardId,
+        chosen_option_id: "tier2_approve",
+        resolved_card_ids: [cardId],
+        dispatched_ticket_ids: [],
+      });
+    }
+
+    test("every option is a control, not a read-only list item", () => {
+      renderState(stateWith([tier2Card()]), signedInClient(resolveHub("card-tier2")));
+
+      const card = cardElement("card-tier2");
+      expect(within(card).getByRole("button", { name: "Allow" })).toBeEnabled();
+      expect(within(card).getByRole("button", { name: "Refuse" })).toBeEnabled();
+      // The recommendation is still a hint on the option, not a default decision.
+      expect(highlightedOptionId("card-tier2")).toBe("tier2_approve");
+    });
+
+    test("one click sends that option to the resolve route and the Hub's frame removes the card", async () => {
+      const user = userEvent.setup();
+      const card = tier2Card();
+      const { hub, setCards } = liveHub([card]);
+      hub.reply("POST", resolvePath(card.card_id), {
+        card_id: card.card_id,
+        chosen_option_id: "tier2_approve",
+        resolved_card_ids: [card.card_id],
+        dispatched_ticket_ids: [],
+      });
+      const { stream } = await liveInbox(hub);
+
+      await user.click(within(cardElement(card.card_id)).getByRole("button", { name: "Allow" }));
+
+      await waitFor(() =>
+        expect(hub.requestsTo("POST", resolvePath(card.card_id))).toHaveLength(1),
+      );
+      const [request] = hub.requestsTo("POST", resolvePath(card.card_id));
+      expect(request?.credentials).toBe("same-origin");
+      expect(request?.headers[CSRF_HEADER.toLowerCase()]).toBe("csrf-1");
+      // `web_api::resolution_for` takes the option the Commander chose and nothing invented.
+      expect(request?.body).toEqual({ chosen_option_id: "tier2_approve" });
+      expect(await screen.findByRole("status")).toHaveTextContent("Decided “Allow”.");
+
+      // The card leaves on the Hub's own frame — the view never removes it optimistically.
+      expect(screen.queryByText(/Tier 2 approval/)).not.toBeNull();
+      setCards([]);
+      stream().emit("attention_card_resolved", {
+        type: "attention_card_resolved",
+        data: {
+          card_id: card.card_id,
+          card_kind: "tier2_approval_gate",
+          resolution: {
+            card_id: card.card_id,
+            chosen_option_id: "tier2_approve",
+            note: "",
+            open_question_answers: [],
+            resolution_kind: "resolved",
+            resolved_at_ms: NOW,
+            resolved_by: "commander",
+          },
+        },
+      });
+      await waitFor(() => expect(screen.queryByText(/Tier 2 approval/)).toBeNull());
+      expect(screen.getByText(/nothing is waiting on you/i)).toBeTruthy();
+    });
+
+    test("a refused decision surfaces the Hub's reason and leaves the card decidable", async () => {
+      const user = userEvent.setup();
+      const card = tier2Card();
+      const hub = resolveHub(card.card_id).fail(
+        "POST",
+        resolvePath(card.card_id),
+        409,
+        "conflict",
+        "attention card card-tier2 is not open",
+      );
+      renderState(stateWith([card]), signedInClient(hub));
+
+      await user.click(within(cardElement(card.card_id)).getByRole("button", { name: "Refuse" }));
+
+      expect(await screen.findByRole("alert")).toHaveTextContent("is not open");
+      expect(within(cardElement(card.card_id)).getByRole("button", { name: "Refuse" })).toBeEnabled();
+      expect(within(cardElement(card.card_id)).getByRole("button", { name: "Allow" })).toBeEnabled();
+    });
+
+    test("the option in flight shows its own pending state and blocks a second click", async () => {
+      const user = userEvent.setup();
+      const card = tier2Card();
+      let release: (() => void) | undefined;
+      const hub = new MockHub().route("POST", resolvePath(card.card_id), async () => {
+        await new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        return {
+          body: {
+            card_id: card.card_id,
+            chosen_option_id: "tier2_approve",
+            resolved_card_ids: [card.card_id],
+            dispatched_ticket_ids: [],
+          },
+        };
+      });
+      renderState(stateWith([card]), signedInClient(hub));
+
+      await user.click(within(cardElement(card.card_id)).getByRole("button", { name: "Allow" }));
+
+      const pending = await within(cardElement(card.card_id)).findByRole("button", {
+        name: /deciding allow/i,
+      });
+      expect(pending).toBeDisabled();
+      expect(within(cardElement(card.card_id)).getByRole("button", { name: "Refuse" })).toBeDisabled();
+      release?.();
+      await waitFor(() =>
+        expect(within(cardElement(card.card_id)).getByRole("button", { name: "Allow" })).toBeEnabled(),
+      );
     });
   });
 

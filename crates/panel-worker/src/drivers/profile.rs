@@ -82,4 +82,18 @@ impl AgentSessionProfile {
             AgentSessionProfile::Stage3Ticket { owned_paths, .. } => Some(owned_paths),
         }
     }
+
+    /// The ticket this session implements, for `Stage3Ticket` only.
+    ///
+    /// The driver injects it as `PANEL_TICKET_ID`, which is what the L1 `pi-panel-bridge` reads to
+    /// stamp every `ask_human_decision` and Tier 2 gate check with the ticket it belongs to; without
+    /// it the Hub cannot find the ticket that asked, so the card never reaches the Attention Inbox
+    /// (`GLOSSARY.md` §5, Agent Ask Identity). The profile is the one place the fact is stored — like
+    /// `owned_paths`, it is derived here rather than restated on `SpawnConfig`.
+    pub fn ticket_id(&self) -> Option<&str> {
+        match self {
+            AgentSessionProfile::Stage2ReadOnly { .. } => None,
+            AgentSessionProfile::Stage3Ticket { ticket_id, .. } => Some(ticket_id),
+        }
+    }
 }

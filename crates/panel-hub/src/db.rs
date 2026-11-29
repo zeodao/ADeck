@@ -478,6 +478,11 @@ pub struct TicketTransition<'a> {
     pub verify_report: Option<&'a VerifyReport>,
     /// The integration commit this ticket landed as, when Phase B advanced the pointer.
     pub integration_commit_sha: Option<&'a str>,
+    /// The Worker's Phase A/B repair count, when the report is a repair edge.
+    ///
+    /// `None` leaves `tickets.retry_count` untouched, so the count only ever advances on the one
+    /// report that actually spent a repair (`TicketStatusChangedEvent::repair_count`).
+    pub retry_count: Option<u32>,
 }
 
 /// One Stage 4 acceptance to apply as a single transaction by [`Db::enter_accept_stage`].
@@ -1753,15 +1758,28 @@ impl Db {
         rows.iter().map(card_from_row).collect()
     }
 
-    /// Resolve several cards in one transaction; returns how many were still `Open`.
+    /// Resolve every card of one Commander gesture in one transaction, resuming the tickets those
+    /// answers unblock.
     ///
-    /// A Quick Batch is one Commander gesture, so it is one write: either the whole batch lands or
-    /// none of it does. A card another driver resolved first is simply not counted.
-    pub async fn resolve_attention_cards(
+    /// A Quick Batch is one gesture, so it is one write: either the whole batch lands or none of it
+    /// does. One card is the same code path with one element, which is why the single-card route and
+    /// the batch share it. A card another driver resolved first is simply not counted.
+    ///
+    /// `resumes` are the `Blocked → Running` transitions those answers imply. That edge is the Hub's
+    /// own: the Worker's agent session never reports it — it is the same session, waiting inside its
+    /// `/ipc/v1/human/ask`, and it simply continues once the answer arrives — so a Hub that only
+    /// recorded the answer would leave the row `Blocked` for good, and every later report of that
+    /// ticket would be dropped against a status the Worker had already left. The transition is a
+    /// compare-and-set, so a ticket another driver already resumed (or one that moved on) is simply
+    /// not reported as resumed.
+    ///
+    /// Returns how many cards were still `Open`, and which tickets actually moved back to `Running`.
+    pub async fn resolve_attention_cards_resuming_tickets(
         &self,
         resolutions: &[AttentionResolution],
         resolved_at_ms: i64,
-    ) -> Result<u64> {
+        resumes: &[TicketTransition<'_>],
+    ) -> Result<(u64, Vec<(String, String)>)> {
         let mut tx = self.pool.begin().await?;
         let mut resolved = 0;
         for resolution in resolutions {
@@ -1769,8 +1787,14 @@ impl Db {
                 resolved += 1;
             }
         }
+        let mut resumed = Vec::with_capacity(resumes.len());
+        for resume in resumes {
+            if transition_ticket_tx(&mut tx, resume).await? {
+                resumed.push((resume.brief_id.to_string(), resume.ticket_id.to_string()));
+            }
+        }
         tx.commit().await?;
-        Ok(resolved)
+        Ok((resolved, resumed))
     }
 
     // -- Stage 3: the frozen ticket graph -------------------------------------
@@ -1901,36 +1925,14 @@ impl Db {
 
     /// Apply one ticket status change as a compare-and-set; `false` means the row had moved on.
     ///
-    /// `verify_report_json` and `integration_commit_sha` are only overwritten when the caller has a
-    /// new value, so a Phase A report survives the later Phase B transition of the same ticket.
+    /// `verify_report_json`, `integration_commit_sha` and `retry_count` are only overwritten when the
+    /// caller has a new value, so a Phase A report survives the later Phase B transition of the same
+    /// ticket and a replayed report cannot reset a repair count the Hub already recorded.
     pub async fn transition_ticket(&self, transition: TicketTransition<'_>) -> Result<bool> {
-        let verify_report_json = match transition.verify_report {
-            Some(report) => {
-                Some(
-                    serde_json::to_string(report).map_err(|source| DbError::Json {
-                        column: "tickets.verify_report_json",
-                        source,
-                    })?,
-                )
-            }
-            None => None,
-        };
-        let affected = sqlx::query(
-            "UPDATE tickets SET status = ?, \
-                    verify_report_json = COALESCE(?, verify_report_json), \
-                    integration_commit_sha = COALESCE(?, integration_commit_sha) \
-             WHERE brief_id = ? AND ticket_id = ? AND status = ?",
-        )
-        .bind(wire(&transition.next, "tickets.status")?)
-        .bind(verify_report_json)
-        .bind(transition.integration_commit_sha)
-        .bind(transition.brief_id)
-        .bind(transition.ticket_id)
-        .bind(wire(&transition.expected, "tickets.status")?)
-        .execute(&self.pool)
-        .await?
-        .rows_affected();
-        Ok(affected > 0)
+        let mut tx = self.pool.begin().await?;
+        let moved = transition_ticket_tx(&mut tx, &transition).await?;
+        tx.commit().await?;
+        Ok(moved)
     }
 
     /// Move `ticket_ids` from `Pending` to `Ready` in one transaction, returning the ones that
@@ -2085,6 +2087,44 @@ async fn resolve_attention_card_tx(
     .execute(&mut **tx)
     .await?;
     Ok(result.rows_affected() > 0)
+}
+
+/// Apply one ticket status change as a compare-and-set inside `tx`; `false` means it had moved on.
+///
+/// The `WHERE ... AND status = ?` is the storage half of [`TicketStatus::can_transition_to`]: the
+/// caller applies the M1 guard, and this narrows the write to the same edge so a concurrent report
+/// that already moved the row wins instead of being overwritten.
+async fn transition_ticket_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    transition: &TicketTransition<'_>,
+) -> Result<bool> {
+    let verify_report_json = match transition.verify_report {
+        Some(report) => Some(
+            serde_json::to_string(report).map_err(|source| DbError::Json {
+                column: "tickets.verify_report_json",
+                source,
+            })?,
+        ),
+        None => None,
+    };
+    let affected = sqlx::query(
+        "UPDATE tickets SET status = ?, \
+                verify_report_json = COALESCE(?, verify_report_json), \
+                integration_commit_sha = COALESCE(?, integration_commit_sha), \
+                retry_count = COALESCE(?, retry_count) \
+         WHERE brief_id = ? AND ticket_id = ? AND status = ?",
+    )
+    .bind(wire(&transition.next, "tickets.status")?)
+    .bind(verify_report_json)
+    .bind(transition.integration_commit_sha)
+    .bind(transition.retry_count.map(i64::from))
+    .bind(transition.brief_id)
+    .bind(transition.ticket_id)
+    .bind(wire(&transition.expected, "tickets.status")?)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
+    Ok(affected > 0)
 }
 
 /// Mark every `Open` card of one round `Superseded` inside `tx`; returns how many.

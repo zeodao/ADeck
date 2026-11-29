@@ -370,6 +370,13 @@ pub struct TicketStatusChangedEvent {
     pub to: TicketStatus,
     /// Verification evidence, when the transition ran a verification phase.
     pub verify_report: Option<VerifyReport>,
+    /// How many Phase A/B repair rounds the Worker has spent on this ticket so far.
+    ///
+    /// Present on a repair edge (`VerifyingTicket → Running`, `MergingIntegration → Running`), which
+    /// is the only moment a repair actually happens; absent elsewhere, so a report that carries no
+    /// repair can never reset the count the Hub already records (`tickets.retry_count`).
+    #[serde(default)]
+    pub repair_count: Option<u32>,
 }
 
 /// Phase B is green: the integration branch advanced past this ticket.
@@ -1023,6 +1030,7 @@ mod tests {
                     from: TicketStatus::Running,
                     to: TicketStatus::VerifyingTicket,
                     verify_report: None,
+                    repair_count: None,
                 }),
             ),
             (

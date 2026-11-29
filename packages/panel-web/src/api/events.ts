@@ -17,12 +17,19 @@
  * # What this module refuses to invent
  *
  * The Hub emits the eight frames below and nothing else. `docs/specs/m5-panel-web.md` §"Centralized
- * SSE Store" also names `acceptance_bundle_ready` and `worker_warning`, which have no
- * `HubEvent` variant: the Stage 4 bundle and the WSL `/mnt/*` warning exist only as *Worker* events
- * today. Guessing a frame shape here would make the console disagree with the Hub, so they are
- * absent — with the consequence, recorded for its owner, that **M5-T4's AcceptanceBundle sign-off and
- * WSL warning banner have no live channel until `panel-hub` publishes one**; that Hub-side addition
- * belongs to M5-T4, not to this ticket.
+ * SSE Store" names two more, `acceptance_bundle_ready` and `worker_warning`, and neither has a
+ * `HubEvent` variant — but they are not in the same state:
+ *
+ * * The **`AcceptanceBundle`** has a channel, just not this one. The Hub persists it in
+ *   `briefs.acceptance_bundle_json` when it opens the sign-off card, and the console reads it over
+ *   REST (`GET /api/v1/briefs/{brief_id}/acceptance-bundle`, `api/client.ts`) while that card is on
+ *   screen — see `docs/adr/0008-the-console-reads-persisted-stage-3-4-facts.md` §1.
+ * * The **WSL `/mnt/*` warning** still has no channel at all: it exists only as a Worker-local struct
+ *   and a daemon log line, so `FleetMonitor` renders no banner rather than a fabricated one
+ *   (ADR 0008 §3).
+ *
+ * Guessing a frame shape here would make the console disagree with the Hub, so both stay absent;
+ * the difference is only that the bundle is reachable by another route and the warning is not.
  *
  * Frame names the spec spells differently are accepted as [`EVENT_ALIASES`], so a reader of the spec
  * still finds them; a frame naming nothing the Hub emits is ignored, never guessed at.

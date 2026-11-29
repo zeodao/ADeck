@@ -14,9 +14,17 @@
  *
  * A browser's `EventSource` can drop a socket at any time, and the Hub drops frames for a subscriber
  * that has gone away rather than stalling a writer (`web_api::event_stream`). So the store re-reads
- * the whole projection on every (re)connect: `GET /api/v1/attention-inbox`, `GET /api/v1/projects`,
- * then the briefs, rounds and tickets behind each project. That is the "re-fetches state on
- * reconnect" guarantee — a missed `attention_card_superseded` still removes the card.
+ * everything the Hub can be asked for on every (re)connect: `GET /api/v1/attention-inbox`,
+ * `GET /api/v1/projects`, then the briefs, rounds and tickets behind each project. That is the
+ * "re-fetches state on reconnect" guarantee — a missed `attention_card_superseded` still removes the
+ * card.
+ *
+ * `agentFleetById` is the one map this read does **not** rewrite, because there is nothing to read it
+ * from: the Hub persists no session list and exposes no fleet route (`crates/panel-hub/src/lib.rs`
+ * web island), and `session_ended` is the only frame that removes a fleet row. A `session_ended` that
+ * was missed while offline therefore leaves a phantom entry until the page is reloaded. That gap is
+ * the Hub's to close (a persisted live-session record plus a `GET` route); it is recorded as
+ * `docs/adr/0008-the-console-reads-persisted-stage-3-4-facts.md` §4 rather than papered over here.
  *
  * The snapshot is an N+1 read (one project detail, then one brief detail per brief) and it runs
  * sequentially, deliberately: it only happens on (re)connect, and a deterministic request order is
@@ -265,7 +273,12 @@ export class SseStore {
   // Reads
   // -------------------------------------------------------------------------
 
-  /** Read the whole projection, then replace the state that this projection owns. */
+  /**
+   * Read every projection the Hub can serve, then replace the state that read owns.
+   *
+   * Cards, projects, briefs, rounds and tickets are all rewritten; `agentFleetById` is left alone
+   * because no route answers it (see this module's header and ADR 0008 §4).
+   */
   private async loadSnapshot(): Promise<void> {
     const inbox = await this.client.inbox();
     const projects = await this.client.projects();

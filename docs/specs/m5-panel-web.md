@@ -37,7 +37,7 @@
    * 在 Stage 4 展示脱敏 `AcceptanceBundle`（`git diff --stat` 文件统计、`ContractDiffSummary` 契约签名级 diff、全部工票与全局验收命令退出码及耗时）并提供一键 `Sign-off & Merge`。该 `AcceptanceBundle` 由 `panel-hub` 持久化于 `briefs.acceptance_bundle_json`，控制台通过 `GET /api/v1/briefs/{brief_id}/acceptance-bundle` 读取（SSE 不广播该事件，见 §Implementation Decisions §1 勘误）。
 5. **Agent Fleet Monitor & Auth/Token Console（`views/FleetMonitor.tsx` & `views/AuthAndTokens.tsx`）**：
    * 实时区分展示工作电脑上的**托管会话**（带 `PANEL_SESSION_ID`、绑定工票或 Stage 2 轮次）与**手动终端会话**（开发者在本地终端手动开启的 `pi`），支持对托管会话发送实时干预反馈或一键 `AbortSession`；
-   * 提供管理员登录、Worker `Node Token` 签发/一键吊销与 WSL `/mnt/*` 挂载性能告警横幅。
+   * 提供管理员登录、Worker `Node Token` 签发/一键吊销与 WSL `/mnt/*` 挂载性能告警横幅。**勘误（已核对实现）**：`worker_warning` 没有对应的 `HubEvent` 变体，因此告警横幅当前**不渲染**——`FleetMonitor` 以 `WslMountWarning` 的字段形状接收 `EnvWarning[]`，外壳传入空数组，绝不伪造一条告警。补齐它需要协议帧、`worktree_mgr` 上报、Hub 转发与前端解析四处同时落地，见 `docs/adr/0008-the-console-reads-persisted-stage-3-4-facts.md` §3；M5-T4 的 AC3 据此如实记为"未达成"，不要再按本行原文去实现该横幅。
 
 ---
 
@@ -69,7 +69,7 @@
   * Maintains normalized state maps: `attentionCardsById`, `projectsById`, `briefsById`, `ticketsByBriefId`, and `agentFleetById`.
   * Handles the eight SSE event types `panel-hub` actually publishes (`crates/panel-hub/src/web_api.rs::HubEvent`): `attention_card_created`, `attention_card_superseded`, `attention_card_resolved`, `stage2_substate_changed`, `ticket_status_changed`, `project_stage_changed`, `agent_telemetry`, and `session_ended`.
   * **勘误（已核对实现）**：早期草稿列出的 `attention_card_upserted`、`stage2_state_changed`、`ticket_state_changed`、`agent_telemetry_updated` 是同一批帧的旧名（`api/events.ts::EVENT_ALIASES` 仍接受它们）；`acceptance_bundle_ready` 与 `worker_warning` **没有任何 `HubEvent` 变体**——`AcceptanceBundle` 改由 `GET /api/v1/briefs/{brief_id}/acceptance-bundle` 读取，WSL `/mnt/*` 告警目前只有 Worker 本地结构体与日志行，尚未上线。缺口的准确描述与补齐路径见 `docs/adr/0008-the-console-reads-persisted-stage-3-4-facts.md`；不要再按本行原文去实现这两个帧。
-  * Automatically reconnects with exponential backoff and fetches a full state snapshot upon reconnection to heal any missed events.
+  * Automatically reconnects with exponential backoff and fetches a full state snapshot upon reconnection to heal any missed events. **勘误（已核对实现）**：快照重读覆盖卡片、项目、需求、轮次与工票；`agentFleetById` 不在其中——Hub 既不持久化会话列表也没有对应的读路由，离线期间错过的 `session_ended` 会让一条幽灵会话留到页面刷新（`docs/adr/0008-…` §4）。
 * **CSRF & Credentials**: All `fetch` calls include `credentials: "same-origin"` and attach the session's `X-CSRF-Token` header on `POST` / `PUT` / `DELETE` requests.
 
 ### 2. View Component Contracts
@@ -97,7 +97,7 @@
   * **Good test (Inbox & Superseding)**: Push three `AttentionCard` items with priority scores `45`, `92`, `60` into `sse_store`; verify `AttentionInbox` renders them in order `92 → 60 → 45`; emit an SSE event marking card `92` (`round = 1`) as `Superseded` and inserting a new `round = 2` card with score `95`; verify card `92` disappears immediately and card `95` renders at the top.
   * **Good test (Quick Batch)**: Render three `Tier 1` cards sharing `batch_group_id = "bg-1"`; uncheck the second card and click `Approve Batch (2)`; assert `POST /api/v1/attention-inbox/batch-resolve` is called with only the 2 checked card IDs.
   * **Good test (SpecStudio Open Questions & DAG Micro-Edit)**: Render a `ComparisonReport` with 2 `open_questions`; verify `Approve & Freeze Spec` is disabled until both questions are answered; edit ticket `T1`'s `verify_cmds` to add `"cargo test --all-targets"`, click `Approve & Freeze Spec`, and assert the outbound POST body includes both the selected answers and the updated `TicketDAGDraft`.
-  * **Good test (Stage 3/4 & Fleet Live Telemetry)**: Stream SSE transitions `Running → VerifyingTicket → MergingIntegration → Succeeded` and `AcceptanceBundleReady`; verify `PipelineDagBoard` updates Phase A/B badges and unlocks the `Sign-off & Merge` action, and verify `FleetMonitor` distinguishes managed worktree sessions from unmanaged terminal sessions.
+  * **Good test (Stage 3/4 & Fleet Live Telemetry)**: Stream SSE transitions `Ready → Running → VerifyingTicket → MergingIntegration → Succeeded`; verify `PipelineDagBoard` updates Phase A/B badges, and verify `FleetMonitor` distinguishes managed worktree sessions from unmanaged terminal sessions. **勘误（已核对实现）**：原稿此处还要求流式断言 `AcceptanceBundleReady`，但该帧没有任何 `HubEvent` 变体（`docs/adr/0008-…` §1）——`AcceptanceBundle` 是 `GET /api/v1/briefs/{brief_id}/acceptance-bundle` 的一次 REST 读取，`Sign-off & Merge` 的解锁由"存在 `Open` 的 `stage4_sign_off` 卡片 + 该读取返回非空包"驱动。`Ready → Running` 同样不在 Hub 侧产生：它由 Worker 在工票 worktree 的会话起来时上报（`panel-worker::verify_loop::run_ticket`）。
 
 ### 3. Modules to Be Tested
 * `api/client.ts` & `api/sse_store.ts`: Type safety with M1 `.d.ts`, CSRF header injection, SSE incremental reducers, and reconnect snapshot sync.

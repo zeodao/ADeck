@@ -27,6 +27,16 @@
  *   [`recommendedOption`] reads the named recommendation first and falls back to the first option, so
  *   an agent's own recommendation is never overridden by a convention. The highlight is a hint, not a
  *   default: it never decides anything on its own.
+ * * **Every card is decidable, batched or not.** A Quick Batch only ever carries a homogeneous
+ *   `Tier 1` group of two or more (`attention_ranker::quick_batches`), so a `tier2_approval_gate` is
+ *   never a member and one `stage3_blocked_question` without a twin gets no batch either. Every card
+ *   therefore renders one button per option, and each calls `client.resolveCard` with that
+ *   `chosen_option_id` — the same route the Spec Studio and the board use. The Hub owns what happens
+ *   next (build a DAG, land a branch, reply to a waiting ask and resume the blocked ticket); the view
+ *   only reports the pending state and the answer, and the card leaves on the Hub's own
+ *   `attention_card_resolved` frame. A card whose options need answers the inbox cannot collect (a
+ *   Stage 2 gate with mandatory `open_questions`) is refused by the Hub and that refusal is what the
+ *   Commander reads, because inventing an answer here would be deciding for them.
  * * **A Quick Batch decision sends exclusions, because that is the wire contract.**
  *   `POST /api/v1/attention-inbox/batch-resolve` takes `batch_group_id` plus `exclude_card_ids`, and
  *   the Hub resolves `batch.card_ids` minus that list (`web_api::resolve_batch`). The deselected ids
@@ -149,6 +159,10 @@ export function AttentionInbox({
 }: AttentionInboxProps): ReactElement {
   const [excludedCardIds, setExcludedCardIds] = useState<readonly string[]>([]);
   const [pendingBatchId, setPendingBatchId] = useState<string | null>(null);
+  const [pendingDecision, setPendingDecision] = useState<{
+    cardId: string;
+    optionId: string;
+  } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [outcome, setOutcome] = useState<string | null>(null);
 
@@ -190,6 +204,29 @@ export function AttentionInbox({
       setError(messageOf(failure));
     } finally {
       setPendingBatchId(null);
+    }
+  }
+
+  async function decide(card: AttentionCard, option: AttentionOption): Promise<void> {
+    setPendingDecision({ cardId: card.card_id, optionId: option.option_id });
+    setError(null);
+    setOutcome(null);
+    try {
+      const reply = await client.resolveCard(card.card_id, {
+        chosen_option_id: option.option_id,
+      });
+      // The card leaves when the Hub says it did — its `attention_card_resolved` frame, or the
+      // store's healing inbox read. The outcome line only reports what the reply claimed.
+      const dispatched = reply.dispatched_ticket_ids.length;
+      setOutcome(
+        dispatched > 0
+          ? `Decided “${option.label}” — ${dispatched} ticket${dispatched === 1 ? "" : "s"} dispatched.`
+          : `Decided “${option.label}”.`,
+      );
+    } catch (failure) {
+      setError(messageOf(failure));
+    } finally {
+      setPendingDecision(null);
     }
   }
 
@@ -267,6 +304,13 @@ export function AttentionInbox({
               card={card}
               nowMs={nowMs}
               batched={batchedCardIds.has(card.card_id)}
+              pendingOptionId={
+                pendingDecision !== null && pendingDecision.cardId === card.card_id
+                  ? pendingDecision.optionId
+                  : null
+              }
+              deciding={pendingDecision !== null || pendingBatchId !== null}
+              onDecide={(option) => void decide(card, option)}
             />
           ))}
         </ol>
@@ -275,15 +319,23 @@ export function AttentionInbox({
   );
 }
 
-/** One card of the ranked feed. */
+/** One card of the ranked feed, with the controls that decide it. */
 function CardItem({
   card,
   nowMs,
   batched,
+  pendingOptionId,
+  deciding,
+  onDecide,
 }: {
   card: AttentionCard;
   nowMs: number;
   batched: boolean;
+  /** The option this card is currently sending, so the control can show its own pending state. */
+  pendingOptionId: string | null;
+  /** Whether any decision is in flight, which disables every option so two cannot race. */
+  deciding: boolean;
+  onDecide: (option: AttentionOption) => void;
 }): ReactElement {
   const recommended = recommendedOption(card);
   return (
@@ -304,6 +356,7 @@ function CardItem({
       <ul className="inbox-card-options">
         {card.options.map((option) => {
           const highlighted = recommended !== null && option.option_id === recommended.option_id;
+          const pending = pendingOptionId === option.option_id;
           return (
             <li
               key={option.option_id}
@@ -311,7 +364,15 @@ function CardItem({
               data-option-id={option.option_id}
               data-recommended={highlighted ? "true" : "false"}
             >
-              <span className="option-label">{option.label}</span>
+              <button
+                type="button"
+                className="option-decide"
+                disabled={deciding}
+                aria-busy={pending}
+                onClick={() => onDecide(option)}
+              >
+                {pending ? `Deciding ${option.label}…` : option.label}
+              </button>
               {highlighted && <span className="tag-recommended">Recommended</span>}
               <span className="option-description">{option.description}</span>
             </li>

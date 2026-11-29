@@ -194,10 +194,10 @@ pub fn panel_environment(cfg: &SpawnConfig) -> Vec<(String, String)> {
         (PANEL_IPC_TOKEN.to_owned(), cfg.ipc_token.clone()),
     ];
     // A ticket-scoped session owes the bridge its ticket id: that is the identity the Hub resolves
-    // an ask or a Tier 2 gate check through. It is only set for such a session, and the test below
-    // pins it to the `Stage3Ticket` profile's own ticket so the two cannot drift.
-    if let Some(ticket_id) = &cfg.ticket_id {
-        environment.push((PANEL_TICKET_ID.to_owned(), ticket_id.clone()));
+    // an ask or a Tier 2 gate check through. It is derived from the profile — the same place
+    // `PANEL_OWNED_PATHS` comes from — so a session cannot carry a ticket id its role does not name.
+    if let Some(ticket_id) = cfg.profile.ticket_id() {
+        environment.push((PANEL_TICKET_ID.to_owned(), ticket_id.to_owned()));
     }
     if let Some(owned_paths) = cfg.profile.owned_paths() {
         let encoded = serde_json::to_string(owned_paths).expect("a Vec<String> always serializes");
@@ -527,7 +527,6 @@ mod tests {
             SpawnConfig {
                 session_id: SESSION_ID.to_owned(),
                 cwd: self.dir.path().to_path_buf(),
-                ticket_id: ticket_of(&profile),
                 profile,
                 ipc_url: "http://127.0.0.1:43117".to_owned(),
                 ipc_token: "ipc-token-abc123".to_owned(),
@@ -558,21 +557,10 @@ mod tests {
         SpawnConfig {
             session_id: SESSION_ID.to_owned(),
             cwd: PathBuf::from("/tmp/worktree"),
-            ticket_id: ticket_of(&profile),
             profile,
             ipc_url: "http://127.0.0.1:43117".to_owned(),
             ipc_token: "ipc-token-abc123".to_owned(),
             pi_binary_path: PathBuf::from("/usr/local/bin/pi"),
-        }
-    }
-
-    /// The ticket a profile names, if it names one. Production spells the pair out at the one call
-    /// site that knows both (`verify_loop`); the tests derive it so a config that disagreed with its
-    /// profile would fail the environment assertions instead of passing quietly.
-    fn ticket_of(profile: &AgentSessionProfile) -> Option<String> {
-        match profile {
-            AgentSessionProfile::Stage3Ticket { ticket_id, .. } => Some(ticket_id.clone()),
-            AgentSessionProfile::Stage2ReadOnly { .. } => None,
         }
     }
 
@@ -706,13 +694,15 @@ mod tests {
             Some("14"),
             "PANEL_TICKET_ID is what the L1 bridge reads"
         );
-        // The profile and the field are two spellings of one fact; they must never disagree.
-        match &cfg.profile {
-            AgentSessionProfile::Stage3Ticket { ticket_id, .. } => {
-                assert_eq!(env.get(PANEL_TICKET_ID), Some(ticket_id))
-            }
-            other => panic!("expected a Stage3Ticket profile, got {other:?}"),
-        }
+        // The ticket is the profile's, so a session whose role names no ticket names none.
+        assert_eq!(cfg.profile.ticket_id(), Some("14"));
+        assert_eq!(env.get(PANEL_TICKET_ID).map(String::as_str), Some("14"));
+        let stage2 = env_map(&probe_config(stage2(1)));
+        assert_eq!(
+            stage2.get(PANEL_TICKET_ID),
+            None,
+            "a Stage 2 session implements no ticket, so it claims none"
+        );
     }
 
     // ----- real child process ----------------------------------------------------------------

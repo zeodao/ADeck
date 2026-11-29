@@ -99,8 +99,8 @@ export interface TicketResponse {
   spec: TicketSpec;
   /**
    * The Hub's persisted Phase A/B repair count (`tickets.retry_count`). The board renders this and
-   * never a count of its own; `docs/adr/0008` records that the column is only written at DAG freeze
-   * until the Hub records the Worker's repairs into it.
+   * never a count of its own; the Hub writes it from the count the Worker sends on each Phase A/B
+   * retry edge (`TicketStatusChangedEvent.repair_count`, `docs/adr/0008` §2).
    */
   retry_count: number;
   integration_commit_sha: string | null;

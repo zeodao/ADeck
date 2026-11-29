@@ -563,6 +563,7 @@ export type TicketStatus =
 
 export interface TicketStatusChangedEvent {
   from: TicketStatus;
+  repair_count?: number | null;
   ticket_id: string;
   to: TicketStatus;
   verify_report?: VerifyReport | null;

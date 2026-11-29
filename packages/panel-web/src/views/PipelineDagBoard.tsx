@@ -30,9 +30,9 @@
  *   says so, rather than rendering an empty table that would look like "nothing changed".
  * * **`retry_count`** — the Hub's persisted `tickets.retry_count`
  *   (`panel_hub::web_api::TicketResponse::retry_count`), carried on the ticket row itself. The board
- *   renders that number and never a count of its own; the column is written at DAG freeze today, so
- *   a Phase A repair the Worker counted in its own ledger shows here only once the Hub records it
- *   (`docs/adr/0008`).
+ *   renders that number and never a count of its own; the Hub writes it from the repair count the
+ *   Worker reports on each Phase A/B retry edge, so the number counts repairs that happened
+ *   (`docs/adr/0008` §2).
  * * **`IntegrationMergeLock` holder** needs no input: only one ticket can be in
  *   `MergingIntegration` at a time, because Phase B runs under that lock
  *   (`GLOSSARY.md` §4), so the ticket in that state *is* the holder.
@@ -450,7 +450,14 @@ function phaseLabel(phase: VerifyReport["phase"]): string {
   }
 }
 
-/** A command's runtime, in the shape a Commander scans (`1.2 s`, `42 s`). */
+/**
+ * A command's runtime, in the shape a Commander scans (`1.2 s`, `42 s`).
+ *
+ * Deliberately not `lib/format.ts`'s `compactAge`: that ladder is for *ages* (seconds floored to
+ * `min`/`h`/`d`, because nobody reads a card's wait to 100 ms), while a `VerifyReport` duration is a
+ * measurement where `1.2 s` versus `42 s` is the interesting part. Different unit, different
+ * consumer — this is the second and last duration formatter in the console.
+ */
 function formatDuration(durationMs: number): string {
   if (durationMs < 1_000) return `${durationMs} ms`;
   const seconds = durationMs / 1_000;
