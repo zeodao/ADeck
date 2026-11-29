@@ -21,7 +21,6 @@
 //!   lifecycle and telemetry channel for a session `panel-worker` spawned; its `stdin`/`stdout`
 //!   JSONL stream is the only lifecycle source for those sessions, so the L1 `pi-panel-bridge`
 //!   extension stays silent for them (see `docs/specs/m6-agent-plugins.md` §1 and `GLOSSARY.md`).
-//!
 //! * [`worktree_mgr`] — the Git worktree lifecycle: the WSL `/mnt/[a-z]` performance guard, the
 //!   detached `chmod -R a-w` read-only snapshot Stage 2 runs in, and Stage 3 ticket worktrees.
 //! * [`explore_compare_runner`] — executes Stage 2.1 (`Stage2RoundKind::Explore`) and Stage 2.3

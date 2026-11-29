@@ -22,6 +22,14 @@
 //! worktree, and only then report completion — so a queued `Stage2ExploreCompleted` can never refer
 //! to a session whose checkout is still on disk.
 //!
+//! # A failed teardown is not a failed round
+//!
+//! The completion event is queued as soon as the submission is validated, and a snapshot that
+//! cannot be removed afterwards is reported in the outcome
+//! ([`Stage2RunOutcome::snapshot_teardown_failure`]) instead of being turned into an error. Losing a
+//! completed round over a leaked directory would be worse than the leak: the caller would retry a
+//! round the Hub has already accepted, and `worktree_mgr` reclaims the path on the next attempt.
+//!
 //! # Why only completion events leave this module
 //!
 //! A timeout, an abort, or an agent that dies without submitting returns an error to the caller and
@@ -49,9 +57,6 @@ use crate::worktree_mgr::{WorktreeError, WorktreeManager};
 
 /// How long one Stage 2 round may run before the session is aborted and the snapshot reclaimed.
 pub const DEFAULT_STAGE2_TIMEOUT: Duration = Duration::from_secs(1800);
-
-/// The `pi` executable used when the caller does not override it, matching [`crate::drivers`].
-pub const DEFAULT_AGENT_BINARY: &str = "pi";
 
 // ---------------------------------------------------------------------------
 // The IPC seam
@@ -107,7 +112,6 @@ impl Stage2RoundKind {
             Stage2RoundKind::Compare => "compare",
         }
     }
-
 }
 
 impl std::fmt::Display for Stage2RoundKind {
@@ -213,18 +217,32 @@ impl Stage2RunRequest {
 pub struct Stage2RunOutcome {
     /// The session that produced the artifact.
     pub session_id: String,
-    /// The snapshot worktree the artifact was produced in; already removed when this is returned.
+    /// The snapshot worktree the artifact was produced in.
     pub snapshot_path: PathBuf,
     /// The scrubbed completion event handed to `hub_link`.
     pub event: WorkerEvent,
     /// The envelope `hub_link`'s queue assigned, carrying the `seq_id` the Hub deduplicates by.
     pub envelope: WorkerEventEnvelope,
+    /// Set when the snapshot could not be removed after the round completed, rendered for logging.
+    ///
+    /// This is a *local* cleanup failure, not a round failure: the validated submission is already
+    /// queued for the Hub, so the round succeeded. The directory keeps the next round's
+    /// deterministic path occupied until `create_readonly_snapshot` reclaims it, which is why the
+    /// detail is surfaced instead of swallowed.
+    pub snapshot_teardown_failure: Option<String>,
 }
 
 /// Why a Stage 2 round did not produce a validated submission.
 ///
-/// Every variant is returned *after* the agent session has been stopped and the snapshot removed,
-/// so a caller may safely retry the round immediately.
+/// The variants split into two groups, and the split is the caller's retry signal:
+///
+/// * [`Self::InvalidRequest`] and [`Self::Worktree`] on a *creation* failure mean nothing was
+///   started — no session was spawned and no snapshot was left behind, so a retry begins cleanly.
+/// * every other variant is only returned after the agent session has been stopped and the snapshot
+///   released, so a retry begins cleanly there too.
+///
+/// A *teardown* failure after a validated submission is not an error at all: the round completed and
+/// its event is queued, and [`Stage2RunOutcome::snapshot_teardown_failure`] reports the leak.
 #[derive(Debug, thiserror::Error)]
 pub enum Stage2RunError {
     /// The snapshot worktree could not be created or released.
@@ -278,12 +296,18 @@ pub struct ExploreCompareRunner {
 }
 
 impl ExploreCompareRunner {
-    /// A runner with the default timeout and the default `pi` executable.
+    /// A runner for `driver`, `ipc`, and `outbound` with the default timeout.
+    ///
+    /// `agent_binary_path` is required rather than defaulted, for the reason
+    /// [`crate::drivers::SpawnConfig`] gives: the driver hands it straight to `Command::new`, so a
+    /// bare name is a `PATH` lookup. Production therefore passes the resolved absolute path of the
+    /// `pi` executable, exactly as it does for the driver's own spawn config.
     pub fn new(
         worktrees: WorktreeManager,
         driver: Arc<dyn AgentDriver>,
         ipc: Arc<dyn Stage2IpcEndpoint>,
         outbound: Arc<dyn OutboundEventSink>,
+        agent_binary_path: impl Into<PathBuf>,
     ) -> Self {
         Self {
             worktrees,
@@ -291,19 +315,13 @@ impl ExploreCompareRunner {
             ipc,
             outbound,
             timeout: DEFAULT_STAGE2_TIMEOUT,
-            agent_binary_path: PathBuf::from(DEFAULT_AGENT_BINARY),
+            agent_binary_path: agent_binary_path.into(),
         }
     }
 
     /// Override how long a round may run before the session is aborted.
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
-        self
-    }
-
-    /// Override the agent executable the driver spawns.
-    pub fn with_agent_binary_path(mut self, path: impl Into<PathBuf>) -> Self {
-        self.agent_binary_path = path.into();
         self
     }
 
@@ -368,14 +386,17 @@ impl ExploreCompareRunner {
         let _ = session.abort().await;
         let released = snapshot.release().await;
 
+        // A validated submission is the round's product, so it reaches the Hub even if the local
+        // teardown failed: dropping it would lose a completed round over a leaked directory. A
+        // failed round returns here, and its own error is what the caller acts on.
         let event = submission?;
-        released?;
         let envelope = self.outbound.enqueue_event(event.clone())?;
         Ok(Stage2RunOutcome {
             session_id,
             snapshot_path,
             event,
             envelope,
+            snapshot_teardown_failure: released.err().map(|error| error.to_string()),
         })
     }
 
@@ -394,7 +415,11 @@ impl ExploreCompareRunner {
         let kind = request.round_kind;
         let wait = async {
             loop {
+                // `biased` makes the priority explicit and the outcome deterministic: a submission
+                // that is already queued wins over a telemetry `SessionEnded` published by the same
+                // fast agent, which would otherwise fail the round at random.
                 tokio::select! {
+                    biased;
                     artifact = accepted.recv() => match artifact {
                         Ok(AcceptedStage2Artifact::Explore(artifact))
                             if kind == Stage2RoundKind::Explore
@@ -484,6 +509,8 @@ fn compare_completed_event(
 #[cfg(test)]
 mod tests {
     use std::io;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::sync::Mutex;
 
@@ -500,10 +527,91 @@ mod tests {
     use super::*;
     use crate::hub_link::{OutboundEventSink, HubLinkError};
     use crate::local_ipc::{LocalIpcConfig, LocalIpcServer, IPC_TOKEN_FILE, IPC_TOKEN_HEADER};
-    use crate::worktree_mgr::tests::TempRepo;
 
     const BRIEF_ID: &str = "brief-42";
     const PROJECT_ID: &str = "project-7";
+
+    /// The agent executable these tests point the driver at. The scripted driver never executes it,
+    /// but the runner has no implicit default: production must name the resolved `pi` path.
+    const TEST_AGENT_BINARY: &str = "/bin/true";
+
+    // -- the real Git fixture ---------------------------------------------
+    //
+    // A deliberate copy of `worktree_mgr`'s fixture. Both modules keep `mod tests` private, which
+    // is what every sibling module does, and a shared helper module would mean widening test
+    // scaffolding to the crate.
+
+    struct TempRepo {
+        _dir: tempfile::TempDir,
+        root: PathBuf,
+    }
+
+    impl TempRepo {
+        fn init() -> Self {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let root = dir.path().join("repo");
+            std::fs::create_dir_all(&root).expect("repo dir");
+            let repo = Self { _dir: dir, root };
+            repo.git(&["init", "--initial-branch=main", "--quiet"]);
+            repo.write("README.md", "baseline\n");
+            repo.write("src/lib.rs", "pub fn baseline() -> u8 {\n    1\n}\n");
+            repo.commit_all("initial commit");
+            repo
+        }
+
+        fn root(&self) -> &Path {
+            &self.root
+        }
+
+        fn write(&self, relative: &str, contents: &str) {
+            let path = self.root.join(relative);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).expect("parent dir");
+            }
+            std::fs::write(&path, contents).expect("write fixture file");
+        }
+
+        fn read(&self, relative: &str) -> String {
+            std::fs::read_to_string(self.root.join(relative)).expect("read fixture file")
+        }
+
+        fn commit_all(&self, message: &str) -> String {
+            self.git(&["add", "-A"]);
+            self.git(&["commit", "--quiet", "-m", message]);
+            self.head_sha()
+        }
+
+        fn head_sha(&self) -> String {
+            self.git(&["rev-parse", "HEAD"])
+        }
+
+        fn git(&self, args: &[&str]) -> String {
+            let output = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&self.root)
+                .args([
+                    "-c",
+                    "user.name=panel test",
+                    "-c",
+                    "user.email=panel@example.test",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .output()
+                .expect("run git");
+            assert!(
+                output.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout).trim().to_string()
+        }
+
+        fn worktrees(&self) -> String {
+            self.git(&["worktree", "list"])
+        }
+    }
 
     // -- fixtures ---------------------------------------------------------
 
@@ -797,6 +905,37 @@ mod tests {
         }
     }
 
+    /// An IPC endpoint whose accepted-artifact channel no producer can ever publish to.
+    struct ClosedPipelineIpc;
+
+    impl Stage2IpcEndpoint for ClosedPipelineIpc {
+        fn ipc_base_url(&self) -> String {
+            "http://127.0.0.1:1".to_string()
+        }
+
+        fn ipc_token(&self) -> String {
+            "unused-token".to_string()
+        }
+
+        fn subscribe_accepted(&self) -> broadcast::Receiver<AcceptedStage2Artifact> {
+            let (sender, receiver) = broadcast::channel(1);
+            drop(sender);
+            receiver
+        }
+    }
+
+    /// A sink whose WAL queue rejects every event.
+    struct BrokenSink;
+
+    impl OutboundEventSink for BrokenSink {
+        fn enqueue_event(&self, _event: WorkerEvent) -> Result<WorkerEventEnvelope, HubLinkError> {
+            Err(HubLinkError::Io {
+                path: PathBuf::from("worker-state.db"),
+                source: io::Error::other("the WAL queue is closed"),
+            })
+        }
+    }
+
     /// A real temp Git repository, a real `127.0.0.1` IPC server, and a recorded event sink.
     struct Harness {
         repo: TempRepo,
@@ -839,14 +978,23 @@ mod tests {
         }
 
         fn runner(&self, driver: Arc<dyn AgentDriver>, timeout: Duration) -> ExploreCompareRunner {
+            self.runner_with_sink(driver, self.sink.clone(), timeout)
+        }
+
+        fn runner_with_sink(
+            &self,
+            driver: Arc<dyn AgentDriver>,
+            sink: Arc<dyn OutboundEventSink>,
+            timeout: Duration,
+        ) -> ExploreCompareRunner {
             ExploreCompareRunner::new(
                 self.manager(),
                 driver,
                 self.ipc.clone(),
-                self.sink.clone(),
+                sink,
+                PathBuf::from(TEST_AGENT_BINARY),
             )
             .with_timeout(timeout)
-            .with_agent_binary_path(PathBuf::from("/bin/true"))
         }
 
         fn snapshot_path(&self, round: u32) -> PathBuf {
@@ -1146,6 +1294,118 @@ mod tests {
             "the agent's failed write never landed in the main working tree"
         );
         assert!(!harness.snapshot_path(1).exists());
+    }
+
+    /// A submission that arrives after the snapshot's parent directory was made unwritable: the
+    /// round completed, so the event must still reach `hub_link`, and the leak must be reported.
+    #[tokio::test]
+    async fn a_teardown_failure_does_not_discard_the_validated_submission() {
+        let harness = Harness::start().await;
+        let head = harness.repo.head_sha();
+        let request = explore_request(&head);
+        let diary = Arc::new(Diary::default());
+        let driver = Arc::new(ScriptedDriver::new(
+            Step::AwaitGateThenSubmit(Box::new(harness.explore_submission(&request))),
+            Arc::clone(&diary),
+        ));
+        let runner = Arc::new(harness.runner(driver, Duration::from_secs(30)));
+
+        let run = tokio::spawn({
+            let runner = Arc::clone(&runner);
+            let request = request.clone();
+            async move { runner.run(request).await }
+        });
+
+        diary.prompt_seen.notified().await;
+        // Make the snapshot's parent directory undeletable, so `git worktree remove` and the
+        // `remove_dir_all` fallback both fail after the round has already produced its artifact.
+        let parent = harness.worktrees_dir.join(PROJECT_ID);
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o555))
+            .expect("lock the snapshot parent");
+        diary.gate.notify_one();
+
+        let outcome = run.await.expect("the run task joins").expect("the round completed");
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755))
+            .expect("unlock the snapshot parent");
+
+        assert!(
+            outcome.snapshot_teardown_failure.is_some(),
+            "the teardown failure is reported: {outcome:?}"
+        );
+        assert_eq!(
+            harness.sink.events().len(),
+            1,
+            "the validated submission still reaches hub_link"
+        );
+        assert!(matches!(
+            harness.sink.events()[0],
+            WorkerEvent::Stage2ExploreCompleted(_)
+        ));
+        // The next round on the same deterministic path reclaims what the failed teardown left.
+        let reclaimed = harness
+            .manager()
+            .create_readonly_snapshot(PROJECT_ID, &head, 1)
+            .await
+            .expect("the leftover snapshot is reclaimed");
+        reclaimed.release().await.expect("release the reclaimed snapshot");
+    }
+
+    #[tokio::test]
+    async fn a_closed_artifact_pipeline_fails_the_round_deterministically() {
+        let harness = Harness::start().await;
+        let head = harness.repo.head_sha();
+        let request = explore_request(&head);
+        let diary = Arc::new(Diary::default());
+        let driver = Arc::new(ScriptedDriver::new(Step::EndWithoutSubmit, Arc::clone(&diary)));
+        // A server whose accepted-artifact channel is already closed: no submission can ever arrive,
+        // and the deterministic `biased` ordering reports that rather than the session-ended race.
+        let runner = ExploreCompareRunner::new(
+            harness.manager(),
+            driver,
+            Arc::new(ClosedPipelineIpc),
+            harness.sink.clone(),
+            PathBuf::from(TEST_AGENT_BINARY),
+        )
+        .with_timeout(Duration::from_secs(30));
+
+        let error = runner.run(request).await.expect_err("no artifact can arrive");
+        assert!(
+            matches!(error, Stage2RunError::ArtifactPipelineClosed),
+            "unexpected error: {error:?}"
+        );
+        assert!(!harness.snapshot_path(1).exists(), "the snapshot is reclaimed");
+        assert!(harness.sink.events().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_outbound_queue_failure_is_reported_after_the_snapshot_is_reclaimed() {
+        let harness = Harness::start().await;
+        let head = harness.repo.head_sha();
+        let request = explore_request(&head);
+        let diary = Arc::new(Diary::default());
+        let driver = Arc::new(ScriptedDriver::new(
+            Step::Submit(Box::new(harness.explore_submission(&request))),
+            Arc::clone(&diary),
+        ));
+        let runner = harness.runner_with_sink(
+            driver,
+            Arc::new(BrokenSink),
+            Duration::from_secs(30),
+        );
+
+        let error = runner
+            .run(request)
+            .await
+            .expect_err("a failed enqueue must fail the round");
+        assert!(
+            matches!(error, Stage2RunError::Outbound(_)),
+            "unexpected error: {error:?}"
+        );
+        assert_eq!(diary.submissions()[0].0, 200, "the submission itself was accepted");
+        assert!(
+            !harness.snapshot_path(1).exists(),
+            "the snapshot is reclaimed even when the queue refuses the event"
+        );
     }
 
     #[tokio::test]

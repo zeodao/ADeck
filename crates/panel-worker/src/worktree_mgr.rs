@@ -73,15 +73,8 @@ pub enum WorktreeError {
     /// The process has no `HOME`, so `~/.panel/worktrees` cannot be resolved.
     #[error("no HOME: ~/.panel/worktrees cannot be resolved, so no worktree can be created")]
     HomeUnavailable,
-    /// A project/ticket identifier cannot be used as a path segment or branch segment.
-    #[error("`{field}` value {value:?} is not a usable identifier")]
-    InvalidIdentifier {
-        /// Which identifier was rejected, e.g. `project_id`.
-        field: &'static str,
-        /// The rejected value.
-        value: String,
-    },
-    /// A command the worktree depends on was called with an impossible value.
+    /// A value the worktree depends on is unusable, e.g. a project id that would escape the
+    /// worktree root or a round of `0`.
     #[error("{field} {value:?} is not usable: {detail}")]
     InvalidArgument {
         /// Which argument was rejected, e.g. `head_commit_sha`.
@@ -157,6 +150,22 @@ pub struct WslMountWarning {
     pub remediation: String,
 }
 
+impl WslMountWarning {
+    /// The warning as one JSON line, which is the shape the daemon's log carries.
+    ///
+    /// `panel-protocol` has no `WorkerEvent` variant for a local environment warning, so the
+    /// warning cannot travel to `panel-hub` yet; a JSON line is the emission this ticket can
+    /// honestly provide, and the field names stay stable for whoever adds the wire variant.
+    pub fn to_json_line(&self) -> String {
+        serde_json::to_string(self).unwrap_or_else(|_| {
+            format!(
+                "{{\"code\":\"{WSL_MNT_WARNING_CODE}\",\"repo_path\":\"{}\"}}",
+                self.repo_path.display()
+            )
+        })
+    }
+}
+
 /// The `/mnt/<letter>` mount root `path` lives under, if any.
 ///
 /// Matching is deliberately narrow: exactly one ASCII lowercase letter after `/mnt`, because that
@@ -204,7 +213,10 @@ pub fn is_wsl_kernel(proc_version: &str) -> bool {
 /// volume whether or not `/proc/version` was readable — while the kernel probe only enriches it
 /// (`wsl_kernel`), so the guard still fires in a container that hides `/proc/version`.
 pub fn detect_wsl_mnt_path(repo_root: &Path) -> Option<WslMountWarning> {
-    let mount_root = wsl_mount_root(repo_root)?;
+    // The module spec checks the *canonical* repository path: a bound path of `.` or
+    // `../repo/../repo` must still be recognised as living on `/mnt/c`.
+    let repo_root = canonical_repo_path(repo_root);
+    let mount_root = wsl_mount_root(&repo_root)?;
     let drive_letter = mount_root
         .file_name()
         .and_then(|name| name.to_str())
@@ -214,7 +226,7 @@ pub fn detect_wsl_mnt_path(repo_root: &Path) -> Option<WslMountWarning> {
 
     Some(WslMountWarning {
         code: WSL_MNT_WARNING_CODE,
-        repo_path: repo_root.to_path_buf(),
+        repo_path: repo_root.clone(),
         mount_root: mount_root.clone(),
         drive_letter,
         wsl_kernel,
@@ -237,23 +249,61 @@ fn read_proc_version() -> Option<String> {
     std::fs::read_to_string(PROC_VERSION_PATH).ok()
 }
 
+/// `path` as an absolute, `.`/`..`-free path: `canonicalize` when the path exists, a lexical fold
+/// against the current directory otherwise.
+///
+/// The guard must answer for a repository that has not been created yet as well as for one that
+/// has, and `canonicalize` refuses the former, so the lexical fallback keeps the answer stable
+/// instead of silently dropping the warning.
+fn canonical_repo_path(path: &Path) -> PathBuf {
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        return canonical;
+    }
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("/"))
+            .join(path)
+    };
+    let mut folded = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                folded.pop();
+            }
+            other => folded.push(other.as_os_str()),
+        }
+    }
+    folded
+}
+
 // ---------------------------------------------------------------------------
 // Permissions
 // ---------------------------------------------------------------------------
 
-/// Apply `chmod -R <transform>` to `root`, without following symlinks out of the tree.
+/// Apply `chmod -R <transform>` to `root`, never following a symlink out of the tree.
 ///
-/// Symlinks are rewritten as links, never as their targets: a snapshot may contain a tracked
-/// symlink pointing outside the worktree, and `chmod -R` (like this) must not follow it.
+/// A tracker may commit a symlink that points anywhere — at the developer's own checkout, at
+/// `/etc`, or at a path that does not exist. Symlinks are therefore *skipped entirely*: their
+/// target is never chmod'ed (which would mutate the main working tree during a Stage 2 round) and
+/// a dangling one cannot fail the walk, because nothing is resolved. `chmod -R` itself also leaves
+/// symlinks alone, so this matches the command the spec names.
 fn set_tree_mode(root: &Path, transform: fn(u32) -> u32) -> Result<(), WorktreeError> {
-    let metadata = std::fs::symlink_metadata(root).map_err(|source| WorktreeError::io(root, source))?;
+    let metadata =
+        std::fs::symlink_metadata(root).map_err(|source| WorktreeError::io(root, source))?;
+    let file_type = metadata.file_type();
+    if file_type.is_symlink() {
+        return Ok(());
+    }
     let mode = metadata.permissions().mode();
     let transformed = transform(mode);
     if transformed != mode {
         std::fs::set_permissions(root, std::fs::Permissions::from_mode(transformed))
             .map_err(|source| WorktreeError::io(root, source))?;
     }
-    if !metadata.is_dir() {
+    if !file_type.is_dir() {
         return Ok(());
     }
     let entries = std::fs::read_dir(root).map_err(|source| WorktreeError::io(root, source))?;
@@ -296,9 +346,11 @@ fn validate_identifier(field: &'static str, value: &str) -> Result<(), WorktreeE
     if usable {
         Ok(())
     } else {
-        Err(WorktreeError::InvalidIdentifier {
+        Err(WorktreeError::InvalidArgument {
             field,
             value: value.to_string(),
+            detail: "use 1+ of [A-Za-z0-9._-], and do not start with '.', so the identifier                      cannot escape the worktree directory or produce an ambiguous branch name"
+                .to_string(),
         })
     }
 }
@@ -325,26 +377,6 @@ async fn git(repo_root: &Path, git_program: &Path, args: &[&str]) -> Result<Stri
         });
     }
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
-}
-
-/// The blocking twin of [`git`], for `Drop`, where awaiting is impossible.
-fn git_blocking(repo_root: &Path, git_program: &Path, args: &[&str]) -> std::io::Result<()> {
-    let status = std::process::Command::new(git_program)
-        .arg("-C")
-        .arg(repo_root)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(std::io::Error::other(format!(
-            "git {} exited with {status}",
-            args.join(" ")
-        )))
-    }
 }
 
 fn path_arg(path: &Path) -> Result<&str, WorktreeError> {
@@ -442,20 +474,41 @@ impl WorktreeManager {
         Ok(format!("{PANEL_BRANCH_PREFIX}/{brief_id}/{ticket_id}"))
     }
 
-    /// `<worktrees_dir>/<brief_id>/<ticket_id>`.
+    /// `<worktrees_dir>/<project_id>/<brief_id>-<ticket_id>`.
+    ///
+    /// This is the layout `docs/specs/m4-panel-worker.md` §"Submodule Responsibilities" and the
+    /// Stage 3 ticket AC name (`~/.panel/worktrees/<project_id>/<brief_id>-<ticket_id>`), so a
+    /// `verify_loop` written against that contract finds the ticket worktree where it expects it.
     pub fn ticket_worktree_path(
         &self,
+        project_id: &str,
         brief_id: &str,
         ticket_id: &str,
     ) -> Result<PathBuf, WorktreeError> {
+        validate_identifier("project_id", project_id)?;
         validate_identifier("brief_id", brief_id)?;
         validate_identifier("ticket_id", ticket_id)?;
-        Ok(self.worktrees_dir.join(brief_id).join(ticket_id))
+        Ok(self
+            .worktrees_dir
+            .join(project_id)
+            .join(format!("{brief_id}-{ticket_id}")))
     }
 
     /// The WSL `/mnt/[a-z]` performance/locking warning for the bound repository, if it applies.
     pub fn wsl_warning(&self) -> Option<WslMountWarning> {
         detect_wsl_mnt_path(&self.repo_root)
+    }
+
+    /// Report the WSL warning for the bound repository on stderr, once, as one JSON line.
+    ///
+    /// This is the daemon's startup hook. `panel-protocol` has no `WorkerEvent` variant for a local
+    /// environment warning, so `panel-hub` cannot receive it yet; until that variant exists the
+    /// daemon's log is the only emission surface, and [`WslMountWarning::to_json_line`] keeps it a
+    /// structured record rather than prose.
+    pub fn report_wsl_warning(&self) -> Option<WslMountWarning> {
+        let warning = self.wsl_warning()?;
+        eprintln!("{}", warning.to_json_line());
+        Some(warning)
     }
 
     /// Ensure `panel/<brief_id>/integration` exists at `base_sha`, creating it when absent.
@@ -479,9 +532,9 @@ impl WorktreeManager {
 
     /// Create a detached read-only snapshot worktree at `head_commit_sha` for one Stage 2 round.
     ///
-    /// The returned guard owns the snapshot: it is the only thing that can restore the write bits
-    /// and remove the worktree, and its `Drop` reclaims a leaked snapshot so a crashed round cannot
-    /// leave `/mnt`-style lock contention or a stale read-only tree behind.
+    /// The returned guard owns the snapshot: [`ReadOnlyWorktreeGuard::release`] restores the write
+    /// bits and removes the worktree, and a guard dropped without it leaves a writable directory
+    /// that the next round on the same deterministic path reclaims.
     pub async fn create_readonly_snapshot(
         &self,
         project_id: &str,
@@ -500,8 +553,7 @@ impl WorktreeManager {
         .await?;
 
         let guard = ReadOnlyWorktreeGuard {
-            repo_root: self.repo_root.clone(),
-            git_program: self.git_program.clone(),
+            manager: self.clone(),
             path: path.clone(),
             project_id: project_id.to_string(),
             round,
@@ -510,12 +562,8 @@ impl WorktreeManager {
         };
         if let Err(error) = make_tree_read_only(&path) {
             // A half-locked tree is worse than no tree: undo the checkout before reporting.
-            let _ = git(
-                &self.repo_root,
-                &self.git_program,
-                &["worktree", "remove", "--force", path_str],
-            )
-            .await;
+            let _ = restore_tree_write_permissions(&path);
+            let _ = self.remove_worktree(&path).await;
             return Err(error);
         }
         Ok(guard)
@@ -527,11 +575,12 @@ impl WorktreeManager {
     /// [`Self::ensure_integration_branch`] must have created first.
     pub async fn create_ticket_worktree(
         &self,
+        project_id: &str,
         brief_id: &str,
         ticket_id: &str,
     ) -> Result<TicketWorktreeGuard, WorktreeError> {
         let branch = self.ticket_branch(brief_id, ticket_id)?;
-        let path = self.ticket_worktree_path(brief_id, ticket_id)?;
+        let path = self.ticket_worktree_path(project_id, brief_id, ticket_id)?;
         self.prepare_worktree_dir(&path).await?;
         let path_str = path_arg(&path)?;
         if self.branch_exists(&format!("refs/heads/{branch}")).await? {
@@ -547,11 +596,9 @@ impl WorktreeManager {
             .await?;
         }
         Ok(TicketWorktreeGuard {
-            repo_root: self.repo_root.clone(),
-            git_program: self.git_program.clone(),
+            manager: self.clone(),
             path,
             branch,
-            released: false,
         })
     }
 
@@ -615,27 +662,44 @@ impl WorktreeManager {
             return Ok(());
         }
         // A queued round reuses the deterministic path, so a snapshot whose owner died (panicked
-        // task, killed daemon) must be reclaimed rather than block every later round.
+        // task, killed daemon) must be reclaimed rather than block every later round. Restoring
+        // the write bits is best effort: the tree may be a plain directory that was never chmod'ed.
         let _ = restore_tree_write_permissions(path);
+        self.remove_worktree(path).await
+    }
+
+    /// Remove one worktree directory and its registration, whichever of the two still exists.
+    ///
+    /// `git worktree remove --force` is the right tool but gives up in two situations this daemon
+    /// creates itself: Git disowned a worktree before it could delete the files (a previous
+    /// interrupted removal), or `path` is a leftover directory Git never registered. Both leave the
+    /// directory behind, so the fallback deletes it and prunes the stale registration. Reclaim
+    /// (`prepare_worktree_dir`) and [`ReadOnlyWorktreeGuard::release`] share this one path on
+    /// purpose: a fix to either must reach both.
+    async fn remove_worktree(&self, path: &Path) -> Result<(), WorktreeError> {
         let path_str = path_arg(path)?;
-        let removed = git(
+        let git_error = match git(
             &self.repo_root,
             &self.git_program,
             &["worktree", "remove", "--force", path_str],
         )
         .await
-        .is_ok();
-        if !removed {
-            std::fs::remove_dir_all(path).map_err(|source| WorktreeError::io(path, source))?;
-            let _ = git(&self.repo_root, &self.git_program, &["worktree", "prune"]).await;
+        {
+            Ok(_) => return Ok(()),
+            Err(error) => error,
+        };
+        match std::fs::remove_dir_all(path) {
+            Ok(()) => {
+                let _ = git(&self.repo_root, &self.git_program, &["worktree", "prune"]).await;
+                Ok(())
+            }
+            // `remove_dir_all` also fails when a concurrent removal already took the directory;
+            // only a directory that is still there is a real failure.
+            Err(_) if !path.exists() => Ok(()),
+            // The directory is still there and neither tool could take it: report what Git said,
+            // which names the registration state, and keep the failure visible.
+            Err(_) => Err(git_error),
         }
-        if path.exists() {
-            return Err(WorktreeError::Io {
-                path: path.to_path_buf(),
-                source: std::io::Error::other("a stale worktree could not be reclaimed"),
-            });
-        }
-        Ok(())
     }
 }
 
@@ -657,12 +721,14 @@ fn validate_round(round: u32) -> Result<(), WorktreeError> {
 /// A live Stage 2 read-only snapshot worktree.
 ///
 /// Held for the whole round; [`Self::release`] is the teardown the spec requires
-/// (`chmod -R u+w` *then* `git worktree remove --force`), and `Drop` is the safety net for a
-/// caller that returns early or panics.
+/// (`chmod -R u+w` *then* `git worktree remove --force`). `Drop` is the safety net for a caller
+/// that returns early or panics, and it is deliberately *cheap*: it restores the write bits with a
+/// few syscalls and spawns nothing, because dropping happens on a runtime thread that must not wait
+/// on a `/mnt` 9P volume. The directory itself is reclaimed by the next round's
+/// [`WorktreeManager::create_readonly_snapshot`], which reuses the same deterministic path.
 #[derive(Debug)]
 pub struct ReadOnlyWorktreeGuard {
-    repo_root: PathBuf,
-    git_program: PathBuf,
+    manager: WorktreeManager,
     path: PathBuf,
     project_id: String,
     round: u32,
@@ -695,33 +761,16 @@ impl ReadOnlyWorktreeGuard {
     ///
     /// Order matters: [`restore_tree_write_permissions`] must run first, or Git cannot unlink the
     /// snapshot's entries and the removal fails with `EACCES`.
+    ///
+    /// On failure `released` stays `false`, so `Drop` still restores the write bits: the safety net
+    /// must not be switched off by the very failure it exists for.
     pub async fn release(mut self) -> Result<(), WorktreeError> {
+        if self.path.exists() {
+            restore_tree_write_permissions(&self.path)?;
+            self.manager.remove_worktree(&self.path).await?;
+        }
         self.released = true;
-        if !self.path.exists() {
-            return Ok(());
-        }
-        restore_tree_write_permissions(&self.path)?;
-        let path_str = path_arg(&self.path)?;
-        let git_error = match git(
-            &self.repo_root,
-            &self.git_program,
-            &["worktree", "remove", "--force", path_str],
-        )
-        .await
-        {
-            Ok(_) => return Ok(()),
-            Err(error) => error,
-        };
-        // A previous `git worktree remove` that failed halfway leaves Git with no registration
-        // but the directory still on disk. The directory is inside our own worktree root, so
-        // deleting it and pruning the stale registration is the recovery, not a refactor.
-        match std::fs::remove_dir_all(&self.path) {
-            Ok(()) => {
-                let _ = git(&self.repo_root, &self.git_program, &["worktree", "prune"]).await;
-                Ok(())
-            }
-            Err(_) => Err(git_error),
-        }
+        Ok(())
     }
 }
 
@@ -730,27 +779,23 @@ impl Drop for ReadOnlyWorktreeGuard {
         if self.released || !self.path.exists() {
             return;
         }
-        // Best effort only, and blocking on purpose: a leaked read-only worktree is exactly what
-        // breaks the next round's `git worktree add` on the same deterministic path.
+        // Best effort, and cheap by design: restoring the write bits leaves the tree reclaimable by
+        // `prepare_worktree_dir` without blocking this runtime thread on a Git invocation.
         let _ = restore_tree_write_permissions(&self.path);
-        if let Ok(path) = path_arg(&self.path) {
-            let _ = git_blocking(
-                &self.repo_root,
-                &self.git_program,
-                &["worktree", "remove", "--force", path],
-            );
-        }
     }
 }
 
 /// A live Stage 3 ticket worktree on `panel/<brief_id>/<ticket_id>`.
+///
+/// Unlike the read-only snapshot, a ticket worktree holds work that is meant to be committed and
+/// merged, so it has no `Drop` teardown: discarding it silently would throw away an agent's
+/// commits after `release` failed. Removing it is [`Self::release`]'s job, and the branch survives
+/// either way.
 #[derive(Debug)]
 pub struct TicketWorktreeGuard {
-    repo_root: PathBuf,
-    git_program: PathBuf,
+    manager: WorktreeManager,
     path: PathBuf,
     branch: String,
-    released: bool,
 }
 
 impl TicketWorktreeGuard {
@@ -765,34 +810,11 @@ impl TicketWorktreeGuard {
     }
 
     /// Remove the worktree; the branch and its commits stay in the repository.
-    pub async fn release(mut self) -> Result<(), WorktreeError> {
-        self.released = true;
+    pub async fn release(self) -> Result<(), WorktreeError> {
         if !self.path.exists() {
             return Ok(());
         }
-        let path_str = path_arg(&self.path)?;
-        git(
-            &self.repo_root,
-            &self.git_program,
-            &["worktree", "remove", "--force", path_str],
-        )
-        .await?;
-        Ok(())
-    }
-}
-
-impl Drop for TicketWorktreeGuard {
-    fn drop(&mut self) {
-        if self.released || !self.path.exists() {
-            return;
-        }
-        if let Ok(path) = path_arg(&self.path) {
-            let _ = git_blocking(
-                &self.repo_root,
-                &self.git_program,
-                &["worktree", "remove", "--force", path],
-            );
-        }
+        self.manager.remove_worktree(&self.path).await
     }
 }
 
@@ -801,18 +823,18 @@ impl Drop for TicketWorktreeGuard {
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
 
     /// A real temporary Git repository, so worktree behaviour is exercised against real Git.
-    pub(crate) struct TempRepo {
+    struct TempRepo {
         dir: tempfile::TempDir,
         root: PathBuf,
     }
 
     impl TempRepo {
         /// `git init` plus one commit containing `src/lib.rs` and `README.md`.
-        pub(crate) fn init() -> Self {
+        fn init() -> Self {
             let dir = tempfile::tempdir().expect("temp dir");
             let root = dir.path().join("repo");
             std::fs::create_dir_all(&root).expect("repo dir");
@@ -825,16 +847,16 @@ pub(crate) mod tests {
         }
 
         /// The working tree root, i.e. the `repo_root` a manager is built against.
-        pub(crate) fn root(&self) -> &Path {
+        fn root(&self) -> &Path {
             &self.root
         }
 
         /// The temp directory that holds the repository, for worktree roots outside the checkout.
-        pub(crate) fn temp_dir(&self) -> &Path {
+        fn temp_dir(&self) -> &Path {
             self.dir.path()
         }
 
-        pub(crate) fn write(&self, relative: &str, contents: &str) {
+        fn write(&self, relative: &str, contents: &str) {
             let path = self.root.join(relative);
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent).expect("parent dir");
@@ -842,22 +864,22 @@ pub(crate) mod tests {
             std::fs::write(&path, contents).expect("write fixture file");
         }
 
-        pub(crate) fn read(&self, relative: &str) -> String {
+        fn read(&self, relative: &str) -> String {
             std::fs::read_to_string(self.root.join(relative)).expect("read fixture file")
         }
 
-        pub(crate) fn commit_all(&self, message: &str) -> String {
+        fn commit_all(&self, message: &str) -> String {
             self.git(&["add", "-A"]);
             self.git(&["commit", "--quiet", "-m", message]);
             self.head_sha()
         }
 
-        pub(crate) fn head_sha(&self) -> String {
+        fn head_sha(&self) -> String {
             self.git(&["rev-parse", "HEAD"])
         }
 
         /// Run a `git` command in the repository and panic on failure, returning trimmed stdout.
-        pub(crate) fn git(&self, args: &[&str]) -> String {
+        fn git(&self, args: &[&str]) -> String {
             let output = std::process::Command::new("git")
                 .arg("-C")
                 .arg(&self.root)
@@ -881,7 +903,7 @@ pub(crate) mod tests {
         }
 
         /// The registered worktrees, one per line, as `git worktree list` prints them.
-        pub(crate) fn worktrees(&self) -> String {
+        fn worktrees(&self) -> String {
             self.git(&["worktree", "list"])
         }
     }
@@ -969,6 +991,40 @@ pub(crate) mod tests {
         assert_eq!(bound.wsl_warning().map(|warning| warning.mount_root), Some(PathBuf::from("/mnt/c")));
         let native = WorktreeManager::with_worktrees_dir("/home/alice/src/repo", "/tmp/worktrees");
         assert_eq!(native.wsl_warning(), None);
+
+        // The daemon's startup hook reports it; the record itself is asserted above.
+        assert_eq!(
+            bound.report_wsl_warning().map(|warning| warning.drive_letter),
+            Some('c')
+        );
+        assert_eq!(native.report_wsl_warning(), None);
+
+        // The structured record the daemon logs is one JSON line.
+        let line = warning.to_json_line();
+        let parsed: serde_json::Value = serde_json::from_str(&line).expect("one JSON object");
+        assert_eq!(parsed["code"], WSL_MNT_WARNING_CODE);
+        assert_eq!(parsed["repo_path"], "/mnt/c/Users/alice/repo");
+        assert!(!line.contains('\n'), "one line, so a log record stays one record");
+    }
+
+    #[test]
+    fn the_mnt_guard_looks_at_the_canonical_path() {
+        // The module spec checks the *canonical* repository path, so `.` and `..` segments must not
+        // hide a Windows mount from the guard.
+        for (path, expected) in [
+            ("/mnt/c/Users/alice/repo", "/mnt/c/Users/alice/repo"),
+            ("/mnt/c/./Users/../Users/alice/repo", "/mnt/c/Users/alice/repo"),
+            ("/mnt/c/Users/alice/repo/../../alice/repo", "/mnt/c/Users/alice/repo"),
+        ] {
+            let warning = detect_wsl_mnt_path(Path::new(path))
+                .unwrap_or_else(|| panic!("{path} must be flagged"));
+            assert_eq!(warning.repo_path, PathBuf::from(expected), "canonical {path}");
+            assert_eq!(warning.mount_root, PathBuf::from("/mnt/c"));
+        }
+        assert_eq!(
+            detect_wsl_mnt_path(Path::new("/home/alice/src/../src/repo")),
+            None
+        );
     }
 
     #[test]
@@ -1011,6 +1067,16 @@ pub(crate) mod tests {
             "panel/b1/T1"
         );
         assert_eq!(
+            manager
+                .ticket_worktree_path("project-7", "b1", "T1")
+                .expect("ticket path"),
+            panel_home
+                .join("worktrees")
+                .join("project-7")
+                .join("b1-T1"),
+            "Stage 3 worktrees are <worktrees>/<project_id>/<brief_id>-<ticket_id>"
+        );
+        assert_eq!(
             manager.integration_branch("b1").expect("branch"),
             "panel/b1/integration"
         );
@@ -1028,7 +1094,7 @@ pub(crate) mod tests {
             assert!(
                 matches!(
                     manager.snapshot_path(project_id, 1),
-                    Err(WorktreeError::InvalidIdentifier { .. })
+                    Err(WorktreeError::InvalidArgument { field: "project_id", .. })
                 ),
                 "project_id {project_id:?} must be rejected"
             );
@@ -1038,8 +1104,8 @@ pub(crate) mod tests {
             Err(WorktreeError::InvalidArgument { field: "round", .. })
         ));
         assert!(matches!(
-            manager.ticket_worktree_path("b1", "../../etc"),
-            Err(WorktreeError::InvalidIdentifier { .. })
+            manager.ticket_worktree_path("project-7", "b1", "../../etc"),
+            Err(WorktreeError::InvalidArgument { field: "ticket_id", .. })
         ));
     }
 
@@ -1098,6 +1164,128 @@ pub(crate) mod tests {
             "pub fn baseline() -> u8 {\n    1\n}\n",
             "the main working tree is untouched"
         );
+    }
+
+    #[tokio::test]
+    async fn symlinks_in_the_snapshot_are_never_followed() {
+        let repo = TempRepo::init();
+        // One tracked symlink pointing outside the repository, and one pointing at nothing.
+        let outside = repo.temp_dir().join("outside.txt");
+        std::fs::write(&outside, "developer-owned\n").expect("file outside the repo");
+        std::os::unix::fs::symlink(&outside, repo.root().join("escape")).expect("symlink out");
+        std::os::unix::fs::symlink("missing-target", repo.root().join("dangling"))
+            .expect("dangling symlink");
+        let head = repo.commit_all("track two symlinks");
+        let outside_mode_before = std::fs::metadata(&outside)
+            .expect("outside mode")
+            .permissions()
+            .mode();
+
+        let manager = manager(&repo);
+        let guard = manager
+            .create_readonly_snapshot("project-7", &head, 1)
+            .await
+            .expect("a tracked symlink must not break the snapshot");
+
+        // The link stays a link, and its target keeps the mode the developer gave it.
+        assert!(std::fs::symlink_metadata(guard.path().join("escape"))
+            .expect("snapshot link")
+            .file_type()
+            .is_symlink());
+        assert!(std::fs::symlink_metadata(guard.path().join("dangling"))
+            .expect("snapshot dangling link")
+            .file_type()
+            .is_symlink());
+        assert_eq!(
+            std::fs::metadata(&outside).expect("outside mode").permissions().mode(),
+            outside_mode_before,
+            "chmod -R a-w must not reach a symlink target outside the snapshot"
+        );
+
+        guard.release().await.expect("release");
+        assert_eq!(
+            std::fs::metadata(&outside).expect("outside mode").permissions().mode(),
+            outside_mode_before,
+            "and restoring the write bits must not reach it either"
+        );
+        assert_eq!(std::fs::read_to_string(&outside).expect("outside content"), "developer-owned\n");
+    }
+
+    #[tokio::test]
+    async fn a_failed_release_leaves_the_tree_reclaimable() {
+        let repo = TempRepo::init();
+        let head = repo.head_sha();
+        let manager = manager(&repo);
+        let guard = manager
+            .create_readonly_snapshot("project-7", &head, 1)
+            .await
+            .expect("create the snapshot");
+        let path = guard.path().to_path_buf();
+        let parent = path.parent().expect("snapshot parent").to_path_buf();
+
+        // Without write permission on the parent the directory itself cannot be unlinked, so both
+        // `git worktree remove --force` and the `remove_dir_all` fallback fail.
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o555))
+            .expect("lock the snapshot parent");
+        let error = guard
+            .release()
+            .await
+            .expect_err("the teardown cannot succeed while the parent is locked");
+        assert!(matches!(error, WorktreeError::Git { .. }), "unexpected: {error:?}");
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755))
+            .expect("unlock the snapshot parent");
+
+        // `released` stayed false, so `Drop` ran its safety net and left the tree writable.
+        assert!(path.exists(), "the directory is still there");
+        assert!(
+            !write_bits_cleared(&path),
+            "Drop restored the write bits after the failed release"
+        );
+        // Which is exactly what the next round on the same deterministic path needs.
+        let reclaimed = manager
+            .create_readonly_snapshot("project-7", &head, 1)
+            .await
+            .expect("the leftover snapshot is reclaimed");
+        reclaimed.release().await.expect("release");
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn a_missing_git_program_is_reported_as_an_io_failure() {
+        let repo = TempRepo::init();
+        let head = repo.head_sha();
+        let manager = manager(&repo).with_git_program("/nonexistent/git");
+
+        let error = manager
+            .create_readonly_snapshot("project-7", &head, 1)
+            .await
+            .expect_err("a missing git must fail loudly");
+        assert!(matches!(error, WorktreeError::Io { .. }), "unexpected: {error:?}");
+    }
+
+    #[tokio::test]
+    async fn dropping_an_unreleased_snapshot_leaves_it_writable_and_reclaimable() {
+        let repo = TempRepo::init();
+        let head = repo.head_sha();
+        let manager = manager(&repo);
+        let path = {
+            let guard = manager
+                .create_readonly_snapshot("project-7", &head, 1)
+                .await
+                .expect("create the snapshot");
+            guard.path().to_path_buf()
+        };
+
+        // Drop is cheap on purpose: it restores the write bits and spawns no process.
+        assert!(path.exists(), "Drop does not run Git");
+        assert!(!write_bits_cleared(&path), "Drop restored the write bits");
+        let reclaimed = manager
+            .create_readonly_snapshot("project-7", &head, 1)
+            .await
+            .expect("the leaked snapshot is reclaimed");
+        assert_eq!(reclaimed.path(), path);
+        reclaimed.release().await.expect("release");
+        assert!(!path.exists());
     }
 
     #[tokio::test]
@@ -1205,23 +1393,6 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn dropping_an_unreleased_guard_removes_the_snapshot() {
-        let repo = TempRepo::init();
-        let head = repo.head_sha();
-        let manager = manager(&repo);
-        let path = {
-            let guard = manager
-                .create_readonly_snapshot("project-7", &head, 1)
-                .await
-                .expect("create the snapshot");
-            guard.path().to_path_buf()
-        };
-
-        assert!(!path.exists(), "Drop restores write bits and removes the tree");
-        assert!(!repo.worktrees().contains(path.to_str().expect("utf-8 path")));
-    }
-
-    #[tokio::test]
     async fn an_unknown_commit_fails_before_any_worktree_exists() {
         let repo = TempRepo::init();
         let manager = manager(&repo);
@@ -1285,13 +1456,17 @@ pub(crate) mod tests {
             .expect("integration branch");
 
         let guard = manager
-            .create_ticket_worktree("b1", "T1")
+            .create_ticket_worktree("project-7", "b1", "T1")
             .await
             .expect("create the ticket worktree");
         assert_eq!(guard.branch(), "panel/b1/T1");
         assert_eq!(
             guard.path(),
-            repo.temp_dir().join("worktrees").join("b1").join("T1")
+            repo.temp_dir()
+                .join("worktrees")
+                .join("project-7")
+                .join("b1-T1"),
+            "~/.panel/worktrees/<project_id>/<brief_id>-<ticket_id>"
         );
         assert_eq!(
             std::fs::read_to_string(guard.path().join("src/lib.rs")).expect("ticket file"),
@@ -1320,7 +1495,7 @@ pub(crate) mod tests {
         let manager = manager(&repo);
 
         let error = manager
-            .create_ticket_worktree("b1", "T1")
+            .create_ticket_worktree("project-7", "b1", "T1")
             .await
             .expect_err("no integration branch exists yet");
         assert!(matches!(error, WorktreeError::Git { .. }), "unexpected: {error:?}");
@@ -1334,7 +1509,7 @@ pub(crate) mod tests {
         repo.git(&["branch", "-f", "panel/b1/integration", &integration]);
 
         let guard = manager
-            .create_ticket_worktree("b1", "T1")
+            .create_ticket_worktree("project-7", "b1", "T1")
             .await
             .expect("ticket worktree");
         assert_eq!(
