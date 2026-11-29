@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Arguments of `refine_solution`: the same requirement, one round further, with human feedback.",
+  "properties": {
+    "conflict_constraints": {
+      "description": "`<REPO_ROOT>/...` constraints the new proposal must respect, as established by Stage 2.3.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "human_feedback": {
+      "description": "What the Commander wants different this round.",
+      "type": "string"
+    },
+    "previous_task_id": {
+      "description": "The job whose brief and facts are re-used for the new round.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "previous_task_id",
+    "human_feedback",
+    "conflict_constraints"
+  ],
+  "title": "RefineSolutionArgs",
+  "type": "object"
+}

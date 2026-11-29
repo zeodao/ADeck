@@ -1,0 +1,91 @@
+{
+  "$defs": {
+    "ContractItemKind": {
+      "description": "Kinds of public contract items carried by `SanitizedRepoFacts`.",
+      "oneOf": [
+        {
+          "const": "struct",
+          "description": "A struct definition.",
+          "type": "string"
+        },
+        {
+          "const": "enum",
+          "description": "An enum definition.",
+          "type": "string"
+        },
+        {
+          "const": "trait",
+          "description": "A trait definition.",
+          "type": "string"
+        },
+        {
+          "const": "function",
+          "description": "A function signature.",
+          "type": "string"
+        },
+        {
+          "const": "type_alias",
+          "description": "A type alias.",
+          "type": "string"
+        }
+      ]
+    },
+    "PublicContractFact": {
+      "description": "A single public contract signature in the sanitized facts.",
+      "properties": {
+        "item_kind": {
+          "$ref": "#/$defs/ContractItemKind",
+          "description": "Kind of the declared item."
+        },
+        "path": {
+          "description": "`<REPO_ROOT>/…` path of the declaring file.",
+          "type": "string"
+        },
+        "signature": {
+          "description": "The signature, without any body.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "item_kind",
+        "signature"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Requirement-specific objective facts extracted during Stage 2.1, capped at 24 KB.\n\n`public_contracts` carries bodiless type/trait/interface signatures only: the sanitizer\nblocks implementation bodies before these facts leave the work PC.",
+  "properties": {
+    "brief_id": {
+      "description": "The requirement these facts were extracted for.",
+      "type": "string"
+    },
+    "constraints_and_debt": {
+      "description": "Architectural constraints and known debt the solution must accommodate.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "head_commit_sha": {
+      "description": "Commit the facts were extracted at.",
+      "type": "string"
+    },
+    "public_contracts": {
+      "description": "Public contract facts for the targeted modules.",
+      "items": {
+        "$ref": "#/$defs/PublicContractFact"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "brief_id",
+    "head_commit_sha",
+    "public_contracts",
+    "constraints_and_debt"
+  ],
+  "title": "SanitizedRepoFacts",
+  "type": "object"
+}

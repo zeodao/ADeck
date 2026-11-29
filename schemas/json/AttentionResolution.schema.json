@@ -1,0 +1,86 @@
+{
+  "$defs": {
+    "AttentionResolutionKind": {
+      "description": "How an [`AttentionCard`] left the inbox; the kind of an [`AttentionResolution`].\n\nDistinct from [`AttentionStatus`]: the status is the card's own lifecycle field, while this\nrecords what the resolution did to it.",
+      "oneOf": [
+        {
+          "const": "resolved",
+          "description": "The Commander decided.",
+          "type": "string"
+        },
+        {
+          "const": "superseded",
+          "description": "A new Stage 2 round obsoleted the card.",
+          "type": "string"
+        }
+      ]
+    },
+    "QuestionAnswer": {
+      "description": "One answer to an [`OpenQuestion`] recorded by an [`AttentionResolution`].",
+      "properties": {
+        "answer": {
+          "description": "The Commander's answer.",
+          "type": "string"
+        },
+        "question_id": {
+          "description": "The question answered.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "question_id",
+        "answer"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "The Commander's decision on an [`AttentionCard`].",
+  "properties": {
+    "card_id": {
+      "description": "The card being resolved.",
+      "type": "string"
+    },
+    "chosen_option_id": {
+      "description": "The option the Commander chose, when the card offered options.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "note": {
+      "description": "Free-form note from the Commander.",
+      "type": "string"
+    },
+    "open_question_answers": {
+      "description": "Answers to the card's mandatory open questions.",
+      "items": {
+        "$ref": "#/$defs/QuestionAnswer"
+      },
+      "type": "array"
+    },
+    "resolution_kind": {
+      "$ref": "#/$defs/AttentionResolutionKind",
+      "description": "How the card left the inbox."
+    },
+    "resolved_at_ms": {
+      "description": "Resolution timestamp in Unix milliseconds.",
+      "format": "int64",
+      "type": "integer"
+    },
+    "resolved_by": {
+      "description": "Who resolved the card.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "card_id",
+    "resolution_kind",
+    "open_question_answers",
+    "note",
+    "resolved_by",
+    "resolved_at_ms"
+  ],
+  "title": "AttentionResolution",
+  "type": "object"
+}

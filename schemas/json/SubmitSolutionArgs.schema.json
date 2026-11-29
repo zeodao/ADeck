@@ -1,0 +1,165 @@
+{
+  "$defs": {
+    "ContractItemKind": {
+      "description": "Kinds of public contract items carried by `SanitizedRepoFacts`.",
+      "oneOf": [
+        {
+          "const": "struct",
+          "description": "A struct definition.",
+          "type": "string"
+        },
+        {
+          "const": "enum",
+          "description": "An enum definition.",
+          "type": "string"
+        },
+        {
+          "const": "trait",
+          "description": "A trait definition.",
+          "type": "string"
+        },
+        {
+          "const": "function",
+          "description": "A function signature.",
+          "type": "string"
+        },
+        {
+          "const": "type_alias",
+          "description": "A type alias.",
+          "type": "string"
+        }
+      ]
+    },
+    "PublicContractFact": {
+      "description": "A single public contract signature in the sanitized facts.",
+      "properties": {
+        "item_kind": {
+          "$ref": "#/$defs/ContractItemKind",
+          "description": "Kind of the declared item."
+        },
+        "path": {
+          "description": "`<REPO_ROOT>/…` path of the declaring file.",
+          "type": "string"
+        },
+        "signature": {
+          "description": "The signature, without any body.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "item_kind",
+        "signature"
+      ],
+      "type": "object"
+    },
+    "RequirementBrief": {
+      "description": "The frozen Stage 1 output: goal, target modules, constraints, and `fast_track` mode.",
+      "properties": {
+        "brief_id": {
+          "description": "Requirement identifier; the integration branch is derived from it.",
+          "type": "string"
+        },
+        "constraints": {
+          "description": "Hard constraints the solution must respect.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "created_at_ms": {
+          "description": "Creation timestamp in Unix milliseconds.",
+          "format": "int64",
+          "type": "integer"
+        },
+        "fast_track": {
+          "description": "When true, Stage 2 skips the blind external proposal.",
+          "type": "boolean"
+        },
+        "goal": {
+          "description": "The user's stated goal.",
+          "type": "string"
+        },
+        "project_id": {
+          "description": "Owning project identifier.",
+          "type": "string"
+        },
+        "target_modules": {
+          "description": "Modules the requirement targets, as `<REPO_ROOT>/…` paths.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "title": {
+          "description": "Short human-facing title.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "project_id",
+        "brief_id",
+        "title",
+        "goal",
+        "target_modules",
+        "constraints",
+        "fast_track",
+        "created_at_ms"
+      ],
+      "type": "object"
+    },
+    "SanitizedRepoFacts": {
+      "description": "Requirement-specific objective facts extracted during Stage 2.1, capped at 24 KB.\n\n`public_contracts` carries bodiless type/trait/interface signatures only: the sanitizer\nblocks implementation bodies before these facts leave the work PC.",
+      "properties": {
+        "brief_id": {
+          "description": "The requirement these facts were extracted for.",
+          "type": "string"
+        },
+        "constraints_and_debt": {
+          "description": "Architectural constraints and known debt the solution must accommodate.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "head_commit_sha": {
+          "description": "Commit the facts were extracted at.",
+          "type": "string"
+        },
+        "public_contracts": {
+          "description": "Public contract facts for the targeted modules.",
+          "items": {
+            "$ref": "#/$defs/PublicContractFact"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "brief_id",
+        "head_commit_sha",
+        "public_contracts",
+        "constraints_and_debt"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Arguments of `submit_solution`.\n\nThis is the blind-proposal boundary: it can carry the brief and the sanitized repository\nfacts, and nothing else. There is deliberately no field able to transport a `ProposalBody` —\ncombined with `deny_unknown_fields`, a client cannot smuggle a `worker_proposal` in.",
+  "properties": {
+    "brief": {
+      "$ref": "#/$defs/RequirementBrief",
+      "description": "The frozen Stage 1 output."
+    },
+    "repo_facts": {
+      "$ref": "#/$defs/SanitizedRepoFacts",
+      "description": "The Stage 2.1 facts extracted for this requirement."
+    }
+  },
+  "required": [
+    "brief",
+    "repo_facts"
+  ],
+  "title": "SubmitSolutionArgs",
+  "type": "object"
+}

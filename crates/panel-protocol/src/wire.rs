@@ -1,0 +1,1580 @@
+//! Hub ↔ Worker wire envelopes, reconcile frames, and the `solution-mcp` tool schemas.
+//!
+//! Everything that crosses a process boundary between `panel-hub` and `panel-worker`, or
+//! between `panel-hub` and `solution-mcp`, is defined here as one serde-tagged union plus a
+//! data-only struct. See `GLOSSARY.md` §5 for the vocabulary and `docs/architecture.md` for the
+//! end-to-end sequence.
+//!
+//! # Idempotent delivery
+//!
+//! `panel-hub` deduplicates Worker uploads by `(worker_id, seq_id)`, where `seq_id` is a
+//! monotonically increasing counter the Worker assigns before persisting an event in its local
+//! WAL queue. A retried batch therefore re-sends the same `seq_id` and is applied exactly once;
+//! `ack_cmd_ids` is what retires Hub commands from the outbox. `panel-worker` never re-assigns a
+//! `seq_id` to a different event, so the counter — not the delivery attempt — is the identity.
+//!
+//! # Reconcile
+//!
+//! On startup or reconnect the Worker reports a [`ReconcileSnapshot`] of the sessions it is
+//! actually running; the Hub answers with a [`ReconcileDirective`] naming the orphan sessions to
+//! abort, the commands still in flight, and the commands to re-queue. Neither side needs a
+//! durable handshake: the snapshot is the truth about live sessions, the directive is the truth
+//! about the outbox.
+//!
+//! # Blind proposal isolation
+//!
+//! [`McpToolSchemas`] is the `solution-mcp` input contract. Its arguments carry `RequirementBrief`
+//! and `SanitizedRepoFacts` only — never a `ProposalBody` and never a `WorkerProposal` — and
+//! every input struct denies unknown fields, so a smuggled `worker_proposal` key is rejected at
+//! the schema boundary rather than silently ignored.
+
+use schemars::{schema_for, JsonSchema, Schema};
+use serde::{Deserialize, Serialize};
+
+use crate::domain::{
+    AcceptanceBundle, AttentionResolution, ComparisonReport, ProposalBody, RepoBaselineFacts,
+    RequirementBrief, SanitizedRepoFacts, TicketSpec, VerifyReport,
+};
+use crate::state::{AgentRunState, Stage2SubState, TicketStatus};
+
+/// The JSON key carrying a tagged union's variant name.
+pub const WIRE_TAG_KEY: &str = "type";
+
+/// The JSON key carrying a tagged union's variant payload.
+pub const WIRE_DATA_KEY: &str = "data";
+
+// ---------------------------------------------------------------------------
+// Hub → Worker directives
+// ---------------------------------------------------------------------------
+
+/// A control-plane directive `panel-hub` hands to a Worker on the 25-second long poll.
+///
+/// Wire shape: `{"type": "<snake_case>", "data": {...}}`, so a TypeScript consumer can
+/// discriminate the union exhaustively instead of probing for fields.
+///
+/// The payloads are carried inline rather than boxed: a directive is built once per long-poll
+/// answer and consumed once by the Worker, so a heap hop per variant would buy nothing and would
+/// force every downstream `match` arm to dereference.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum HubCommand {
+    /// Re-scan the bound repository and report fresh [`RepoBaselineFacts`].
+    ScanBaseline(ScanBaselineCommand),
+    /// Stage 2.1: explore the requirement in a read-only snapshot worktree.
+    DispatchExplore(DispatchExploreCommand),
+    /// Stage 2.3: compare the Worker proposal against the blind external proposal.
+    DispatchCompare(DispatchCompareCommand),
+    /// Stage 3: implement one frozen ticket in its own worktree.
+    DispatchTicket(DispatchTicketCommand),
+    /// Hand one or more Commander decisions to the Worker.
+    DecisionReply(DecisionReplyCommand),
+    /// Abort a managed agent session, including reconcile-discovered orphans.
+    AbortSession(AbortSessionCommand),
+    /// Stage 4: finish the acceptance — local merge or tag archival.
+    FinalizeAcceptance(FinalizeAcceptanceCommand),
+}
+
+impl HubCommand {
+    /// The wire tag of this directive, matching both serde and the exported JSON Schema.
+    pub const fn wire_kind(&self) -> &'static str {
+        match self {
+            HubCommand::ScanBaseline(_) => "scan_baseline",
+            HubCommand::DispatchExplore(_) => "dispatch_explore",
+            HubCommand::DispatchCompare(_) => "dispatch_compare",
+            HubCommand::DispatchTicket(_) => "dispatch_ticket",
+            HubCommand::DecisionReply(_) => "decision_reply",
+            HubCommand::AbortSession(_) => "abort_session",
+            HubCommand::FinalizeAcceptance(_) => "finalize_acceptance",
+        }
+    }
+}
+
+/// One outbox-directive envelope: the unit `panel-hub` retires with `ack_cmd_ids`.
+///
+/// `seq_id` is the per-Worker dispatch sequence the Hub assigns; `cmd_id` is the stable identity
+/// the Worker echoes back in [`WorkerEventBatch::ack_cmd_ids`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct HubCommandEnvelope {
+    /// Stable command identity, acknowledged by `cmd_id` on the next event batch.
+    pub cmd_id: String,
+    /// The Worker the directive is addressed to.
+    pub worker_id: String,
+    /// Per-Worker dispatch sequence, monotonic from the Hub outbox.
+    pub seq_id: u64,
+    /// When the Hub enqueued the directive, in Unix milliseconds.
+    pub issued_at_ms: i64,
+    /// The directive itself.
+    pub command: HubCommand,
+}
+
+/// Re-scan the bound repository baseline (project binding, or `HEAD` advanced).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ScanBaselineCommand {
+    /// The project whose repository should be scanned.
+    pub project_id: String,
+}
+
+/// Stage 2.1: explore the requirement in a read-only snapshot worktree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DispatchExploreCommand {
+    /// The frozen Stage 1 output driving the exploration.
+    pub brief: RequirementBrief,
+    /// 1-based Stage 2 round being explored.
+    pub proposal_round: u32,
+    /// Commit the read-only snapshot worktree is detached at.
+    pub head_commit_sha: String,
+}
+
+/// Stage 2.3: compare and synthesise, given both proposals.
+///
+/// In fast-track mode `mcp_proposal` is `None` and the Worker synthesises from its own proposal
+/// alone, which is exactly what `fast_track == true` means.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct DispatchCompareCommand {
+    /// The frozen Stage 1 output driving the comparison.
+    pub brief: RequirementBrief,
+    /// 1-based Stage 2 round being compared.
+    pub proposal_round: u32,
+    /// Commit the read-only snapshot worktree is detached at.
+    pub head_commit_sha: String,
+    /// The Worker's own proposal, from Stage 2.1.
+    pub worker_proposal: ProposalBody,
+    /// The blind external proposal; absent in fast-track mode.
+    pub mcp_proposal: Option<ProposalBody>,
+}
+
+/// Stage 3: implement one frozen ticket in its own worktree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DispatchTicketCommand {
+    /// The instantiated, frozen work item.
+    pub ticket: TicketSpec,
+    /// Current head of `panel/<brief_id>/integration`, the worktree's base commit.
+    pub integration_head_sha: String,
+}
+
+/// Hand Commander decisions to the Worker so it can unblock waiting sessions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DecisionReplyCommand {
+    /// The resolutions, in the order the Commander made them.
+    pub resolutions: Vec<AttentionResolution>,
+}
+
+/// Abort a managed agent session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AbortSessionCommand {
+    /// The session to terminate.
+    pub session_id: String,
+    /// Why it is being aborted, for the Worker log.
+    pub reason: String,
+}
+
+/// Stage 4: finish the accepted requirement.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct FinalizeAcceptanceCommand {
+    /// The project being finished.
+    pub project_id: String,
+    /// The accepted requirement.
+    pub brief_id: String,
+    /// `panel/<brief_id>/integration`, the branch to land.
+    pub integration_branch: String,
+    /// The integration commit the Commander signed off.
+    pub integration_commit_sha: String,
+    /// The local branch the integration branch lands on.
+    pub target_branch: String,
+    /// How to finish: merge into `target_branch`, or archive a tag.
+    pub mode: FinalizeAcceptanceMode,
+}
+
+/// How a [`FinalizeAcceptanceCommand`] finishes the requirement locally.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FinalizeAcceptanceMode {
+    /// Merge the integration branch into the target branch.
+    LocalMerge,
+    /// Archive the integration commit as a tag instead of merging.
+    TagArchive,
+}
+
+// ---------------------------------------------------------------------------
+// Worker → Hub events
+// ---------------------------------------------------------------------------
+
+/// One event `panel-worker` reports to `panel-hub`, carrying the stage artifacts it produced.
+///
+/// Wire shape: `{"type": "<snake_case>", "data": {...}}`, matching [`HubCommand`].
+///
+/// As with [`HubCommand`], the payloads stay inline: an event is emitted once and consumed once.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum WorkerEvent {
+    /// A repository baseline scan finished.
+    BaselineScanned(BaselineScannedEvent),
+    /// Stage 2.1 finished: sanitized facts plus the Worker's own proposal.
+    Stage2ExploreCompleted(Stage2ExploreCompletedEvent),
+    /// Stage 2.3 finished: the bias-checked decision package.
+    Stage2CompareCompleted(Stage2CompareCompletedEvent),
+    /// A Stage 2 session failed and needs a Commander decision.
+    Stage2Failed(Stage2FailedEvent),
+    /// A ticket moved between lifecycle states.
+    TicketStatusChanged(TicketStatusChangedEvent),
+    /// Phase B is green and the integration pointer advanced.
+    TicketSucceeded(TicketSucceededEvent),
+    /// A ticket can no longer proceed.
+    TicketFailed(TicketFailedEvent),
+    /// A Tier 2 high-risk operation needs approval.
+    Tier2ApprovalRequested(Tier2ApprovalRequestedEvent),
+    /// A Stage 3 agent asks the Commander a structured question.
+    HumanDecisionRequested(HumanDecisionRequestedEvent),
+    /// Stage 4 evidence is ready for sign-off.
+    AcceptanceBundleReady(AcceptanceBundleReadyEvent),
+    /// An agent session heartbeat, managed or unmanaged.
+    AgentHeartbeat(AgentHeartbeatEvent),
+    /// A session ended, for whatever reason.
+    SessionEnded(SessionEndedEvent),
+}
+
+impl WorkerEvent {
+    /// The wire tag of this event, matching both serde and the exported JSON Schema.
+    pub const fn event_kind(&self) -> &'static str {
+        match self {
+            WorkerEvent::BaselineScanned(_) => "baseline_scanned",
+            WorkerEvent::Stage2ExploreCompleted(_) => "stage2_explore_completed",
+            WorkerEvent::Stage2CompareCompleted(_) => "stage2_compare_completed",
+            WorkerEvent::Stage2Failed(_) => "stage2_failed",
+            WorkerEvent::TicketStatusChanged(_) => "ticket_status_changed",
+            WorkerEvent::TicketSucceeded(_) => "ticket_succeeded",
+            WorkerEvent::TicketFailed(_) => "ticket_failed",
+            WorkerEvent::Tier2ApprovalRequested(_) => "tier2_approval_requested",
+            WorkerEvent::HumanDecisionRequested(_) => "human_decision_requested",
+            WorkerEvent::AcceptanceBundleReady(_) => "acceptance_bundle_ready",
+            WorkerEvent::AgentHeartbeat(_) => "agent_heartbeat",
+            WorkerEvent::SessionEnded(_) => "session_ended",
+        }
+    }
+}
+
+/// One event envelope: the unit `panel-hub` deduplicates by `(worker_id, seq_id)`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkerEventEnvelope {
+    /// Monotonic per-Worker sequence, assigned before the event is persisted locally.
+    /// A retried upload reuses the same `seq_id`, which is what makes ingestion idempotent.
+    pub seq_id: u64,
+    /// The Worker that emitted the event.
+    pub worker_id: String,
+    /// When the Worker observed the event, in Unix milliseconds.
+    pub emitted_at_ms: i64,
+    /// The event itself.
+    pub event: WorkerEvent,
+}
+
+/// One upload batch: the Worker's pending events plus the commands it has retired.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkerEventBatch {
+    /// The Worker uploading the batch.
+    pub worker_id: String,
+    /// `cmd_id`s the Worker has fully handled; the Hub may retire them from its outbox.
+    pub ack_cmd_ids: Vec<String>,
+    /// Events in ascending `seq_id` order.
+    pub events: Vec<WorkerEventEnvelope>,
+}
+
+impl WorkerEventBatch {
+    /// The highest `seq_id` the batch carries, or `None` when it is empty.
+    ///
+    /// The Hub advances `last_ack_seq_id` to this value, which is what makes an overlapping
+    /// retry batch (`[1, 2, 3]` then `[2, 3, 4]`) advance to `4` without re-applying `2` and `3`.
+    pub fn highest_seq_id(&self) -> Option<u64> {
+        self.events.iter().map(|event| event.seq_id).max()
+    }
+}
+
+/// A baseline scan finished; the facts are ready for Stage 1 and Stage 2 reuse.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BaselineScannedEvent {
+    /// The `<REPO_ROOT>`-normalized baseline facts.
+    pub facts: RepoBaselineFacts,
+}
+
+/// Stage 2.1 output: the requirement-specific facts and the Worker's own proposal.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Stage2ExploreCompletedEvent {
+    /// The requirement explored.
+    pub brief_id: String,
+    /// 1-based Stage 2 round explored.
+    pub proposal_round: u32,
+    /// The sanitized facts Stage 2.2 sends to `solution-mcp`.
+    pub repo_facts: SanitizedRepoFacts,
+    /// The Worker's own proposal, authored with full access to the source tree.
+    pub worker_proposal: ProposalBody,
+}
+
+/// Stage 2.3 output: the complete, bias-checked decision package.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Stage2CompareCompletedEvent {
+    /// The requirement compared.
+    pub brief_id: String,
+    /// 1-based Stage 2 round compared.
+    pub proposal_round: u32,
+    /// The report the Hub validates before moving to `WaitDecision`.
+    pub report: ComparisonReport,
+}
+
+/// A Stage 2 session could not finish; the Commander must choose retry or degrade.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Stage2FailedEvent {
+    /// The requirement that failed.
+    pub brief_id: String,
+    /// 1-based Stage 2 round that failed.
+    pub proposal_round: u32,
+    /// The sub-state the round is left in.
+    pub substate: Stage2SubState,
+    /// Sanitized failure summary.
+    pub error: String,
+}
+
+/// A ticket changed lifecycle state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TicketStatusChangedEvent {
+    /// The ticket that moved.
+    pub ticket_id: String,
+    /// The state it left.
+    pub from: TicketStatus,
+    /// The state it entered.
+    pub to: TicketStatus,
+    /// Verification evidence, when the transition ran a verification phase.
+    pub verify_report: Option<VerifyReport>,
+}
+
+/// Phase B is green: the integration branch advanced past this ticket.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TicketSucceededEvent {
+    /// The ticket that succeeded.
+    pub ticket_id: String,
+    /// The integration commit the ticket landed as.
+    pub integration_commit_sha: String,
+    /// The Phase B evidence the sign-off package will carry.
+    pub verify_report: VerifyReport,
+}
+
+/// A ticket cannot proceed: the retry budget is exhausted or the work was rejected.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TicketFailedEvent {
+    /// The ticket that failed.
+    pub ticket_id: String,
+    /// Sanitized failure summary.
+    pub reason: String,
+}
+
+/// A Tier 2 gate check needs the Commander before the operation may run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Tier2ApprovalRequestedEvent {
+    /// The session that wants to run the operation.
+    pub session_id: String,
+    /// The ticket the session is implementing.
+    pub ticket_id: String,
+    /// The tool the operation belongs to, e.g. `bash` or `edit`.
+    pub tool_name: String,
+    /// The path or command the tool wants to act on.
+    pub target: String,
+    /// Why the local policy classified it as Tier 2.
+    pub reason: String,
+}
+
+/// A Stage 3 agent asks a structured question that only the Commander can answer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct HumanDecisionRequestedEvent {
+    /// The session asking.
+    pub session_id: String,
+    /// The ticket the session is implementing.
+    pub ticket_id: String,
+    /// The question.
+    pub question: String,
+    /// The answers offered.
+    pub options: Vec<String>,
+    /// The answer the agent recommends.
+    pub recommended_option: String,
+    /// Repository context the Commander needs to decide.
+    pub context: String,
+}
+
+/// Stage 4 evidence is ready; a `Stage4SignOff` card is created from it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AcceptanceBundleReadyEvent {
+    /// The sanitized sign-off package.
+    pub bundle: AcceptanceBundle,
+}
+
+/// Periodic agent-session telemetry, for managed and unmanaged sessions alike.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AgentHeartbeatEvent {
+    /// The session reporting.
+    pub session_id: String,
+    /// True when the session was spawned by `panel-worker`, false for a manual terminal run.
+    pub managed: bool,
+    /// The session's run state.
+    pub state: AgentRunState,
+    /// The tool the agent is currently executing, when it is inside one.
+    pub active_tool: Option<String>,
+    /// Observation timestamp in Unix milliseconds.
+    pub reported_at_ms: i64,
+}
+
+/// A session ended, so the Fleet Monitor can drop it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SessionEndedEvent {
+    /// The session that ended.
+    pub session_id: String,
+    /// True when the session was spawned by `panel-worker`.
+    pub managed: bool,
+    /// The state it ended in.
+    pub final_state: AgentRunState,
+}
+
+// ---------------------------------------------------------------------------
+// Reconcile
+// ---------------------------------------------------------------------------
+
+/// What kind of session a Worker is actually running.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionScope {
+    /// Managed Stage 2.1 or 2.3 exploration session, bound to `(brief_id, proposal_round)`.
+    ManagedStage2,
+    /// Managed Stage 3 ticket session, bound to a `ticket_id`.
+    ManagedTicket,
+    /// Interactive terminal `pi` session the developer started manually.
+    Unmanaged,
+}
+
+/// One session the Worker is running, as reported in a [`ReconcileSnapshot`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ActiveSessionReport {
+    /// The `PANEL_SESSION_ID` of the running session.
+    pub session_id: String,
+    /// What the session is bound to.
+    pub scope: SessionScope,
+    /// The requirement it belongs to, when stage-scoped.
+    pub brief_id: Option<String>,
+    /// The Stage 2 round it belongs to, when stage-scoped.
+    pub proposal_round: Option<u32>,
+    /// The ticket it implements, when ticket-scoped.
+    pub ticket_id: Option<String>,
+    /// The session's run state.
+    pub state: AgentRunState,
+    /// When the session started, in Unix milliseconds.
+    pub started_at_ms: i64,
+}
+
+/// The Worker's truth about live sessions, sent on startup and on every reconnect.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ReconcileSnapshot {
+    /// The Worker reporting.
+    pub worker_id: String,
+    /// Highest `seq_id` the Worker has persisted locally, including not-yet-acknowledged events.
+    pub reported_seq_id: u64,
+    /// Highest `seq_id` the Hub had acknowledged at the last successful upload.
+    pub last_ack_seq_id: u64,
+    /// Every session the Worker is actually running right now.
+    pub active_sessions: Vec<ActiveSessionReport>,
+    /// When the snapshot was taken, in Unix milliseconds.
+    pub reported_at_ms: i64,
+}
+
+/// The Hub's answer to a [`ReconcileSnapshot`]: what to abort, what to keep waiting on, what to
+/// re-queue. Every id here is derived from the snapshot plus the Hub outbox, never from timing.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ReconcileDirective {
+    /// The Worker the directive is addressed to.
+    pub worker_id: String,
+    /// Sessions running on the Worker that the Hub no longer expects: abort them.
+    pub abort_session_ids: Vec<String>,
+    /// In-flight commands whose session is alive: keep waiting, do not re-dispatch.
+    pub keep_waiting_cmd_ids: Vec<String>,
+    /// Commands the Hub lost confidence in: re-queue them for the next poll.
+    pub reenqueue_commands: Vec<HubCommandEnvelope>,
+    /// When the Hub made the decision, in Unix milliseconds.
+    pub decided_at_ms: i64,
+}
+
+// ---------------------------------------------------------------------------
+// `solution-mcp` tool schemas
+// ---------------------------------------------------------------------------
+
+/// MCP tool name of the blind external proposal request.
+pub const SUBMIT_SOLUTION_TOOL: &str = "submit_solution";
+
+/// MCP tool name of the async job status query.
+pub const GET_SOLUTION_STATUS_TOOL: &str = "get_solution_status";
+
+/// MCP tool name of the round-plus-one refinement request.
+pub const REFINE_SOLUTION_TOOL: &str = "refine_solution";
+
+/// Arguments of `submit_solution`.
+///
+/// This is the blind-proposal boundary: it can carry the brief and the sanitized repository
+/// facts, and nothing else. There is deliberately no field able to transport a `ProposalBody` —
+/// combined with `deny_unknown_fields`, a client cannot smuggle a `worker_proposal` in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SubmitSolutionArgs {
+    /// The frozen Stage 1 output.
+    pub brief: RequirementBrief,
+    /// The Stage 2.1 facts extracted for this requirement.
+    pub repo_facts: SanitizedRepoFacts,
+}
+
+/// Result of `submit_solution`: the job is queued, never awaited inline.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SubmitSolutionResult {
+    /// Identifier of the queued job.
+    pub task_id: String,
+    /// The job's state at submission time, always `queued`.
+    pub status: McpJobStatus,
+}
+
+/// Arguments of `get_solution_status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GetSolutionStatusArgs {
+    /// The job being polled.
+    pub task_id: String,
+}
+
+/// Result of `get_solution_status`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct GetSolutionStatusResult {
+    /// The job being reported on.
+    pub task_id: String,
+    /// Its live state.
+    pub status: McpJobStatus,
+    /// The validated proposal, once the job succeeded.
+    pub proposal: Option<ProposalBody>,
+    /// The structured diagnostic, when the job failed.
+    pub error: Option<String>,
+}
+
+/// Arguments of `refine_solution`: the same requirement, one round further, with human feedback.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RefineSolutionArgs {
+    /// The job whose brief and facts are re-used for the new round.
+    pub previous_task_id: String,
+    /// What the Commander wants different this round.
+    pub human_feedback: String,
+    /// `<REPO_ROOT>/...` constraints the new proposal must respect, as established by Stage 2.3.
+    pub conflict_constraints: Vec<String>,
+}
+
+/// Result of `refine_solution`: a fresh job id, exactly like [`SubmitSolutionResult`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RefineSolutionResult {
+    /// Identifier of the queued refinement job.
+    pub task_id: String,
+    /// The job's state at submission time, always `queued`.
+    pub status: McpJobStatus,
+}
+
+/// The lifecycle of one `solution-mcp` job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum McpJobStatus {
+    /// Accepted and waiting for a backend slot.
+    Queued,
+    /// A backend is generating the proposal.
+    Running,
+    /// The proposal passed `ProposalBody` validation.
+    Succeeded,
+    /// The job failed or timed out; `error` explains it.
+    Failed,
+}
+
+/// The three `solution-mcp` tool contracts, so `panel-hub` and the MCP server derive their
+/// request/response shapes from one place.
+#[derive(Debug, Clone, PartialEq)]
+pub struct McpToolSchemas {
+    /// JSON Schema of [`SubmitSolutionArgs`].
+    pub submit_solution_args: Schema,
+    /// JSON Schema of [`GetSolutionStatusArgs`].
+    pub get_solution_status_args: Schema,
+    /// JSON Schema of [`GetSolutionStatusResult`].
+    pub get_solution_status_result: Schema,
+    /// JSON Schema of [`RefineSolutionArgs`].
+    pub refine_solution_args: Schema,
+}
+
+impl McpToolSchemas {
+    /// MCP tool name of `submit_solution`.
+    pub const SUBMIT_SOLUTION: &'static str = SUBMIT_SOLUTION_TOOL;
+    /// MCP tool name of `get_solution_status`.
+    pub const GET_SOLUTION_STATUS: &'static str = GET_SOLUTION_STATUS_TOOL;
+    /// MCP tool name of `refine_solution`.
+    pub const REFINE_SOLUTION: &'static str = REFINE_SOLUTION_TOOL;
+
+    /// Builds the schemas from the derives, so they cannot drift from the Rust types.
+    pub fn current() -> Self {
+        Self {
+            submit_solution_args: schema_for!(SubmitSolutionArgs),
+            get_solution_status_args: schema_for!(GetSolutionStatusArgs),
+            get_solution_status_result: schema_for!(GetSolutionStatusResult),
+            refine_solution_args: schema_for!(RefineSolutionArgs),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::{
+        AcceptanceBundle, ComparisonReport, ContractChange, ContractDiffSummary, EstimatedScope,
+        FileDiffSummary, ProposalBody, RepoBaselineFacts, RequirementBrief, SanitizedRepoFacts,
+        ScopeComplexity, TicketDAGDraft, TicketDraftItem, TicketSpec, VerifyCmdResult, VerifyPhase,
+        VerifyReport, STAGE2_SCHEMA_VERSION,
+    };
+    use crate::state::{AgentRunState, Stage2SubState, TicketStatus};
+    use crate::validation::REPO_ROOT_PREFIX;
+    use serde::de::DeserializeOwned;
+    use serde::Serialize;
+    use std::fmt::Debug;
+
+    /// The committed artifacts are the cross-language contract, so conformance is checked against
+    /// the files themselves rather than against a freshly derived schema.
+    const HUB_COMMAND_ENVELOPE_SCHEMA: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../schemas/json/HubCommandEnvelope.schema.json"
+    ));
+    const HUB_COMMAND_SCHEMA: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../schemas/json/HubCommand.schema.json"
+    ));
+    const WORKER_EVENT_ENVELOPE_SCHEMA: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../schemas/json/WorkerEventEnvelope.schema.json"
+    ));
+    const WORKER_EVENT_SCHEMA: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../schemas/json/WorkerEvent.schema.json"
+    ));
+    const WORKER_EVENT_BATCH_SCHEMA: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../schemas/json/WorkerEventBatch.schema.json"
+    ));
+    const RECONCILE_SNAPSHOT_SCHEMA: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../schemas/json/ReconcileSnapshot.schema.json"
+    ));
+    const RECONCILE_DIRECTIVE_SCHEMA: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../schemas/json/ReconcileDirective.schema.json"
+    ));
+    const SUBMIT_SOLUTION_ARGS_SCHEMA: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../schemas/json/SubmitSolutionArgs.schema.json"
+    ));
+    const GET_SOLUTION_STATUS_ARGS_SCHEMA: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../schemas/json/GetSolutionStatusArgs.schema.json"
+    ));
+    const GET_SOLUTION_STATUS_RESULT_SCHEMA: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../schemas/json/GetSolutionStatusResult.schema.json"
+    ));
+    const REFINE_SOLUTION_ARGS_SCHEMA: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../schemas/json/RefineSolutionArgs.schema.json"
+    ));
+
+    /// Asserts an instance validates against a committed Draft 2020-12 schema.
+    fn assert_conforms(schema: &str, instance: &serde_json::Value, what: &str) {
+        let schema: serde_json::Value =
+            serde_json::from_str(schema).expect("the committed schema is JSON");
+        let validator = jsonschema::validator_for(&schema)
+            .unwrap_or_else(|error| panic!("{what}: the committed schema compiles: {error}"));
+
+        let failures: Vec<String> = validator
+            .iter_errors(instance)
+            .map(|error| format!("{error} (at {})", error.instance_path()))
+            .collect();
+
+        assert!(
+            failures.is_empty(),
+            "{what} does not conform to its committed JSON Schema: {failures:#?}\ninstance: {instance}"
+        );
+    }
+
+    fn round_trip<T>(value: &T) -> serde_json::Value
+    where
+        T: Serialize + DeserializeOwned + PartialEq + Debug,
+    {
+        let json = serde_json::to_string(value).expect("serialize to JSON");
+        let back: T = serde_json::from_str(&json).expect("deserialize from JSON");
+        assert_eq!(&back, value, "round-trip must preserve equality");
+        serde_json::to_value(value).expect("serialize to JSON value")
+    }
+
+    fn sample_brief() -> RequirementBrief {
+        RequirementBrief {
+            project_id: "project-7".to_string(),
+            brief_id: "brief-42".to_string(),
+            title: "Panel protocol foundation".to_string(),
+            goal: "ship the shared contract crate".to_string(),
+            target_modules: vec!["<REPO_ROOT>/crates/panel-protocol".to_string()],
+            constraints: vec!["zero async runtime".to_string()],
+            fast_track: false,
+            created_at_ms: 1_732_000_000_000,
+        }
+    }
+
+    fn sample_repo_facts() -> SanitizedRepoFacts {
+        SanitizedRepoFacts {
+            brief_id: "brief-42".to_string(),
+            head_commit_sha: "c41031e".to_string(),
+            public_contracts: vec![],
+            constraints_and_debt: vec!["no tokio, no reqwest, no sqlx".to_string()],
+        }
+    }
+
+    fn sample_proposal() -> ProposalBody {
+        ProposalBody {
+            understanding: "Stage 2 must produce a validated ticket DAG.".to_string(),
+            architecture_changes: vec!["split state guards out of the domain payloads".to_string()],
+            interface_and_data_flow: "hub -> worker -> local_ipc".to_string(),
+            ux_or_interaction_design: "Spec Studio shows steelman strengths first".to_string(),
+            assumptions: vec![],
+            risks_and_mitigations: vec![],
+            estimated_scope: EstimatedScope {
+                complexity: ScopeComplexity::Small,
+                modules_touched: vec!["<REPO_ROOT>/crates/panel-protocol".to_string()],
+                estimated_ticket_count: 1,
+            },
+        }
+    }
+
+    fn sample_dag() -> TicketDAGDraft {
+        TicketDAGDraft {
+            brief_id: "brief-42".to_string(),
+            tickets: vec![TicketDraftItem {
+                ticket_id: "T1".to_string(),
+                title: "wire envelopes".to_string(),
+                objective: "own the Hub and Worker envelopes".to_string(),
+                depends_on: vec![],
+                owned_paths: vec!["crates/panel-protocol/src/wire.rs".to_string()],
+                shared_readonly_paths: vec!["GLOSSARY.md".to_string()],
+                verify_cmds: vec!["cargo test -p panel-protocol wire::".to_string()],
+                acceptance_criteria: vec!["every directive is tagged".to_string()],
+            }],
+        }
+    }
+
+    fn sample_report() -> ComparisonReport {
+        ComparisonReport {
+            schema_version: STAGE2_SCHEMA_VERSION.to_string(),
+            project_id: "project-7".to_string(),
+            brief_id: "brief-42".to_string(),
+            proposal_round: 1,
+            parent_round: None,
+            head_commit_sha: "c41031e".to_string(),
+            fast_track: false,
+            worker_proposal: sample_proposal(),
+            mcp_proposal: Some(sample_proposal()),
+            reality_checks: vec![],
+            mcp_steelman_strengths: vec!["explicit schema versioning".to_string()],
+            adopted_from_mcp: vec![],
+            rejected_from_mcp: vec![],
+            synthesized_proposal: sample_proposal(),
+            execution_plan: sample_dag(),
+            open_questions: vec![],
+        }
+    }
+
+    fn sample_ticket_spec() -> TicketSpec {
+        TicketSpec {
+            brief_id: "brief-42".to_string(),
+            ticket_id: "T1".to_string(),
+            title: "wire envelopes".to_string(),
+            objective: "own the Hub and Worker envelopes".to_string(),
+            depends_on: vec![],
+            owned_paths: vec!["crates/panel-protocol/src/wire.rs".to_string()],
+            shared_readonly_paths: vec!["GLOSSARY.md".to_string()],
+            verify_cmds: vec!["cargo test -p panel-protocol wire::".to_string()],
+            acceptance_criteria: vec!["every directive is tagged".to_string()],
+            integration_branch: "panel/brief-42/integration".to_string(),
+            max_verify_retries: 3,
+        }
+    }
+
+    fn sample_verify_report(phase: VerifyPhase) -> VerifyReport {
+        VerifyReport {
+            ticket_id: Some("T1".to_string()),
+            phase,
+            results: vec![VerifyCmdResult {
+                command: "cargo test -p panel-protocol".to_string(),
+                exit_code: 0,
+                duration_ms: 1_240,
+                log_tail: "test result: ok".to_string(),
+            }],
+            passed: true,
+            ran_at_ms: 1_732_000_000_000,
+        }
+    }
+
+    fn sample_acceptance_bundle() -> AcceptanceBundle {
+        AcceptanceBundle {
+            project_id: "project-7".to_string(),
+            brief_id: "brief-42".to_string(),
+            head_commit_sha: "c41031e".to_string(),
+            integration_branch: "panel/brief-42/integration".to_string(),
+            file_diffs: vec![FileDiffSummary {
+                path: "crates/panel-protocol/src/wire.rs".to_string(),
+                additions: 320,
+                deletions: 0,
+            }],
+            contract_diffs: vec![ContractDiffSummary {
+                path: "crates/panel-protocol/src/wire.rs".to_string(),
+                item_path: "panel_protocol::wire::HubCommand".to_string(),
+                change: ContractChange::Added,
+                before_signature: None,
+                after_signature: Some("pub enum HubCommand { .. }".to_string()),
+            }],
+            ticket_reports: vec![sample_verify_report(VerifyPhase::PhaseA)],
+            global_verify_report: VerifyReport {
+                ticket_id: None,
+                ..sample_verify_report(VerifyPhase::GlobalAcceptance)
+            },
+            generated_at_ms: 1_732_000_000_000,
+        }
+    }
+
+    fn sample_abort_session() -> AbortSessionCommand {
+        AbortSessionCommand {
+            session_id: "sess-9".to_string(),
+            reason: "superseded by round 2".to_string(),
+        }
+    }
+
+    fn sample_resolution() -> crate::domain::AttentionResolution {
+        crate::domain::AttentionResolution {
+            card_id: "card-9".to_string(),
+            resolution_kind: crate::domain::AttentionResolutionKind::Resolved,
+            chosen_option_id: Some("approve".to_string()),
+            open_question_answers: vec![],
+            note: "approved in Quick Batch".to_string(),
+            resolved_by: "commander".to_string(),
+            resolved_at_ms: 1_732_000_100_000,
+        }
+    }
+
+    /// Every `HubCommand` directive, paired with its wire tag.
+    fn sample_commands() -> Vec<(&'static str, HubCommand)> {
+        vec![
+            (
+                "scan_baseline",
+                HubCommand::ScanBaseline(ScanBaselineCommand {
+                    project_id: "project-7".to_string(),
+                }),
+            ),
+            (
+                "dispatch_explore",
+                HubCommand::DispatchExplore(DispatchExploreCommand {
+                    brief: sample_brief(),
+                    proposal_round: 1,
+                    head_commit_sha: "c41031e".to_string(),
+                }),
+            ),
+            (
+                "dispatch_compare",
+                HubCommand::DispatchCompare(DispatchCompareCommand {
+                    brief: sample_brief(),
+                    proposal_round: 1,
+                    head_commit_sha: "c41031e".to_string(),
+                    worker_proposal: sample_proposal(),
+                    mcp_proposal: Some(sample_proposal()),
+                }),
+            ),
+            (
+                "dispatch_ticket",
+                HubCommand::DispatchTicket(DispatchTicketCommand {
+                    ticket: sample_ticket_spec(),
+                    integration_head_sha: "c41031e".to_string(),
+                }),
+            ),
+            (
+                "decision_reply",
+                HubCommand::DecisionReply(DecisionReplyCommand {
+                    resolutions: vec![sample_resolution()],
+                }),
+            ),
+            (
+                "abort_session",
+                HubCommand::AbortSession(sample_abort_session()),
+            ),
+            (
+                "finalize_acceptance",
+                HubCommand::FinalizeAcceptance(FinalizeAcceptanceCommand {
+                    project_id: "project-7".to_string(),
+                    brief_id: "brief-42".to_string(),
+                    integration_branch: "panel/brief-42/integration".to_string(),
+                    integration_commit_sha: "c41031e".to_string(),
+                    target_branch: "main".to_string(),
+                    mode: FinalizeAcceptanceMode::LocalMerge,
+                }),
+            ),
+        ]
+    }
+
+    /// Every `WorkerEvent`, paired with its wire tag.
+    fn sample_events() -> Vec<(&'static str, WorkerEvent)> {
+        vec![
+            (
+                "baseline_scanned",
+                WorkerEvent::BaselineScanned(BaselineScannedEvent {
+                    facts: RepoBaselineFacts {
+                        project_id: "project-7".to_string(),
+                        head_commit_sha: "c41031e".to_string(),
+                        tech_stack: vec!["rust".to_string()],
+                        module_topology: vec![],
+                        build_and_test_cmds: vec!["cargo test --workspace".to_string()],
+                        scanned_at_ms: 1_732_000_000_000,
+                    },
+                }),
+            ),
+            (
+                "stage2_explore_completed",
+                WorkerEvent::Stage2ExploreCompleted(Stage2ExploreCompletedEvent {
+                    brief_id: "brief-42".to_string(),
+                    proposal_round: 1,
+                    repo_facts: sample_repo_facts(),
+                    worker_proposal: sample_proposal(),
+                }),
+            ),
+            (
+                "stage2_compare_completed",
+                WorkerEvent::Stage2CompareCompleted(Stage2CompareCompletedEvent {
+                    brief_id: "brief-42".to_string(),
+                    proposal_round: 1,
+                    report: sample_report(),
+                }),
+            ),
+            (
+                "stage2_failed",
+                WorkerEvent::Stage2Failed(Stage2FailedEvent {
+                    brief_id: "brief-42".to_string(),
+                    proposal_round: 1,
+                    substate: Stage2SubState::FailedDegraded,
+                    error: "solution-mcp exhausted its retry budget".to_string(),
+                }),
+            ),
+            (
+                "ticket_status_changed",
+                WorkerEvent::TicketStatusChanged(TicketStatusChangedEvent {
+                    ticket_id: "T1".to_string(),
+                    from: TicketStatus::Running,
+                    to: TicketStatus::VerifyingTicket,
+                    verify_report: None,
+                }),
+            ),
+            (
+                "ticket_succeeded",
+                WorkerEvent::TicketSucceeded(TicketSucceededEvent {
+                    ticket_id: "T1".to_string(),
+                    integration_commit_sha: "c41031e".to_string(),
+                    verify_report: sample_verify_report(VerifyPhase::PhaseB),
+                }),
+            ),
+            (
+                "ticket_failed",
+                WorkerEvent::TicketFailed(TicketFailedEvent {
+                    ticket_id: "T1".to_string(),
+                    reason: "Phase B exhausted max_verify_retries".to_string(),
+                }),
+            ),
+            (
+                "tier2_approval_requested",
+                WorkerEvent::Tier2ApprovalRequested(Tier2ApprovalRequestedEvent {
+                    session_id: "sess-9".to_string(),
+                    ticket_id: "T1".to_string(),
+                    tool_name: "bash".to_string(),
+                    target: "git push origin main".to_string(),
+                    reason: "Tier 2 high-risk command".to_string(),
+                }),
+            ),
+            (
+                "human_decision_requested",
+                WorkerEvent::HumanDecisionRequested(HumanDecisionRequestedEvent {
+                    session_id: "sess-9".to_string(),
+                    ticket_id: "T1".to_string(),
+                    question: "Should T2 reuse the existing glob helper?".to_string(),
+                    options: vec!["reuse".to_string(), "extract".to_string()],
+                    recommended_option: "reuse".to_string(),
+                    context: "the helper already normalises both patterns".to_string(),
+                }),
+            ),
+            (
+                "acceptance_bundle_ready",
+                WorkerEvent::AcceptanceBundleReady(AcceptanceBundleReadyEvent {
+                    bundle: sample_acceptance_bundle(),
+                }),
+            ),
+            (
+                "agent_heartbeat",
+                WorkerEvent::AgentHeartbeat(AgentHeartbeatEvent {
+                    session_id: "sess-9".to_string(),
+                    managed: true,
+                    state: AgentRunState::Running,
+                    active_tool: Some("edit".to_string()),
+                    reported_at_ms: 1_732_000_000_000,
+                }),
+            ),
+            (
+                "session_ended",
+                WorkerEvent::SessionEnded(SessionEndedEvent {
+                    session_id: "sess-9".to_string(),
+                    managed: false,
+                    final_state: AgentRunState::Completed,
+                }),
+            ),
+        ]
+    }
+
+    fn envelope(seq_id: u64, command: HubCommand) -> HubCommandEnvelope {
+        HubCommandEnvelope {
+            cmd_id: format!("cmd-{seq_id}"),
+            worker_id: "work-wsl-01".to_string(),
+            seq_id,
+            issued_at_ms: 1_732_000_000_000 + seq_id as i64,
+            command,
+        }
+    }
+
+    fn event_envelope(seq_id: u64, event: WorkerEvent) -> WorkerEventEnvelope {
+        WorkerEventEnvelope {
+            seq_id,
+            worker_id: "work-wsl-01".to_string(),
+            emitted_at_ms: 1_732_000_000_000 + seq_id as i64,
+            event,
+        }
+    }
+
+    #[test]
+    fn hub_command_envelope_tags_all_seven_directives() {
+        let commands = sample_commands();
+        assert_eq!(commands.len(), 7, "the control plane has seven directives");
+
+        let mut seen = Vec::new();
+        for (expected_tag, command) in commands {
+            assert_eq!(command.wire_kind(), expected_tag);
+            let json = round_trip(&envelope(1, command));
+            let tagged = &json["command"];
+
+            assert_eq!(
+                tagged["type"], expected_tag,
+                "directive must carry its snake_case tag under `type`"
+            );
+            assert!(
+                tagged["data"].is_object(),
+                "directive payload must live under `data`"
+            );
+            assert_eq!(json["seq_id"], 1);
+            assert_eq!(json["cmd_id"], "cmd-1");
+
+            seen.push(
+                tagged["type"]
+                    .as_str()
+                    .expect("tag is a string")
+                    .to_string(),
+            );
+        }
+
+        seen.sort();
+        let mut expected: Vec<String> = vec![
+            "scan_baseline",
+            "dispatch_explore",
+            "dispatch_compare",
+            "dispatch_ticket",
+            "decision_reply",
+            "abort_session",
+            "finalize_acceptance",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        expected.sort();
+        assert_eq!(seen, expected, "every directive appears exactly once");
+    }
+
+    #[test]
+    fn abort_session_command_round_trips_its_reason() {
+        let json = round_trip(&envelope(
+            7,
+            HubCommand::AbortSession(sample_abort_session()),
+        ));
+        assert_eq!(json["command"]["type"], "abort_session");
+        assert_eq!(
+            json["command"]["data"]["session_id"], "sess-9",
+            "reconcile aborts target a session id"
+        );
+        assert_eq!(json["command"]["data"]["reason"], "superseded by round 2");
+    }
+
+    #[test]
+    fn dispatch_compare_carries_both_proposals_and_omits_the_blind_one_in_fast_track() {
+        let standard = HubCommand::DispatchCompare(DispatchCompareCommand {
+            brief: sample_brief(),
+            proposal_round: 2,
+            head_commit_sha: "c41031e".to_string(),
+            worker_proposal: sample_proposal(),
+            mcp_proposal: Some(sample_proposal()),
+        });
+        let json = round_trip(&envelope(2, standard));
+        assert!(json["command"]["data"]["mcp_proposal"].is_object());
+        assert_eq!(json["command"]["data"]["proposal_round"], 2);
+
+        let fast_track = HubCommand::DispatchCompare(DispatchCompareCommand {
+            brief: sample_brief(),
+            proposal_round: 3,
+            head_commit_sha: "c41031e".to_string(),
+            worker_proposal: sample_proposal(),
+            mcp_proposal: None,
+        });
+        let json = round_trip(&envelope(3, fast_track));
+        assert!(json["command"]["data"]["mcp_proposal"].is_null());
+    }
+
+    #[test]
+    fn worker_event_envelope_tags_every_event() {
+        let events = sample_events();
+        assert_eq!(events.len(), 12, "every worker event is covered");
+
+        for (expected_tag, event) in events {
+            assert_eq!(event.event_kind(), expected_tag);
+            let json = round_trip(&event_envelope(4, event));
+            let tagged = &json["event"];
+
+            assert_eq!(tagged["type"], expected_tag);
+            assert!(tagged["data"].is_object());
+            assert_eq!(json["worker_id"], "work-wsl-01");
+            assert_eq!(json["seq_id"], 4);
+        }
+    }
+
+    #[test]
+    fn worker_event_batch_carries_ack_cmd_ids_and_the_highest_seq_id() {
+        let batch = WorkerEventBatch {
+            worker_id: "work-wsl-01".to_string(),
+            ack_cmd_ids: vec!["cmd-1".to_string(), "cmd-2".to_string()],
+            events: vec![
+                event_envelope(
+                    1,
+                    WorkerEvent::TicketFailed(TicketFailedEvent {
+                        ticket_id: "T0".to_string(),
+                        reason: "owned_paths boundary violated".to_string(),
+                    }),
+                ),
+                event_envelope(
+                    2,
+                    WorkerEvent::TicketFailed(TicketFailedEvent {
+                        ticket_id: "T1".to_string(),
+                        reason: "Phase A exhausted max_verify_retries".to_string(),
+                    }),
+                ),
+                event_envelope(
+                    3,
+                    WorkerEvent::SessionEnded(SessionEndedEvent {
+                        session_id: "sess-9".to_string(),
+                        managed: true,
+                        final_state: AgentRunState::Aborted,
+                    }),
+                ),
+            ],
+        };
+
+        assert_eq!(batch.highest_seq_id(), Some(3));
+        let json = round_trip(&batch);
+        assert_eq!(
+            json["ack_cmd_ids"],
+            serde_json::json!(["cmd-1", "cmd-2"]),
+            "a batch retires the commands it acknowledges"
+        );
+        assert_eq!(json["events"][2]["seq_id"], 3);
+
+        let empty = WorkerEventBatch {
+            worker_id: "work-wsl-01".to_string(),
+            ack_cmd_ids: vec![],
+            events: vec![],
+        };
+        assert_eq!(empty.highest_seq_id(), None);
+    }
+
+    #[test]
+    fn reconcile_snapshot_reports_active_sessions_and_sequence_numbers() {
+        let snapshot = ReconcileSnapshot {
+            worker_id: "work-wsl-01".to_string(),
+            reported_seq_id: 12,
+            last_ack_seq_id: 9,
+            active_sessions: vec![
+                ActiveSessionReport {
+                    session_id: "sess-9".to_string(),
+                    scope: SessionScope::ManagedTicket,
+                    brief_id: Some("brief-42".to_string()),
+                    proposal_round: None,
+                    ticket_id: Some("T1".to_string()),
+                    state: AgentRunState::Running,
+                    started_at_ms: 1_732_000_000_000,
+                },
+                ActiveSessionReport {
+                    session_id: "sess-term".to_string(),
+                    scope: SessionScope::Unmanaged,
+                    brief_id: None,
+                    proposal_round: None,
+                    ticket_id: None,
+                    state: AgentRunState::Running,
+                    started_at_ms: 1_732_000_000_000,
+                },
+            ],
+            reported_at_ms: 1_732_000_500_000,
+        };
+
+        let json = round_trip(&snapshot);
+        assert_eq!(json["reported_seq_id"], 12);
+        assert_eq!(json["last_ack_seq_id"], 9);
+        assert_eq!(json["active_sessions"][0]["scope"], "managed_ticket");
+        assert_eq!(json["active_sessions"][1]["scope"], "unmanaged");
+        assert_eq!(snapshot.active_sessions.len(), 2);
+    }
+
+    #[test]
+    fn reconcile_directive_aborts_orphans_and_requeues_commands() {
+        let directive = ReconcileDirective {
+            worker_id: "work-wsl-01".to_string(),
+            abort_session_ids: vec!["sess-orphan".to_string()],
+            keep_waiting_cmd_ids: vec!["cmd-3".to_string()],
+            reenqueue_commands: vec![
+                envelope(4, HubCommand::AbortSession(sample_abort_session())),
+                envelope(
+                    5,
+                    HubCommand::ScanBaseline(ScanBaselineCommand {
+                        project_id: "project-7".to_string(),
+                    }),
+                ),
+            ],
+            decided_at_ms: 1_732_000_600_000,
+        };
+
+        let json = round_trip(&directive);
+        assert_eq!(
+            json["abort_session_ids"],
+            serde_json::json!(["sess-orphan"])
+        );
+        assert_eq!(json["keep_waiting_cmd_ids"], serde_json::json!(["cmd-3"]));
+        assert_eq!(
+            json["reenqueue_commands"][1]["command"]["type"],
+            "scan_baseline"
+        );
+    }
+
+    #[test]
+    fn submit_solution_args_cannot_carry_a_worker_proposal() {
+        let schema = serde_json::to_value(schemars::schema_for!(SubmitSolutionArgs))
+            .expect("schema serialises to JSON");
+        let properties: Vec<&String> = schema["properties"]
+            .as_object()
+            .expect("SubmitSolutionArgs is an object schema")
+            .keys()
+            .collect();
+
+        assert_eq!(
+            properties,
+            vec!["brief", "repo_facts"],
+            "submit_solution accepts only the brief and the sanitized facts"
+        );
+        assert_eq!(
+            schema["additionalProperties"],
+            serde_json::json!(false),
+            "unknown fields are rejected so a worker_proposal key cannot ride along"
+        );
+
+        let smuggled = serde_json::json!({
+            "brief": sample_brief(),
+            "repo_facts": sample_repo_facts(),
+            "worker_proposal": sample_proposal(),
+        });
+        let error = serde_json::from_value::<SubmitSolutionArgs>(smuggled)
+            .expect_err("a worker_proposal field must be rejected");
+        assert!(
+            error.to_string().contains("worker_proposal"),
+            "the rejection names the smuggled field: {error}"
+        );
+
+        let accepted = serde_json::json!({
+            "brief": sample_brief(),
+            "repo_facts": sample_repo_facts(),
+        });
+        let args: SubmitSolutionArgs =
+            serde_json::from_value(accepted).expect("the blind payload is accepted");
+        assert_eq!(args.brief.brief_id, "brief-42");
+        assert_eq!(args.repo_facts.brief_id, "brief-42");
+    }
+
+    #[test]
+    fn mcp_solution_job_contract_round_trips() {
+        let submitted = SubmitSolutionResult {
+            task_id: "task-1".to_string(),
+            status: McpJobStatus::Queued,
+        };
+        let json = round_trip(&submitted);
+        assert_eq!(json["status"], "queued");
+
+        for (status, wire) in [
+            (McpJobStatus::Queued, "queued"),
+            (McpJobStatus::Running, "running"),
+            (McpJobStatus::Succeeded, "succeeded"),
+            (McpJobStatus::Failed, "failed"),
+        ] {
+            let result = GetSolutionStatusResult {
+                task_id: "task-1".to_string(),
+                status,
+                proposal: if matches!(status, McpJobStatus::Succeeded) {
+                    Some(sample_proposal())
+                } else {
+                    None
+                },
+                error: if matches!(status, McpJobStatus::Failed) {
+                    Some("backend timed out".to_string())
+                } else {
+                    None
+                },
+            };
+            assert_eq!(round_trip(&result)["status"], wire);
+        }
+
+        let refine = RefineSolutionArgs {
+            previous_task_id: "task-1".to_string(),
+            human_feedback: "keep the schema_version field".to_string(),
+            conflict_constraints: vec![format!(
+                "{REPO_ROOT_PREFIX}crates/panel-protocol/src/domain.rs:1 requires zero I/O"
+            )],
+        };
+        let json = round_trip(&refine);
+        assert_eq!(json["previous_task_id"], "task-1");
+        assert_eq!(
+            json["conflict_constraints"][0],
+            "<REPO_ROOT>/crates/panel-protocol/src/domain.rs:1 requires zero I/O"
+        );
+
+        let status_args = GetSolutionStatusArgs {
+            task_id: "task-1".to_string(),
+        };
+        round_trip(&status_args);
+        assert!(
+            serde_json::from_value::<GetSolutionStatusArgs>(
+                serde_json::json!({"task_id": "task-1", "worker_proposal": {}})
+            )
+            .is_err(),
+            "get_solution_status denies unknown fields too"
+        );
+        assert!(
+            serde_json::from_value::<RefineSolutionArgs>(serde_json::json!({
+                "previous_task_id": "task-1",
+                "human_feedback": "keep it",
+                "conflict_constraints": [],
+                "worker_proposal": {},
+            }))
+            .is_err(),
+            "refine_solution denies unknown fields too"
+        );
+    }
+
+    #[test]
+    fn mcp_tool_schemas_cover_the_three_solution_tools() {
+        let schemas = McpToolSchemas::current();
+
+        let submit = serde_json::to_value(&schemas.submit_solution_args).expect("schema json");
+        assert_eq!(submit["title"], "SubmitSolutionArgs");
+        let status = serde_json::to_value(&schemas.get_solution_status_args).expect("schema json");
+        assert_eq!(status["title"], "GetSolutionStatusArgs");
+        let status_result =
+            serde_json::to_value(&schemas.get_solution_status_result).expect("schema json");
+        assert_eq!(status_result["title"], "GetSolutionStatusResult");
+        let refine = serde_json::to_value(&schemas.refine_solution_args).expect("schema json");
+        assert_eq!(refine["title"], "RefineSolutionArgs");
+
+        assert_eq!(McpToolSchemas::SUBMIT_SOLUTION, "submit_solution");
+        assert_eq!(McpToolSchemas::GET_SOLUTION_STATUS, "get_solution_status");
+        assert_eq!(McpToolSchemas::REFINE_SOLUTION, "refine_solution");
+    }
+
+    #[test]
+    fn every_hub_command_envelope_conforms_to_the_committed_schema() {
+        for (tag, command) in sample_commands() {
+            let envelope = envelope(11, command.clone());
+            let instance = serde_json::to_value(&envelope).expect("serialise the envelope");
+            assert_conforms(
+                HUB_COMMAND_ENVELOPE_SCHEMA,
+                &instance,
+                &format!("HubCommandEnvelope {tag}"),
+            );
+            assert_conforms(
+                HUB_COMMAND_SCHEMA,
+                &serde_json::to_value(&command).expect("serialise the directive"),
+                &format!("HubCommand {tag}"),
+            );
+        }
+    }
+
+    #[test]
+    fn every_worker_event_envelope_conforms_to_the_committed_schema() {
+        for (tag, event) in sample_events() {
+            let envelope = event_envelope(12, event.clone());
+            let instance = serde_json::to_value(&envelope).expect("serialise the envelope");
+            assert_conforms(
+                WORKER_EVENT_ENVELOPE_SCHEMA,
+                &instance,
+                &format!("WorkerEventEnvelope {tag}"),
+            );
+            assert_conforms(
+                WORKER_EVENT_SCHEMA,
+                &serde_json::to_value(&event).expect("serialise the event"),
+                &format!("WorkerEvent {tag}"),
+            );
+        }
+    }
+
+    #[test]
+    fn batch_and_reconcile_frames_conform_to_the_committed_schemas() {
+        let batch = WorkerEventBatch {
+            worker_id: "work-wsl-01".to_string(),
+            ack_cmd_ids: vec!["cmd-1".to_string()],
+            events: vec![event_envelope(
+                12,
+                WorkerEvent::AgentHeartbeat(AgentHeartbeatEvent {
+                    session_id: "sess-9".to_string(),
+                    managed: true,
+                    state: AgentRunState::Running,
+                    active_tool: None,
+                    reported_at_ms: 1_732_000_000_000,
+                }),
+            )],
+        };
+        assert_conforms(
+            WORKER_EVENT_BATCH_SCHEMA,
+            &serde_json::to_value(&batch).expect("serialise the batch"),
+            "WorkerEventBatch",
+        );
+
+        let snapshot = ReconcileSnapshot {
+            worker_id: "work-wsl-01".to_string(),
+            reported_seq_id: 12,
+            last_ack_seq_id: 11,
+            active_sessions: vec![ActiveSessionReport {
+                session_id: "sess-9".to_string(),
+                scope: SessionScope::ManagedStage2,
+                brief_id: Some("brief-42".to_string()),
+                proposal_round: Some(1),
+                ticket_id: None,
+                state: AgentRunState::Running,
+                started_at_ms: 1_732_000_000_000,
+            }],
+            reported_at_ms: 1_732_000_500_000,
+        };
+        assert_conforms(
+            RECONCILE_SNAPSHOT_SCHEMA,
+            &serde_json::to_value(&snapshot).expect("serialise the snapshot"),
+            "ReconcileSnapshot",
+        );
+
+        let directive = ReconcileDirective {
+            worker_id: "work-wsl-01".to_string(),
+            abort_session_ids: vec!["sess-orphan".to_string()],
+            keep_waiting_cmd_ids: vec![],
+            reenqueue_commands: vec![envelope(
+                13,
+                HubCommand::AbortSession(sample_abort_session()),
+            )],
+            decided_at_ms: 1_732_000_600_000,
+        };
+        assert_conforms(
+            RECONCILE_DIRECTIVE_SCHEMA,
+            &serde_json::to_value(&directive).expect("serialise the directive"),
+            "ReconcileDirective",
+        );
+    }
+
+    #[test]
+    fn mcp_tool_payloads_conform_to_the_committed_schemas() {
+        let submit = SubmitSolutionArgs {
+            brief: sample_brief(),
+            repo_facts: sample_repo_facts(),
+        };
+        assert_conforms(
+            SUBMIT_SOLUTION_ARGS_SCHEMA,
+            &serde_json::to_value(&submit).expect("serialise the args"),
+            "SubmitSolutionArgs",
+        );
+
+        let status_args = GetSolutionStatusArgs {
+            task_id: "task-1".to_string(),
+        };
+        assert_conforms(
+            GET_SOLUTION_STATUS_ARGS_SCHEMA,
+            &serde_json::to_value(&status_args).expect("serialise the args"),
+            "GetSolutionStatusArgs",
+        );
+
+        let status_result = GetSolutionStatusResult {
+            task_id: "task-1".to_string(),
+            status: McpJobStatus::Succeeded,
+            proposal: Some(sample_proposal()),
+            error: None,
+        };
+        assert_conforms(
+            GET_SOLUTION_STATUS_RESULT_SCHEMA,
+            &serde_json::to_value(&status_result).expect("serialise the result"),
+            "GetSolutionStatusResult",
+        );
+
+        let refine = RefineSolutionArgs {
+            previous_task_id: "task-1".to_string(),
+            human_feedback: "keep the schema_version field".to_string(),
+            conflict_constraints: vec![],
+        };
+        assert_conforms(
+            REFINE_SOLUTION_ARGS_SCHEMA,
+            &serde_json::to_value(&refine).expect("serialise the args"),
+            "RefineSolutionArgs",
+        );
+    }
+
+    #[test]
+    fn schema_conformance_rejects_malformed_envelopes() {
+        let mut instance = serde_json::to_value(envelope(
+            11,
+            HubCommand::AbortSession(sample_abort_session()),
+        ))
+        .expect("serialise the envelope");
+        instance
+            .as_object_mut()
+            .expect("the envelope is an object")
+            .remove("seq_id");
+        let schema: serde_json::Value =
+            serde_json::from_str::<serde_json::Value>(HUB_COMMAND_ENVELOPE_SCHEMA)
+                .expect("the committed schema is JSON");
+        let validator = jsonschema::validator_for(&schema).expect("the committed schema compiles");
+        assert!(
+            !validator.is_valid(&instance),
+            "an envelope without seq_id cannot deduplicate retries, so the schema must reject it"
+        );
+
+        let unknown = serde_json::json!({
+            "cmd_id": "cmd-1",
+            "worker_id": "work-wsl-01",
+            "seq_id": 1,
+            "issued_at_ms": 1_732_000_000_000i64,
+            "command": {"type": "not_a_directive", "data": {}},
+        });
+        assert!(
+            !validator.is_valid(&unknown),
+            "the union is closed: an unknown directive tag is rejected"
+        );
+    }
+}

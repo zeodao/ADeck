@@ -1,0 +1,47 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "The lifecycle state of a Stage 3 ticket.\n\n`Succeeded` is only reachable through both verification phases: `VerifyingTicket`\n(Phase A, ticket worktree) and `MergingIntegration` (Phase B, integration branch).",
+  "oneOf": [
+    {
+      "const": "pending",
+      "description": "Waiting for an upstream `depends_on` ticket.",
+      "type": "string"
+    },
+    {
+      "const": "ready",
+      "description": "All dependencies reached `Succeeded`; dispatchable to a worker worktree.",
+      "type": "string"
+    },
+    {
+      "const": "running",
+      "description": "A managed agent session is implementing the ticket.",
+      "type": "string"
+    },
+    {
+      "const": "verifying_ticket",
+      "description": "Phase A: `owned_paths` diff check plus `verify_cmds` in the ticket worktree.",
+      "type": "string"
+    },
+    {
+      "const": "merging_integration",
+      "description": "Phase B: merge into `panel/<brief_id>/integration` under `IntegrationMergeLock`.",
+      "type": "string"
+    },
+    {
+      "const": "succeeded",
+      "description": "Phase A and Phase B are both green and the integration pointer advanced.",
+      "type": "string"
+    },
+    {
+      "const": "blocked",
+      "description": "A blocking `AttentionCard` (Tier 2 gate or `ask_human_decision`) is open.",
+      "type": "string"
+    },
+    {
+      "const": "failed",
+      "description": "Unrecoverable failure, or the retry budget is exhausted.",
+      "type": "string"
+    }
+  ],
+  "title": "TicketStatus"
+}

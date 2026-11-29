@@ -1,0 +1,47 @@
+{
+  "$defs": {
+    "McpJobStatus": {
+      "description": "The lifecycle of one `solution-mcp` job.",
+      "oneOf": [
+        {
+          "const": "queued",
+          "description": "Accepted and waiting for a backend slot.",
+          "type": "string"
+        },
+        {
+          "const": "running",
+          "description": "A backend is generating the proposal.",
+          "type": "string"
+        },
+        {
+          "const": "succeeded",
+          "description": "The proposal passed `ProposalBody` validation.",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "The job failed or timed out; `error` explains it.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Result of `refine_solution`: a fresh job id, exactly like [`SubmitSolutionResult`].",
+  "properties": {
+    "status": {
+      "$ref": "#/$defs/McpJobStatus",
+      "description": "The job's state at submission time, always `queued`."
+    },
+    "task_id": {
+      "description": "Identifier of the queued refinement job.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "task_id",
+    "status"
+  ],
+  "title": "RefineSolutionResult",
+  "type": "object"
+}

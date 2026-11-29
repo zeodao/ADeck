@@ -1,0 +1,78 @@
+{
+  "$defs": {
+    "ModuleTopologyEntry": {
+      "description": "One `<REPO_ROOT>`-normalized module in the baseline topology.",
+      "properties": {
+        "depends_on": {
+          "description": "`<REPO_ROOT>/…` paths this module depends on.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "path": {
+          "description": "`<REPO_ROOT>/…` path of the module root.",
+          "type": "string"
+        },
+        "summary": {
+          "description": "One-line responsibility summary.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "summary",
+        "depends_on"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Project-level sanitized metadata, scanned when a project is bound or `HEAD` advances.\n\nAvailable in Stage 1 so the Commander can pick the modules a requirement touches.",
+  "properties": {
+    "build_and_test_cmds": {
+      "description": "The project's build and test commands.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "head_commit_sha": {
+      "description": "Commit the facts were scanned at.",
+      "type": "string"
+    },
+    "module_topology": {
+      "description": "`<REPO_ROOT>`-normalized module topology.",
+      "items": {
+        "$ref": "#/$defs/ModuleTopologyEntry"
+      },
+      "type": "array"
+    },
+    "project_id": {
+      "description": "Owning project identifier.",
+      "type": "string"
+    },
+    "scanned_at_ms": {
+      "description": "Scan timestamp in Unix milliseconds.",
+      "format": "int64",
+      "type": "integer"
+    },
+    "tech_stack": {
+      "description": "Detected languages and frameworks.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "project_id",
+    "head_commit_sha",
+    "tech_stack",
+    "module_topology",
+    "build_and_test_cmds",
+    "scanned_at_ms"
+  ],
+  "title": "RepoBaselineFacts",
+  "type": "object"
+}

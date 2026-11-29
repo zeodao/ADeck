@@ -1,0 +1,111 @@
+{
+  "$defs": {
+    "AgentRunState": {
+      "description": "The lifecycle of one agent run (managed session, or observed unmanaged session).",
+      "oneOf": [
+        {
+          "const": "starting",
+          "description": "The process is being spawned and its profile injected.",
+          "type": "string"
+        },
+        {
+          "const": "running",
+          "description": "The agent is actively working on its turn.",
+          "type": "string"
+        },
+        {
+          "const": "awaiting_human",
+          "description": "A human decision (`AttentionCard`) is required before the run may continue.",
+          "type": "string"
+        },
+        {
+          "const": "completed",
+          "description": "The run finished successfully.",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "The run ended with an unrecoverable error.",
+          "type": "string"
+        },
+        {
+          "const": "aborted",
+          "description": "The run was aborted (orphan reconcile, superseded round, or explicit abort).",
+          "type": "string"
+        }
+      ]
+    },
+    "SessionScope": {
+      "description": "What kind of session a Worker is actually running.",
+      "oneOf": [
+        {
+          "const": "managed_stage2",
+          "description": "Managed Stage 2.1 or 2.3 exploration session, bound to `(brief_id, proposal_round)`.",
+          "type": "string"
+        },
+        {
+          "const": "managed_ticket",
+          "description": "Managed Stage 3 ticket session, bound to a `ticket_id`.",
+          "type": "string"
+        },
+        {
+          "const": "unmanaged",
+          "description": "Interactive terminal `pi` session the developer started manually.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "One session the Worker is running, as reported in a [`ReconcileSnapshot`].",
+  "properties": {
+    "brief_id": {
+      "description": "The requirement it belongs to, when stage-scoped.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "proposal_round": {
+      "description": "The Stage 2 round it belongs to, when stage-scoped.",
+      "format": "uint32",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "scope": {
+      "$ref": "#/$defs/SessionScope",
+      "description": "What the session is bound to."
+    },
+    "session_id": {
+      "description": "The `PANEL_SESSION_ID` of the running session.",
+      "type": "string"
+    },
+    "started_at_ms": {
+      "description": "When the session started, in Unix milliseconds.",
+      "format": "int64",
+      "type": "integer"
+    },
+    "state": {
+      "$ref": "#/$defs/AgentRunState",
+      "description": "The session's run state."
+    },
+    "ticket_id": {
+      "description": "The ticket it implements, when ticket-scoped.",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "session_id",
+    "scope",
+    "state",
+    "started_at_ms"
+  ],
+  "title": "ActiveSessionReport",
+  "type": "object"
+}
