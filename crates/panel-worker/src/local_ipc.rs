@@ -1019,6 +1019,53 @@ fn schema_violation(
     )
 }
 
+/// One "this field must not be blank" rule.
+///
+/// Every endpoint rejects a missing required field the same way, so the rule lives in one type and
+/// the checks cannot drift apart as endpoints are added.
+struct RequiredText<'a> {
+    field_path: &'a str,
+    value: &'a str,
+    code: &'a str,
+    message: &'a str,
+    remediation_hint: &'a str,
+}
+
+impl<'a> RequiredText<'a> {
+    /// A rule that reports `field_path` as a `schema` violation when `value` is blank.
+    fn new(
+        field_path: &'a str,
+        value: &'a str,
+        code: &'a str,
+        message: &'a str,
+        remediation_hint: &'a str,
+    ) -> Self {
+        Self {
+            field_path,
+            value,
+            code,
+            message,
+            remediation_hint,
+        }
+    }
+}
+
+/// Collects one [`ViolationEntry`] per blank required field, in declaration order.
+fn require_text(rules: &[RequiredText<'_>]) -> Vec<ViolationEntry> {
+    rules
+        .iter()
+        .filter(|rule| rule.value.trim().is_empty())
+        .map(|rule| {
+            schema_violation(
+                rule.field_path,
+                rule.code,
+                rule.message,
+                rule.remediation_hint,
+            )
+        })
+        .collect()
+}
+
 /// Scrubs `artifact` in place and returns its violations with `prefix` prepended to each path.
 ///
 /// The prefix matters: the agent has to be told *where in the submitted request body* the problem
@@ -1070,6 +1117,14 @@ fn outbound_unavailable(error: &HubLinkError) -> Response {
 // Stage 2.1 / 2.3 submissions
 // ---------------------------------------------------------------------------
 
+/// Stage 2.1: validate the exploration envelope, scrub it, and hand it to the runner.
+///
+/// `panel-protocol` ships a structural validator for the Stage 2.3 report
+/// ([`panel_protocol::ComparisonReport::validate`], which runs `TicketDAGDraft::validate`) but none
+/// for [`SanitizedRepoFacts`], so this endpoint enforces the envelope invariants Stage 2.1 depends
+/// on (session, brief, HEAD commit, 1-based round, the 24 KB facts budget) and then runs
+/// [`Sanitizer::scrub_and_validate`]. That is the whole validator set that exists for this payload;
+/// the ticket's "both structural validators" is only meaningful for the comparison endpoint.
 async fn handle_explore(state: IpcState, request: Stage2ExploreSubmitRequest) -> Response {
     let mut violations = validate_explore_envelope(&request);
 
@@ -1102,32 +1157,29 @@ async fn handle_explore(state: IpcState, request: Stage2ExploreSubmitRequest) ->
 }
 
 fn validate_explore_envelope(request: &Stage2ExploreSubmitRequest) -> Vec<ViolationEntry> {
-    let mut violations = Vec::new();
-
-    if request.session_id.trim().is_empty() {
-        violations.push(schema_violation(
+    let mut violations = require_text(&[
+        RequiredText::new(
             "session_id",
+            &request.session_id,
             "stage2.empty_session_id",
             "the submission carries no PANEL_SESSION_ID",
             "echo the PANEL_SESSION_ID the Worker injected into this session",
-        ));
-    }
-    if request.brief_id.trim().is_empty() {
-        violations.push(schema_violation(
+        ),
+        RequiredText::new(
             "brief_id",
+            &request.brief_id,
             "stage2.empty_brief_id",
             "the submission names no RequirementBrief",
             "set brief_id to the frozen RequirementBrief this round explores",
-        ));
-    }
-    if request.head_commit_sha.trim().is_empty() {
-        violations.push(schema_violation(
+        ),
+        RequiredText::new(
             "head_commit_sha",
+            &request.head_commit_sha,
             "stage2.empty_head_commit",
             "the submission names no HEAD commit",
             "set head_commit_sha to the commit the read-only snapshot worktree is detached at",
-        ));
-    }
+        ),
+    ]);
     if request.proposal_round == 0 {
         violations.push(schema_violation(
             "proposal_round",
@@ -1156,16 +1208,13 @@ fn facts_size_violation(facts: &SanitizedRepoFacts) -> Vec<ViolationEntry> {
 }
 
 async fn handle_compare(state: IpcState, request: Stage2CompareSubmitRequest) -> Response {
-    let mut violations = Vec::new();
-
-    if request.session_id.trim().is_empty() {
-        violations.push(schema_violation(
-            "session_id",
-            "stage2.empty_session_id",
-            "the submission carries no PANEL_SESSION_ID",
-            "echo the PANEL_SESSION_ID the Worker injected into this session",
-        ));
-    }
+    let mut violations = require_text(&[RequiredText::new(
+        "session_id",
+        &request.session_id,
+        "stage2.empty_session_id",
+        "the submission carries no PANEL_SESSION_ID",
+        "echo the PANEL_SESSION_ID the Worker injected into this session",
+    )]);
 
     let mut report = request.report.clone();
     // Structural first: `ComparisonReport::validate` runs `TicketDAGDraft::validate` on the
@@ -1198,31 +1247,29 @@ async fn handle_compare(state: IpcState, request: Stage2CompareSubmitRequest) ->
 // ---------------------------------------------------------------------------
 
 async fn handle_gate_check(state: IpcState, request: Tier2GateCheckRequest) -> Response {
-    let mut violations = Vec::new();
-    if request.session_id.trim().is_empty() {
-        violations.push(schema_violation(
+    let violations = require_text(&[
+        RequiredText::new(
             "session_id",
+            &request.session_id,
             "tier2.empty_session_id",
             "the gate check carries no PANEL_SESSION_ID",
             "echo the PANEL_SESSION_ID the Worker injected into this session",
-        ));
-    }
-    if request.tool_name.trim().is_empty() {
-        violations.push(schema_violation(
+        ),
+        RequiredText::new(
             "tool_name",
+            &request.tool_name,
             "tier2.empty_tool_name",
             "the gate check names no tool",
             "set tool_name to the tool the hook is about to run, e.g. bash or edit",
-        ));
-    }
-    if request.target.trim().is_empty() {
-        violations.push(schema_violation(
+        ),
+        RequiredText::new(
             "target",
+            &request.target,
             "tier2.empty_target",
             "the gate check names no command or path",
             "set target to the command line or repository-relative path the tool wants",
-        ));
-    }
+        ),
+    ]);
     if !violations.is_empty() {
         return validation_response(Some(request.session_id), violations);
     }
@@ -1288,10 +1335,11 @@ fn publish_accepted(
         return Err(Box::new(error_response(
             StatusCode::SERVICE_UNAVAILABLE,
             IpcErrorCode::NoArtifactSubscriber,
-            format!(
-                "no explore_compare_runner is waiting for a Stage 2 artifact, so the submission would be lost;                  retry once the runner has subscribed to the worker's local_ipc channel on {}",
-                IPC_TOKEN_HEADER
-            ),
+            concat!(
+                "no explore_compare_runner is subscribed to this server, so the accepted artifact ",
+                "would be dropped; retry once the runner holds a RunningLocalIpc::subscribe receiver"
+            )
+            .to_string(),
         )));
     }
     state.accepted.send(artifact).map(|_| ()).map_err(|_| {
@@ -1319,23 +1367,22 @@ fn enqueue_sanitized(
 // ---------------------------------------------------------------------------
 
 async fn handle_human_ask(state: IpcState, request: HumanAskRequest) -> Response {
-    let mut violations = Vec::new();
-    if request.session_id.trim().is_empty() {
-        violations.push(schema_violation(
+    let mut violations = require_text(&[
+        RequiredText::new(
             "session_id",
+            &request.session_id,
             "human_ask.empty_session_id",
             "the ask carries no PANEL_SESSION_ID",
             "echo the PANEL_SESSION_ID the Worker injected into this session",
-        ));
-    }
-    if request.question.trim().is_empty() {
-        violations.push(schema_violation(
+        ),
+        RequiredText::new(
             "question",
+            &request.question,
             "human_ask.empty_question",
             "the ask carries no question",
             "state the decision the Commander has to make",
-        ));
-    }
+        ),
+    ]);
     if request.options.is_empty() {
         violations.push(schema_violation(
             "options",
@@ -1431,23 +1478,22 @@ fn unanswered_resolution(session_id: &str, budget: Duration) -> AttentionResolut
 // ---------------------------------------------------------------------------
 
 async fn handle_heartbeat(state: IpcState, request: UnmanagedHeartbeatRequest) -> Response {
-    let mut violations = Vec::new();
-    if request.session_id.trim().is_empty() {
-        violations.push(schema_violation(
+    let mut violations = require_text(&[
+        RequiredText::new(
             "session_id",
+            &request.session_id,
             "heartbeat.empty_session_id",
             "the heartbeat carries no session id",
             "report the session id pi-panel-bridge derived for this terminal session",
-        ));
-    }
-    if request.cwd.trim().is_empty() {
-        violations.push(schema_violation(
+        ),
+        RequiredText::new(
             "cwd",
+            &request.cwd,
             "heartbeat.empty_cwd",
             "the heartbeat carries no working directory",
             "report the <REPO_ROOT>-normalised directory the unmanaged session runs in",
-        ));
-    }
+        ),
+    ]);
     if request.reported_at_ms <= 0 {
         violations.push(schema_violation(
             "reported_at_ms",
@@ -2081,6 +2127,15 @@ mod tests {
         );
         assert_eq!(body["code"], "no_artifact_subscriber");
         assert_eq!(body["status"], 503);
+        let message = body["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains("RunningLocalIpc::subscribe"),
+            "the hint must point at the subscription the runner is missing: {message:?}"
+        );
+        assert!(
+            !message.contains("  "),
+            "the hint must not carry a broken line wrap: {message:?}"
+        );
 
         // Once a runner subscribes the same submission succeeds.
         let mut subscriber = ipc.server.subscribe();
@@ -2513,21 +2568,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unmanaged_heartbeat_sanitizes_an_absolute_cwd() {
+    async fn unmanaged_heartbeat_sanitizes_the_submitted_payload() {
         let ipc = TestIpc::start().await;
-        let cwd = format!("{}/services/api", ipc.repo_root.display());
 
-        let (status, _) = ipc.post(&heartbeat(1, &cwd)).await;
-        assert_eq!(status, 200);
-        match &ipc.sink.events()[0] {
-            WorkerEvent::AgentHeartbeat(heartbeat) => {
-                assert_eq!(
-                    heartbeat.session_id, "sess-terminal",
-                    "the event is built from scrubbed values"
-                );
-            }
-            other => panic!("unexpected event: {other:?}"),
-        }
+        // `AgentHeartbeatEvent` carries no cwd, so the path can only be observed on the request:
+        // an absolute in-repo directory is normalized (and therefore accepted), while a
+        // private-network fingerprint is rejected before anything reaches the Hub.
+        let cwd = format!("{}/services/api", ipc.repo_root.display());
+        let (status, body) = ipc.post(&heartbeat(1, &cwd)).await;
+        assert_eq!(status, 200, "a plain in-repo cwd is accepted: {body}");
+
+        let (status, body) = ipc
+            .post(&heartbeat(2, "http://10.10.2.5/services/api"))
+            .await;
+        assert_eq!(
+            status, 422,
+            "a private-network cwd must not reach the outbound queue: {body}"
+        );
+        assert_eq!(codes(&body), vec!["sanitizer.private_network_leak"]);
+        assert_eq!(field_paths(&body), vec!["cwd"]);
+        assert_eq!(
+            ipc.sink.events().len(),
+            1,
+            "only the accepted heartbeat is buffered"
+        );
     }
 
     #[tokio::test]
