@@ -28,6 +28,12 @@ use sha2::{Digest, Sha256};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{Row, SqlitePool};
 
+use panel_protocol::domain::{
+    AttentionCard, AttentionResolution, AttentionStatus, ComparisonReport, ProposalBody,
+    RepoBaselineFacts, RequirementBrief, SanitizedRepoFacts,
+};
+use panel_protocol::state::{Stage2SubState, WorkflowStage};
+
 use crate::random_hex;
 
 /// Everything that can go wrong while persisting Hub state.
@@ -39,6 +45,23 @@ pub enum DbError {
     /// The database file could not be opened.
     #[error("database io error: {0}")]
     Io(#[from] std::io::Error),
+    /// A stored JSON column no longer parses back into its `panel-protocol` type.
+    #[error("column `{column}` holds malformed JSON: {source}")]
+    Json {
+        /// The column that failed to parse.
+        column: &'static str,
+        /// The serde diagnostic.
+        #[source]
+        source: serde_json::Error,
+    },
+    /// A stored state column holds a wire name the protocol crate does not know.
+    #[error("column `{column}` holds `{value}`, which is not a known wire state")]
+    CorruptState {
+        /// The column that failed to parse.
+        column: &'static str,
+        /// The unrecognised wire name.
+        value: String,
+    },
 }
 
 impl DbError {
@@ -51,7 +74,7 @@ impl DbError {
             Self::Sql(err) => err
                 .as_database_error()
                 .is_some_and(|db_err| db_err.message().contains("workers.name")),
-            Self::Io(_) => false,
+            Self::Io(_) | Self::Json { .. } | Self::CorruptState { .. } => false,
         }
     }
 }
@@ -308,6 +331,61 @@ pub struct EventIngest {
     pub applied_seq_ids: Vec<u64>,
     /// The `seq_id`s this batch dropped as already applied, ascending.
     pub ignored_seq_ids: Vec<u64>,
+}
+
+/// One bound repository with its Stage 1 baseline cache.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProjectRow {
+    /// Stable project identifier.
+    pub project_id: String,
+    /// Human-facing project name.
+    pub name: String,
+    /// The Worker that owns the repository, when one is bound.
+    pub worker_id: Option<String>,
+    /// The macro stage the project currently sits in.
+    pub current_stage: WorkflowStage,
+    /// The last scanned [`RepoBaselineFacts`], when a Worker has uploaded them.
+    pub baseline_facts: Option<RepoBaselineFacts>,
+    /// The commit those facts were scanned at.
+    pub baseline_commit_sha: Option<String>,
+}
+
+/// One frozen `RequirementBrief` plus where its Stage 2 round stands.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BriefRow {
+    /// The frozen requirement this row tracks.
+    pub brief_id: String,
+    /// Owning project.
+    pub project_id: String,
+    /// The frozen Stage 1 output itself.
+    pub requirement: RequirementBrief,
+    /// Whether Stage 2 skips the blind external proposal.
+    pub fast_track: bool,
+    /// The Stage 2 sub-state the brief is in.
+    pub stage2_substate: Stage2SubState,
+    /// The 1-based Stage 2 round in flight.
+    pub active_round: u32,
+}
+
+/// One `(brief_id, round)` Stage 2 round and the artifacts it has produced so far.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Stage2RoundRow {
+    /// The requirement the round belongs to.
+    pub brief_id: String,
+    /// The 1-based round number.
+    pub round: u32,
+    /// Commit the read-only snapshot worktree was detached at.
+    pub head_commit_sha: Option<String>,
+    /// Stage 2.1 output: the sanitized facts sent to `solution-mcp`.
+    pub repo_facts: Option<SanitizedRepoFacts>,
+    /// Stage 2.1 output: the Worker's own proposal.
+    pub worker_proposal: Option<ProposalBody>,
+    /// The `solution-mcp` job solving this round, when one was submitted.
+    pub mcp_task_id: Option<String>,
+    /// The blind external proposal, once the job succeeded.
+    pub mcp_proposal: Option<ProposalBody>,
+    /// The validated decision package, once Stage 2.3 finished.
+    pub comparison_report: Option<ComparisonReport>,
 }
 
 /// Handle to the Hub's SQLite database.
@@ -743,6 +821,489 @@ impl Db {
             ignored_seq_ids,
         })
     }
+
+    // -- Stage 1 -> Stage 2: projects, briefs, rounds and attention cards --
+    //
+    // Written for `workflow_engine` (M2-T3), which owns the Stage 2 state machine but no SQL: the
+    // engine decides *which* row changes and this module decides *how*, exactly as the Worker
+    // gateway does for the outbox.
+
+    /// Persist a bound repository as a `projects` row and return its `project_id`.
+    pub async fn insert_project(&self, name: &str, worker_id: &str) -> Result<String> {
+        let project_id = format!("project_{}", random_hex(8));
+        sqlx::query(
+            "INSERT INTO projects \
+             (project_id, name, worker_id, current_stage, baseline_facts_json, baseline_commit_sha) \
+             VALUES (?, ?, ?, ?, NULL, NULL)",
+        )
+        .bind(&project_id)
+        .bind(name)
+        .bind(worker_id)
+        .bind(wire(&WorkflowStage::Discuss)?)
+        .execute(&self.pool)
+        .await?;
+        Ok(project_id)
+    }
+
+    /// Load one project with its Stage 1 baseline cache.
+    pub async fn project(&self, project_id: &str) -> Result<Option<ProjectRow>> {
+        let row = sqlx::query(
+            "SELECT project_id, name, worker_id, current_stage, baseline_facts_json, \
+                    baseline_commit_sha \
+             FROM projects WHERE project_id = ?",
+        )
+        .bind(project_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.as_ref().map(project_from_row).transpose()
+    }
+
+    /// Store freshly scanned [`RepoBaselineFacts`] on an existing project.
+    ///
+    /// Returns `false` when no such project is bound, so the caller can reject a baseline upload
+    /// for a project that does not exist rather than silently inventing one.
+    pub async fn record_project_baseline(
+        &self,
+        project_id: &str,
+        facts: &RepoBaselineFacts,
+    ) -> Result<bool> {
+        let facts_json = serde_json::to_string(facts).map_err(|source| DbError::Json {
+            column: "projects.baseline_facts_json",
+            source,
+        })?;
+        let result = sqlx::query(
+            "UPDATE projects SET baseline_facts_json = ?, baseline_commit_sha = ? \
+             WHERE project_id = ?",
+        )
+        .bind(facts_json)
+        .bind(&facts.head_commit_sha)
+        .bind(project_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Move the project to `stage`; the caller has already run the `WorkflowStage` guard.
+    pub async fn set_project_stage(&self, project_id: &str, stage: WorkflowStage) -> Result<()> {
+        sqlx::query("UPDATE projects SET current_stage = ? WHERE project_id = ?")
+            .bind(wire(&stage)?)
+            .bind(project_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Freeze a Stage 1 `RequirementBrief` at the given Stage 2 sub-state and round.
+    pub async fn insert_brief(
+        &self,
+        brief: &RequirementBrief,
+        stage2_substate: &Stage2SubState,
+        active_round: u32,
+    ) -> Result<()> {
+        let requirement_json = serde_json::to_string(brief).map_err(|source| DbError::Json {
+            column: "briefs.requirement_json",
+            source,
+        })?;
+        sqlx::query(
+            "INSERT INTO briefs \
+             (brief_id, project_id, requirement_json, fast_track, stage2_substate, active_round, \
+              frozen_spec_json, acceptance_bundle_json) \
+             VALUES (?, ?, ?, ?, ?, ?, NULL, NULL)",
+        )
+        .bind(&brief.brief_id)
+        .bind(&brief.project_id)
+        .bind(requirement_json)
+        .bind(i64::from(brief.fast_track))
+        .bind(wire(stage2_substate)?)
+        .bind(i64::from(active_round))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Load one frozen brief and where its Stage 2 round stands.
+    pub async fn brief(&self, brief_id: &str) -> Result<Option<BriefRow>> {
+        let row = sqlx::query(
+            "SELECT brief_id, project_id, requirement_json, fast_track, stage2_substate, \
+                    active_round \
+             FROM briefs WHERE brief_id = ?",
+        )
+        .bind(brief_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.as_ref().map(brief_from_row).transpose()
+    }
+
+    /// Compare-and-set the Stage 2 sub-state and active round.
+    ///
+    /// Returns whether this call performed the transition. Stage 2 has several concurrent
+    /// drivers — a Worker event, the `solution-mcp` poller, a Commander decision — so the
+    /// `expected_substate`/`expected_round` predicate is what makes "the first driver wins, every
+    /// later one is a no-op" true, instead of relying on call order.
+    pub async fn transition_brief_stage2(
+        &self,
+        brief_id: &str,
+        expected_substate: Stage2SubState,
+        expected_round: u32,
+        next_substate: Stage2SubState,
+        next_round: u32,
+    ) -> Result<bool> {
+        let result = sqlx::query(
+            "UPDATE briefs SET stage2_substate = ?, active_round = ? \
+             WHERE brief_id = ? AND stage2_substate = ? AND active_round = ?",
+        )
+        .bind(wire(&next_substate)?)
+        .bind(i64::from(next_round))
+        .bind(brief_id)
+        .bind(wire(&expected_substate)?)
+        .bind(i64::from(expected_round))
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Create the `stage2_rounds` row for a round; a re-dispatch of the same round is a no-op.
+    pub async fn start_stage2_round(
+        &self,
+        brief_id: &str,
+        round: u32,
+        head_commit_sha: &str,
+    ) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO stage2_rounds (brief_id, round, head_commit_sha) VALUES (?, ?, ?) \
+             ON CONFLICT (brief_id, round) DO NOTHING",
+        )
+        .bind(brief_id)
+        .bind(i64::from(round))
+        .bind(head_commit_sha)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Record the Stage 2.1 artifacts of `round`: the sanitized facts and the Worker's proposal.
+    pub async fn record_stage2_explore(
+        &self,
+        brief_id: &str,
+        round: u32,
+        head_commit_sha: Option<&str>,
+        repo_facts: &SanitizedRepoFacts,
+        worker_proposal: &ProposalBody,
+    ) -> Result<()> {
+        let facts_json = serde_json::to_string(repo_facts).map_err(|source| DbError::Json {
+            column: "stage2_rounds.repo_facts_json",
+            source,
+        })?;
+        let proposal_json =
+            serde_json::to_string(worker_proposal).map_err(|source| DbError::Json {
+                column: "stage2_rounds.worker_proposal_json",
+                source,
+            })?;
+        sqlx::query(
+            "UPDATE stage2_rounds SET head_commit_sha = COALESCE(?1, head_commit_sha), \
+                    repo_facts_json = ?2, worker_proposal_json = ?3 \
+             WHERE brief_id = ?4 AND round = ?5",
+        )
+        .bind(head_commit_sha)
+        .bind(facts_json)
+        .bind(proposal_json)
+        .bind(brief_id)
+        .bind(i64::from(round))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Record the `solution-mcp` job that is solving `round`.
+    pub async fn record_mcp_task(&self, brief_id: &str, round: u32, task_id: &str) -> Result<()> {
+        sqlx::query("UPDATE stage2_rounds SET mcp_task_id = ? WHERE brief_id = ? AND round = ?")
+            .bind(task_id)
+            .bind(brief_id)
+            .bind(i64::from(round))
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Record the blind `McpProposal` of `round`.
+    pub async fn record_mcp_proposal(
+        &self,
+        brief_id: &str,
+        round: u32,
+        mcp_proposal: &ProposalBody,
+    ) -> Result<()> {
+        let proposal_json =
+            serde_json::to_string(mcp_proposal).map_err(|source| DbError::Json {
+                column: "stage2_rounds.mcp_proposal_json",
+                source,
+            })?;
+        sqlx::query(
+            "UPDATE stage2_rounds SET mcp_proposal_json = ? WHERE brief_id = ? AND round = ?",
+        )
+        .bind(proposal_json)
+        .bind(brief_id)
+        .bind(i64::from(round))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Record the validated `ComparisonReport` of `round`.
+    pub async fn record_comparison_report(
+        &self,
+        brief_id: &str,
+        round: u32,
+        report: &ComparisonReport,
+    ) -> Result<()> {
+        let report_json = serde_json::to_string(report).map_err(|source| DbError::Json {
+            column: "stage2_rounds.comparison_report_json",
+            source,
+        })?;
+        sqlx::query(
+            "UPDATE stage2_rounds SET comparison_report_json = ? \
+             WHERE brief_id = ? AND round = ?",
+        )
+        .bind(report_json)
+        .bind(brief_id)
+        .bind(i64::from(round))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Load one `(brief_id, round)` Stage 2 round with whatever artifacts it has produced.
+    pub async fn stage2_round(&self, brief_id: &str, round: u32) -> Result<Option<Stage2RoundRow>> {
+        let row = sqlx::query(
+            "SELECT brief_id, round, head_commit_sha, repo_facts_json, worker_proposal_json, \
+                    mcp_task_id, mcp_proposal_json, comparison_report_json \
+             FROM stage2_rounds WHERE brief_id = ? AND round = ?",
+        )
+        .bind(brief_id)
+        .bind(i64::from(round))
+        .fetch_optional(&self.pool)
+        .await?;
+        row.as_ref().map(round_from_row).transpose()
+    }
+
+    /// Insert an `Open` attention card.
+    ///
+    /// `payload_json` carries the whole M1 [`AttentionCard`], so the Web API can render the
+    /// question, its options and its priority factors without a join; the typed columns beside it
+    /// are what the inbox ranks and filters on.
+    pub async fn insert_attention_card(&self, card: &AttentionCard) -> Result<()> {
+        let payload_json = serde_json::to_string(card).map_err(|source| DbError::Json {
+            column: "attention_cards.payload_json",
+            source,
+        })?;
+        sqlx::query(
+            "INSERT INTO attention_cards \
+             (card_id, project_id, brief_id, round, ticket_id, kind, tier, \
+              downstream_blocked_count, priority_score, batch_group_id, payload_json, \
+              resolution_json, status, created_at_ms, resolved_at_ms) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, NULL)",
+        )
+        .bind(&card.card_id)
+        .bind(&card.project_id)
+        .bind(&card.brief_id)
+        .bind(card.proposal_round.map(i64::from))
+        .bind(&card.ticket_id)
+        .bind(wire(&card.kind)?)
+        .bind(wire(&card.tier)?)
+        .bind(i64::from(card.priority.downstream_blocked_count))
+        .bind(card.priority_score)
+        .bind(&card.batch_group_id)
+        .bind(payload_json)
+        .bind(wire(&card.status)?)
+        .bind(card.created_at_ms)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Load one attention card, or `None` when the identifier is unknown.
+    pub async fn attention_card(&self, card_id: &str) -> Result<Option<AttentionCard>> {
+        let row = sqlx::query(
+            "SELECT payload_json, status, resolved_at_ms FROM attention_cards WHERE card_id = ?",
+        )
+        .bind(card_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.as_ref().map(card_from_row).transpose()
+    }
+
+    /// Every attention card of one Stage 2 round, oldest first.
+    pub async fn attention_cards(&self, brief_id: &str, round: u32) -> Result<Vec<AttentionCard>> {
+        let rows = sqlx::query(
+            "SELECT payload_json, status, resolved_at_ms FROM attention_cards \
+             WHERE brief_id = ? AND round = ? ORDER BY created_at_ms ASC, card_id ASC",
+        )
+        .bind(brief_id)
+        .bind(i64::from(round))
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(card_from_row).collect()
+    }
+
+    /// Mark one card `Resolved` with the Commander's decision. Returns whether it was `Open`.
+    pub async fn resolve_attention_card(
+        &self,
+        card_id: &str,
+        resolution: &AttentionResolution,
+        resolved_at_ms: i64,
+    ) -> Result<bool> {
+        let resolution_json =
+            serde_json::to_string(resolution).map_err(|source| DbError::Json {
+                column: "attention_cards.resolution_json",
+                source,
+            })?;
+        let result = sqlx::query(
+            "UPDATE attention_cards SET status = ?, resolution_json = ?, resolved_at_ms = ? \
+             WHERE card_id = ? AND status = ?",
+        )
+        .bind(wire(&AttentionStatus::Resolved)?)
+        .bind(resolution_json)
+        .bind(resolved_at_ms)
+        .bind(card_id)
+        .bind(wire(&AttentionStatus::Open)?)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Mark every `Open` card of one Stage 2 round `Superseded`; returns how many.
+    ///
+    /// This is the `round + 1` cleanup rule from `GLOSSARY.md` §2: a decision request that belongs
+    /// to an obsolete round must leave the Attention Inbox the moment the new round starts, so no
+    /// Commander ever decides a stale package.
+    pub async fn supersede_attention_cards(
+        &self,
+        brief_id: &str,
+        round: u32,
+        resolved_at_ms: i64,
+    ) -> Result<u64> {
+        let result = sqlx::query(
+            "UPDATE attention_cards SET status = ?, resolved_at_ms = ? \
+             WHERE brief_id = ? AND round = ? AND status = ?",
+        )
+        .bind(wire(&AttentionStatus::Superseded)?)
+        .bind(resolved_at_ms)
+        .bind(brief_id)
+        .bind(i64::from(round))
+        .bind(wire(&AttentionStatus::Open)?)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected())
+    }
+}
+
+/// Serialise a protocol enum to the wire name its column stores.
+///
+/// The `panel-protocol` enums are the single source of truth for these spellings, so the Hub never
+/// hard-codes `"worker_exploring"` in SQL.
+fn wire<T: serde::Serialize>(value: &T) -> Result<String> {
+    match serde_json::to_value(value) {
+        Ok(serde_json::Value::String(name)) => Ok(name),
+        Ok(other) => Err(DbError::CorruptState {
+            column: "state",
+            value: other.to_string(),
+        }),
+        Err(source) => Err(DbError::Json {
+            column: "state",
+            source,
+        }),
+    }
+}
+
+/// Parse a stored wire name back into its protocol enum.
+fn from_wire<T: serde::de::DeserializeOwned>(column: &'static str, value: &str) -> Result<T> {
+    serde_json::from_value(serde_json::Value::String(value.to_string())).map_err(|_| {
+        DbError::CorruptState {
+            column,
+            value: value.to_string(),
+        }
+    })
+}
+
+/// Parse a stored JSON column, naming the column in the error.
+fn json_column<T: serde::de::DeserializeOwned>(column: &'static str, raw: &str) -> Result<T> {
+    serde_json::from_str(raw).map_err(|source| DbError::Json { column, source })
+}
+
+/// Parse an optional JSON column.
+fn optional_json_column<T: serde::de::DeserializeOwned>(
+    column: &'static str,
+    raw: Option<String>,
+) -> Result<Option<T>> {
+    match raw {
+        Some(raw) => json_column(column, &raw).map(Some),
+        None => Ok(None),
+    }
+}
+
+fn project_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<ProjectRow> {
+    Ok(ProjectRow {
+        project_id: row.get("project_id"),
+        name: row.get("name"),
+        worker_id: row.get("worker_id"),
+        current_stage: from_wire(
+            "projects.current_stage",
+            &row.get::<String, _>("current_stage"),
+        )?,
+        baseline_facts: optional_json_column(
+            "projects.baseline_facts_json",
+            row.get("baseline_facts_json"),
+        )?,
+        baseline_commit_sha: row.get("baseline_commit_sha"),
+    })
+}
+
+fn brief_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<BriefRow> {
+    let requirement_json: String = row.get("requirement_json");
+    Ok(BriefRow {
+        brief_id: row.get("brief_id"),
+        project_id: row.get("project_id"),
+        requirement: json_column("briefs.requirement_json", &requirement_json)?,
+        fast_track: row.get::<i64, _>("fast_track") != 0,
+        stage2_substate: from_wire(
+            "briefs.stage2_substate",
+            &row.get::<String, _>("stage2_substate"),
+        )?,
+        active_round: row.get::<i64, _>("active_round").max(0) as u32,
+    })
+}
+
+fn round_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<Stage2RoundRow> {
+    Ok(Stage2RoundRow {
+        brief_id: row.get("brief_id"),
+        round: row.get::<i64, _>("round").max(0) as u32,
+        head_commit_sha: row.get("head_commit_sha"),
+        repo_facts: optional_json_column(
+            "stage2_rounds.repo_facts_json",
+            row.get("repo_facts_json"),
+        )?,
+        worker_proposal: optional_json_column(
+            "stage2_rounds.worker_proposal_json",
+            row.get("worker_proposal_json"),
+        )?,
+        mcp_task_id: row.get("mcp_task_id"),
+        mcp_proposal: optional_json_column(
+            "stage2_rounds.mcp_proposal_json",
+            row.get("mcp_proposal_json"),
+        )?,
+        comparison_report: optional_json_column(
+            "stage2_rounds.comparison_report_json",
+            row.get("comparison_report_json"),
+        )?,
+    })
+}
+
+fn card_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<AttentionCard> {
+    let payload_json: String = row.get("payload_json");
+    let mut card: AttentionCard = json_column("attention_cards.payload_json", &payload_json)?;
+    // The typed columns are the lifecycle truth: `payload_json` is the card as it was created.
+    card.status = from_wire("attention_cards.status", &row.get::<String, _>("status"))?;
+    card.resolved_at_ms = row.get("resolved_at_ms");
+    Ok(card)
 }
 
 fn worker_from_row(row: &sqlx::sqlite::SqliteRow) -> WorkerRow {
@@ -843,6 +1404,261 @@ mod tests {
                 .is_some_and(|row| row.user_id == user),
             "re-running init must not drop rows"
         );
+    }
+
+    async fn stage2_db() -> (tempfile::TempDir, Db, String) {
+        let (dir, db) = temp_db().await;
+        let worker_id = db
+            .insert_worker("work-wsl-01", "digest")
+            .await
+            .expect("register worker");
+        (dir, db, worker_id)
+    }
+
+    fn brief_fixture(project_id: &str) -> RequirementBrief {
+        RequirementBrief {
+            project_id: project_id.to_string(),
+            brief_id: "brief-1".to_string(),
+            title: "Stage 2".to_string(),
+            goal: "prove the storage seam".to_string(),
+            target_modules: vec!["<REPO_ROOT>/crates/panel-hub".to_string()],
+            constraints: vec![],
+            fast_track: false,
+            created_at_ms: 1,
+        }
+    }
+
+    fn card_fixture(brief_id: &str, round: u32, card_id: &str) -> AttentionCard {
+        AttentionCard {
+            card_id: card_id.to_string(),
+            project_id: "project-1".to_string(),
+            brief_id: brief_id.to_string(),
+            proposal_round: Some(round),
+            ticket_id: None,
+            kind: panel_protocol::domain::AttentionKind::Stage2SpecGate,
+            tier: panel_protocol::domain::AttentionTier::TierTwo,
+            status: AttentionStatus::Open,
+            title: "gate".to_string(),
+            question: "approve?".to_string(),
+            options: vec![panel_protocol::domain::AttentionOption {
+                option_id: "approve_and_freeze".to_string(),
+                label: "Approve".to_string(),
+                description: "freeze".to_string(),
+            }],
+            priority: panel_protocol::domain::AttentionPriorityFactors {
+                downstream_blocked_count: 4,
+                stage_weight: 2.0,
+                quick_win_speed: 0.5,
+                business_priority: 0.0,
+                wait_age_ms: 0,
+            },
+            priority_score: 0.0,
+            batch_group_id: None,
+            created_at_ms: 1,
+            resolved_at_ms: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_brief_round_trips_with_its_stage2_substate() {
+        let (_dir, db, worker_id) = stage2_db().await;
+        let project_id = db
+            .insert_project("panel", &worker_id)
+            .await
+            .expect("project");
+        let mut brief = brief_fixture(&project_id);
+        brief.fast_track = true;
+        db.insert_brief(&brief, &Stage2SubState::WorkerExploring, 1)
+            .await
+            .expect("freeze");
+
+        let row = db
+            .brief(&brief.brief_id)
+            .await
+            .expect("load")
+            .expect("the brief exists");
+        assert_eq!(row.requirement, brief);
+        assert!(row.fast_track);
+        assert_eq!(row.stage2_substate, Stage2SubState::WorkerExploring);
+        assert_eq!(row.active_round, 1);
+        assert!(db.brief("brief-unknown").await.expect("load").is_none());
+    }
+
+    #[tokio::test]
+    async fn the_stage2_transition_is_a_compare_and_set() {
+        let (_dir, db, worker_id) = stage2_db().await;
+        let project_id = db
+            .insert_project("panel", &worker_id)
+            .await
+            .expect("project");
+        let brief = brief_fixture(&project_id);
+        db.insert_brief(&brief, &Stage2SubState::WorkerExploring, 1)
+            .await
+            .expect("freeze");
+
+        assert!(db
+            .transition_brief_stage2(
+                &brief.brief_id,
+                Stage2SubState::WorkerExploring,
+                1,
+                Stage2SubState::McpSolving,
+                1,
+            )
+            .await
+            .expect("first transition"));
+        // A second driver that read the same row must lose, not replay the transition.
+        assert!(!db
+            .transition_brief_stage2(
+                &brief.brief_id,
+                Stage2SubState::WorkerExploring,
+                1,
+                Stage2SubState::WaitDecision,
+                1,
+            )
+            .await
+            .expect("second transition"));
+
+        let row = db
+            .brief(&brief.brief_id)
+            .await
+            .expect("load")
+            .expect("exists");
+        assert_eq!(row.stage2_substate, Stage2SubState::McpSolving);
+        assert_eq!(row.active_round, 1);
+    }
+
+    #[tokio::test]
+    async fn superseding_a_round_retires_only_its_open_cards() {
+        let (_dir, db, worker_id) = stage2_db().await;
+        let project_id = db
+            .insert_project("panel", &worker_id)
+            .await
+            .expect("project");
+        let brief = brief_fixture(&project_id);
+        db.insert_brief(&brief, &Stage2SubState::WaitDecision, 1)
+            .await
+            .expect("freeze");
+        db.insert_attention_card(&card_fixture(&brief.brief_id, 1, "card_a"))
+            .await
+            .expect("first card");
+        db.insert_attention_card(&card_fixture(&brief.brief_id, 1, "card_b"))
+            .await
+            .expect("second card");
+        db.insert_attention_card(&card_fixture(&brief.brief_id, 2, "card_c"))
+            .await
+            .expect("next round's card");
+
+        let superseded = db
+            .supersede_attention_cards(&brief.brief_id, 1, 99)
+            .await
+            .expect("supersede");
+        assert_eq!(superseded, 2, "both open cards of round 1");
+
+        let round_one = db.attention_cards(&brief.brief_id, 1).await.expect("cards");
+        assert!(round_one
+            .iter()
+            .all(|card| card.status == AttentionStatus::Superseded
+                && card.resolved_at_ms == Some(99)));
+        let round_two = db.attention_cards(&brief.brief_id, 2).await.expect("cards");
+        assert_eq!(
+            round_two[0].status,
+            AttentionStatus::Open,
+            "round 2 is untouched"
+        );
+        assert_eq!(
+            round_two[0].priority.downstream_blocked_count, 4,
+            "the typed columns survive the payload round trip"
+        );
+        assert_eq!(
+            round_two[0].options[0].option_id, "approve_and_freeze",
+            "the card's options survive too"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_resolved_card_keeps_its_resolution() {
+        let (_dir, db, worker_id) = stage2_db().await;
+        let project_id = db
+            .insert_project("panel", &worker_id)
+            .await
+            .expect("project");
+        let brief = brief_fixture(&project_id);
+        db.insert_brief(&brief, &Stage2SubState::WaitDecision, 1)
+            .await
+            .expect("freeze");
+        db.insert_attention_card(&card_fixture(&brief.brief_id, 1, "card_a"))
+            .await
+            .expect("card");
+
+        let resolution = AttentionResolution {
+            card_id: "card_a".to_string(),
+            resolution_kind: panel_protocol::domain::AttentionResolutionKind::Resolved,
+            chosen_option_id: Some("approve_and_freeze".to_string()),
+            open_question_answers: vec![],
+            note: "ship it".to_string(),
+            resolved_by: "commander".to_string(),
+            resolved_at_ms: 42,
+        };
+        assert!(db
+            .resolve_attention_card("card_a", &resolution, 42)
+            .await
+            .expect("resolve"));
+        assert!(
+            !db.resolve_attention_card("card_a", &resolution, 43)
+                .await
+                .expect("resolve twice"),
+            "a card is resolved exactly once"
+        );
+
+        let card = db
+            .attention_card("card_a")
+            .await
+            .expect("load")
+            .expect("the card exists");
+        assert_eq!(card.status, AttentionStatus::Resolved);
+        assert_eq!(card.resolved_at_ms, Some(42));
+    }
+
+    #[tokio::test]
+    async fn a_stage2_round_accumulates_its_artifacts() {
+        let (_dir, db, worker_id) = stage2_db().await;
+        let project_id = db
+            .insert_project("panel", &worker_id)
+            .await
+            .expect("project");
+        let brief = brief_fixture(&project_id);
+        db.insert_brief(&brief, &Stage2SubState::WorkerExploring, 1)
+            .await
+            .expect("freeze");
+        db.start_stage2_round(&brief.brief_id, 1, "c41031e")
+            .await
+            .expect("start round");
+        db.start_stage2_round(&brief.brief_id, 1, "ignored")
+            .await
+            .expect("starting a round twice is a no-op");
+
+        let empty = db
+            .stage2_round(&brief.brief_id, 1)
+            .await
+            .expect("load")
+            .expect("the round exists");
+        assert_eq!(empty.head_commit_sha.as_deref(), Some("c41031e"));
+        assert!(empty.worker_proposal.is_none());
+
+        db.record_mcp_task(&brief.brief_id, 1, "task_1")
+            .await
+            .expect("record the job");
+        let row = db
+            .stage2_round(&brief.brief_id, 1)
+            .await
+            .expect("load")
+            .expect("the round exists");
+        assert_eq!(row.mcp_task_id.as_deref(), Some("task_1"));
+        assert!(db
+            .stage2_round(&brief.brief_id, 9)
+            .await
+            .expect("load")
+            .is_none());
     }
 
     #[tokio::test]
