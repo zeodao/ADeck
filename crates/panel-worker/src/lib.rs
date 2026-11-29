@@ -22,9 +22,15 @@
 //!   JSONL stream is the only lifecycle source for those sessions, so the L1 `pi-panel-bridge`
 //!   extension stays silent for them (see `docs/specs/m6-agent-plugins.md` §1 and `GLOSSARY.md`).
 //!
+//! * [`worktree_mgr`] — the Git worktree lifecycle: the WSL `/mnt/[a-z]` performance guard, the
+//!   detached `chmod -R a-w` read-only snapshot Stage 2 runs in, and Stage 3 ticket worktrees.
+//! * [`explore_compare_runner`] — executes Stage 2.1 (`Stage2RoundKind::Explore`) and Stage 2.3
+//!   (`Stage2RoundKind::Compare`) inside such a snapshot and queues the scrubbed completion event.
+//!
 //! The read-only-exploration profile is a *process-level* guarantee: `Stage2ReadOnly` spawns `pi`
 //! with `--tools read,grep,find,ls`, so `bash`, `edit`, and `write` do not exist inside the child
-//! at all rather than being denied by a prompt.
+//! at all rather than being denied by a prompt. Inside a Stage 2 snapshot the checkout is `chmod -R
+//! a-w` as well, so even a tool that does write hits the OS's `EACCES`.
 //!
 //! Vocabulary follows `GLOSSARY.md` §5: a payload leaving the workstation passes through
 //! `Sanitizer::scrub_and_validate`, and repository paths travel as `<REPO_ROOT>/…`.
@@ -43,6 +49,12 @@
 //! drivers::PiDriver           `pi --mode rpc` command line, env, and supervision
 //! drivers::ManagedAgentSession trait: prompt, feedback, abort, subscribe to telemetry
 //! drivers::AgentTelemetryEvent typed stdout JSONL events broadcast to subscribers
+//!
+//! worktree_mgr::WorktreeManager          where worktrees live (``~/.panel/worktrees``)
+//! worktree_mgr::ReadOnlyWorktreeGuard    one Stage 2 snapshot: `chmod -R a-w`, restore, remove
+//! worktree_mgr::WslMountWarning          the structured `/mnt/<drive>` performance warning
+//! explore_compare_runner::ExploreCompareRunner  Stage 2.1/2.3 execution loop
+//! explore_compare_runner::Stage2RunRequest      one round: kind, brief, round, HEAD, prompt
 //! ```
 
 #![forbid(unsafe_code)]
@@ -53,11 +65,17 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub mod baseline_scanner;
 pub mod drivers;
+pub mod explore_compare_runner;
 pub mod hub_link;
 pub mod local_ipc;
 pub mod sanitizer;
+pub mod worktree_mgr;
 
 pub use baseline_scanner::{BaselineScanError, BaselineScanner};
+pub use explore_compare_runner::{
+    ExploreCompareRunner, Stage2IpcEndpoint, Stage2RoundKind, Stage2RunError, Stage2RunOutcome,
+    Stage2RunRequest, DEFAULT_STAGE2_TIMEOUT,
+};
 pub use hub_link::{
     backoff_delay, EmitOutcome, HubLink, HubLinkConfig, HubLinkError, HubLinkState,
     OutboundEventQueue, OutboundEventSink, ProxyConfig, WorkerGatewayEndpoints,
@@ -68,6 +86,10 @@ pub use local_ipc::{
 pub use sanitizer::{
     Sanitizer, SanitizerConfig, SanitizerError, SanitizerViolation, DEFAULT_MAX_IMPL_LINES,
     HOME_PLACEHOLDER, REPO_ROOT_PLACEHOLDER,
+};
+pub use worktree_mgr::{
+    detect_wsl_mnt_path, is_wsl_mnt_path, ReadOnlyWorktreeGuard, TicketWorktreeGuard,
+    WorktreeError, WorktreeManager, WslMountWarning,
 };
 
 /// The `~/.panel` directory the daemon owns (state database, IPC token, worktrees).
