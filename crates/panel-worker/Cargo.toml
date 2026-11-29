@@ -1,0 +1,25 @@
+[package]
+name = "panel-worker"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Work PC daemon: the L2 managed agent driver layer that spawns and supervises `pi --mode rpc` sessions"
+publish = false
+
+[dependencies]
+# The L2 driver emits `panel-protocol` run states for the telemetry it parses, so the contract
+# crate owns the vocabulary rather than this crate inventing a parallel one.
+panel-protocol = { path = "../panel-protocol" }
+async-trait = "0.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["io-util", "macros", "process", "rt", "sync", "time"] }
+
+[target.'cfg(unix)'.dependencies]
+# Process-group signalling. `nix` is a safe wrapper, which keeps this crate free of `unsafe`.
+nix = { version = "0.29", features = ["signal"] }
+
+[dev-dependencies]
+tempfile = "3"
