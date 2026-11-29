@@ -1,0 +1,9 @@
+{
+  "name": "panel",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Multi-Agent Control Plane — TypeScript workspace root (see pnpm-workspace.yaml)",
+  "workspaces": [
+    "packages/*"
+  ]
+}
