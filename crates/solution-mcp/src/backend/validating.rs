@@ -1,6 +1,6 @@
 //! The single-retry schema self-repair wrapper every backend response passes through.
 //!
-//! A large model or a Python SDK run occasionally emits damaged JSON or silently drops the
+//! A large model occasionally emits damaged JSON or silently drops the
 //! `assumptions` list. `panel-hub` cannot tell a damaged proposal from a bad one, and a Stage 2.3
 //! reality check on an unclassified premise is worthless, so acceptance is decided here rather
 //! than downstream:

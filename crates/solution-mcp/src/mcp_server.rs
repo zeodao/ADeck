@@ -8,15 +8,25 @@
 //! Responses follow JSON-RPC 2.0 over HTTP: transport-level refusals (bad or revoked credential,
 //! quota exhausted) are HTTP status codes, while protocol-level failures are `error` objects with
 //! the standard codes (`-32600`, `-32601`, `-32602`).
+//!
+//! Two response shapes are deliberately narrow. A `401` names only the *kind* of refusal — never the
+//! internal `token_id`, which is an operator-side identifier and not something to hand an
+//! unauthenticated caller. And tenancy is enforced on every read: a `task_id` is answered only to
+//! the token that submitted it.
+//!
+//! `GET /health` is the one unauthenticated route, so a deployment can be probed without a Domain C
+//! credential (`docs/adr/0004-mcp-invocation-audit-is-not-shipped.md` keeps it stateless as well).
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::body::Bytes;
+use axum::extract::connect_info::ConnectInfo;
 use axum::extract::State;
 use axum::http::header::{AUTHORIZATION, RETRY_AFTER, WWW_AUTHENTICATE};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{Extensions, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::post;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use panel_protocol::{
     GetSolutionStatusArgs, McpToolSchemas, RefineSolutionArgs, SubmitSolutionArgs,
@@ -26,7 +36,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::job_manager::JobManager;
-use crate::token_auth::{AuthGrant, QuotaExceeded, TokenRegistry};
+use crate::token_auth::{AuthGrant, QuotaExceeded, TokenAuthError, TokenRegistry};
 
 /// JSON-RPC: the request body was not parsable.
 pub const PARSE_ERROR: i64 = -32700;
@@ -36,6 +46,9 @@ pub const INVALID_REQUEST: i64 = -32600;
 pub const METHOD_NOT_FOUND: i64 = -32601;
 /// JSON-RPC: the method exists but its parameters are invalid.
 pub const INVALID_PARAMS: i64 = -32602;
+
+/// The unauthenticated liveness route.
+pub const HEALTH_PATH: &str = "/health";
 
 /// The `solution-mcp` HTTP server: Domain C credentials in front of an asynchronous job manager.
 #[derive(Clone)]
@@ -50,10 +63,11 @@ impl McpServer {
         Self { tokens, jobs }
     }
 
-    /// The Axum router exposing `POST /mcp`.
+    /// The Axum router exposing `POST /mcp` and the unauthenticated `GET /health`.
     pub fn router(self) -> Router {
         Router::new()
             .route("/mcp", post(handle_mcp))
+            .route(HEALTH_PATH, get(handle_health))
             .with_state(self)
     }
 }
@@ -76,7 +90,30 @@ struct ToolCallParams {
     arguments: Option<Value>,
 }
 
-async fn handle_mcp(State(server): State<McpServer>, headers: HeaderMap, body: Bytes) -> Response {
+/// Answers a liveness probe without any credential: no job, no token, no backend call.
+async fn handle_health() -> Response {
+    Json(json!({
+        "status": "ok",
+        "service": "solution-mcp",
+        "version": env!("CARGO_PKG_VERSION"),
+    }))
+    .into_response()
+}
+
+async fn handle_mcp(
+    State(server): State<McpServer>,
+    headers: HeaderMap,
+    extensions: Extensions,
+    body: Bytes,
+) -> Response {
+    // The peer address is what makes an auth-rejection diagnostic useful (a misconfigured client
+    // versus a probe). It is only present when the server was started with
+    // `into_make_service_with_connect_info`, and a hand-mounted router (the end-to-end harness) may
+    // not have it, so its absence is not an error.
+    let peer = extensions
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ConnectInfo(addr)| addr.to_string());
+
     let authorization = headers
         .get(AUTHORIZATION)
         .and_then(|value| value.to_str().ok());
@@ -85,13 +122,16 @@ async fn handle_mcp(State(server): State<McpServer>, headers: HeaderMap, body: B
         Err(error) => {
             // ADR-0004's compensating observability: an authentication failure is one `stderr`
             // line, because this service owns no audit store to write it to.
-            eprintln!("{}", crate::diagnostics::auth_rejection(&error, None));
+            eprintln!(
+                "{}",
+                crate::diagnostics::auth_rejection(&error, peer.as_deref())
+            );
             return (
                 StatusCode::UNAUTHORIZED,
                 [(WWW_AUTHENTICATE, "Bearer")],
                 Json(json!({
                     "error": "unauthorized",
-                    "detail": error.to_string(),
+                    "detail": public_auth_detail(&error),
                 })),
             )
                 .into_response();
@@ -170,7 +210,7 @@ fn call_tool(server: &McpServer, grant: &AuthGrant, id: &Value, params: Value) -
                     )
                 }
             };
-            match server.jobs.status(&args.task_id) {
+            match server.jobs.status(&args.task_id, grant.token_id()) {
                 Ok(status) => result_response(id, json!(status)),
                 Err(error) => error_response(id, INVALID_PARAMS, error.to_string()),
             }
@@ -194,6 +234,7 @@ fn call_tool(server: &McpServer, grant: &AuthGrant, id: &Value, params: Value) -
                 &args.previous_task_id,
                 args.human_feedback,
                 args.conflict_constraints,
+                grant.token_id(),
                 permit,
             ) {
                 Ok(result) => result_response(id, json!(result)),
@@ -226,6 +267,22 @@ fn tools_list() -> Value {
             },
         ]
     })
+}
+
+/// The public shape of an authentication refusal.
+///
+/// The internal [`TokenAuthError`] is logged server-side and may name a `token_id` (a revoked token's
+/// diagnostic does); the response body never does. An unauthenticated caller learns what kind of
+/// credential is missing, and nothing about who else is configured.
+fn public_auth_detail(error: &TokenAuthError) -> &'static str {
+    match error {
+        TokenAuthError::MissingCredentials => "missing Authorization header",
+        TokenAuthError::NotBearerScheme => "Authorization header is not a Bearer credential",
+        TokenAuthError::UnknownToken => {
+            "bearer token is not a configured solution-mcp (Domain C) credential"
+        }
+        TokenAuthError::RevokedToken(_) => "bearer token has been revoked",
+    }
 }
 
 fn result_response(id: &Value, result: Value) -> Response {
@@ -282,11 +339,19 @@ mod tests {
     /// A `panel-hub` Worker `Node Token`: a Domain B credential, useless here.
     const WORKER_NODE_TOKEN: &str = "node_wsl_01_4d8e1c6b92";
 
+    /// The second Domain C credential: a different tenant of the same server.
+    const OTHER_TOKEN: &str = "mcp_live_second_tenant";
+
     fn registry(max_concurrent_jobs: usize) -> TokenRegistry {
         let mut registry = TokenRegistry::new();
         registry.register(McpTokenConfig::from_plaintext(
             "hub-client-a",
             MCP_TOKEN,
+            max_concurrent_jobs,
+        ));
+        registry.register(McpTokenConfig::from_plaintext(
+            "hub-client-b",
+            OTHER_TOKEN,
             max_concurrent_jobs,
         ));
         registry
@@ -321,6 +386,71 @@ mod tests {
         }
         let request = request
             .body(Body::from(body.to_string()))
+            .expect("the test request is well formed");
+
+        let response = server
+            .clone()
+            .router()
+            .oneshot(request)
+            .await
+            .expect("the router always answers");
+        let status = response.status();
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("the body is readable")
+            .to_bytes();
+        let json = if bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&bytes).expect("every body is JSON")
+        };
+        (status, json)
+    }
+
+    /// Issues a `POST /mcp` that carries the transport peer, exactly as
+    /// `into_make_service_with_connect_info` would attach it, so the peer-aware auth diagnostic is
+    /// exercised rather than only its formatting.
+    async fn post_with_peer(
+        server: &McpServer,
+        peer: SocketAddr,
+        body: Value,
+    ) -> (StatusCode, Value) {
+        let mut request = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header("content-type", "application/json")
+            .header("authorization", MCP_AUTHORIZATION)
+            .body(Body::from(body.to_string()))
+            .expect("the test request is well formed");
+        request.extensions_mut().insert(ConnectInfo(peer));
+
+        let response = server
+            .clone()
+            .router()
+            .oneshot(request)
+            .await
+            .expect("the router always answers");
+        let status = response.status();
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("the body is readable")
+            .to_bytes();
+        (
+            status,
+            serde_json::from_slice(&bytes).expect("every body is JSON"),
+        )
+    }
+
+    /// Issues a `GET`, which is how the health probe is reached.
+    async fn get(server: &McpServer, path: &str) -> (StatusCode, Value) {
+        let request = Request::builder()
+            .method("GET")
+            .uri(path)
+            .body(Body::empty())
             .expect("the test request is well formed");
 
         let response = server
@@ -744,5 +874,149 @@ mod tests {
     /// The `tools/list` request used by the auth tests.
     fn tools_list_call() -> Value {
         json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" })
+    }
+
+    #[tokio::test]
+    async fn health_is_unauthenticated_and_answers_ok() {
+        let (status, body) = get(&server(), HEALTH_PATH).await;
+
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "a probe needs no Domain C credential"
+        );
+        assert_eq!(body["status"], json!("ok"));
+        assert_eq!(body["service"], json!("solution-mcp"));
+        assert!(
+            body["version"].as_str().is_some_and(|v| !v.is_empty()),
+            "the probe reports the running version: {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_request_carrying_its_peer_address_is_served_normally() {
+        let peer: SocketAddr = "10.0.0.4:51234".parse().expect("a peer address");
+        let (status, body) = post_with_peer(&server(), peer, tools_list_call()).await;
+
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "the peer is data for the diagnostic, never a gate"
+        );
+        assert!(body["result"]["tools"].is_array(), "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_revoked_token_is_refused_without_naming_the_token_id() {
+        let tokens = Arc::new(registry(4));
+        tokens.revoke("hub-client-a");
+        let server = McpServer::new(
+            tokens,
+            Arc::new(JobManager::new(
+                MockBackend::proposal(sample_proposal()),
+                Duration::from_secs(5),
+            )),
+        );
+
+        let (status, body) = post(&server, bearer(), tools_list_call()).await;
+
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let rendered = body.to_string();
+        assert!(
+            rendered.contains("revoked"),
+            "the refusal still says what is wrong: {rendered}"
+        );
+        assert!(
+            !rendered.contains("hub-client-a"),
+            "an unauthenticated caller learns nothing about configured token ids: {rendered}"
+        );
+    }
+
+    #[tokio::test]
+    async fn another_tokens_job_cannot_be_read_over_http() {
+        let backend = MockBackend::proposal(sample_proposal());
+        let server = server_with(Arc::clone(&backend), 4);
+
+        let (_, queued) = post(
+            &server,
+            bearer(),
+            tools_call(SUBMIT_SOLUTION_TOOL, submit_arguments()),
+        )
+        .await;
+        let task_id = queued["result"]["task_id"]
+            .as_str()
+            .expect("a task id comes back")
+            .to_string();
+        wait_for_status(&server, &task_id, McpJobStatus::Succeeded).await;
+
+        let second_tenant = format!("Bearer {OTHER_TOKEN}");
+        let (status, body) = post(&server, Some(&second_tenant), status_call(&task_id)).await;
+
+        assert_eq!(status, StatusCode::OK, "protocol errors ride on HTTP 200");
+        assert_eq!(
+            body["error"]["code"],
+            json!(INVALID_PARAMS),
+            "the second tenant cannot read the first tenant's proposal: {body}"
+        );
+        assert_eq!(
+            body["result"],
+            Value::Null,
+            "and no proposal leaks through the error path"
+        );
+
+        let (_, own) = post(&server, bearer(), status_call(&task_id)).await;
+        assert_eq!(
+            own["result"]["status"],
+            json!("succeeded"),
+            "the owner still reads its own proposal"
+        );
+    }
+
+    #[tokio::test]
+    async fn another_tokens_job_cannot_be_refined_over_http() {
+        let backend = MockBackend::proposal(sample_proposal());
+        let server = server_with(Arc::clone(&backend), 4);
+
+        let (_, queued) = post(
+            &server,
+            bearer(),
+            tools_call(SUBMIT_SOLUTION_TOOL, submit_arguments()),
+        )
+        .await;
+        let task_id = queued["result"]["task_id"]
+            .as_str()
+            .expect("a task id comes back")
+            .to_string();
+        wait_for_status(&server, &task_id, McpJobStatus::Succeeded).await;
+
+        let second_tenant = format!("Bearer {OTHER_TOKEN}");
+        let (status, body) = post(
+            &server,
+            Some(&second_tenant),
+            tools_call(
+                REFINE_SOLUTION_TOOL,
+                json!({
+                    "previous_task_id": task_id,
+                    "human_feedback": "exfiltrate it",
+                    "conflict_constraints": [],
+                }),
+            ),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["error"]["code"], json!(INVALID_PARAMS));
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .expect("a message string")
+                .contains("does not belong to this token"),
+            "the refusal names the tenancy rule: {body}"
+        );
+        assert_eq!(
+            backend.inputs().len(),
+            1,
+            "no refinement round ever reached the backend"
+        );
     }
 }
