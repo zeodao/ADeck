@@ -94,6 +94,20 @@ The four facts the board and the monitor need, and where each one actually comes
    (`packages/panel-web/src/views/PipelineDagBoard.tsx`): a `<details>` around the tail. Recording it
    here is what keeps it from being re-found as a surprise in a later review.
 
+7. **The console's hand-copied wire vocabulary is M1's to generate, and no ticket owns it yet.**
+   `packages/panel-web/src/views/SpecStudio.tsx` declares `CARD_OPTION_APPROVE_AND_FREEZE`,
+   `CARD_OPTION_REJECT_AND_RE_EXPLORE`, `CARD_OPTION_REFINE_MCP_SOLUTION`, `CARD_OPTION_RETRY_MCP`,
+   `CARD_OPTION_DEGRADE_TO_SINGLE_PROPOSAL` and `ACCEPT_AND_MERGE_OPTION` as string literals, because
+   `export_schemas` emits types and not constants. `api/hub_rest.ts` is in the same position for the
+   Hub's HTTP envelopes. **Deferred, with an owner this time:** the constants belong to M1's
+   `export_schemas` (one `const` per `AttentionOption::option_id` the Hub routes, regenerated with
+   the rest of `schemas/typescript/`), which is the only way "the Rust types are the single source of
+   truth" (`GLOSSARY.md` §1) stays true for values as well as shapes. Until that ticket exists the
+   literals are checked instead of trusted: both Rust route tests resolve through the same option ids
+   the console sends (`web_api`'s Tier 2 and Stage 2 gate tests) and the values are identical today.
+   Recording it here is deliberate — otherwise this ADR's definition of done has no owner, and the
+   next contract change finds a third copy of the vocabulary by accident.
+
 ## Consequences
 
 - Ticket 19's AC2 (`AcceptanceBundle` rendered, `Sign-off & Merge` enabled) is reachable in the
@@ -112,7 +126,10 @@ The four facts the board and the monitor need, and where each one actually comes
   minus the agent fleet, which has no read route to heal from (decision 4).
 - Ticket 19 AC3's two fleet actions and m5 US#12's expandable command output are the console's two
   remaining shortfalls, and each is now recorded with the reason it is deferred (decisions 4 and 6)
-  rather than left to be rediscovered.
+  rather than left to be rediscovered; the M5 spec carries the erratum at US#12 and at ticket 19's
+  AC3, pointing here.
+- The hand-copied option ids and Hub DTOs have a named owner (decision 7: M1's `export_schemas`)
+  instead of being a tolerated duplicate, so "generate it" is a ticket and not a wish.
 - A rejected alternative was to have the console poll the inbox and the brief detail for the bundle
   too: it would show the bundle for *any* brief with one, including a brief whose sign-off was already
   resolved, which is exactly the stale-card problem `docs/specs/m5-panel-web.md` §Problem Statement §3

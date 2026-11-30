@@ -62,8 +62,10 @@ import { usePanelState } from "../lib/use_panel_state";
  * The Stage 2 card options the Hub routes
  * (`crates/panel-hub/src/workflow_engine.rs::Stage2Decision`).
  *
- * They are wire vocabulary, not protocol types: M1 generates no constant for them, and the console
- * must send the exact strings the Hub's state machine matches on.
+ * They are wire vocabulary, not protocol types: `panel-protocol`'s `export_schemas` emits types, not
+ * constants, so the console must send the exact strings the Hub's state machine matches on.
+ * Generating them is M1's job and is recorded, not forgotten, in
+ * `docs/adr/0008-the-console-reads-persisted-stage-3-4-facts.md` §7.
  */
 export const CARD_OPTION_APPROVE_AND_FREEZE = "approve_and_freeze";
 export const CARD_OPTION_REJECT_AND_RE_EXPLORE = "reject_and_re_explore";

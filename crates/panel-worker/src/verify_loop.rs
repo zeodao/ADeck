@@ -92,10 +92,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use panel_protocol::{
-    AcceptanceBundle, AcceptanceBundleReadyEvent, ContractChange, ContractDiffSummary,
-    FileDiffSummary, FinalizeAcceptanceCommand, FinalizeAcceptanceMode, TicketFailedEvent,
-    TicketSpec, TicketStatus, TicketStatusChangedEvent, TicketSucceededEvent, VerifyCmdResult,
-    VerifyPhase, VerifyReport, WorkerEvent, WorkerEventEnvelope,
+    AcceptanceBundle, AcceptanceBundleReadyEvent, AttentionResolution, ContractChange,
+    ContractDiffSummary, FileDiffSummary, FinalizeAcceptanceCommand, FinalizeAcceptanceMode,
+    TicketFailedEvent, TicketSpec, TicketStatus, TicketStatusChangedEvent, TicketSucceededEvent,
+    VerifyCmdResult, VerifyPhase, VerifyReport, WorkerEvent, WorkerEventEnvelope,
 };
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
@@ -383,6 +383,12 @@ pub struct TicketRunRequest {
     pub project_id: String,
     /// The frozen work item.
     pub ticket: TicketSpec,
+    /// The Commander's answer, when this run is an **Escalation Resume** (`GLOSSARY.md` §4).
+    ///
+    /// `None` on a first dispatch. `Some` when the Hub re-dispatched the ticket after answering the
+    /// escalation the previous session raised, and it is what the fresh session's prompt starts
+    /// from: without it the agent re-asks the question the Commander already answered.
+    pub resume: Option<AttentionResolution>,
 }
 
 impl TicketRunRequest {
@@ -391,7 +397,14 @@ impl TicketRunRequest {
         Self {
             project_id: project_id.into(),
             ticket,
+            resume: None,
         }
+    }
+
+    /// The same request, resuming from the Commander's answer to a previous session's escalation.
+    pub fn with_resume(mut self, resume: AttentionResolution) -> Self {
+        self.resume = Some(resume);
+        self
     }
 
     fn validate(&self) -> Result<(), VerifyLoopError> {
@@ -583,6 +596,49 @@ pub fn stage3_prompt(ticket: &TicketSpec) -> String {
          repair cycles before a human is involved. Do not ask for confirmation.\n",
         retry_budget(ticket)
     ));
+    prompt
+}
+
+/// The Stage 3 prompt for a ticket the Commander has **already** answered an escalation about.
+///
+/// An escalation the Commander answers after the asking session ended is resumed by the Hub as a
+/// fresh `DispatchTicket` (`GLOSSARY.md` §4 Escalation Resume), so this session is the *replacement*
+/// for the one that asked, not a continuation of it. Without the answer it would raise the same
+/// question again, the Hub would open a second card, and a ticket that needs the Commander's
+/// decision would spend its whole repair budget re-asking it (`docs/adr/0006-…`).
+///
+/// So this is [`stage3_prompt`] — the ticket contract is unchanged, and the resumed agent is verified
+/// against the same boundary and commands — with the Commander's answer in front of it and the one
+/// instruction the answer implies: do not ask again. Any work the previous session committed is
+/// already on the ticket branch, which is where this session starts.
+pub fn stage3_resume_prompt(ticket: &TicketSpec, answer: &AttentionResolution) -> String {
+    let mut prompt = format!(
+        "Resuming ticket {}: the Commander has already answered an escalation this ticket raised, \
+         and the session that asked has ended. That decision is taken — do not ask it again. Work \
+         already committed on this branch by the earlier session is yours to build on.\n\n",
+        ticket.ticket_id
+    );
+    prompt.push_str(&format!(
+        "The Commander's answer (card `{}`, answered by `{}`):\n",
+        answer.card_id, answer.resolved_by
+    ));
+    if let Some(option) = &answer.chosen_option_id {
+        prompt.push_str(&format!("- Chosen option: `{option}`\n"));
+    }
+    for answered in &answer.open_question_answers {
+        prompt.push_str(&format!(
+            "- {}: {}\n",
+            answered.question_id, answered.answer
+        ));
+    }
+    if !answer.note.trim().is_empty() {
+        prompt.push_str(&format!("- Note: {}\n", answer.note.trim()));
+    }
+    prompt.push_str(
+        "\nAct on that answer. If you need a different decision later, ask it as a new question \
+         with the new context; do not answer the question again or restate it to the Commander.\n\n",
+    );
+    prompt.push_str(&stage3_prompt(ticket));
     prompt
 }
 
@@ -1260,6 +1316,10 @@ impl VerifyLoop {
     /// (`WorktreeManager::create_ticket_worktree`), and `Ready → Running` is re-reported — a no-op
     /// against the row the Hub already resumed, which is exactly why the Hub drops a report whose
     /// `from` it has left rather than refusing it.
+    ///
+    /// The directive also carries the Commander's answer ([`TicketRunRequest::resume`]), and this run
+    /// starts its prompt from it ([`stage3_resume_prompt`]): the session that asked is gone, so
+    /// re-asking the question it had answered would only open a second card.
     pub async fn run_ticket(
         &self,
         request: TicketRunRequest,
@@ -1367,7 +1427,12 @@ impl VerifyLoop {
         let ticket = &request.ticket;
         let integration_branch = self.worktrees.integration_branch(&ticket.brief_id)?;
         let budget = retry_budget(ticket);
-        let prompt = stage3_prompt(ticket);
+        // A resumed ticket starts from the Commander's answer instead of the plain contract: this
+        // session replaced the one that asked, so it must not raise the same question again.
+        let prompt = match &request.resume {
+            Some(answer) => stage3_resume_prompt(ticket, answer),
+            None => stage3_prompt(ticket),
+        };
 
         let mut repairs: u32 = 0;
         // The row is already `Running`: [`Self::run_ticket`] reported `Ready → Running` once this
@@ -2613,7 +2678,10 @@ mod tests {
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
     use async_trait::async_trait;
-    use panel_protocol::{FinalizeAcceptanceCommand, FinalizeAcceptanceMode, TicketSucceededEvent};
+    use panel_protocol::{
+        AttentionResolution, AttentionResolutionKind, FinalizeAcceptanceCommand,
+        FinalizeAcceptanceMode, HumanAskIdentity, TicketSucceededEvent,
+    };
     use tokio::sync::Notify;
 
     use super::*;
@@ -3114,6 +3182,26 @@ mod tests {
             project_id: PROJECT_ID.to_string(),
             brief_id: BRIEF_ID.to_string(),
             base_commit_sha: repo.head_sha(),
+        }
+    }
+
+    /// The option a Stage 3 agent offers when it asks whether to reuse the existing glob helper.
+    const AGENT_OPTION_REUSE: &str = "reuse";
+
+    /// The Commander's answer to that question, as the Hub re-dispatches it.
+    fn escalation_answer() -> AttentionResolution {
+        AttentionResolution {
+            card_id: "card_answered".to_string(),
+            answer_to: Some(HumanAskIdentity {
+                session_id: "stage3-b1-T1".to_string(),
+                ask_id: Some("ask-000001".to_string()),
+            }),
+            resolution_kind: AttentionResolutionKind::Resolved,
+            chosen_option_id: Some(AGENT_OPTION_REUSE.to_string()),
+            open_question_answers: Vec::new(),
+            note: "reuse the existing glob helper".to_string(),
+            resolved_by: "commander".to_string(),
+            resolved_at_ms: 1_732_000_000_000,
         }
     }
 
@@ -4029,6 +4117,89 @@ mod tests {
             "the resumed session tears its worktree down"
         );
         assert_eq!(sink.succeeded().len(), 1);
+    }
+
+    /// A resumed ticket starts from the Commander's answer, not from the plain prompt: the Hub
+    /// re-dispatches an escalation it answered after the asking session ended and carries the answer
+    /// on the directive (`panel_hub::web_api::TicketScheduler::dispatch_resumes`), so the fresh
+    /// session must see the decision instead of re-asking it into a second card (`docs/adr/0006-…`).
+    #[tokio::test]
+    async fn a_resumed_ticket_starts_from_the_commanders_answer() {
+        let repo = TempRepo::init();
+        let diary = Arc::new(Diary::default());
+        let sink = Arc::new(RecordingSink::default());
+        let driver = ScriptedDriver::new(Arc::clone(&diary)).with_steps(
+            "T1",
+            vec![Step::write(vec![("README.md", "baseline\nusage\n")])],
+        );
+        let loop_ = verify_loop(&repo, driver, Arc::clone(&sink));
+        loop_
+            .start_stage3(&stage3_request(&repo))
+            .await
+            .expect("start");
+
+        let spec = ticket("T1", &["README.md"], &["grep -q usage README.md"]);
+        let answer = escalation_answer();
+        let _ = loop_
+            .run_ticket(TicketRunRequest::new(PROJECT_ID, spec.clone()).with_resume(answer.clone()))
+            .await
+            .expect("the resumed ticket lands");
+
+        let prompt = diary
+            .prompts_for("T1")
+            .into_iter()
+            .next()
+            .expect("the resumed session was prompted");
+        assert!(
+            prompt.ends_with(&stage3_prompt(&spec)),
+            "the ticket contract is unchanged: the resume leads into it, never replaces it"
+        );
+        assert!(
+            prompt.contains("already answered"),
+            "the prompt says the decision is taken, not pending: {prompt}"
+        );
+        assert!(
+            prompt.contains(AGENT_OPTION_REUSE),
+            "the chosen option reaches the agent: {prompt}"
+        );
+        assert!(
+            prompt.contains("reuse the existing glob helper"),
+            "the Commander's note reaches the agent: {prompt}"
+        );
+        assert!(
+            prompt.contains("answer the question again"),
+            "the one instruction the replay exists for: the agent must not re-ask: {prompt}"
+        );
+    }
+
+    /// The other half of the same contract: an ordinary first dispatch is prompted with the plain
+    /// ticket contract and no decision, because there is none yet.
+    #[tokio::test]
+    async fn a_first_dispatch_is_prompted_with_no_decision() {
+        let repo = TempRepo::init();
+        let diary = Arc::new(Diary::default());
+        let sink = Arc::new(RecordingSink::default());
+        let driver = ScriptedDriver::new(Arc::clone(&diary)).with_steps(
+            "T1",
+            vec![Step::write(vec![("README.md", "baseline\nusage\n")])],
+        );
+        let loop_ = verify_loop(&repo, driver, Arc::clone(&sink));
+        loop_
+            .start_stage3(&stage3_request(&repo))
+            .await
+            .expect("start");
+
+        let spec = ticket("T1", &["README.md"], &["grep -q usage README.md"]);
+        let _ = loop_
+            .run_ticket(TicketRunRequest::new(PROJECT_ID, spec.clone()))
+            .await
+            .expect("T1 lands");
+
+        assert_eq!(
+            diary.prompts_for("T1"),
+            vec![stage3_prompt(&spec)],
+            "a first dispatch is prompted exactly as before the resume payload existed"
+        );
     }
 
     /// A verify command that exceeds its timeout must be killed *as a tree*: `cargo test` (or the

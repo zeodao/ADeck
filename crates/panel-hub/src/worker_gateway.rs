@@ -888,6 +888,7 @@ mod tests {
                 max_verify_retries: 2,
             },
             integration_head_sha: "c41031e".to_string(),
+            resume: None,
         })
     }
 

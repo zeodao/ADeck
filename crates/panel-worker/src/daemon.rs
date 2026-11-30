@@ -319,9 +319,19 @@ impl SessionRegistry {
             .unwrap_or(false)
     }
 
-    /// Every session id currently running, in ascending order.
+    /// Every session id whose task is still live, in ascending order.
+    ///
+    /// "Running" is [`Self::is_running`]'s rule, not "has an entry": the registry keeps a handle
+    /// until its task forgets itself, and one that panicked never does. The two readings are
+    /// deliberately the same predicate, so a reader comparing them cannot find the same data
+    /// answering "is this session up?" two ways.
     pub fn running(&self) -> Vec<String> {
-        let mut ids: Vec<String> = self.lock().keys().cloned().collect();
+        let mut ids: Vec<String> = self
+            .lock()
+            .iter()
+            .filter(|(_, handle)| !handle.is_finished())
+            .map(|(session_id, _)| session_id.clone())
+            .collect();
         ids.sort();
         ids
     }
@@ -330,6 +340,23 @@ impl SessionRegistry {
         self.running
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+/// The Stage 3 run one `DispatchTicket` directive asks for.
+///
+/// `resume` is the Commander's answer on an **Escalation Resume** (`GLOSSARY.md` §4) and `None` on a
+/// first dispatch. It travels into the request because the session this directive starts replaces
+/// the one that asked: it must be prompted from the decision, not left to re-ask it.
+fn stage3_run_request(
+    project_id: &str,
+    ticket: panel_protocol::TicketSpec,
+    resume: Option<panel_protocol::AttentionResolution>,
+) -> TicketRunRequest {
+    let request = TicketRunRequest::new(project_id, ticket);
+    match resume {
+        Some(answer) => request.with_resume(answer),
+        None => request,
     }
 }
 
@@ -535,10 +562,15 @@ impl Daemon {
                 self.spawn_stage2(request).await;
             }
             HubCommand::DispatchTicket(command) => {
+                let panel_protocol::DispatchTicketCommand {
+                    ticket,
+                    integration_head_sha,
+                    resume,
+                } = command;
                 let request = Stage3Request {
                     project_id: self.config.project_id.clone(),
-                    brief_id: command.ticket.brief_id.clone(),
-                    base_commit_sha: command.integration_head_sha.clone(),
+                    brief_id: ticket.brief_id.clone(),
+                    base_commit_sha: integration_head_sha,
                 };
                 // The Hub re-sends a ticket it resumed after an answered escalation, because it
                 // cannot know whether the session that asked is still here (a Tier 2 gate registers
@@ -546,16 +578,14 @@ impl Daemon {
                 // answer travels as `DecisionReply` and this directive is a duplicate — replacing
                 // the session would kill an agent mid-ticket, which `SessionRegistry::track` would
                 // happily do.
-                let session_id = crate::verify_loop::stage3_session_id(
-                    &request.brief_id,
-                    &command.ticket.ticket_id,
-                );
+                let session_id =
+                    crate::verify_loop::stage3_session_id(&request.brief_id, &ticket.ticket_id);
                 if self.sessions.is_running(&session_id) {
                     eprintln!(
                         "panel-worker: ticket {} is already running here (session `{session_id}`); \
                          the resumed dispatch is ignored and the Commander's answer reaches that \
                          session as a `DecisionReply`",
-                        command.ticket.ticket_id
+                        ticket.ticket_id
                     );
                     return;
                 }
@@ -564,14 +594,14 @@ impl Daemon {
                 if let Err(error) = self.verify.record_expected_ticket(
                     &request.project_id,
                     &request.brief_id,
-                    &command.ticket.ticket_id,
+                    &ticket.ticket_id,
                 ) {
                     eprintln!(
                         "panel-worker: could not record ticket {} as expected: {error}",
-                        command.ticket.ticket_id
+                        ticket.ticket_id
                     );
                 }
-                self.spawn_ticket(request, command.ticket).await;
+                self.spawn_ticket(request, ticket, resume).await;
             }
             HubCommand::DecisionReply(command) => {
                 for resolution in command.resolutions {
@@ -763,7 +793,12 @@ impl Daemon {
     }
 
     /// Open the requirement's integration branch and run one ticket in the background.
-    async fn spawn_ticket(&self, stage3: Stage3Request, ticket: panel_protocol::TicketSpec) {
+    async fn spawn_ticket(
+        &self,
+        stage3: Stage3Request,
+        ticket: panel_protocol::TicketSpec,
+        resume: Option<panel_protocol::AttentionResolution>,
+    ) {
         let session_id = crate::verify_loop::stage3_session_id(&ticket.brief_id, &ticket.ticket_id);
         let verify = Arc::clone(&self.verify);
         let sessions = Arc::clone(&self.sessions);
@@ -782,7 +817,7 @@ impl Daemon {
                 return;
             }
             match verify
-                .run_ticket(TicketRunRequest::new(project_id.clone(), ticket))
+                .run_ticket(stage3_run_request(&project_id, ticket, resume))
                 .await
             {
                 Ok(landed) => {
@@ -1058,6 +1093,11 @@ mod tests {
         assert!(
             !registry.is_running("stage3-brief-7-T2"),
             "a handle whose task ended is a leftover entry, not a session"
+        );
+        assert_eq!(
+            registry.running(),
+            vec!["stage3-brief-7-T1".to_string()],
+            "the listing agrees with the predicate: only the live task is a session"
         );
         drop(release);
     }
@@ -1351,6 +1391,7 @@ mod tests {
                 command: HubCommand::DispatchTicket(panel_protocol::DispatchTicketCommand {
                     ticket,
                     integration_head_sha: "0".repeat(40),
+                    resume: None,
                 }),
             })
             .await;
@@ -1407,7 +1448,9 @@ mod tests {
             integration_branch: "panel/brief-7/integration".to_string(),
             max_verify_retries: 1,
         };
-        let directive = |cmd_id: &str, seq_id: u64| HubCommandEnvelope {
+        // The resumed directive carries the Commander's answer, exactly as the Hub sends it
+        // (`panel_hub::web_api::TicketScheduler::dispatch_resumes`).
+        let directive = |cmd_id: &str, seq_id: u64, resume: bool| HubCommandEnvelope {
             cmd_id: cmd_id.to_string(),
             worker_id: "work-wsl-01".to_string(),
             seq_id,
@@ -1415,6 +1458,19 @@ mod tests {
             command: HubCommand::DispatchTicket(panel_protocol::DispatchTicketCommand {
                 ticket: ticket.clone(),
                 integration_head_sha: head_sha.clone(),
+                resume: resume.then(|| panel_protocol::AttentionResolution {
+                    card_id: "card_tier2".to_string(),
+                    answer_to: Some(panel_protocol::HumanAskIdentity {
+                        session_id: session_id.clone(),
+                        ask_id: None,
+                    }),
+                    resolution_kind: panel_protocol::AttentionResolutionKind::Resolved,
+                    chosen_option_id: Some("approve".to_string()),
+                    open_question_answers: Vec::new(),
+                    note: "approved".to_string(),
+                    resolved_by: "commander".to_string(),
+                    resolved_at_ms: 1_732_000_000_000,
+                }),
             }),
         };
 
@@ -1425,7 +1481,7 @@ mod tests {
             let _ = held.await;
         });
         daemon.sessions.track(session_id.clone(), live);
-        daemon.dispatch(directive("cmd_duplicate", 1)).await;
+        daemon.dispatch(directive("cmd_duplicate", 1, false)).await;
         // A bypassed duplicate would replace the tracked handle (aborting the live task) and run
         // `start_stage3`, which opens the requirement's integration branch. Give it every chance to
         // show itself before asserting it did not.
@@ -1446,7 +1502,7 @@ mod tests {
         // run returns and the session is gone). The same directive now starts a fresh one.
         daemon.sessions.abort(&session_id);
         assert!(!daemon.sessions.is_running(&session_id));
-        daemon.dispatch(directive("cmd_resume", 2)).await;
+        daemon.dispatch(directive("cmd_resume", 2, true)).await;
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
         while !branch_exists(&repo, "panel/brief-7/integration") {
@@ -1460,6 +1516,48 @@ mod tests {
         assert!(
             daemon.hub_link().pending_acks().len() >= 2,
             "both directives are acked once the work they name is under way"
+        );
+    }
+
+    /// The answer on an Escalation Resume reaches the run the directive starts, and a first
+    /// dispatch's request carries none: the two halves of `panel_hub::web_api::TicketScheduler::
+    /// dispatch_resumes`' payload, at the daemon's own seam.
+    #[test]
+    fn a_dispatch_ticket_carries_its_answer_into_the_run_request() {
+        let ticket = panel_protocol::TicketSpec {
+            brief_id: "brief-7".to_string(),
+            ticket_id: "T1".to_string(),
+            title: "T1".to_string(),
+            objective: "T1".to_string(),
+            depends_on: vec![],
+            owned_paths: vec!["src/**".to_string()],
+            shared_readonly_paths: vec![],
+            verify_cmds: vec!["true".to_string()],
+            acceptance_criteria: vec!["T1 is done".to_string()],
+            integration_branch: "panel/brief-7/integration".to_string(),
+            max_verify_retries: 1,
+        };
+        let answer = panel_protocol::AttentionResolution {
+            card_id: "card_tier2".to_string(),
+            answer_to: None,
+            resolution_kind: panel_protocol::AttentionResolutionKind::Resolved,
+            chosen_option_id: Some("tier2_approve".to_string()),
+            open_question_answers: Vec::new(),
+            note: "approved".to_string(),
+            resolved_by: "commander".to_string(),
+            resolved_at_ms: 1_732_000_000_000,
+        };
+
+        assert_eq!(
+            stage3_run_request("project-7", ticket.clone(), None).resume,
+            None,
+            "a first dispatch starts from the plain ticket contract"
+        );
+        let resumed = stage3_run_request("project-7", ticket, Some(answer.clone()));
+        assert_eq!(
+            resumed.resume,
+            Some(answer),
+            "an Escalation Resume starts from the Commander's answer"
         );
     }
 

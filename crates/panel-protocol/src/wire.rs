@@ -151,6 +151,16 @@ pub struct DispatchTicketCommand {
     pub ticket: TicketSpec,
     /// Current head of `panel/<brief_id>/integration`, the worktree's base commit.
     pub integration_head_sha: String,
+    /// The Commander's answer when this directive is an **Escalation Resume**
+    /// (`GLOSSARY.md` §4), and `None` on a first dispatch.
+    ///
+    /// The Hub cannot tell whether the session that asked is still alive, so it always
+    /// re-dispatches; this field is what a **fresh** session needs in order not to re-ask the
+    /// question the Commander already answered. A live session gets the answer as
+    /// `HubCommand::DecisionReply` through its ask identity and ignores this field, exactly as it
+    /// ignores the duplicate directive itself (`docs/adr/0006-…`).
+    #[serde(default)]
+    pub resume: Option<AttentionResolution>,
 }
 
 /// Hand Commander decisions to the Worker so it can unblock waiting sessions.
@@ -955,6 +965,7 @@ mod tests {
                 HubCommand::DispatchTicket(DispatchTicketCommand {
                     ticket: sample_ticket_spec(),
                     integration_head_sha: "c41031e".to_string(),
+                    resume: Some(sample_resolution()),
                 }),
             ),
             (
@@ -1201,7 +1212,63 @@ mod tests {
         assert!(json["command"]["data"]["mcp_proposal"].is_null());
     }
 
-    /// The deploy order of ADR 0006: a Worker built before `ask_id` existed still uploads a batch
+    /// An Escalation Resume (`GLOSSARY.md` §4) is the only `DispatchTicket` that carries the
+    /// Commander's answer, and it must survive the wire whole: the fresh session starts from that
+    /// answer instead of re-asking (`docs/adr/0006-…`).
+    #[test]
+    fn a_dispatch_ticket_carries_the_commanders_answer_only_on_a_resume() {
+        let resume = HubCommand::DispatchTicket(DispatchTicketCommand {
+            ticket: sample_ticket_spec(),
+            integration_head_sha: "c41031e".to_string(),
+            resume: Some(sample_resolution()),
+        });
+        let json = round_trip(&envelope(5, resume));
+        assert_eq!(json["command"]["type"], "dispatch_ticket");
+        assert_eq!(
+            json["command"]["data"]["resume"]["chosen_option_id"], "approve",
+            "the chosen option reaches the Worker: {json}"
+        );
+        assert_eq!(
+            json["command"]["data"]["resume"]["note"], "approved in Quick Batch",
+            "the Commander's note travels with the option: {json}"
+        );
+
+        let first = HubCommand::DispatchTicket(DispatchTicketCommand {
+            ticket: sample_ticket_spec(),
+            integration_head_sha: "c41031e".to_string(),
+            resume: None,
+        });
+        let json = round_trip(&envelope(6, first));
+        assert!(
+            json["command"]["data"]["resume"].is_null(),
+            "a first dispatch carries no answer: {json}"
+        );
+    }
+
+    /// The deploy order of ADR 0006, on the directive that now carries the answer: a Hub built
+    /// before `resume` existed still dispatches a ticket that a newer Worker runs.
+    #[test]
+    fn a_dispatch_ticket_without_a_resume_still_deserialises() {
+        let json = serde_json::json!({
+            "type": "dispatch_ticket",
+            "data": {
+                "ticket": serde_json::to_value(sample_ticket_spec()).expect("ticket json"),
+                "integration_head_sha": "c41031e"
+            }
+        });
+
+        let command: HubCommand = serde_json::from_value(json).expect("a pre-upgrade directive");
+
+        let HubCommand::DispatchTicket(command) = command else {
+            panic!("the tag selects the variant");
+        };
+        assert_eq!(
+            command.resume, None,
+            "a missing answer is a first dispatch, not a deserialisation failure"
+        );
+    }
+
+    /// A Worker built before `ask_id` existed still uploads a batch
     /// that deserialises. The missing key becomes an empty id, which the Hub reads as the
     /// session-only identity a Tier 2 gate carries.
     #[test]

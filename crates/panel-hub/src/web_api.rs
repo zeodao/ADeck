@@ -493,6 +493,19 @@ pub struct BriefDetailResponse {
     pub open_cards: Vec<AttentionCard>,
 }
 
+/// One escalation the Commander answered: the `Blocked` ticket the card holds and the answer.
+///
+/// The two travel together, because the answer is only meaningful as "resume *this* ticket with it":
+/// the row is what the `Blocked → Running` transition is a compare-and-set on, and the resolution is
+/// what the re-dispatch carries to the session that takes over.
+#[derive(Debug, Clone)]
+struct AnsweredEscalation {
+    /// The ticket the card blocked.
+    row: TicketRow,
+    /// The Commander's answer, as recorded on the card.
+    answer: AttentionResolution,
+}
+
 /// The Stage 3 ticket DAG scheduler and the Stage 4 acceptance pipeline.
 ///
 /// Holds the Hub's [`Db`] and the *same* [`WorkerGateway`] the long poll answers from, so a
@@ -794,10 +807,13 @@ impl TicketScheduler {
     ///   abandoned session that had already merged;
     /// * `Blocked` — the same, before the Commander's answer arrived, so the card stays open with a
     ///   landed ticket behind it (`blocked_ticket_of` then resumes nothing, which is correct: there
-    ///   is nothing left to resume).
+    ///   is nothing left to resume);
+    /// * `VerifyingTicket` — the same, one edge short: the report means the ticket passed Phase A
+    ///   *and* Phase B, so a row that has not yet announced its end of Phase A is still a row whose
+    ///   landing is true.
     ///
-    /// Anything else (`Pending`, `Ready`, `VerifyingTicket`, `Failed`) is still a stage-machine
-    /// violation and is reported as one.
+    /// Anything else (`Pending`, `Ready`, `Failed`) is still a stage-machine violation and is
+    /// reported as one.
     async fn success_edges(
         &self,
         ticket_id: &str,
@@ -810,9 +826,12 @@ impl TicketScheduler {
         }) {
             return Ok(Some((row.clone(), vec![TicketStatus::Succeeded])));
         }
-        let resumed = rows
-            .iter()
-            .find(|row| matches!(row.status, TicketStatus::Running | TicketStatus::Blocked));
+        let resumed = rows.iter().find(|row| {
+            matches!(
+                row.status,
+                TicketStatus::Running | TicketStatus::Blocked | TicketStatus::VerifyingTicket
+            )
+        });
         let Some(row) = resumed else {
             return match rows.first() {
                 None => Ok(None),
@@ -825,12 +844,21 @@ impl TicketScheduler {
                 )),
             };
         };
-        let mut edges = if row.status == TicketStatus::Running {
-            vec![TicketStatus::VerifyingTicket]
-        } else {
-            vec![TicketStatus::Running, TicketStatus::VerifyingTicket]
+        let edges = match row.status {
+            TicketStatus::Running => vec![
+                TicketStatus::VerifyingTicket,
+                TicketStatus::MergingIntegration,
+                TicketStatus::Succeeded,
+            ],
+            TicketStatus::Blocked => vec![
+                TicketStatus::Running,
+                TicketStatus::VerifyingTicket,
+                TicketStatus::MergingIntegration,
+                TicketStatus::Succeeded,
+            ],
+            // `VerifyingTicket` is one edge short of the ordinary row.
+            _ => vec![TicketStatus::MergingIntegration, TicketStatus::Succeeded],
         };
-        edges.extend([TicketStatus::MergingIntegration, TicketStatus::Succeeded]);
         // The M1 guard, applied by the module that owns the transition: the coalesced path is only
         // honest while every hop is one the state machine allows.
         let mut from = row.status;
@@ -989,26 +1017,12 @@ impl TicketScheduler {
             .await?
             .ok_or_else(|| HubError::UnknownBrief(brief_id.to_string()))?;
         let worker_id = self.project_worker(&brief.project_id).await?;
-        let integration_head_sha = self.integration_head_sha(&brief, &tickets).await?;
 
         // Directives first, then the compare-and-set that makes them at-most-once: a Worker that
         // receives the same ticket twice is bounded by the ticket id, while a `Ready` ticket with no
         // directive behind it has no recovery path.
         for ticket_id in &dispatchable {
-            let spec = tickets
-                .iter()
-                .find(|row| row.ticket_id == *ticket_id)
-                .map(|row| row.spec.clone())
-                .ok_or_else(|| HubError::UnknownTicket(ticket_id.clone()))?;
-            self.gateway
-                .enqueue_command(
-                    &worker_id,
-                    Some(&brief.project_id),
-                    HubCommand::DispatchTicket(DispatchTicketCommand {
-                        ticket: spec,
-                        integration_head_sha: integration_head_sha.clone(),
-                    }),
-                )
+            self.enqueue_dispatch(&brief, &tickets, &worker_id, ticket_id, None)
                 .await?;
         }
 
@@ -1258,6 +1272,11 @@ impl TicketScheduler {
     /// a status the Worker had already left — which is the second half of the escalation path's
     /// `Ready → Running → Blocked → Running` lifecycle.
     ///
+    /// The directive goes out **before** that transaction, and it carries the answer: a resumed
+    /// session that starts without it re-asks the question the Commander just decided, and a
+    /// directive whose compare-and-set then lost is a duplicate the Worker absorbs, while the reverse
+    /// order would leave a `Running` row with no directive behind it (see the body).
+    ///
     /// A card that is not bound to a `Blocked` ticket (a Stage 2 gate, a sign-off, a question about a
     /// ticket already past it) resolves exactly as before and returns no frames.
     async fn record_resolution(
@@ -1265,16 +1284,22 @@ impl TicketScheduler {
         card: &AttentionCard,
         resolution: &AttentionResolution,
     ) -> Result<Vec<HubEvent>, HubError> {
-        let blocked = self.blocked_ticket_of(card).await?;
-        let resumes = match &blocked {
-            Some(row) => {
-                row.status
-                    .can_transition_to(TicketStatus::Running)
-                    .map_err(HubError::Transition)?;
-                vec![TicketTransition::resume(row)]
-            }
-            None => Vec::new(),
-        };
+        let answered: Vec<AnsweredEscalation> = self
+            .answered_escalation(card, resolution)
+            .await?
+            .into_iter()
+            .collect();
+        let resumes: Vec<TicketTransition<'_>> = answered
+            .iter()
+            .map(|escalation| TicketTransition::resume(&escalation.row))
+            .collect();
+        // The directive is enqueued **before** the compare-and-set, for the reason `unlock` gives:
+        // a `Running` row with no directive behind it has no recovery path (reconcile re-delivers
+        // only unacked outbox rows, and `unlock` only dispatches `Pending`), while a directive whose
+        // compare-and-set then lost is a duplicate the Worker absorbs. So a failed enqueue leaves
+        // the card open and the row untouched — the Commander retries — instead of stalling a row
+        // the console can only answer `CardNotOpen` for.
+        self.dispatch_resumes(&answered).await?;
         let (resolved, resumed) = self
             .db
             .resolve_attention_cards_resuming_tickets(
@@ -1289,11 +1314,44 @@ impl TicketScheduler {
                 status: status_name(card.status),
             });
         }
-        self.dispatch_resumes(&resumed).await?;
         Ok(resumed_frames(&resumed))
     }
 
-    /// Re-dispatch every ticket an answered card just resumed.
+    /// The `DispatchTicket` directive for one ticket of `tickets`.
+    ///
+    /// One construction, because the unlock path and an Escalation Resume must send the same
+    /// directive shape: `resume` is the only difference between "start this ticket" and "start it
+    /// again from the answer the Commander already gave", and the two drifting apart is exactly how
+    /// a resumed session would lose the decision it was dispatched for.
+    async fn enqueue_dispatch(
+        &self,
+        brief: &crate::db::BriefRow,
+        tickets: &[TicketRow],
+        worker_id: &str,
+        ticket_id: &str,
+        resume: Option<AttentionResolution>,
+    ) -> Result<(), HubError> {
+        let spec = tickets
+            .iter()
+            .find(|row| row.ticket_id == ticket_id)
+            .map(|row| row.spec.clone())
+            .ok_or_else(|| HubError::UnknownTicket(ticket_id.to_string()))?;
+        let integration_head_sha = self.integration_head_sha(brief, tickets).await?;
+        self.gateway
+            .enqueue_command(
+                worker_id,
+                Some(&brief.project_id),
+                HubCommand::DispatchTicket(DispatchTicketCommand {
+                    ticket: spec,
+                    integration_head_sha,
+                    resume,
+                }),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Re-dispatch every ticket an answered card just resumed, replaying the Commander's answer.
     ///
     /// The Hub cannot know whether the session that asked is still there: a Tier 2 gate blocks a
     /// tool call and returns without registering a waiter
@@ -1306,33 +1364,51 @@ impl TicketScheduler {
     /// from its landed-ticket ledger instead of implementing the ticket twice. That is the same
     /// arrangement the unlock path relies on for a duplicate `DispatchTicket` this module
     /// deliberately sends before its compare-and-set.
-    async fn dispatch_resumes(&self, resumed: &[ResumedTicket]) -> Result<(), HubError> {
-        for ticket in resumed {
+    ///
+    /// The directive carries the answer itself (`DispatchTicketCommand::resume`), because the fresh
+    /// session has no memory of the question: without it the agent re-asks what the Commander just
+    /// decided, the Hub opens a second card, and a ticket that needs that decision burns its repair
+    /// budget instead of landing (`panel_worker::verify_loop::stage3_resume_prompt`).
+    async fn dispatch_resumes(&self, answered: &[AnsweredEscalation]) -> Result<(), HubError> {
+        for escalation in answered {
             let brief = self
                 .db
-                .brief(&ticket.brief_id)
+                .brief(&escalation.row.brief_id)
                 .await?
-                .ok_or_else(|| HubError::UnknownBrief(ticket.brief_id.clone()))?;
+                .ok_or_else(|| HubError::UnknownBrief(escalation.row.brief_id.clone()))?;
             let worker_id = self.project_worker(&brief.project_id).await?;
-            let tickets = self.db.tickets(&ticket.brief_id).await?;
-            let spec = tickets
-                .iter()
-                .find(|row| row.ticket_id == ticket.ticket_id)
-                .map(|row| row.spec.clone())
-                .ok_or_else(|| HubError::UnknownTicket(ticket.ticket_id.clone()))?;
-            let integration_head_sha = self.integration_head_sha(&brief, &tickets).await?;
-            self.gateway
-                .enqueue_command(
-                    &worker_id,
-                    Some(&brief.project_id),
-                    HubCommand::DispatchTicket(DispatchTicketCommand {
-                        ticket: spec,
-                        integration_head_sha,
-                    }),
-                )
-                .await?;
+            let tickets = self.db.tickets(&escalation.row.brief_id).await?;
+            self.enqueue_dispatch(
+                &brief,
+                &tickets,
+                &worker_id,
+                &escalation.row.ticket_id,
+                Some(escalation.answer.clone()),
+            )
+            .await?;
         }
         Ok(())
+    }
+
+    /// The ticket `card`'s answer resumes, with that answer.
+    ///
+    /// `None` for a card that is not bound to a `Blocked` ticket (a Stage 2 gate, a sign-off, a
+    /// question about a ticket already past it): nothing is re-dispatched and nothing is resumed.
+    async fn answered_escalation(
+        &self,
+        card: &AttentionCard,
+        answer: &AttentionResolution,
+    ) -> Result<Option<AnsweredEscalation>, HubError> {
+        let Some(row) = self.blocked_ticket_of(card).await? else {
+            return Ok(None);
+        };
+        row.status
+            .can_transition_to(TicketStatus::Running)
+            .map_err(HubError::Transition)?;
+        Ok(Some(AnsweredEscalation {
+            row,
+            answer: answer.clone(),
+        }))
     }
 
     /// The stored ticket `card` blocks, i.e. its own ticket when that row is `Blocked`.
@@ -2154,22 +2230,24 @@ impl WebRuntime {
                 .iter()
                 .map(|(_, resolution)| resolution.clone())
                 .collect();
-            let mut blocked: Vec<TicketRow> = Vec::new();
-            for (card, _) in &resolved {
-                if let Some(row) = self.scheduler.blocked_ticket_of(card).await? {
-                    row.status
-                        .can_transition_to(TicketStatus::Running)
-                        .map_err(HubError::Transition)?;
-                    blocked.push(row);
+            let mut answered: Vec<AnsweredEscalation> = Vec::new();
+            for (card, resolution) in &resolved {
+                if let Some(escalation) =
+                    self.scheduler.answered_escalation(card, resolution).await?
+                {
+                    answered.push(escalation);
                 }
             }
-            let resumes: Vec<TicketTransition<'_>> =
-                blocked.iter().map(TicketTransition::resume).collect();
+            let resumes: Vec<TicketTransition<'_>> = answered
+                .iter()
+                .map(|escalation| TicketTransition::resume(&escalation.row))
+                .collect();
+            // Same ordering as the single-card route: directive first, compare-and-set second.
+            self.scheduler.dispatch_resumes(&answered).await?;
             let (_, resumed) = self
                 .db
                 .resolve_attention_cards_resuming_tickets(&resolutions, now_ms(), &resumes)
                 .await?;
-            self.scheduler.dispatch_resumes(&resumed).await?;
 
             let mut events = Vec::new();
             for (card, resolution) in &resolved {
@@ -3008,9 +3086,30 @@ mod tests {
                 .collect()
         }
 
+        /// The `DispatchTicket` directives `commands` carries, with the answer each one replays.
+        ///
+        /// The resume payload is what tells a re-dispatched ticket apart from a first dispatch, so
+        /// the tests that care read it rather than the `(ticket_id, sha)` pair.
+        fn resumed(commands: &[HubCommand]) -> Vec<(String, Option<AttentionResolution>)> {
+            commands
+                .iter()
+                .filter_map(|command| match command {
+                    HubCommand::DispatchTicket(command) => {
+                        Some((command.ticket.ticket_id.clone(), command.resume.clone()))
+                    }
+                    _ => None,
+                })
+                .collect()
+        }
+
         /// Poll and return only the dispatched tickets.
         async fn polled_tickets(&self) -> Vec<(String, String)> {
             Self::dispatched(&self.poll().await)
+        }
+
+        /// Poll and return only the dispatched tickets, with their resume payloads.
+        async fn polled_resumes(&self) -> Vec<(String, Option<AttentionResolution>)> {
+            Self::resumed(&self.poll().await)
         }
 
         /// Post one batch of events as the Worker, acknowledging what it was handed so far.
@@ -4050,6 +4149,11 @@ mod tests {
         ])
         .await;
 
+        // The two unlock directives from T1's landing are still in the outbox. Take them and retire
+        // them, so the poll after the batch shows exactly what the batch enqueued.
+        assert_eq!(h.polled_tickets().await.len(), 2);
+        let _ = h.post_batch(Vec::new()).await;
+
         // A second requirement sits at its Stage 2 gate: it blocks its whole four-ticket plan.
         let mut other = sample_brief(true);
         other.brief_id = "brief-stage2-b".to_string();
@@ -4226,22 +4330,25 @@ mod tests {
     }
 
     /// An escalation answered after its agent's run ended resumes the requirement instead of stalling
-    /// it: the Hub's `Blocked -> Running` edge carries a re-dispatch, and the fresh session reports the
-    /// whole lifecycle from its own start report.
+    /// it: the Hub's `Blocked -> Running` edge carries a re-dispatch that replays the Commander's
+    /// answer, and the fresh session reports the whole lifecycle from its own start report.
     ///
-    /// This is the ordering the round-3 review found broken (`docs/adr/0006-…`): a Tier 2 gate
+    /// This is the ordering an earlier review found broken (`docs/adr/0006-…`): a Tier 2 gate
     /// registers no waiter, so the answer reached nobody and the ticket stayed `Blocked` while the
     /// Worker moved on — and every later report of it was dropped, `TicketSucceeded` included. The
-    /// Hub cannot know whether the asking session is still there, so it always re-dispatches and the
-    /// Worker absorbs the duplicate when it is (see `a_dispatched_ticket_...` in `panel-worker`'s
-    /// daemon tests).
+    /// Hub cannot know whether the asking session is still there, so it always re-dispatches: the
+    /// duplicate is absorbed by `panel-worker`'s
+    /// `a_redispatched_ticket_runs_when_its_session_ended_and_is_ignored_while_one_is_live`, and the
+    /// answer the directive carries is what the replacement session's prompt starts from
+    /// (`panel_worker::verify_loop::stage3_resume_prompt`).
     #[tokio::test]
     async fn an_escalation_answered_after_its_session_ended_redispatches_the_ticket() {
         let h = harness().await;
         h.approve_diamond(&h.brief).await;
         assert_eq!(
-            h.polled_tickets().await,
-            vec![("T1".to_string(), HEAD_COMMIT.to_string())]
+            h.polled_resumes().await,
+            vec![("T1".to_string(), None)],
+            "a first dispatch carries no answer: {HEAD_COMMIT}"
         );
 
         // The ticket's session comes up, a Tier 2 gate blocks it, and the run then ends: the guard
@@ -4261,6 +4368,31 @@ mod tests {
             vec![("T1".to_string(), HEAD_COMMIT.to_string())],
             "the answered escalation re-dispatches the ticket, so a session that already ended is \
              replaced instead of leaving the row `Running` with no agent behind it"
+        );
+
+        // And the directive carries the answer: the session it starts is a *replacement* for the one
+        // that asked, so it must learn the decision instead of raising the same question again
+        // (`docs/adr/0006-…`, `panel_worker::verify_loop::stage3_resume_prompt`).
+        let resumed = h.polled_resumes().await;
+        assert_eq!(resumed.len(), 1, "{resumed:?}");
+        assert_eq!(resumed[0].0, "T1");
+        let answer = resumed[0]
+            .1
+            .as_ref()
+            .expect("the resume re-dispatches with the Commander's answer");
+        assert_eq!(answer.card_id, card_id);
+        assert_eq!(
+            answer.chosen_option_id.as_deref(),
+            Some(CARD_OPTION_TIER2_APPROVE)
+        );
+        assert_eq!(answer.note, "decided", "the note travels with the option");
+        assert_eq!(
+            answer
+                .answer_to
+                .as_ref()
+                .map(|identity| identity.session_id.as_str()),
+            Some("sess-T1"),
+            "the answer keeps the identity of the ask it answers"
         );
 
         // The resumed session reports the whole lifecycle. Its own `Ready -> Running` start report is
@@ -4379,6 +4511,53 @@ mod tests {
         );
     }
 
+    /// A landing that arrives while the row is `VerifyingTicket` is coalesced, not refused for ever:
+    /// the Worker only emits `TicketSucceeded` after Phase A *and* Phase B passed
+    /// (`panel_worker::verify_loop::drive_ticket`), so a report that overtakes the row's own
+    /// `VerifyingTicket → MergingIntegration` hop still means "this ticket landed". Refusing it kept
+    /// the applied-event ledger row owed: dependents never unlocked and Stage 4 stayed refused.
+    #[tokio::test]
+    async fn a_late_success_while_verifying_ticket_lands_instead_of_being_refused() {
+        let h = harness().await;
+        h.approve_diamond(&h.brief).await;
+        let _ = h.poll().await;
+
+        h.publish(vec![
+            ticket_moved("T1", TicketStatus::Ready, TicketStatus::Running),
+            ticket_moved("T1", TicketStatus::Running, TicketStatus::VerifyingTicket),
+        ])
+        .await;
+        assert_eq!(h.ticket_status("T1").await, "verifying_ticket");
+
+        let accepted = h.publish(vec![ticket_succeeded("T1", "land-t1")]).await;
+        assert_eq!(
+            accepted.applied_seq_ids.len(),
+            1,
+            "the landing is applied and retired rather than owed for ever: {accepted:?}"
+        );
+        assert_eq!(
+            h.ticket_status("T1").await,
+            "succeeded",
+            "a ticket that passed both phases is not `Pending`, `Ready` or `Failed`: it landed"
+        );
+        assert_eq!(
+            h.polled_tickets().await,
+            vec![
+                ("T2".to_string(), "land-t1".to_string()),
+                ("T3".to_string(), "land-t1".to_string()),
+            ],
+            "the landing still unlocks the diamond"
+        );
+
+        let (status, directive) = h.reconcile().await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            directive["replayed_seq_ids"],
+            json!([]),
+            "nothing is left owed to the applied-event ledger: {directive}"
+        );
+    }
+
     /// A Tier 2 gate blocks a tool call rather than a registered ask, so its card names the session
     /// only — the Worker then answers that session's oldest open ask.
     #[tokio::test]
@@ -4449,6 +4628,11 @@ mod tests {
         ])
         .await;
 
+        // The two unlock directives from T1's landing are still in the outbox. Take them and retire
+        // them, so the poll after the batch shows exactly what the batch enqueued.
+        assert_eq!(h.polled_tickets().await.len(), 2);
+        let _ = h.post_batch(Vec::new()).await;
+
         let inbox = h.inbox().await;
         let batch = inbox["batches"]
             .as_array()
@@ -4510,17 +4694,34 @@ mod tests {
         );
         assert_eq!(body["excluded_card_ids"], json!([excluded]));
 
-        // One `DecisionReply` per resolved card arrives on the Worker's next poll.
-        let replies: Vec<Vec<AttentionResolution>> = h
-            .poll()
-            .await
-            .into_iter()
+        // One `DecisionReply` per resolved card arrives on the Worker's next poll, and the answered
+        // member's ticket is re-dispatched with the same answer the reply carries.
+        let commands = h.poll().await;
+        let replies: Vec<Vec<AttentionResolution>> = commands
+            .iter()
             .filter_map(|command| match command {
-                HubCommand::DecisionReply(command) => Some(command.resolutions),
+                HubCommand::DecisionReply(command) => Some(command.resolutions.clone()),
                 _ => None,
             })
             .collect();
         assert_eq!(replies.len(), 1, "one reply per selected card: {replies:?}");
+        let resumed = Harness::resumed(&commands);
+        assert_eq!(
+            resumed.len(),
+            1,
+            "the batch carries the `Blocked -> Running` resume of the one card it answered, and \
+             nothing for the card it left alone: {resumed:?}"
+        );
+        assert_eq!(resumed[0].0, answered_ticket);
+        let answer = resumed[0]
+            .1
+            .as_ref()
+            .expect("the batched resume re-dispatches with the Commander's answer");
+        assert_eq!(answer.chosen_option_id.as_deref(), Some(AGENT_OPTIONS[0]));
+        assert_eq!(
+            answer.note, "quick batch",
+            "the batch note is the answer the fresh session starts from"
+        );
         let answered: Vec<&str> = replies
             .iter()
             .flatten()

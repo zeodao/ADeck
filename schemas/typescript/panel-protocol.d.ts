@@ -186,6 +186,7 @@ export interface DispatchExploreCommand {
 
 export interface DispatchTicketCommand {
   integration_head_sha: string;
+  resume?: AttentionResolution | null;
   ticket: TicketSpec;
 }
 

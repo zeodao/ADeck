@@ -59,11 +59,25 @@ local_ipc  ───────────────────────
   already running is ignored (the answer reaches that session through the ask identity below) and
   one for a ticket it already landed is re-reported from the landed-ticket ledger.
 
+  **The re-dispatch replays the answer.** The fresh session has no memory of the question and is not
+  the session that asked, so `DispatchTicketCommand` gains `resume: Option<AttentionResolution>` —
+  `None` on a first dispatch, the Commander's resolution (`chosen_option_id`,
+  `open_question_answers`, `note`) on an Escalation Resume — and the Worker seeds the session's first
+  prompt from it (`panel_worker::verify_loop::stage3_resume_prompt`). Without that replay a
+  gated-command ticket re-asked the question it had just had answered, opened a second card, and
+  spent its Phase A/B budget without ever landing. The prompt states the decision as taken and tells
+  the agent to act on it rather than raise it again; a *new* question with new context is still
+  allowed.
+
   What this ADR does **not** deliver is m6 US8's original shape: holding the gated `tool_call` open
   and answering it from the `DecisionReply`. No ticket on this branch owns that seam — the L1 bridge
-  refuses the call and the daemon's `DecisionReply` path has the resume above to fall back on — so it
+  refuses the call for the turn, and the resume above is what carries the decision forward — so it
   stays a named follow-up, not an assumed waiter. The earlier revision of this bullet claimed the
-  bridge (m6 US8, ticket 15) would deliver it; ticket 15 is resolved and does not.
+  bridge (m6 US8, ticket 15) would deliver it; ticket 15 is resolved and does not. Its shape, for
+  whoever picks it up: `POST /ipc/v1/tier2/gate-check` would have to register the turn as a waiter
+  (the answer arriving later than the response it already sent), which is an M1 protocol change, plus
+  the bridge holding the `tool_call` open until that answer lands — the same identity this ADR
+  defines for asks, applied to a turn instead of an ask.
 
 `answer_to` is `#[serde(default)]`, so a card stored before this field existed still deserialises;
 `HumanDecisionRequestedEvent::ask_id` is `#[serde(default)]` for the same reason, so that **deploy
@@ -83,13 +97,19 @@ undeserialisable (its WAL queue would retry a poison batch forever). An absent `
   ask ids it named, so "the Commander's answer arrived too late" is now observable rather than
   indistinguishable from "the answer was misaddressed".
 - An escalation answered after its agent's run ended resumes the requirement instead of stalling it:
-  the answer takes the Hub's `Blocked → Running` edge and re-dispatches the ticket, the Worker starts
-  a fresh session if the old one is gone, and a success report the abandoned session had already
-  emitted is coalesced through the legal edges instead of being refused and retried for ever
+  the answer takes the Hub's `Blocked → Running` edge and re-dispatches the ticket **with the
+  answer on the directive**, the Worker starts a fresh session if the old one is gone and prompts it
+  from that answer instead of from the plain contract, and a success report the abandoned session had
+  already emitted is coalesced through the legal edges instead of being refused and retried for ever
   (`panel_hub::web_api` §`on_ticket_succeeded`). Both halves are tested end to end at the wire: the
-  Hub's `an_escalation_answered_after_its_session_ended_redispatches_the_ticket` and
-  `panel-worker`'s `a_ticket_whose_previous_session_ended_runs_again_from_a_fresh_session`.
-- A Tier 2 decision is recorded for the Commander and resumes its ticket in a fresh session; it is
-  still not delivered to the gated `tool_call` itself, because that seam (hold the call open, answer
-  it from the `DecisionReply`) has no owner on this branch. Stating that here is deliberate — the
-  alternative was an ADR that forbade guessing in one bullet and legitimised it in the next.
+  Hub's `an_escalation_answered_after_its_session_ended_redispatches_the_ticket` (which asserts the
+  replay on the polled directive) and `panel-worker`'s
+  `a_ticket_whose_previous_session_ended_runs_again_from_a_fresh_session` and
+  `a_resumed_ticket_starts_from_the_commanders_answer` (the resumed prompt carries the option, the
+  note and the "do not ask again" instruction, while `a_first_dispatch_is_prompted_with_no_decision`
+  pins the unchanged first dispatch).
+- A Tier 2 decision is recorded for the Commander, replayed into the resumed session's prompt, and
+  resumes its ticket in a fresh session; it is still not delivered to the gated `tool_call` itself,
+  because that seam (hold the call open, answer it from the `DecisionReply`) has no owner on this
+  branch. Stating that here is deliberate — the alternative was an ADR that forbade guessing in one
+  bullet and legitimised it in the next.
