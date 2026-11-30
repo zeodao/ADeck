@@ -386,6 +386,10 @@ impl ExploreCompareRunner {
             ipc_url: self.ipc.ipc_base_url(),
             ipc_token: self.ipc.ipc_token(),
             pi_binary_path: self.agent_binary_path.clone(),
+            // Ticket 26 added the L1 extension list and the brief scope to `SpawnConfig`; populating
+            // them from the daemon's config is ticket 28's wiring, so they stay empty here.
+            extension_paths: Vec::new(),
+            brief_id: None,
         };
         let mut session = match self.driver.spawn(spawn_config).await {
             Ok(session) => session,

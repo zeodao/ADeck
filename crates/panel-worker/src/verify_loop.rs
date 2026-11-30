@@ -1390,6 +1390,10 @@ impl VerifyLoop {
             ipc_url: self.agent.ipc_url.clone(),
             ipc_token: self.agent.ipc_token.clone(),
             pi_binary_path: self.agent.pi_binary_path.clone(),
+            // Ticket 26 added the L1 extension list and the brief scope to `SpawnConfig`; filling
+            // them from this module's own config is ticket 28's wiring, so they stay empty here.
+            extension_paths: Vec::new(),
+            brief_id: None,
         };
         let mut session = match self.driver.spawn(spawn_config).await {
             Ok(session) => session,

@@ -61,6 +61,20 @@ pub enum AgentTelemetryEvent {
         /// How many tool results the turn produced.
         tool_result_count: usize,
     },
+    /// `pi` **rejected** a command (`{"type": "response", "success": false, "error": "…"}`).
+    ///
+    /// This is the one telemetry event that is about the driver's own channel rather than the
+    /// agent's run: a rejected `prompt` means the run never started, so a supervisor that waits for
+    /// `agent_start` waits forever. It is surfaced immediately, carrying `pi`'s own message, so the
+    /// caller can fail the turn (or retry with `streamingBehavior`) instead of hitting a timeout.
+    CommandRejected {
+        /// The session the rejection belongs to.
+        session_id: String,
+        /// The `id` of the command record `pi` rejected, when it echoed one.
+        command_id: Option<String>,
+        /// `pi`'s own error message, verbatim.
+        error: String,
+    },
     /// The session's run ended, either because `pi` said so (`agent_end`) or because the session's
     /// `stdout` closed without one — a crash that would otherwise look like a live session.
     SessionEnded {
@@ -79,6 +93,7 @@ impl AgentTelemetryEvent {
             | AgentTelemetryEvent::ToolExecutionStart { session_id, .. }
             | AgentTelemetryEvent::ToolExecutionEnd { session_id, .. }
             | AgentTelemetryEvent::TurnCompleted { session_id, .. }
+            | AgentTelemetryEvent::CommandRejected { session_id, .. }
             | AgentTelemetryEvent::SessionEnded { session_id, .. } => session_id,
         }
     }
@@ -123,6 +138,23 @@ pub fn parse_stdout_line(session_id: &str, line: &str) -> Option<AgentTelemetryE
                 .and_then(Value::as_array)
                 .map_or(0, Vec::len),
         }),
+        // A `response` closes the loop on one command record. Only a *rejection* is actionable:
+        // `success: true` carries nothing this driver does not already see on the run's own events.
+        "response" => {
+            if record
+                .get("success")
+                .and_then(Value::as_bool)
+                .unwrap_or(true)
+            {
+                return None;
+            }
+            Some(AgentTelemetryEvent::CommandRejected {
+                session_id: session_id.to_owned(),
+                command_id: string_field(&record, "id"),
+                error: string_field(&record, "error")
+                    .unwrap_or_else(|| "pi rejected the command without a message".to_string()),
+            })
+        }
         "agent_end" => Some(AgentTelemetryEvent::SessionEnded {
             session_id: session_id.to_owned(),
             will_retry: record
@@ -218,6 +250,40 @@ mod tests {
                 will_retry: true,
             })
         );
+    }
+
+    /// A rejected `prompt` is the failure that used to hang a session for its whole timeout: `pi`
+    /// answers `{"type":"response","success":false,…}` and never emits `agent_start`.
+    #[test]
+    fn a_rejected_command_becomes_an_actionable_error_event() {
+        let event = parse_stdout_line(
+            SESSION,
+            r#"{"type":"response","id":"cmd-1","command":"prompt","success":false,"error":"Agent is already processing. Specify streamingBehavior."}"#,
+        )
+        .expect("a rejection is telemetry the caller has to see");
+        assert_eq!(
+            event,
+            AgentTelemetryEvent::CommandRejected {
+                session_id: SESSION.to_owned(),
+                command_id: Some("cmd-1".to_owned()),
+                error: "Agent is already processing. Specify streamingBehavior.".to_owned(),
+            }
+        );
+        assert_eq!(event.session_id(), SESSION);
+
+        // A successful response says nothing the run's own events do not already say.
+        assert_eq!(
+            parse_stdout_line(
+                SESSION,
+                r#"{"type":"response","id":"cmd-1","command":"prompt","success":true}"#
+            ),
+            None
+        );
+        // Even without a message the rejection is reported, so the turn cannot wait it out.
+        assert!(matches!(
+            parse_stdout_line(SESSION, r#"{"type":"response","success":false}"#),
+            Some(AgentTelemetryEvent::CommandRejected { error, .. }) if !error.is_empty()
+        ));
     }
 
     #[test]

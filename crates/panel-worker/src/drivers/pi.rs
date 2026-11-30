@@ -13,10 +13,12 @@
 //!
 //! # Tool unloading is physical, not advisory
 //!
-//! `Stage2ReadOnly` is spawned with `--tools read,grep,find,ls`. `pi --tools` *replaces* the whole
-//! selection, so `bash`, `edit`, and `write` do not exist in that process: a Stage 2 agent cannot
-//! mutate the repository or execute a shell even if its prompt is subverted. Stage 2's read-only
-//! Git access comes from the L1 `git_ro_query` tool instead.
+//! `Stage2ReadOnly` is spawned with
+//! `--tools read,grep,find,ls,git_ro_query,submit_stage2_explore|compare`. `pi --tools` *replaces*
+//! the whole selection, so `bash`, `edit`, and `write` do not exist in that process: a Stage 2 agent
+//! cannot mutate the repository or execute a shell even if its prompt is subverted. Stage 2's
+//! read-only Git access comes from the L1 `git_ro_query` tool instead — and the L1 tools have to be
+//! named in `--tools` too, because the flag governs extension tools as well.
 //!
 //! # `Stage3Ticket` keeps the full tool set on purpose
 //!
@@ -36,7 +38,7 @@ use tokio::task::JoinHandle;
 use super::process_group;
 use super::rpc::RpcCommand;
 use super::telemetry::{self, AgentTelemetryEvent};
-use super::{AgentDriver, DriverError, ManagedAgentSession, SpawnConfig};
+use super::{AgentDiagnostic, AgentDriver, DriverError, ManagedAgentSession, SpawnConfig};
 
 /// The environment variable carrying the managed session's unique id.
 ///
@@ -57,6 +59,9 @@ pub const PANEL_IPC_TOKEN: &str = "PANEL_IPC_TOKEN";
 /// The environment variable carrying a Stage 3 ticket's owned globs as a JSON array.
 pub const PANEL_OWNED_PATHS: &str = "PANEL_OWNED_PATHS";
 
+/// The environment variable naming the requirement brief a brief-scoped session works for.
+pub const PANEL_BRIEF_ID: &str = "PANEL_BRIEF_ID";
+
 /// The environment variable naming the ticket a ticket-scoped session implements.
 ///
 /// The L1 `pi-panel-bridge` stamps it on every `ask_human_decision` and Tier 2 gate check, which is
@@ -73,6 +78,9 @@ pub const DEFAULT_ABORT_GRACE_PERIOD: Duration = Duration::from_secs(5);
 /// Telemetry fan-out depth. A slow subscriber sees `RecvError::Lagged` rather than stalling the
 /// child's stdout reader, because blocking the pipe would stall the agent itself.
 const EVENT_CHANNEL_CAPACITY: usize = 256;
+
+/// `stderr` fan-out depth; diagnostics are far rarer than telemetry.
+const DIAGNOSTIC_CHANNEL_CAPACITY: usize = 64;
 
 /// The `pi --mode rpc` driver.
 #[derive(Debug, Clone)]
@@ -127,8 +135,9 @@ impl PiDriver {
             .stdout
             .take()
             .ok_or(DriverError::MissingChildHandle("stdout"))?;
+        let (diagnostics, _) = broadcast::channel(DIAGNOSTIC_CHANNEL_CAPACITY);
         if let Some(stderr) = child.stderr.take() {
-            drain_stderr(stderr);
+            drain_stderr(cfg.session_id.clone(), stderr, diagnostics.clone());
         }
 
         let (events, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
@@ -146,6 +155,7 @@ impl PiDriver {
             pid,
             stdin: Some(stdin),
             events,
+            diagnostics,
             reader,
             exit_signal: Some(exit_signal_rx),
             abort_grace_period: self.abort_grace_period,
@@ -166,10 +176,17 @@ impl AgentDriver for PiDriver {
 
 /// The exact argument vector `pi` is spawned with for `cfg`.
 ///
-/// `Stage2ReadOnly` gets `--mode rpc --tools read,grep,find,ls`; `Stage3Ticket` gets `--mode rpc`
-/// and keeps the full tool set (see the module docs for why).
+/// `Stage2ReadOnly` gets `--mode rpc --extension … --tools read,grep,find,ls,git_ro_query,…`;
+/// `Stage3Ticket` gets `--mode rpc --extension …` and keeps the full tool set (see the module docs
+/// for why). Every configured extension is passed with its own `--extension <path>` pair, because
+/// `pi` only registers the tools of the extensions it was told to load — a `pi` started without
+/// `pi-panel-bridge` has no `tool_call` guard and no `submit_stage2_*` tool at all.
 pub fn command_args(cfg: &SpawnConfig) -> Vec<String> {
     let mut args = vec!["--mode".to_owned(), RPC_MODE.to_owned()];
+    for extension in &cfg.extension_paths {
+        args.push("--extension".to_owned());
+        args.push(extension.display().to_string());
+    }
     if let Some(tools) = cfg.profile.tool_allowlist() {
         args.push("--tools".to_owned());
         args.push(tools);
@@ -193,6 +210,11 @@ pub fn panel_environment(cfg: &SpawnConfig) -> Vec<(String, String)> {
         (PANEL_IPC_URL.to_owned(), cfg.ipc_url.clone()),
         (PANEL_IPC_TOKEN.to_owned(), cfg.ipc_token.clone()),
     ];
+    // A brief-scoped session owes the bridge its requirement brief: that is what scopes a card, a
+    // one-shot Tier 2 approval, and the session itself to one brief (`docs/adr/0011-…`).
+    if let Some(brief_id) = &cfg.brief_id {
+        environment.push((PANEL_BRIEF_ID.to_owned(), brief_id.clone()));
+    }
     // A ticket-scoped session owes the bridge its ticket id: that is the identity the Hub resolves
     // an ask or a Tier 2 gate check through. It is derived from the profile — the same place
     // `PANEL_OWNED_PATHS` comes from — so a session cannot carry a ticket id its role does not name.
@@ -213,6 +235,7 @@ pub struct PiManagedSession {
     pid: u32,
     stdin: Option<ChildStdin>,
     events: broadcast::Sender<AgentTelemetryEvent>,
+    diagnostics: broadcast::Sender<AgentDiagnostic>,
     reader: JoinHandle<()>,
     /// Fires when the child's stdout closes, i.e. when the leader has exited but has not been
     /// reaped yet. That is the window in which its pid still reserves its process-group id.
@@ -317,6 +340,10 @@ impl ManagedAgentSession for PiManagedSession {
     fn subscribe_events(&self) -> broadcast::Receiver<AgentTelemetryEvent> {
         self.events.subscribe()
     }
+
+    fn subscribe_diagnostics(&self) -> broadcast::Receiver<AgentDiagnostic> {
+        self.diagnostics.subscribe()
+    }
 }
 
 impl Drop for PiManagedSession {
@@ -367,12 +394,28 @@ fn spawn_event_reader(
     })
 }
 
-fn drain_stderr(stderr: ChildStderr) {
+/// Consumes the child's `stderr` and forwards every line instead of discarding it.
+///
+/// Stdout is the protocol; `stderr` is diagnostics. It still has to be read, or a chatty child would
+/// block on a full pipe — but reading it and throwing it away hides the one class of failure the
+/// protocol never reports: a rejected command, a missing extension, an authentication error. Each
+/// line is therefore echoed to this process's `stderr` (the daemon log) and broadcast to any
+/// subscriber.
+fn drain_stderr(
+    session_id: String,
+    stderr: ChildStderr,
+    diagnostics: broadcast::Sender<AgentDiagnostic>,
+) {
     tokio::spawn(async move {
-        // Stdout is the protocol; stderr is diagnostics. It still has to be consumed, or a chatty
-        // child would block on a full pipe.
         let mut lines = BufReader::new(stderr).lines();
-        while let Ok(Some(_line)) = lines.next_line().await {}
+        while let Ok(Some(line)) = lines.next_line().await {
+            eprintln!("panel-worker: pi[{session_id}] stderr: {line}");
+            // No subscriber is not an error, and a slow one must never stall the child.
+            let _ = diagnostics.send(AgentDiagnostic {
+                session_id: session_id.clone(),
+                line,
+            });
+        }
     });
 }
 
@@ -395,6 +438,7 @@ mod tests {
 
     const MOCK_PI: &str = include_str!("testdata/mock_pi.sh");
     const SESSION_ID: &str = "sess-42";
+    const BRIEF_ID: &str = "brief_9f3a1c2b7d4e5f60";
     /// `ETXTBSY`: the file being exec'd still has a write descriptor open somewhere.
     const TEXT_FILE_BUSY: i32 = 26;
 
@@ -531,6 +575,8 @@ mod tests {
                 ipc_url: "http://127.0.0.1:43117".to_owned(),
                 ipc_token: "ipc-token-abc123".to_owned(),
                 pi_binary_path: self.exe.clone(),
+                extension_paths: vec![self.path("panel-bridge")],
+                brief_id: Some(BRIEF_ID.to_owned()),
             }
         }
     }
@@ -561,6 +607,8 @@ mod tests {
             ipc_url: "http://127.0.0.1:43117".to_owned(),
             ipc_token: "ipc-token-abc123".to_owned(),
             pi_binary_path: PathBuf::from("/usr/local/bin/pi"),
+            extension_paths: Vec::new(),
+            brief_id: Some(BRIEF_ID.to_owned()),
         }
     }
 
@@ -575,19 +623,15 @@ mod tests {
             .expect("telemetry channel closed")
     }
 
+    /// Liveness comes from `panel-process`, not from `/proc/{pid}` alone: a killed descendant is a
+    /// **zombie** under a container PID 1 that never reaps, and a bare `/proc` existence check would
+    /// call it alive until the test timed out (`docs/specs/production-hardening-and-fixes.md` #22).
     fn alive(pid: u32) -> bool {
-        std::path::Path::new(&format!("/proc/{pid}")).exists()
+        panel_process::is_process_alive(pid)
     }
 
     async fn wait_until_dead(pid: u32) -> bool {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        while alive(pid) {
-            if tokio::time::Instant::now() > deadline {
-                return false;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        true
+        panel_process::wait_until_process_dead(pid, Duration::from_secs(10))
     }
 
     async fn pid_from(mock: &MockPi, name: &str) -> u32 {
@@ -604,9 +648,14 @@ mod tests {
                 is_compare,
             });
             let args = command_args(&cfg);
-            assert_eq!(args, vec!["--mode", "rpc", "--tools", "read,grep,find,ls"]);
+            assert_eq!(args.len(), 4, "{args:?}");
+            assert_eq!(args[0], "--mode");
+            assert_eq!(args[1], "rpc");
+            assert_eq!(args[2], "--tools");
             let tools: Vec<&str> = args[3].split(',').collect();
-            assert_eq!(tools, STAGE2_READ_ONLY_TOOLS.to_vec());
+            for built_in in STAGE2_READ_ONLY_TOOLS {
+                assert!(tools.contains(&built_in), "{built_in} must stay: {tools:?}");
+            }
             for unloaded in ["bash", "edit", "write"] {
                 assert!(
                     !tools.contains(&unloaded),
@@ -614,6 +663,102 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// `pi --tools` replaces the whole selection — extension tools included — so a Stage 2 session
+    /// that lists only the built-ins gets a `pi@1.7.0` with no `git_ro_query` and no submit tool:
+    /// it can neither read Git nor hand its artifact back, and the round dies (P0-2).
+    #[test]
+    fn stage2_command_line_keeps_the_l1_extension_tools_in_the_allowlist() {
+        for (is_compare, submit) in [
+            (false, "submit_stage2_explore"),
+            (true, "submit_stage2_compare"),
+        ] {
+            let cfg = probe_config(AgentSessionProfile::Stage2ReadOnly {
+                round: 1,
+                is_compare,
+            });
+            let args = command_args(&cfg);
+            let tools: Vec<&str> = args[3].split(',').collect();
+            assert!(
+                tools.contains(&"git_ro_query"),
+                "Stage 2 reads Git through the L1 tool: {tools:?}"
+            );
+            assert!(
+                tools.contains(&submit),
+                "the {submit} tool is how the round submits: {tools:?}"
+            );
+            let other = if is_compare {
+                "submit_stage2_explore"
+            } else {
+                "submit_stage2_compare"
+            };
+            assert!(
+                !tools.contains(&other),
+                "a round only offers its own submit tool: {tools:?}"
+            );
+        }
+    }
+
+    /// The bridge is what enforces the `tool_call` guard, so the session cannot be spawned without
+    /// it (P0-1): every configured extension becomes one `--extension <path>` pair.
+    #[test]
+    fn every_configured_extension_is_passed_to_pi_as_an_extension_flag() {
+        let mut cfg = probe_config(stage3());
+        cfg.extension_paths = vec![
+            PathBuf::from("/opt/panel/pi-panel-bridge"),
+            PathBuf::from("/opt/panel/pi-git-ro"),
+        ];
+        assert_eq!(
+            command_args(&cfg),
+            vec![
+                "--mode",
+                "rpc",
+                "--extension",
+                "/opt/panel/pi-panel-bridge",
+                "--extension",
+                "/opt/panel/pi-git-ro",
+            ]
+        );
+
+        // With no extension configured nothing is emitted: the flag is not decoration.
+        let bare = probe_config(stage3());
+        assert_eq!(command_args(&bare), vec!["--mode", "rpc"]);
+    }
+
+    #[test]
+    fn a_brief_scoped_session_tells_the_bridge_which_brief_it_works_for() {
+        let env = env_map(&probe_config(stage3()));
+        assert_eq!(env.get(PANEL_BRIEF_ID).map(String::as_str), Some(BRIEF_ID));
+
+        // A session with no brief scope claims none.
+        let mut unscoped = probe_config(stage3());
+        unscoped.brief_id = None;
+        assert!(
+            !env_map(&unscoped).contains_key(PANEL_BRIEF_ID),
+            "a session that names no brief must not claim one"
+        );
+    }
+
+    /// `stderr` is where `pi` reports what the protocol stream never will. Forwarding it is what makes
+    /// a stuck session diagnosable (P2-8).
+    #[tokio::test]
+    async fn pi_stderr_lines_are_forwarded_to_diagnostics_subscribers() {
+        let mock = MockPi::install(MockBehavior::default());
+        let mut session = mock.spawn_session(&PiDriver::new(), stage3()).await;
+        let mut diagnostics = session.subscribe_diagnostics();
+
+        session.send_prompt("ticket 14").await.expect("prompt");
+
+        let diagnostic = tokio::time::timeout(Duration::from_secs(10), diagnostics.recv())
+            .await
+            .expect("timed out waiting for a diagnostic")
+            .expect("diagnostic channel closed");
+        assert_eq!(diagnostic.session_id, SESSION_ID);
+        assert!(
+            diagnostic.line.contains("diagnostics belong on stderr"),
+            "the child's own line is forwarded verbatim: {diagnostic:?}"
+        );
     }
 
     #[test]
@@ -714,11 +859,24 @@ mod tests {
         assert_eq!(session.session_id(), SESSION_ID);
 
         let argv = mock.wait_for_lines("argv.txt", 1).await;
-        assert_eq!(argv, vec!["--mode", "rpc", "--tools", "read,grep,find,ls"]);
+        // One `--extension` pair for the L1 bridge, then the Stage 2 allowlist: the extension tools
+        // are named in `--tools` because that flag replaces the whole selection.
+        assert_eq!(
+            argv,
+            vec![
+                "--mode",
+                "rpc",
+                "--extension",
+                mock.path("panel-bridge").display().to_string().as_str(),
+                "--tools",
+                "read,grep,find,ls,git_ro_query,submit_stage2_explore",
+            ]
+        );
 
         let env = mock.wait_for_lines("env.txt", 1).await;
         for expected in [
             format!("{PANEL_SESSION_ID}={SESSION_ID}"),
+            format!("{PANEL_BRIEF_ID}={BRIEF_ID}"),
             format!("{PANEL_PROFILE}=stage2_explore"),
             format!("{PANEL_IPC_URL}=http://127.0.0.1:43117"),
             format!("{PANEL_IPC_TOKEN}=ipc-token-abc123"),
@@ -742,7 +900,15 @@ mod tests {
         let session = mock.spawn_session(&PiDriver::new(), stage3()).await;
 
         let argv = mock.wait_for_lines("argv.txt", 1).await;
-        assert_eq!(argv, vec!["--mode", "rpc"]);
+        assert_eq!(
+            argv,
+            vec![
+                "--mode",
+                "rpc",
+                "--extension",
+                mock.path("panel-bridge").display().to_string().as_str(),
+            ]
+        );
 
         let env = mock.wait_for_lines("env.txt", 1).await;
         let owned = env

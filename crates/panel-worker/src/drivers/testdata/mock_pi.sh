@@ -34,6 +34,9 @@ while IFS= read -r line; do
   printf '%s\n' "$line" >> "$DIR/stdin.jsonl"
   case "$line" in
     *'"type":"prompt"'*)
+      # One diagnostic per prompt: the driver has to forward `stderr`, and the test has to see the
+      # line *after* it subscribed, so the startup banner alone is not observable.
+      printf 'mock-pi: prompt accepted for the stand-in session\n' >&2
       if [ "$CRASH_WITHOUT_END" = "1" ]; then
         # Dies mid-run: `agent_start` with no `agent_end`, which is the crash the driver has to
         # turn into a `SessionEnded` on its own.
