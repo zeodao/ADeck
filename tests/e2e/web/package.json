@@ -1,5 +1,5 @@
 {
-  "name": "@panel/e2e-web",
+  "name": "panel-e2e-web",
   "version": "0.1.0",
   "private": true,
   "type": "module",

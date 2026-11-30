@@ -12,15 +12,15 @@
 //! `(worker_id, seq_id)`, and no state transition is lost or duplicated — by replaying the captured
 //! batch a second time and requiring the Hub to ignore every event in it.
 
-use std::collections::BTreeMap;
 use std::time::Duration;
 
 use panel_e2e::support::fixtures::{
-    comparison_report, mcp_proposal, requirement_brief, sanitized_repo_facts, worker_proposal,
+    comparison_report, diamond_ticket_scripts, mcp_proposal, requirement_brief,
+    sanitized_repo_facts, worker_proposal,
 };
 use panel_e2e::support::hub::WorkerClient;
 use panel_e2e::support::pi_script::{
-    read_records, CompareScript, ExploreScript, PiScript, SnapshotObservation, TicketScript,
+    read_records, CompareScript, ExploreScript, PiScript, SnapshotObservation,
 };
 use panel_e2e::support::stack::{wait_for, Stack, STEP_TIMEOUT};
 use serde_json::json;
@@ -35,26 +35,7 @@ async fn a_severed_link_buffers_events_and_replays_them_exactly_once() {
     let brief = requirement_brief(&stack.project_id, BRIEF_ID);
     let hold_marker = stack.repo.temp_dir().join("release-the-round");
 
-    let mut tickets: BTreeMap<String, TicketScript> = BTreeMap::new();
-    for (ticket_id, file, marker) in [
-        ("T1", "crates/alpha/src/lib.rs", "alpha_feature"),
-        ("T2", "crates/beta/src/lib.rs", "beta_feature"),
-        ("T3", "crates/gamma/src/lib.rs", "gamma_feature"),
-        ("T4", "crates/delta/src/lib.rs", "delta_feature"),
-    ] {
-        tickets.insert(
-            ticket_id.to_string(),
-            TicketScript {
-                writes: vec![(
-                    file.to_string(),
-                    format!("pub fn {marker}() -> u32 {{\n    1\n}}\n"),
-                )],
-                commit_message: format!("{ticket_id}: add {marker}"),
-                ..TicketScript::default()
-            },
-        );
-    }
-    stack.write_script(&PiScript {
+    stack.write_script(PiScript {
         repo_root: stack.repo.root().to_path_buf(),
         brief_id: BRIEF_ID.to_string(),
         head_commit_sha: head.clone(),
@@ -70,7 +51,8 @@ async fn a_severed_link_buffers_events_and_replays_them_exactly_once() {
             report: serde_json::to_value(comparison_report(&stack.project_id, BRIEF_ID, &head))
                 .expect("report serialises"),
         },
-        tickets,
+        tickets: diamond_ticket_scripts(),
+        ..PiScript::default()
     });
 
     stack.start_worker().await;

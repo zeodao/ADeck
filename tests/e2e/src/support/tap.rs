@@ -75,14 +75,6 @@ impl Tap {
         self.len() == 0
     }
 
-    /// Forget everything recorded so far.
-    pub fn clear(&self) {
-        self.records
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .clear();
-    }
-
     fn push(&self, record: RecordedRequest) {
         self.records
             .lock()

@@ -7,7 +7,7 @@
  * Failure surfaces through `onerror`, which is exactly what a browser's `EventSource` does when the
  * socket drops — the store's reconnect path is then the production one.
  */
-import type { EventSourceLike } from "@panel/web/api/sse_store";
+import type { EventSourceLike } from "panel-web-src/api/sse_store";
 
 /** Headers the console's session needs on the stream request. */
 export interface SseTransportOptions {
@@ -62,8 +62,7 @@ export class FetchEventSource implements EventSourceLike {
         while (boundary >= 0) {
           const record = buffer.slice(0, boundary);
           buffer = buffer.slice(boundary + 2);
-  
-        this.dispatch(record);
+          this.dispatch(record);
           boundary = buffer.indexOf("\n\n");
         }
       }

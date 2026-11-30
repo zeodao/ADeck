@@ -18,16 +18,15 @@
 //!    `AcceptanceBundle` is uploaded, and `FinalizeAcceptance` merges the integration branch into
 //!    `main` without touching the developer's dirty checkout.
 
-use std::collections::BTreeMap;
 use std::time::Duration;
 
 use panel_e2e::support::fixtures::{
-    comparison_report, mcp_proposal, requirement_brief, sanitized_repo_facts, worker_proposal,
-    WORKER_PROPOSAL_MARKER,
+    comparison_report, diamond_ticket_scripts, mcp_proposal, requirement_brief,
+    sanitized_repo_facts, worker_proposal, DIAMOND_TICKETS, WORKER_PROPOSAL_MARKER,
 };
 use panel_e2e::support::pi_script::{
     read_records, CompareScript, ExploreScript, PiScript, SnapshotObservation, SubmissionRecord,
-    TicketRecord, TicketScript,
+    TicketRecord,
 };
 use panel_e2e::support::stack::{
     open_cards_of_kind, ticket_statuses, wait_for, Stack, STEP_TIMEOUT,
@@ -43,33 +42,6 @@ fn integration_branch() -> String {
     format!("panel/{BRIEF_ID}/integration")
 }
 
-/// The four tickets' work: each writes the marker its own `verify_cmds` looks for.
-fn ticket_scripts() -> BTreeMap<String, TicketScript> {
-    let mut tickets = BTreeMap::new();
-    for (ticket_id, file, marker) in [
-        ("T1", "crates/alpha/src/lib.rs", "alpha_feature"),
-        ("T2", "crates/beta/src/lib.rs", "beta_feature"),
-        ("T3", "crates/gamma/src/lib.rs", "gamma_feature"),
-        ("T4", "crates/delta/src/lib.rs", "delta_feature"),
-    ] {
-        tickets.insert(
-            ticket_id.to_string(),
-            TicketScript {
-                writes: vec![(
-                    file.to_string(),
-                    format!(
-                        "// {ticket_id}: implemented by the scripted Stage 3 session\n\
-                         pub fn {marker}() -> u32 {{\n    1\n}}\n"
-                    ),
-                )],
-                commit_message: format!("{ticket_id}: add {marker}"),
-                ..TicketScript::default()
-            },
-        );
-    }
-    tickets
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_four_stages_run_end_to_end_and_merge_into_main() {
     let mut stack = Stack::boot(mcp_proposal()).await;
@@ -82,7 +54,7 @@ async fn the_four_stages_run_end_to_end_and_merge_into_main() {
     let dirty = "pub fn beta_base() -> u32 {\n    7 // uncommitted local edit\n}\n";
     stack.repo.write("crates/beta/src/lib.rs", dirty);
 
-    stack.write_script(&PiScript {
+    stack.write_script(PiScript {
         repo_root: stack.repo.root().to_path_buf(),
         brief_id: BRIEF_ID.to_string(),
         head_commit_sha: head.clone(),
@@ -96,7 +68,8 @@ async fn the_four_stages_run_end_to_end_and_merge_into_main() {
         compare: CompareScript {
             report: serde_json::to_value(&report).expect("report serialises"),
         },
-        tickets: ticket_scripts(),
+        tickets: diamond_ticket_scripts(),
+        ..PiScript::default()
     });
 
     // -- step 1: the Worker scans and uploads sanitized baseline facts -----
@@ -179,12 +152,30 @@ async fn the_four_stages_run_end_to_end_and_merge_into_main() {
         !snapshot.inside_repo_root,
         "the snapshot must live outside the developer's repository"
     );
+    // The isolation evidence, in one repository and two checkouts: the snapshot's copy of the file is
+    // the base commit's (clean), and the main working tree's copy is the developer's uncommitted edit.
+    // A snapshot that had been cut from the working tree — or a round that had leaked into it — would
+    // show the edit on both sides.
+    assert_eq!(
+        snapshot.main_worktree_file, dirty,
+        "the main working tree carries the uncommitted edit"
+    );
     assert!(
-        snapshot
-            .main_worktree_dirty_file
-            .contains("uncommitted local edit"),
-        "the snapshot sees the main tree's dirty file: {}",
-        snapshot.main_worktree_dirty_file
+        !snapshot.snapshot_file.contains("uncommitted local edit"),
+        "the snapshot is cut from the commit, not from the dirty working tree: {}",
+        snapshot.snapshot_file
+    );
+    assert_eq!(
+        snapshot.snapshot_file.trim_end(),
+        stack
+            .repo
+            .git(&["show", &format!("{head}:crates/beta/src/lib.rs")]),
+        "the snapshot's file is exactly the base commit's content"
+    );
+    assert_eq!(
+        snapshot.status_porcelain, "",
+        "the snapshot has no uncommitted changes of its own: {:?}",
+        snapshot.status_porcelain
     );
     assert_eq!(
         stack.repo.read("crates/beta/src/lib.rs"),
@@ -289,6 +280,32 @@ async fn the_four_stages_run_end_to_end_and_merge_into_main() {
         "approving the spec must succeed: {status} {resolved}"
     );
 
+    // -- the frozen graph is the diamond the report proposed ---------------
+    let frozen = stack.commander.brief(BRIEF_ID).await;
+    let frozen_tickets = frozen["tickets"]
+        .as_array()
+        .expect("the frozen tickets are on the brief");
+    let deps = |ticket_id: &str| -> Vec<String> {
+        frozen_tickets
+            .iter()
+            .find(|ticket| ticket["ticket_id"] == json!(ticket_id))
+            .and_then(|ticket| ticket["depends_on"].as_array())
+            .map(|ids| {
+                ids.iter()
+                    .filter_map(|id| id.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    assert_eq!(deps("T1"), Vec::<String>::new(), "T1 is the root");
+    assert_eq!(deps("T2"), vec!["T1".to_string()], "T2 waits on the root");
+    assert_eq!(deps("T3"), vec!["T1".to_string()], "T3 waits on the root");
+    assert_eq!(
+        deps("T4"),
+        vec!["T2".to_string(), "T3".to_string()],
+        "T4 is the join of both arms"
+    );
+
     // -- step 7: Stage 3 → Stage 4 ----------------------------------------
     stack.expect_tickets(BRIEF_ID, &["T1", "T2", "T3", "T4"]);
     wait_for(
@@ -321,6 +338,30 @@ async fn the_four_stages_run_end_to_end_and_merge_into_main() {
         t3.started_at_ms,
         t3.finished_at_ms
     );
+    // The join is unlocked by *both* arms, not by the first one to land: T4's session cannot start
+    // before either of them has finished. A Hub that dispatched all four at once would fail here.
+    let t1 = ticket_records
+        .iter()
+        .find(|record| record.ticket_id == "T1")
+        .expect("T1 ran");
+    let t4 = ticket_records
+        .iter()
+        .find(|record| record.ticket_id == "T4")
+        .expect("T4 ran");
+    assert!(
+        t1.finished_at_ms <= t2.started_at_ms.min(t3.started_at_ms),
+        "the arms are dispatched only after the root lands: T1 finished {}, T2/T3 started {}/{}",
+        t1.finished_at_ms,
+        t2.started_at_ms,
+        t3.started_at_ms
+    );
+    assert!(
+        t4.started_at_ms >= t2.finished_at_ms.max(t3.finished_at_ms),
+        "T4 unlocks only after both arms land: T4 started {}, arms finished {}/{}",
+        t4.started_at_ms,
+        t2.finished_at_ms,
+        t3.finished_at_ms
+    );
     for record in &ticket_records {
         assert_eq!(
             record.actions,
@@ -334,12 +375,7 @@ async fn the_four_stages_run_end_to_end_and_merge_into_main() {
     let integration_head = stack
         .repo
         .git(&["rev-parse", &format!("refs/heads/{integration}")]);
-    for (file, marker) in [
-        ("crates/alpha/src/lib.rs", "alpha_feature"),
-        ("crates/beta/src/lib.rs", "beta_feature"),
-        ("crates/gamma/src/lib.rs", "gamma_feature"),
-        ("crates/delta/src/lib.rs", "delta_feature"),
-    ] {
+    for (_, file, marker) in DIAMOND_TICKETS {
         let content = stack.repo.git(&["show", &format!("{integration}:{file}")]);
         assert!(
             content.contains(marker),

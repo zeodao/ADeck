@@ -12,7 +12,9 @@
 //! `TicketDAGDraft::validate()` forbids the Hub from freezing, so this interleaving is unreachable
 //! through a Hub-frozen graph; the merge lock, the conflict diagnosis, the steering prompt, the
 //! union commit and the retry budget are all the production ones, driving the same real `pi` child
-//! and the same real Git repository.
+//! and the same real Git repository. `docs/adr/0010-…` records why the acceptance criterion is split
+//! this way (decision D14: the DAG invariant is not weakened to make the criterion literal), and both
+//! parts assert the same inbox property: a self-healed verification never asks a human.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -20,6 +22,7 @@ use std::time::Duration;
 
 use panel_e2e::support::fixtures::{
     comparison_report, mcp_proposal, requirement_brief, sanitized_repo_facts, worker_proposal,
+    DIAMOND_TICKETS,
 };
 use panel_e2e::support::pi_script::{
     read_records, CompareScript, ExploreScript, PiScript, TicketRecord, TicketScript,
@@ -42,16 +45,6 @@ const BRIEF_ID: &str = "brief-e2e-03";
 /// The requirement Part B drives straight through the Worker's verifier.
 const CONFLICT_BRIEF_ID: &str = "brief-e2e-03-conflict";
 
-/// The marker each diamond ticket must leave behind.
-fn marker_files() -> [(&'static str, &'static str, &'static str); 4] {
-    [
-        ("T1", "crates/alpha/src/lib.rs", "alpha_feature"),
-        ("T2", "crates/beta/src/lib.rs", "beta_feature"),
-        ("T3", "crates/gamma/src/lib.rs", "gamma_feature"),
-        ("T4", "crates/delta/src/lib.rs", "delta_feature"),
-    ]
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn both_phases_self_heal_without_a_human_decision() {
     let mut stack = Stack::boot(mcp_proposal()).await;
@@ -62,7 +55,7 @@ async fn both_phases_self_heal_without_a_human_decision() {
     // repair it from the Phase A diagnosis. `T1` and `T4` are correct first time, so the suite can
     // tell a repair from a lucky pass.
     let mut tickets: BTreeMap<String, TicketScript> = BTreeMap::new();
-    for (ticket_id, file, marker) in marker_files() {
+    for (ticket_id, file, marker) in DIAMOND_TICKETS {
         let needs_repair = ticket_id == "T2" || ticket_id == "T3";
         let broken = format!("// {ticket_id}: still missing the marker\npub fn stub_{ticket_id}() -> u32 {{\n    0\n}}\n");
         let fixed = format!(
@@ -84,7 +77,7 @@ async fn both_phases_self_heal_without_a_human_decision() {
         );
     }
 
-    stack.write_script(&PiScript {
+    stack.write_script(PiScript {
         repo_root: stack.repo.root().to_path_buf(),
         brief_id: BRIEF_ID.to_string(),
         head_commit_sha: head.clone(),
@@ -101,6 +94,7 @@ async fn both_phases_self_heal_without_a_human_decision() {
                 .expect("report serialises"),
         },
         tickets,
+        ..PiScript::default()
     });
 
     stack.start_worker().await;
@@ -167,7 +161,7 @@ async fn both_phases_self_heal_without_a_human_decision() {
     )
     .await;
     let records: Vec<TicketRecord> = read_records(&stack.agent_state(), "tickets");
-    for (ticket_id, _, _) in marker_files() {
+    for (ticket_id, _, _) in DIAMOND_TICKETS {
         let record = records
             .iter()
             .find(|record| record.ticket_id == ticket_id)
@@ -299,7 +293,7 @@ async fn both_phases_self_heal_without_a_human_decision() {
     script
         .tickets
         .insert("C2".to_string(), colliding("C2", "right arm"));
-    stack.write_script(&script);
+    stack.write_script(script);
 
     let spec = |ticket_id: &str| TicketSpec {
         brief_id: CONFLICT_BRIEF_ID.to_string(),
@@ -397,4 +391,32 @@ async fn both_phases_self_heal_without_a_human_decision() {
         .filter(|event| matches!(event, WorkerEvent::TicketFailed(_)))
         .count();
     assert_eq!(failed, 0, "no ticket exhausted its budget");
+
+    // The same inbox property as Part A, asserted after the conflict arm: nothing the two colliding
+    // tickets did put a blocking decision in front of the Commander. (`TicketFailed` is the only
+    // producer of a Stage 3 escalation card, and neither arm emitted one.)
+    let blocking: Vec<String> = stack
+        .commander
+        .inbox()
+        .await
+        .get("cards")
+        .and_then(serde_json::Value::as_array)
+        .map(|cards| {
+            cards
+                .iter()
+                .filter_map(|card| card.get("kind").and_then(|kind| kind.as_str()))
+                .filter(|kind| {
+                    matches!(
+                        *kind,
+                        "degraded_recovery" | "tier2_approval_gate" | "stage3_blocked_question"
+                    )
+                })
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(
+        blocking.is_empty(),
+        "a self-healed Phase B conflict asks nobody: {blocking:?}"
+    );
 }

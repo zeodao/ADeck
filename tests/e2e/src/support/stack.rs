@@ -54,7 +54,7 @@ impl Stack {
         std::fs::create_dir_all(&state_root).expect("state dir");
         // The agent child inherits the harness's environment, and this is the fallback that keeps a
         // reclaimed working directory from looking like an agent that never spoke.
-        std::env::set_var(panel_e2e_state_dir_env(), &state_root);
+        std::env::set_var(STATE_DIR_ENV, &state_root);
 
         let mcp = McpStand::start(mcp_proposal).await;
         let db_path = repo.temp_dir().join("panel-hub.sqlite3");
@@ -108,11 +108,27 @@ impl Stack {
         self.state_root.join(SCRIPT_FILE_NAME)
     }
 
+    /// The L1 bridge entry point the scripted agent runs to submit Stage 2.
+    ///
+    /// `packages/pi-panel-bridge` is the shipped extension; this entry point loads it with the
+    /// session's own `PANEL_*` environment. It lives in the pnpm package (`tests/e2e/web`), which is
+    /// the suite's TypeScript half, so `pnpm -r typecheck` covers it at the console's own bar.
+    pub fn bridge_entry() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("web")
+            .join("bridge")
+            .join("submit_stage2.ts")
+    }
+
     /// Write (or replace) the script the next managed session will execute.
-    pub fn write_script(&self, script: &PiScript) {
+    ///
+    /// The L1 bridge entry point is filled in here rather than by each scenario: every Stage 2
+    /// submission goes through `packages/pi-panel-bridge`, so no scenario can forget it.
+    pub fn write_script(&self, mut script: PiScript) {
+        script.bridge_cli = Some(Self::bridge_entry());
         std::fs::write(
             self.script_path(),
-            serde_json::to_string_pretty(script).expect("the script serialises"),
+            serde_json::to_string_pretty(&script).expect("the script serialises"),
         )
         .expect("write the agent script");
     }
@@ -137,8 +153,7 @@ impl Stack {
     }
 
     /// The Worker configuration for this stack.
-    pub fn worker_config(&self, brief_id: &str) -> DaemonConfig {
-        let _ = brief_id;
+    pub fn worker_config(&self) -> DaemonConfig {
         DaemonConfig {
             hub_base_url: self.gate.base_url(),
             worker_id: self.hub.worker_id.clone(),
@@ -161,7 +176,7 @@ impl Stack {
         if self.worker.is_some() {
             return;
         }
-        let worker = Worker::start(self.worker_config("")).await;
+        let worker = Worker::start(self.worker_config()).await;
         self.worker = Some(worker);
     }
 
@@ -198,11 +213,6 @@ impl Stack {
             .as_ref()
             .expect("the scenario must start the Worker first")
     }
-}
-
-/// The environment variable the child reads its script directory from.
-fn panel_e2e_state_dir_env() -> &'static str {
-    STATE_DIR_ENV
 }
 
 /// Rename the freshly created project row to `wanted`, returning the id in use.

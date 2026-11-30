@@ -99,11 +99,6 @@ impl TempRepo {
         self.git(&["rev-parse", "HEAD"])
     }
 
-    /// The main working tree's branch name.
-    pub fn current_branch(&self) -> String {
-        self.git(&["rev-parse", "--abbrev-ref", "HEAD"])
-    }
-
     /// Run `git` in the repository, panicking on failure, returning trimmed stdout.
     pub fn git(&self, args: &[&str]) -> String {
         let output = git_command(&self.root, args);
@@ -113,19 +108,6 @@ impl TempRepo {
             String::from_utf8_lossy(&output.stderr)
         );
         String::from_utf8_lossy(&output.stdout).trim().to_string()
-    }
-
-    /// Run `git` in the repository without asserting success.
-    pub fn try_git(&self, args: &[&str]) -> (bool, String) {
-        let output = git_command(&self.root, args);
-        let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
-        text.push_str(&String::from_utf8_lossy(&output.stderr));
-        (output.status.success(), text)
-    }
-
-    /// The `git` binary the suite shells out to (resolved from `PATH`, like the Worker does).
-    pub fn git_program() -> PathBuf {
-        PathBuf::from("git")
     }
 }
 

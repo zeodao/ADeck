@@ -2,9 +2,10 @@
 //!
 //! The Worker really spawns this process for every managed session
 //! ([`panel_worker::drivers::PiDriver`]): it speaks the JSONL RPC protocol on `stdin`/`stdout`,
-//! performs real Git work inside the worktree it is given, and talks to the Worker's loopback IPC
-//! server over HTTP with the token from its environment. Nothing about the Worker's side is stubbed;
-//! only the model behind the agent is replaced.
+//! performs real Git work inside the worktree it is given, and — for Stage 2 — submits through the
+//! **real L1 extension** (`packages/pi-panel-bridge`) via the entry point the script names, so the
+//! code that turns the Worker's `422` into an in-turn `isError: true` tool result is the shipped one.
+//! Nothing on the Worker's side is stubbed; only the model behind the agent is replaced.
 //!
 //! Role dispatch is the `PANEL_PROFILE` the driver injects:
 //!
@@ -25,10 +26,7 @@ use panel_e2e::support::pi_script::{
     state_dir_from, PiScript, PromptRecord, SessionStart, SnapshotObservation, SubmissionRecord,
     TicketRecord, SCRIPT_FILE_NAME,
 };
-use panel_protocol::{
-    ComparisonReport, LocalIpcRequest, ProposalBody, SanitizedRepoFacts,
-    Stage2CompareSubmitRequest, Stage2ExploreSubmitRequest, IPC_TOKEN_HEADER,
-};
+use panel_protocol::{ComparisonReport, ProposalBody, SanitizedRepoFacts};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
@@ -57,8 +55,6 @@ async fn main() {
     let session_id = std::env::var("PANEL_SESSION_ID").unwrap_or_default();
     let profile = std::env::var("PANEL_PROFILE").unwrap_or_default();
     let ticket_id = std::env::var("PANEL_TICKET_ID").ok();
-    let ipc_url = std::env::var("PANEL_IPC_URL").unwrap_or_default();
-    let ipc_token = std::env::var("PANEL_IPC_TOKEN").unwrap_or_default();
 
     append_record(
         &state,
@@ -103,8 +99,6 @@ async fn main() {
                     session_id: &session_id,
                     turn: now_sequence(&state, "prompts") as u32,
                     ticket_id: ticket_id.as_deref(),
-                    ipc_url: &ipc_url,
-                    ipc_token: &ipc_token,
                     cwd: &cwd,
                 };
                 match profile.as_str() {
@@ -132,8 +126,6 @@ struct SessionContext<'a> {
     session_id: &'a str,
     turn: u32,
     ticket_id: Option<&'a str>,
-    ipc_url: &'a str,
-    ipc_token: &'a str,
     cwd: &'a Path,
 }
 
@@ -159,40 +151,34 @@ impl SessionContext<'_> {
             serde_json::from_value(self.script.explore.worker_proposal.clone())
                 .expect("the script carries a well-formed ProposalBody");
 
-        let request = Stage2ExploreSubmitRequest {
-            session_id: self.session_id.to_string(),
-            brief_id: self.script.brief_id.clone(),
-            proposal_round: 1,
-            head_commit_sha: self.script.head_commit_sha.clone(),
-            repo_facts: match &self.script.explore.poison {
-                Some(poison) => poisoned_facts(&facts, poison),
-                None => facts.clone(),
-            },
-            worker_proposal: proposal.clone(),
-        };
+        // The tool's own arguments, exactly as `pi` would pass them to `submit_stage2_explore`: the
+        // bridge adds `session_id` from `PANEL_SESSION_ID` and owns the IPC envelope.
+        let params = serde_json::json!({
+            "brief_id": self.script.brief_id,
+            "proposal_round": 1,
+            "head_commit_sha": self.script.head_commit_sha,
+            "repo_facts": match &self.script.explore.poison {
+                Some(poison) => serde_json::to_value(poisoned_facts(&facts, poison)),
+                None => serde_json::to_value(&facts),
+            }
+            .expect("facts serialize"),
+            "worker_proposal": serde_json::to_value(&proposal).expect("proposal serializes"),
+        });
         let refused = self
-            .submit(
-                1,
-                "stage2-explore",
-                LocalIpcRequest::Stage2SubmitExplore(request),
-            )
+            .submit_through_bridge(1, "submit_stage2_explore", params)
             .await;
-        if refused == 422 && self.script.explore.poison.is_some() {
-            // The same turn, the same session: the agent repairs the three violations it was told
-            // about. This is the redline's in-turn self-repair, not a retry of the whole round.
-            self.submit(
-                2,
-                "stage2-explore",
-                LocalIpcRequest::Stage2SubmitExplore(Stage2ExploreSubmitRequest {
-                    session_id: self.session_id.to_string(),
-                    brief_id: self.script.brief_id.clone(),
-                    proposal_round: 1,
-                    head_commit_sha: self.script.head_commit_sha.clone(),
-                    repo_facts: facts,
-                    worker_proposal: proposal,
-                }),
-            )
-            .await;
+        if refused && self.script.explore.poison.is_some() {
+            // The same turn, the same session: the L1 tool reported `isError`, the agent read the
+            // field paths and remediation hints, and repaired all three violations.
+            let repaired = serde_json::json!({
+                "brief_id": self.script.brief_id,
+                "proposal_round": 1,
+                "head_commit_sha": self.script.head_commit_sha,
+                "repo_facts": serde_json::to_value(&facts).expect("facts serialize"),
+                "worker_proposal": serde_json::to_value(&proposal).expect("proposal serializes"),
+            });
+            self.submit_through_bridge(2, "submit_stage2_explore", repaired)
+                .await;
         }
     }
 
@@ -201,18 +187,14 @@ impl SessionContext<'_> {
         let report: ComparisonReport = serde_json::from_value(self.script.compare.report.clone())
             .expect("the script carries a well-formed ComparisonReport");
         emit_tool("grep", "mcp_proposal.assumptions");
-        self.submit(
-            1,
-            "stage2-compare",
-            LocalIpcRequest::Stage2SubmitCompare(Stage2CompareSubmitRequest {
-                session_id: self.session_id.to_string(),
-                brief_id: self.script.brief_id.clone(),
-                proposal_round: 1,
-                head_commit_sha: self.script.head_commit_sha.clone(),
-                report,
-            }),
-        )
-        .await;
+        let params = serde_json::json!({
+            "brief_id": self.script.brief_id,
+            "proposal_round": 1,
+            "head_commit_sha": self.script.head_commit_sha,
+            "report": serde_json::to_value(&report).expect("report serializes"),
+        });
+        self.submit_through_bridge(1, "submit_stage2_compare", params)
+            .await;
     }
 
     /// Stage 3: implement the ticket, then repair whatever the verifier steers back.
@@ -280,47 +262,113 @@ impl SessionContext<'_> {
         .expect("ticket record written");
     }
 
-    /// POST one `LocalIpcRequest` to the Worker's loopback IPC server and record the verdict.
-    async fn submit(&self, attempt: u32, name: &str, request: LocalIpcRequest) -> u16 {
-        let endpoint = request.endpoint();
-        let client = reqwest::Client::new();
-        let response = client
-            .post(format!("{}{endpoint}", self.ipc_url))
-            .header(IPC_TOKEN_HEADER, self.ipc_token)
-            .header("content-type", "application/json")
-            .body(serde_json::to_string(&request).expect("a LocalIpcRequest always serializes"))
-            .send()
-            .await
-            .expect("the Worker's IPC server is running");
-        let status = response.status().as_u16();
-        let body: serde_json::Value = response.json().await.unwrap_or(serde_json::Value::Null);
-        let violation_codes = body
-            .get("data")
-            .and_then(|data| data.get("violations"))
-            .and_then(|violations| violations.as_array())
-            .map(|violations| {
-                violations
-                    .iter()
-                    .filter_map(|violation| violation.get("code").and_then(|code| code.as_str()))
-                    .map(str::to_string)
-                    .collect()
-            })
-            .unwrap_or_default();
+    /// Run one L1 tool from `packages/pi-panel-bridge` and record what it returned.
+    ///
+    /// The bridge is the *shipped* code: this spawns `node` on the entry point the script names, which
+    /// loads the extension factory with this session's `PANEL_*` environment, takes the tool the
+    /// profile registered, and executes it against the Worker's loopback IPC server. So the
+    /// `422` → `isError` mapping, the `ViolationEntry` flattening and the message text are the
+    /// extension's, not the harness's.
+    ///
+    /// Returns `true` when the tool reported `isError`, which is the agent's cue to repair in-turn.
+    async fn submit_through_bridge(
+        &self,
+        attempt: u32,
+        tool: &str,
+        params: serde_json::Value,
+    ) -> bool {
+        let entry = self
+            .script
+            .bridge_cli
+            .clone()
+            .expect("the script names the L1 bridge entry point");
+        let node = std::env::var("PANEL_E2E_NODE").unwrap_or_else(|_| "node".to_string());
+        let mut child = Command::new(&node)
+            .arg(&entry)
+            .current_dir(self.cwd)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap_or_else(|error| {
+                panic!(
+                    "the L1 bridge could not be run with `{node}` on {}: {error}. The Stage 2 redline \
+                     is verified through packages/pi-panel-bridge, so the workspace's Node toolchain \
+                     (`pnpm install`) is a prerequisite of this suite.",
+                    entry.display()
+                )
+            });
+        {
+            use std::io::Write as _;
+            child
+                .stdin
+                .as_mut()
+                .expect("the bridge reads its request from stdin")
+                .write_all(
+                    serde_json::json!({ "tool": tool, "params": params })
+                        .to_string()
+                        .as_bytes(),
+                )
+                .expect("write the bridge request");
+        }
+        let output = child
+            .wait_with_output()
+            .expect("the bridge process is reapable");
+        if !output.status.success() {
+            panic!(
+                "the L1 bridge failed for {tool}: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+        let result: serde_json::Value =
+            serde_json::from_slice(&output.stdout).unwrap_or_else(|error: serde_json::Error| {
+                panic!(
+                    "the L1 bridge answered something that is not JSON ({error}): {}",
+                    String::from_utf8_lossy(&output.stdout)
+                )
+            });
+        let is_error = result["isError"].as_bool().unwrap_or(false);
+        let violations = result["violations"].as_array().cloned().unwrap_or_default();
+        let violation_codes: Vec<String> = violations
+            .iter()
+            .filter_map(|violation| violation["code"].as_str())
+            .map(str::to_string)
+            .collect();
+        // The bridge classifies the answer for the model; the record mirrors that classification so
+        // the scenario can assert on what the extension decided, not on a status this child invented.
+        let status: u16 = if result["accepted"].as_bool().unwrap_or(false) {
+            200
+        } else if !violations.is_empty() {
+            422
+        } else {
+            0
+        };
         append_record(
             self.state,
             "submissions",
-            &format!("{name}-{}-{attempt}", self.session_id),
+            &format!("{tool}-{}-{attempt}", self.session_id),
             &SubmissionRecord {
                 session_id: self.session_id.to_string(),
-                endpoint: endpoint.to_string(),
+                endpoint: endpoint_for(tool).to_string(),
                 attempt,
                 turn: self.turn,
                 status,
-                body,
+                is_error,
+                text: result["text"].as_str().unwrap_or_default().to_string(),
+                body: result,
                 violation_codes,
             },
         );
-        status
+        is_error
+    }
+}
+
+/// The IPC endpoint each L1 tool posts to.
+fn endpoint_for(tool: &str) -> &'static str {
+    match tool {
+        "submit_stage2_explore" => "/ipc/v1/stage2/submit-explore",
+        "submit_stage2_compare" => "/ipc/v1/stage2/submit-compare",
+        other => panic!("unknown Stage 2 tool {other}"),
     }
 }
 
@@ -361,12 +409,17 @@ fn observe_snapshot(cwd: &Path, script: &PiScript) -> SnapshotObservation {
     if writable {
         let _ = std::fs::remove_file(&probe);
     }
-    let dirty_path = script.repo_root.join("crates/beta/src/lib.rs");
+    // The same file in both checkouts: the snapshot's copy is whatever the base commit carries, and
+    // the main working tree's copy is the developer's uncommitted edit.
+    let relative = "crates/beta/src/lib.rs";
     SnapshotObservation {
         head_ref,
         head_sha,
         writable,
-        main_worktree_dirty_file: std::fs::read_to_string(dirty_path).unwrap_or_default(),
+        status_porcelain: git(cwd, &["status", "--porcelain"]),
+        snapshot_file: std::fs::read_to_string(cwd.join(relative)).unwrap_or_default(),
+        main_worktree_file: std::fs::read_to_string(script.repo_root.join(relative))
+            .unwrap_or_default(),
         inside_repo_root: cwd.starts_with(&script.repo_root),
     }
 }

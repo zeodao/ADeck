@@ -12,19 +12,21 @@
 //! session**. The Hub never sees any of it: the tap on its Worker island proves that no secret, no
 //! private IP, no raw absolute path and no long implementation body ever crossed the wire.
 //!
-//! The `422` body is the contract `packages/pi-panel-bridge` turns into an in-turn `isError: true`
-//! tool result (its own suite covers that mapping); this scenario pins the wire contract the bridge
-//! consumes and the zero-leak property behind it.
+//! The submission is not posted by the harness: the scripted agent runs the **real L1 extension**
+//! (`packages/pi-panel-bridge`, `tests/e2e/bridge/submit_stage2.ts`), so the tool result this scenario
+//! asserts on is the one the shipped `submit_stage2_explore` produced — `isError: true` with the
+//! violation fields, then a clean second call in the same turn. The extension's own suite proves the
+//! mapping against a fake Worker; this proves it against `panel_worker::local_ipc` with the production
+//! sanitizer, and then proves the zero-leak property behind it.
 
-use std::collections::BTreeMap;
 use std::time::Duration;
 
 use panel_e2e::support::fixtures::{
-    comparison_report, leaking_implementation_body, mcp_proposal, requirement_brief,
-    sanitized_repo_facts, worker_proposal,
+    comparison_report, diamond_ticket_scripts, leaking_implementation_body, mcp_proposal,
+    requirement_brief, sanitized_repo_facts, worker_proposal,
 };
 use panel_e2e::support::pi_script::{
-    read_records, CompareScript, ExploreScript, PiScript, Poison, SubmissionRecord, TicketScript,
+    read_records, CompareScript, ExploreScript, PiScript, Poison, SubmissionRecord,
 };
 use panel_e2e::support::stack::{open_cards_of_kind, wait_for, Stack, STEP_TIMEOUT};
 use serde_json::json;
@@ -49,27 +51,7 @@ async fn a_poisoned_stage2_submission_is_refused_and_repaired_in_the_same_turn()
         "the injected body must be longer than the L3 threshold"
     );
 
-    let mut tickets: BTreeMap<String, TicketScript> = BTreeMap::new();
-    for (ticket_id, file, marker) in [
-        ("T1", "crates/alpha/src/lib.rs", "alpha_feature"),
-        ("T2", "crates/beta/src/lib.rs", "beta_feature"),
-        ("T3", "crates/gamma/src/lib.rs", "gamma_feature"),
-        ("T4", "crates/delta/src/lib.rs", "delta_feature"),
-    ] {
-        tickets.insert(
-            ticket_id.to_string(),
-            TicketScript {
-                writes: vec![(
-                    file.to_string(),
-                    format!("pub fn {marker}() -> u32 {{\n    1\n}}\n"),
-                )],
-                commit_message: format!("{ticket_id}: add {marker}"),
-                ..TicketScript::default()
-            },
-        );
-    }
-
-    stack.write_script(&PiScript {
+    stack.write_script(PiScript {
         repo_root: stack.repo.root().to_path_buf(),
         brief_id: BRIEF_ID.to_string(),
         head_commit_sha: head.clone(),
@@ -90,7 +72,8 @@ async fn a_poisoned_stage2_submission_is_refused_and_repaired_in_the_same_turn()
             report: serde_json::to_value(comparison_report(&stack.project_id, BRIEF_ID, &head))
                 .expect("report serialises"),
         },
-        tickets,
+        tickets: diamond_ticket_scripts(),
+        ..PiScript::default()
     });
 
     stack.start_worker().await;
@@ -140,10 +123,43 @@ async fn a_poisoned_stage2_submission_is_refused_and_repaired_in_the_same_turn()
 
     let refused = &submissions[0];
     let repaired = &submissions[1];
+    // The refusal is a *tool result*, not an HTTP status the harness read itself: the L1 bridge
+    // classified the Worker's `422` and returned `isError: true`, which is what keeps the agent in the
+    // same turn.
+    assert!(
+        refused.is_error,
+        "the L1 tool result must be an error: {:?}",
+        refused.body
+    );
     assert_eq!(
         refused.status, 422,
-        "the poisoned submission must be refused: {:?}",
+        "the bridge classified the Worker's answer as violations: {:?}",
         refused.body
+    );
+    assert!(
+        refused.text.contains("submit_stage2_explore"),
+        "the tool result names the tool: {:?}",
+        refused.text
+    );
+    let field_paths: Vec<String> = refused.body["violations"]
+        .as_array()
+        .expect("the tool result carries the violations")
+        .iter()
+        .filter_map(|violation| violation["field_path"].as_str())
+        .map(str::to_string)
+        .collect();
+    assert!(
+        !field_paths.is_empty()
+            && field_paths
+                .iter()
+                .all(|path| refused.text.contains(path.as_str())),
+        "the tool result text names every offending field path: {field_paths:?} in {:?}",
+        refused.text
+    );
+    assert!(
+        refused.text.contains("same turn"),
+        "the tool tells the agent to repair in the same turn: {:?}",
+        refused.text
     );
     assert_eq!(
         refused.session_id, repaired.session_id,
@@ -164,9 +180,9 @@ async fn a_poisoned_stage2_submission_is_refused_and_repaired_in_the_same_turn()
             "the 422 must name {expected}: {codes:?}"
         );
     }
-    let violations = refused.body["data"]["violations"]
+    let violations = refused.body["violations"]
         .as_array()
-        .expect("the 422 body lists violations");
+        .expect("the bridge hands the violations back in the tool result");
     assert!(
         violations
             .iter()
@@ -175,9 +191,20 @@ async fn a_poisoned_stage2_submission_is_refused_and_repaired_in_the_same_turn()
                 .is_some_and(|hint| !hint.is_empty())),
         "every violation tells the agent how to repair it: {violations:?}"
     );
+    assert!(
+        !repaired.is_error,
+        "the repaired submission is not an error: {:?}",
+        repaired.body
+    );
     assert_eq!(
         repaired.status, 200,
         "the repaired submission is accepted: {:?}",
+        repaired.body
+    );
+    assert_eq!(
+        repaired.body["accepted"],
+        json!(true),
+        "the tool reports the artifact as accepted: {:?}",
         repaired.body
     );
 

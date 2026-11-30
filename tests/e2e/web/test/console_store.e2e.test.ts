@@ -19,7 +19,9 @@
  *
  * The requirement is `fast_track = true`, so Stage 2.2 has no external proposal to wait for: the
  * blind `solution-mcp` round — and the zero-`WorkerProposal` redline around it — is driven end to
- * end by the Rust scenarios, and the console's frames are identical either way.
+ * end by the Rust scenarios, and the console's frames are identical either way. That this leg has its
+ * own sandbox (its own Hub process, a TypeScript-scripted Worker, no Git repository) rather than the
+ * Rust scenarios' one is a recorded decision: `docs/adr/0010-…` §"The console leg has its own sandbox".
  */
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -28,8 +30,8 @@ import { join } from "node:path";
 
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 
-import { PanelClient } from "@panel/web/api/client";
-import { SseStore, isOpenCard, selectOpenCards } from "@panel/web/api/sse_store";
+import { PanelClient } from "panel-web-src/api/client";
+import { SseStore, isOpenCard, selectOpenCards } from "panel-web-src/api/sse_store";
 
 import { FetchEventSource } from "./sse_transport";
 
@@ -113,9 +115,9 @@ function consoleFetch(jar: Map<string, string>): typeof globalThis.fetch {
     if (cookie) headers.set("cookie", cookie);
     const response = await globalThis.fetch(input, { ...init, headers });
     for (const setCookie of response.headers.getSetCookie()) {
-      const [pair] = setCookie.split(";");
+      const pair = setCookie.split(";")[0] ?? "";
       const index = pair.indexOf("=");
-      jar.set(pair.slice(0, index), pair.slice(index + 1));
+      if (index > 0) jar.set(pair.slice(0, index), pair.slice(index + 1));
     }
     return response;
   }) as typeof globalThis.fetch;

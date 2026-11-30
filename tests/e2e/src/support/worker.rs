@@ -88,6 +88,11 @@ impl Worker {
         &self.config
     }
 
+    /// The offline SQLite WAL the outbound events are buffered in.
+    fn state_db(&self) -> PathBuf {
+        self.config.state_db_path()
+    }
+
     /// The assembled daemon, for assertions about the sessions it is running.
     pub fn daemon(&self) -> &Daemon {
         &self.daemon
@@ -96,16 +101,6 @@ impl Worker {
     /// The outbound link driving the long poll and the WAL replay.
     pub fn link(&self) -> &HubLink {
         &self.link
-    }
-
-    /// The offline SQLite WAL the outbound events are buffered in.
-    pub fn state_db(&self) -> PathBuf {
-        self.config.state_db_path()
-    }
-
-    /// The loopback IPC token file (`0600`) the daemon wrote.
-    pub fn ipc_token_path(&self) -> PathBuf {
-        self.config.ipc_token_path()
     }
 
     /// Every event still sitting in the offline queue, in `seq_id` order.
@@ -142,20 +137,6 @@ impl Worker {
     /// The worktree root every Stage 2 snapshot and Stage 3 ticket lives under.
     pub fn worktrees_dir(&self) -> PathBuf {
         self.config.worktrees_dir()
-    }
-
-    /// The durable marker `VerifyLoop` writes when it has offered this requirement's Stage 4
-    /// sign-off (`<worktrees>/<project>/<brief>/stage4-offered`).
-    pub fn stage4_offer_marker(&self, project_id: &str, brief_id: &str) -> PathBuf {
-        self.worktrees_dir()
-            .join(project_id)
-            .join(brief_id)
-            .join("stage4-offered")
-    }
-
-    /// The sessions the daemon is running right now.
-    pub fn running_sessions(&self) -> Vec<String> {
-        self.daemon.running_sessions()
     }
 
     /// Stop the loop (the daemon drains and shuts the IPC server down on drop).

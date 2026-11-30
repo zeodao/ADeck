@@ -54,6 +54,10 @@ pub struct PiScript {
     pub compare: CompareScript,
     /// Per-ticket Stage 3 behaviour, keyed by ticket id.
     pub tickets: std::collections::BTreeMap<String, TicketScript>,
+    /// The TypeScript entry point the child runs to submit Stage 2 through the real L1 bridge
+    /// (`packages/pi-panel-bridge`), rather than posting the IPC envelope itself.
+    #[serde(default)]
+    pub bridge_cli: Option<PathBuf>,
 }
 
 impl PiScript {
@@ -163,21 +167,27 @@ pub struct PromptRecord {
     pub message: String,
 }
 
-/// One IPC submission the child made and the verdict it got back.
+/// One IPC submission the child made and the verdict the L1 bridge returned for it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SubmissionRecord {
     /// The session that submitted.
     pub session_id: String,
-    /// The endpoint it posted to.
+    /// The endpoint the bridge posted to.
     pub endpoint: String,
     /// Which attempt this was inside the same turn (1-based).
     pub attempt: u32,
     /// Which prompt of the session the submission belonged to (1-based): two submissions with the
     /// same `turn` were made in the same turn, which is what "in-turn self-repair" means.
     pub turn: u32,
-    /// The HTTP status.
+    /// The status `packages/pi-panel-bridge` classified: `200` accepted, `422` violations, `0` when
+    /// the bridge could not classify an answer (a transport failure or a non-422 rejection).
     pub status: u16,
-    /// The response body.
+    /// `isError` from the tool result — the flag `pi` turns into a failed tool call the model must
+    /// repair in the same turn.
+    pub is_error: bool,
+    /// The tool's message text: the actionable field paths and remediation hints on a refusal.
+    pub text: String,
+    /// The tool result the bridge returned, verbatim.
     pub body: serde_json::Value,
     /// The violations the Worker named, when it refused the submission.
     #[serde(default)]
@@ -193,8 +203,15 @@ pub struct SnapshotObservation {
     pub head_sha: String,
     /// Whether a fresh file could be created inside the snapshot (it must not be).
     pub writable: bool,
-    /// The content of the main working tree's dirty file, read through the snapshot's repository.
-    pub main_worktree_dirty_file: String,
+    /// `git status --porcelain` inside the snapshot: empty proves the checkout carries none of the
+    /// main working tree's uncommitted edits.
+    pub status_porcelain: String,
+    /// The probed file's content *inside the snapshot* — the committed version.
+    pub snapshot_file: String,
+    /// The same file's content in the main working tree, read at the absolute repository root the
+    /// script names. Compared with [`Self::snapshot_file`] it is the isolation evidence: two
+    /// checkouts of one repository, and only the main one carries the uncommitted edit.
+    pub main_worktree_file: String,
     /// Whether the snapshot path sits inside the repository root (it must not).
     pub inside_repo_root: bool,
 }

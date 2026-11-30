@@ -5,12 +5,54 @@
 //! one the acceptance criteria name; its `owned_paths` are disjoint per concurrent ticket, which is
 //! what `TicketDAGDraft::validate()` requires and what makes the two arms genuinely parallel.
 
+use std::collections::BTreeMap;
+
+use crate::support::pi_script::TicketScript;
 use panel_protocol::{
     AdoptedIdea, AssumptionProvenance, ComparisonReport, ContractItemKind, EstimatedScope,
     OpenQuestion, ProposalAssumption, ProposalBody, RealityCheckItem, RealityVerdict, RejectedIdea,
     RequirementBrief, RiskMitigation, SanitizedRepoFacts, ScopeComplexity, TicketDAGDraft,
     TicketDraftItem, STAGE2_SCHEMA_VERSION,
 };
+
+/// The diamond's four tickets: `(ticket_id, the file its `verify_cmds` read, its marker)`.
+///
+/// One table, shared by every scenario: the ticket graph, the module each ticket owns and the marker
+/// its `verify_cmds` look for are one fact, so a scenario cannot drift from the DAG it is driving.
+pub const DIAMOND_TICKETS: [(&str, &str, &str); 4] = [
+    ("T1", "crates/alpha/src/lib.rs", "alpha_feature"),
+    ("T2", "crates/beta/src/lib.rs", "beta_feature"),
+    ("T3", "crates/gamma/src/lib.rs", "gamma_feature"),
+    ("T4", "crates/delta/src/lib.rs", "delta_feature"),
+];
+
+/// What one diamond ticket's Stage 3 session writes, and the commit it makes.
+pub fn diamond_ticket_script(ticket_id: &str, file: &str, marker: &str) -> TicketScript {
+    TicketScript {
+        writes: vec![(
+            file.to_string(),
+            format!(
+                "// {ticket_id}: implemented by the scripted Stage 3 session\n\
+                 pub fn {marker}() -> u32 {{\n    1\n}}\n"
+            ),
+        )],
+        commit_message: format!("{ticket_id}: add {marker}"),
+        ..TicketScript::default()
+    }
+}
+
+/// The plain diamond: each ticket writes the marker its own `verify_cmds` look for, first time.
+pub fn diamond_ticket_scripts() -> BTreeMap<String, TicketScript> {
+    DIAMOND_TICKETS
+        .iter()
+        .map(|(ticket_id, file, marker)| {
+            (
+                ticket_id.to_string(),
+                diamond_ticket_script(ticket_id, file, marker),
+            )
+        })
+        .collect()
+}
 
 /// A marker the Worker's own Stage 2.1 proposal carries and the external one does not.
 ///

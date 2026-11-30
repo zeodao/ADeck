@@ -137,8 +137,8 @@ impl Drop for HubServer {
     }
 }
 
-/// The console's REST client: login, cookie, CSRF header — the same three steps `panel-web` performs.
-/// A Worker-island client: the same TLS endpoint and CA, authenticated by the `Node Token`.
+/// A Worker-island client: the same TLS endpoint and CA the daemon uses, authenticated by the
+/// `Node Token` in an `Authorization: Bearer` header.
 pub struct WorkerClient {
     client: reqwest::Client,
     base_url: String,
@@ -174,6 +174,8 @@ impl WorkerClient {
     }
 }
 
+/// The console's REST client: login, cookie, CSRF header — the same three steps `panel-web` performs,
+/// over the same TLS endpoint, so a decision asserted here is one the console could have made.
 pub struct CommanderClient {
     client: reqwest::Client,
     base_url: String,
