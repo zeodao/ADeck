@@ -10,11 +10,12 @@
 // the model can rephrase immediately instead of guessing why an empty result appeared.
 
 import { execFile } from "node:child_process";
-import { isAbsolute, relative, resolve } from "node:path";
+import { resolve } from "node:path";
 
 import { type Static, Type } from "typebox";
 
 import type { ToolDefinition, ToolExecutionResult } from "../pi-api.ts";
+import { deepestRealpath, relativeInside } from "../paths.ts";
 
 /** The only subcommands a Stage 2 session may run. */
 export const GIT_RO_SUBCOMMANDS = ["status", "log", "show", "diff", "ls-files", "blame"] as const;
@@ -23,11 +24,41 @@ export const GIT_RO_SUBCOMMANDS = ["status", "log", "show", "diff", "ls-files", 
 export type GitRoSubcommand = (typeof GIT_RO_SUBCOMMANDS)[number];
 
 /**
- * Flag prefixes that turn a "read-only" query into a write, a process spawn, or a different
- * repository: `--exec`/`--upload-pack`/`--receive-pack` run commands, `--output` writes a file,
- * `-c`/`--config-env` inject configuration, and `-C`/`--git-dir`/`--work-tree` move git out of the
- * worktree this session is confined to. There is no allow-list of "safe" flags instead, because
- * git keeps growing flags whose safety would have to be re-argued.
+ * Flags every invocation carries before the subcommand, and why they are not optional.
+ *
+ * `--no-pager` keeps git from spawning a pager process; `--no-optional-locks` keeps a read from
+ * taking `index.lock`, so a "read-only" query can never mutate the worktree it inspects.
+ */
+export const SAFE_GLOBAL_FLAGS = ["--no-pager", "--no-optional-locks"] as const;
+
+/**
+ * Flags every *diff-consuming* subcommand carries, so `.gitattributes` / `.git/config` cannot make
+ * git run a program.
+ *
+ * A repository can bind an external diff (`diff.external`, `diff.<driver>.command`) or a textconv
+ * filter to a path, neither of which is visible in the argument list, and both of which are process
+ * spawns driven by repository content. `--no-ext-diff` and `--no-textconv` are what disable them,
+ * and they are subcommand options — `git --no-ext-diff status` is rejected by git itself, so they
+ * are injected after the subcommand, and only for the subcommands that diff file contents.
+ */
+export const SAFE_DIFF_FLAGS = ["--no-ext-diff", "--no-textconv"] as const;
+
+/** The whitelisted subcommands that read file contents into a diff. */
+export const DIFF_CONSUMING_SUBCOMMANDS = ["log", "show", "diff", "blame"] as const;
+
+/**
+ * Flag prefixes that turn a "read-only" query into a write, a process spawn, a different
+ * repository, or an arbitrary file read: `--exec`/`--upload-pack`/`--receive-pack` run commands,
+ * `--output` writes a file, `--config-env` injects configuration, `--git-dir`/`--work-tree` move git
+ * out of the worktree this session is confined to, and the rest point git at a file the caller chose
+ * (`--contents`, `--exclude-from`, `--ignore-revs-file`, `--no-index`, `--ext-diff`, `--textconv`,
+ * `-X`): `git blame --contents=/etc/passwd README.md` renders a file it was never allowed to read.
+ *
+ * There is no allow-list of "safe" flags instead, because git keeps growing flags whose safety would
+ * have to be re-argued. Global `-c`/`-C` are deliberately *not* here: the tool always builds
+ * `<subcommand> <flags…>`, where `git blame -C` is copy detection and `git log -c` is a combined
+ * diff, and where git's global `-c`/`--git-dir` cannot appear at all (`validateGitQuery` still
+ * refuses both in the pre-subcommand position, so a future reordering cannot smuggle one in).
  */
 export const FORBIDDEN_FLAG_PREFIXES = [
   "--exec",
@@ -37,8 +68,27 @@ export const FORBIDDEN_FLAG_PREFIXES = [
   "--config-env",
   "--git-dir",
   "--work-tree",
+  "--no-index",
+  "--ext-diff",
+  "--textconv",
+  "--contents",
+  "--exclude-from",
+  "--ignore-revs-file",
+  "-X",
+] as const;
+
+/**
+ * The flags that may only appear *before* a subcommand, where they are git-wide configuration or a
+ * repository relocation rather than the subcommand's own option.
+ */
+export const FORBIDDEN_GLOBAL_FLAG_PREFIXES = [
   "-c",
   "-C",
+  "--config-env",
+  "--git-dir",
+  "--work-tree",
+  "--namespace",
+  "--exec-path",
 ] as const;
 
 /**
@@ -132,7 +182,7 @@ export function createGitRoQueryTool(
         };
       }
 
-      const invocation = ["--no-pager", params.subcommand.trim(), ...args];
+      const invocation = buildGitInvocation(params.subcommand, args);
       const run = await runGit(invocation, options.cwd);
       const combined = formatOutput(run);
       const truncated = combined.length > MAX_OUTPUT_CHARS;
@@ -154,6 +204,21 @@ export function createGitRoQueryTool(
 }
 
 /**
+ * The argv one query runs as: the injected safe flags, the subcommand, and the caller's arguments.
+ *
+ * Exported because the flags are the security property, not an implementation detail: the test
+ * beside this asserts them, and `validateGitQuery` validates *this* argv rather than the raw
+ * argument list, so what is checked is exactly what is spawned.
+ */
+export function buildGitInvocation(subcommand: string, args: readonly string[]): string[] {
+  const normalized = subcommand.trim();
+  const diffFlags = (DIFF_CONSUMING_SUBCOMMANDS as readonly string[]).includes(normalized)
+    ? [...SAFE_DIFF_FLAGS]
+    : [];
+  return [...SAFE_GLOBAL_FLAGS, normalized, ...diffFlags, ...args];
+}
+
+/**
  * Why `git <subcommand> <args…>` must not run, or `undefined` when it may.
  *
  * Exported because the rule itself — not just its use — is the thing the ticket asks for, and it is
@@ -169,7 +234,25 @@ export function validateGitQuery(
     return `git_ro_query runs only the read-only subcommands ${GIT_RO_SUBCOMMANDS.join(", ")}; ${JSON.stringify(subcommand)} is not one of them. Use read/grep/ls for files, and ask the Worker for anything else.`;
   }
 
-  for (const arg of args) {
+  const invocation = buildGitInvocation(normalized, args);
+  const subcommandIndex = SAFE_GLOBAL_FLAGS.length;
+
+  for (const [index, arg] of invocation.entries()) {
+    if (index < subcommandIndex) {
+      // The pre-subcommand position is the only place git reads `-c`/`-C`/`--git-dir` as *global*
+      // flags — the ones that inject configuration or relocate the repository — so nothing of that
+      // shape is ever allowed there. The caller cannot reach this position at all (arguments are
+      // appended after the subcommand); this is the invariant that keeps it that way when the
+      // injected flag set changes.
+      const globalOnly = FORBIDDEN_GLOBAL_FLAG_PREFIXES.find((prefix) => arg.startsWith(prefix));
+      if (globalOnly !== undefined) {
+        return `the global flag ${JSON.stringify(arg)} must not precede the subcommand: ${JSON.stringify(globalOnly)} reconfigures git or points it at another repository instead of reading this worktree.`;
+      }
+      continue;
+    }
+    if (index === subcommandIndex) {
+      continue;
+    }
     if (typeof arg !== "string") {
       return "every entry in `args` must be a string";
     }
@@ -182,9 +265,9 @@ export function validateGitQuery(
     }
     const forbidden = FORBIDDEN_FLAG_PREFIXES.find((prefix) => arg.startsWith(prefix));
     if (forbidden !== undefined) {
-      return `the flag ${JSON.stringify(arg)} is not allowed: ${JSON.stringify(forbidden)} can write, spawn a process, inject configuration, or point git at another repository.`;
+      return `the flag ${JSON.stringify(arg)} is not allowed: ${JSON.stringify(forbidden)} can write, spawn a process, read an arbitrary file, inject configuration, or point git at another repository.`;
     }
-    const escaped = pathEscape(arg, cwd);
+    const escaped = pathEscape(normalizePathArgument(arg), cwd);
     if (escaped !== undefined) {
       return `${JSON.stringify(arg)} is outside the worktree (${escaped}); git_ro_query only reads this session's worktree.`;
     }
@@ -192,17 +275,25 @@ export function validateGitQuery(
   return undefined;
 }
 
-/** Why a non-flag argument resolves outside `cwd`, or `undefined` when it stays inside. */
+/**
+ * The path part of one argument.
+ *
+ * `git show HEAD:a.txt` and `git diff main..HEAD` name revisions, not paths; the half after the last
+ * `:` is what could leave the worktree. A leading `:` (a pathspec magic like `:/regex`) has no
+ * revision half and is returned unchanged.
+ */
+function normalizePathArgument(arg: string): string {
+  const separator = arg.lastIndexOf(":");
+  return separator > 0 ? arg.slice(separator + 1) : arg;
+}
+
+/** Why a path argument resolves outside `cwd` (symlinks included), or `undefined` when it stays in. */
 function pathEscape(arg: string, cwd: string): string | undefined {
   if (arg.length === 0) {
     return undefined;
   }
-  const resolved = resolve(cwd, arg);
-  const fromRoot = relative(cwd, resolved);
-  if (isAbsolute(fromRoot) || fromRoot === ".." || fromRoot.startsWith(`..${"/"}`)) {
-    return resolved;
-  }
-  return undefined;
+  const absolute = resolve(cwd, arg);
+  return relativeInside(cwd, absolute) === undefined ? deepestRealpath(absolute) : undefined;
 }
 
 function formatOutput(run: GitRunResult): string {

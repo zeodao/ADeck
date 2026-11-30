@@ -23,6 +23,16 @@ import type { IpcTransport } from "./ipc-client.ts";
 /** `POST /ipc/v1/unmanaged/heartbeat`. */
 export const UNMANAGED_HEARTBEAT_ENDPOINT = "/ipc/v1/unmanaged/heartbeat";
 
+/**
+ * How long the final heartbeat may hold the session open on exit.
+ *
+ * The `"completed"` report is the one heartbeat that must actually arrive — it is what takes the
+ * terminal out of `FleetMonitor`'s running list (`docs/specs/production-hardening-and-fixes.md`
+ * P2-8) — so `stop()` awaits it instead of leaving it to the event loop. The wait is bounded, and
+ * short: a Worker that is gone must never delay a `pi` exit.
+ */
+export const DEFAULT_FINAL_FLUSH_TIMEOUT_MS = 2_000;
+
 /** `panel-protocol::AgentRunState`. */
 export type AgentRunState = "starting" | "running" | "awaiting_human" | "completed" | "failed" | "aborted";
 
@@ -45,6 +55,8 @@ export interface UnmanagedHeartbeatProbeOptions {
   readonly intervalMs?: number;
   /** Clock, injectable so a test can pin `reported_at_ms`. */
   readonly now?: () => number;
+  /** Overrides how long `stop()` waits for the final heartbeat; defaults to 2 s. */
+  readonly finalFlushTimeoutMs?: number;
 }
 
 /** Reports one manually started `pi` session's life to the Worker. */
@@ -58,6 +70,7 @@ export class UnmanagedHeartbeatProbe {
   private readonly cwd: string;
   private readonly intervalMs: number;
   private readonly now: () => number;
+  private readonly finalFlushTimeoutMs: number;
 
   private seqId = 0;
   private state: AgentRunState = "starting";
@@ -73,6 +86,7 @@ export class UnmanagedHeartbeatProbe {
     this.cwd = config.cwd;
     this.intervalMs = options.intervalMs ?? config.heartbeatIntervalMs;
     this.now = options.now ?? Date.now;
+    this.finalFlushTimeoutMs = options.finalFlushTimeoutMs ?? DEFAULT_FINAL_FLUSH_TIMEOUT_MS;
   }
 
   /** Session start: one report, then a periodic tick for as long as the session lives. */
@@ -109,7 +123,14 @@ export class UnmanagedHeartbeatProbe {
     this.post("running");
   }
 
-  /** The session is ending: report the final state once and stop the timer. */
+  /**
+   * The session is ending: report the final state once, **await** it, then stop the timer.
+   *
+   * The timer is cleared first so no periodic tick can interleave, and `stopped` is set before the
+   * final report is sent so nothing else can queue behind it. The report itself is awaited with a
+   * short bounded deadline: `pi` is exiting, and a terminal state that never arrived leaves the
+   * session `running` in `FleetMonitor` forever.
+   */
   async stop(finalState: AgentRunState): Promise<void> {
     if (!this.enabled) {
       this.stopped = true;
@@ -119,10 +140,10 @@ export class UnmanagedHeartbeatProbe {
       clearInterval(this.timer);
       this.timer = undefined;
     }
-    this.post(finalState);
+    this.state = finalState;
+    const finalHeartbeat = this.snapshot(finalState);
     this.stopped = true;
-    // Give the last request a chance to leave; the process may exit immediately afterwards.
-    await new Promise((resolve) => setImmediate(resolve));
+    await this.flush(finalHeartbeat);
   }
 
   /** The next heartbeat payload; exported for the `pi.on(...)` wiring to stay obvious. */
@@ -146,7 +167,24 @@ export class UnmanagedHeartbeatProbe {
     const heartbeat = this.snapshot(state);
     // Fire and forget: a heartbeat must never block an agent turn or fail an extension hook. The
     // Worker rejects a stale `seq_id` on its own, and an unreachable daemon simply means nobody is
-    // watching this terminal right now.
+    // watching this terminal right now. `stop()` is the exception — it awaits, because the final
+    // state is the one that has to arrive.
     void this.client.post(UNMANAGED_HEARTBEAT_ENDPOINT, "unmanaged_heartbeat", heartbeat);
+  }
+
+  /** Sends one heartbeat and waits for it, but never longer than the final-flush deadline. */
+  private async flush(heartbeat: UnmanagedHeartbeat): Promise<void> {
+    const client = this.client;
+    if (client === undefined) {
+      return;
+    }
+    const posted = client
+      .post(UNMANAGED_HEARTBEAT_ENDPOINT, "unmanaged_heartbeat", heartbeat)
+      .then(() => undefined, () => undefined);
+    const deadline = new Promise<void>((resolveDeadline) => {
+      const timer = setTimeout(resolveDeadline, this.finalFlushTimeoutMs);
+      timer.unref?.();
+    });
+    await Promise.race([posted, deadline]);
   }
 }

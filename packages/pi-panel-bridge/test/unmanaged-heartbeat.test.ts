@@ -12,8 +12,13 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { loadBridgeConfig } from "../src/config.ts";
+import type { IpcOutcome, IpcTransport } from "../src/ipc-client.ts";
 import { PanelIpcClient } from "../src/ipc-client.ts";
-import { UNMANAGED_HEARTBEAT_ENDPOINT, UnmanagedHeartbeatProbe } from "../src/unmanaged-heartbeat.ts";
+import {
+  DEFAULT_FINAL_FLUSH_TIMEOUT_MS,
+  UNMANAGED_HEARTBEAT_ENDPOINT,
+  UnmanagedHeartbeatProbe,
+} from "../src/unmanaged-heartbeat.ts";
 import { FakeIpcServer } from "./support/ipc-server.ts";
 
 const CWD = "/home/dev/panel";
@@ -37,12 +42,14 @@ function heartbeatBodies(requests: readonly { readonly body: unknown }[]): Heart
 
 function startProbe(options: {
   readonly env: NodeJS.ProcessEnv;
-  readonly client: PanelIpcClient;
+  readonly client: PanelIpcClient | IpcTransport;
+  readonly finalFlushTimeoutMs?: number;
 }): UnmanagedHeartbeatProbe {
   return new UnmanagedHeartbeatProbe({
-    config: loadBridgeConfig(options.env, { cwd: CWD }),
+    config: loadBridgeConfig(options.env, { cwd: CWD, homeDir: "/home/dev" }),
     client: options.client,
     intervalMs: INTERVAL_MS,
+    ...(options.finalFlushTimeoutMs === undefined ? {} : { finalFlushTimeoutMs: options.finalFlushTimeoutMs }),
   });
 }
 
@@ -118,6 +125,10 @@ test("an unmanaged session reports start, active tool, and periodic heartbeats",
     assert.equal(first?.state, "starting");
     assert.equal(first?.cwd, CWD);
     assert.equal(first?.active_tool, null);
+    assert.ok(
+      bodies.every((body) => body.data.cwd === CWD),
+      "every heartbeat carries the worktree, not just the first: FleetMonitor renders it per report",
+    );
 
     const toolBody = bodies.find((body) => body.data.active_tool === "bash");
     assert.ok(toolBody !== undefined, "the running tool must be reported");
@@ -193,3 +204,50 @@ async function waitFor(predicate: () => boolean, timeoutMs = 2000): Promise<void
     await new Promise((resolve) => setTimeout(resolve, 5));
   }
 }
+
+test("the final completed heartbeat is awaited before stop() returns", async () => {
+  // P2-8: `pi` exits right after `session_shutdown`, so a fire-and-forget final report races the
+  // process teardown — and a session whose `completed` never arrived stays running in the Fleet
+  // Monitor. The probe therefore waits for that one POST (bounded, see the next test).
+  let releaseFinal: (() => void) | undefined;
+  let completedPosted = false;
+  const client: IpcTransport = {
+    post: async (_endpoint, _kind, data): Promise<IpcOutcome> => {
+      if ((data as { state?: string }).state === "completed") {
+        completedPosted = true;
+        await new Promise<void>((resolve) => {
+          releaseFinal = resolve;
+        });
+      }
+      return { kind: "accepted", body: {} };
+    },
+  };
+  const probe = startProbe({ env: UNMANAGED_ENV, client });
+  probe.start();
+
+  let stopResolved = false;
+  const stopping = probe.stop("completed").then(() => {
+    stopResolved = true;
+  });
+  await waitFor(() => completedPosted);
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(stopResolved, false, "stop() must wait for the final POST to answer");
+
+  releaseFinal?.();
+  await stopping;
+  assert.equal(stopResolved, true);
+});
+
+test("the final flush is bounded, so a hung Worker never delays the exit", async () => {
+  const client: IpcTransport = {
+    post: async () => await new Promise<IpcOutcome>(() => {}),
+  };
+  const probe = startProbe({ env: UNMANAGED_ENV, client, finalFlushTimeoutMs: 80 });
+  probe.start();
+
+  const startedAt = Date.now();
+  await probe.stop("completed");
+  const elapsed = Date.now() - startedAt;
+
+  assert.ok(elapsed < 1500, `stop() waited ${elapsed}ms; the bounded deadline is ${DEFAULT_FINAL_FLUSH_TIMEOUT_MS}ms`);
+});

@@ -100,7 +100,7 @@ export function createSubmitExploreTool(
           worker_proposal: params.worker_proposal,
         },
         successText:
-          "The Worker accepted the exploration submission and scrubbed it for the Hub. Continue the Stage 2.1 work.",
+          "The Worker accepted the exploration submission and scrubbed it for the Hub. Stage 2.1 is complete for this round: conclude Stage 2.1 now and end your turn — do not keep exploring and do not submit again unless the Worker reports a violation.",
       });
     },
   };

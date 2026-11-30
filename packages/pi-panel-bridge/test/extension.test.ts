@@ -7,7 +7,7 @@
 // really send zero heartbeats while an unmanaged one reports its life?
 
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
@@ -89,12 +89,55 @@ after(async () => {
 
 function env(overrides: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return {
+    // A temporary home, so `~/.panel` discovery never depends on the machine running the tests.
+    HOME: worktree,
     PANEL_IPC_TOKEN: "tok-abc",
     PANEL_OWNED_PATHS: '["crates/panel-protocol/**"]',
     PANEL_TICKET_ID: "15",
     ...overrides,
   };
 }
+
+test("an unmanaged terminal with no PANEL_* endpoint discovers the Worker under ~/.panel", async () => {
+  // Zero-config (P1-8): `local_ipc` publishes `~/.panel/ipc.addr` and `~/.panel/ipc.token`, and a
+  // developer's own `pi` reports to it with nothing configured.
+  const home = await mkdtemp(join(tmpdir(), "pi-panel-bridge-home-"));
+  const server = await FakeIpcServer.start(() => ({
+    status: 200,
+    body: { type: "heartbeat_acknowledged", data: { session_id: "unmanaged-x", acknowledged_seq_id: 1 } },
+  }));
+  try {
+    const { panelIpcPaths } = await import("../src/config.ts");
+    const paths = panelIpcPaths(home);
+    await mkdir(paths.panelDir, { recursive: true });
+    await writeFile(paths.addrFile, `${server.baseUrl}\n`, "utf8");
+    await writeFile(paths.tokenFile, "tok-published\n", "utf8");
+
+    const host = new FakeExtensionHost();
+    piPanelBridge(asHost(host), {
+      env: { HOME: home },
+      cwd: worktree,
+      heartbeatIntervalMs: 1000,
+    });
+    assert.deepEqual(host.toolNames(), [], "an unmanaged terminal declares no profile, so it gets no tools");
+
+    await host.emit("session_start", { type: "session_start", reason: "startup" });
+    await host.emit("session_shutdown", { type: "session_shutdown" });
+
+    const heartbeats = server.requestsTo("/ipc/v1/unmanaged/heartbeat");
+    assert.ok(heartbeats.length >= 2, `expected a start and a completed heartbeat, saw ${heartbeats.length}`);
+    assert.equal(heartbeats[0]?.token, "tok-published", "the token comes from ~/.panel/ipc.token");
+    assert.equal(
+      (heartbeats.at(-1)?.body as { data?: { state?: string; cwd?: string } }).data?.state,
+      "completed",
+      "the final heartbeat must be flushed before the session is forgotten",
+    );
+    assert.equal((heartbeats.at(-1)?.body as { data?: { cwd?: string } }).data?.cwd, worktree);
+  } finally {
+    await server.stop();
+    await rm(home, { recursive: true, force: true });
+  }
+});
 
 test("a stage2_explore session gets git_ro_query and submit_stage2_explore, and nothing else", async () => {
   const server = await FakeIpcServer.start(() => ({ status: 200, body: {} }));

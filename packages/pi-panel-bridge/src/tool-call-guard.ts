@@ -14,16 +14,29 @@
 // closed. A high-risk command that runs because the policy server was unreachable is exactly the
 // failure this hook exists to prevent.
 
-import { isAbsolute, relative, resolve } from "node:path";
+import { basename } from "node:path";
 
 import type { BridgeConfig } from "./config.ts";
 import { isManagedSession } from "./config.ts";
 import type { IpcTransport } from "./ipc-client.ts";
 import { pathIsOwned } from "./owned-paths.ts";
+import { relativeInside, resolvePathInput } from "./paths.ts";
 import type { ToolCallEvent, ToolCallEventResult } from "./pi-api.ts";
 
 /** `POST /ipc/v1/tier2/gate-check`. */
 export const TIER2_GATE_CHECK_ENDPOINT = "/ipc/v1/tier2/gate-check";
+
+/**
+ * How long the gate-check request may wait for the Commander.
+ *
+ * This is the in-place half of ADR-0013: `POST /ipc/v1/tier2/gate-check` suspends its response for
+ * up to `600s` while the `Tier2ApprovalGate` card is open, so the `tool_call` that asked is held
+ * open too and the live session continues with `allow` or `deny` — no restart, no lost context. A
+ * client deadline at or below `600s` would abort approvals the Worker is still honouring and turn
+ * an answer the Commander did give into a fail-closed timeout, so this sits above it with the same
+ * margin `ask_human_decision` uses (`ipc-client.ts::HUMAN_ASK_TIMEOUT_MS`).
+ */
+export const TIER2_GATE_CHECK_TIMEOUT_MS = 660_000;
 
 /**
  * Tools that write into the working tree, mirroring `panel-worker`'s `WRITE_TOOLS` so the pre-turn
@@ -32,7 +45,7 @@ export const TIER2_GATE_CHECK_ENDPOINT = "/ipc/v1/tier2/gate-check";
 export const WRITE_TOOL_NAMES = ["write", "edit", "create", "multiedit", "apply_patch", "insert"] as const;
 
 /** Tools whose input is a shell command line, mirroring `panel-worker`'s `SHELL_TOOLS`. */
-export const SHELL_TOOL_NAMES = ["bash", "shell", "exec", "run_command"] as const;
+export const SHELL_TOOL_NAMES = ["bash", "powershell", "shell", "exec", "run_command"] as const;
 
 /**
  * Commands worth asking the Tier 2 gate about, mirroring `local_ipc::Tier2Policy::default`.
@@ -50,6 +63,7 @@ export const HIGH_RISK_COMMAND_PATTERNS = [
   "git switch",
   "git worktree",
   "git remote",
+  "git config",
   "git tag -d",
   ".git/config",
   "curl ",
@@ -71,6 +85,11 @@ export const HIGH_RISK_COMMAND_PATTERNS = [
 export interface ToolCallGuardOptions {
   readonly config: BridgeConfig;
   readonly client?: IpcTransport;
+  /**
+   * Overrides how long the gate-check may block. Tests set a short deadline to prove the fail-closed
+   * branch; nothing else should: the default is what ADR-0013 requires.
+   */
+  readonly gateTimeoutMs?: number;
 }
 
 /**
@@ -93,7 +112,76 @@ const WHITESPACE_RUN = /[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\
  * `'rm -rf /'` inside an `echo` is gated too), which is the fail-closed direction for a hook whose
  * whole job is to ask before a command runs.
  */
+/**
+ * git's global options — the ones that sit *between* `git` and the subcommand.
+ *
+ * `git -C . push`, `git --no-pager reset --hard` and `git --git-dir=/tmp/other checkout` are the
+ * examples the ticket names: the operation is `push`/`reset --hard`/`checkout`, but a substring match
+ * against the pattern list never sees it, because a global option stands in between. Folding them
+ * away leaves the subcommand in the position the patterns expect.
+ */
+const GIT_GLOBAL_OPTIONS_WITH_VALUE = [
+  "-C",
+  "-c",
+  "--git-dir",
+  "--work-tree",
+  "--namespace",
+  "--super-prefix",
+  "--exec-path",
+  "--config-env",
+] as const;
+
+/** git's global options that stand alone. */
+const GIT_GLOBAL_OPTION_FLAGS = [
+  "-p",
+  "-P",
+  "--paginate",
+  "--no-pager",
+  "--no-replace-objects",
+  "--no-optional-locks",
+  "--no-lazy-fetch",
+  "--no-advice",
+  "--bare",
+  "--literal-pathspecs",
+  "--glob-pathspecs",
+  "--noglob-pathspecs",
+  "--icase-pathspecs",
+  "--version",
+  "--html-path",
+  "--man-path",
+  "--info-path",
+] as const;
+
+/** The `rm` short flags that make a delete recursive or forceful, and so the ones that matter. */
+const RM_SHORT_FLAG_CLUSTER = /^-[rRfiv]+$/;
+
+/**
+ * A command line in the form the Tier 2 gate compares patterns against.
+ *
+ * This is a line-for-line mirror of `local_ipc::normalize_command`, and the test beside it asserts
+ * the same fixture table that function's test asserts. The bridge asks and the Worker answers, so a
+ * spelling the bridge does not recognise is a command that runs with no card at all.
+ *
+ * Three normalisations, each of which only ever widens the match — the fail-closed direction for a
+ * hook whose whole job is to ask before a command runs:
+ *
+ * 1. **Shell quoting is dropped** — quote characters and backslashes, a backslash-escaped space
+ *    staying a space — and every whitespace run collapses to one space. `git  push`, `git\tpush`,
+ *    `git\ push` and `git "push"` are all `git push`. Dropping the quotes is also what makes a
+ *    wrapper transparent: `sh -c 'git push'`, `bash -c "rm -rf /"`, `python3 -c 'os.system("git
+ *    push")'`, `node -e '…execSync("git push")'` and `eval 'git push'` all carry the wrapped
+ *    command as a visible substring, so the pattern list sees it without a second parser.
+ * 2. **git's global options are folded away**, so `git -C . push` is `git push`.
+ * 3. **`rm`'s short flags are canonicalised**, so `rm -fr /`, `rm -r -f /`, `rm -Rf /` and
+ *    `rm --recursive --force /` are all `rm -rf /`. Anything not recognised is left exactly as it
+ *    was typed.
+ */
 export function normalizeCommand(command: string): string {
+  return canonicalizeRmFlags(foldGitGlobalOptions(unquotedWords(command))).join(" ");
+}
+
+/** The command's words with shell quoting dropped and whitespace runs collapsed. */
+function unquotedWords(command: string): string[] {
   const unquoted: string[] = [];
   let escaped = false;
   for (const character of command) {
@@ -111,7 +199,99 @@ export function normalizeCommand(command: string): string {
     }
     unquoted.push(character);
   }
-  return unquoted.join("").split(WHITESPACE_RUN).filter((word) => word.length > 0).join(" ");
+  return unquoted.join("").split(WHITESPACE_RUN).filter((word) => word.length > 0);
+}
+
+/** `words` with every `git <global options…>` prefix reduced to a bare `git`. */
+function foldGitGlobalOptions(words: readonly string[]): string[] {
+  const folded: string[] = [];
+  for (let index = 0; index < words.length; index += 1) {
+    const word = words[index] as string;
+    folded.push(word);
+    if (basename(word) !== "git") {
+      continue;
+    }
+    let cursor = index + 1;
+    while (cursor < words.length) {
+      const candidate = words[cursor] as string;
+      if ((GIT_GLOBAL_OPTION_FLAGS as readonly string[]).includes(candidate)) {
+        cursor += 1;
+        continue;
+      }
+      if ((GIT_GLOBAL_OPTIONS_WITH_VALUE as readonly string[]).includes(candidate)) {
+        cursor += 2;
+        continue;
+      }
+      if (isInlineGitGlobalOption(candidate)) {
+        cursor += 1;
+        continue;
+      }
+      break;
+    }
+    // Everything from `index + 1` to `cursor - 1` was a global option: the loop resumes at the
+    // subcommand, which is pushed on the next iteration.
+    index = cursor - 1;
+  }
+  return folded;
+}
+
+/** True for the `--git-dir=…` / `-C…` / `-c…` spellings of a global option that takes a value. */
+function isInlineGitGlobalOption(word: string): boolean {
+  if (word.startsWith("--")) {
+    const equals = word.indexOf("=");
+    if (equals === -1) {
+      return false;
+    }
+    return (GIT_GLOBAL_OPTIONS_WITH_VALUE as readonly string[]).includes(word.slice(0, equals));
+  }
+  return /^-[Cc].+/.test(word);
+}
+
+/** `words` with `rm`'s recursive/force spellings collapsed into one `-rf` (or `-r`, or `-f`). */
+function canonicalizeRmFlags(words: readonly string[]): string[] {
+  const canonical: string[] = [];
+  for (let index = 0; index < words.length; index += 1) {
+    const word = words[index] as string;
+    canonical.push(word);
+    if (basename(word) !== "rm") {
+      continue;
+    }
+    let recursive = false;
+    let force = false;
+    const consumed: string[] = [];
+    let cursor = index + 1;
+    while (cursor < words.length) {
+      const token = words[cursor] as string;
+      if (RM_SHORT_FLAG_CLUSTER.test(token)) {
+        recursive = recursive || token.includes("r") || token.includes("R");
+        force = force || token.includes("f");
+        consumed.push(token);
+        cursor += 1;
+        continue;
+      }
+      if (token === "--recursive") {
+        recursive = true;
+        consumed.push(token);
+        cursor += 1;
+        continue;
+      }
+      if (token === "--force") {
+        force = true;
+        consumed.push(token);
+        cursor += 1;
+        continue;
+      }
+      break;
+    }
+    if (recursive || force) {
+      canonical.push(`-${recursive ? "r" : ""}${force ? "f" : ""}`);
+    } else {
+      // Nothing destructive to canonicalise: keep the flags exactly as they were typed.
+      canonical.push(...consumed);
+    }
+    index = cursor - 1;
+  }
+  return canonical;
 }
 
 /** True when `command` matches the Tier 2 pattern list, in the gate's normal form. */
@@ -185,8 +365,13 @@ function writeCallVerdict(event: ToolCallEvent, config: BridgeConfig): ToolCallE
     };
   }
 
-  const relativeTarget = repoRelative(config.cwd, target);
-  if (relativeTarget === undefined) {
+  // Exactly the resolution `pi`'s own `write`/`edit` tools perform before touching the filesystem
+  // (`normalizePath` for `@`/`~/`/`file:`, then a plain resolve), and then `realpath`, because a
+  // symlink inside the worktree can point anywhere. Judging a differently-spelled or differently-
+  // resolved path than the one that gets written is how a boundary check silently stops being one.
+  const absolute = resolvePathInput(target, config.cwd, { homeDir: config.homeDir });
+  const relativeTarget = relativeInside(config.cwd, absolute);
+  if (relativeTarget === undefined || relativeTarget.length === 0) {
     return {
       block: true,
       reason: `File path '${target}' is outside the session worktree (${config.cwd}); a ticket may only write inside its own worktree.`,
@@ -239,13 +424,20 @@ async function shellCallVerdict(
     };
   }
 
-  const outcome = await client.post(TIER2_GATE_CHECK_ENDPOINT, "tier2_gate_check", {
-    session_id: config.sessionId,
-    ticket_id: config.ticketId ?? null,
-    tool_name: event.toolName,
-    target: command,
-    owned_paths: [...config.ownedPaths],
-  });
+  const outcome = await client.post(
+    TIER2_GATE_CHECK_ENDPOINT,
+    "tier2_gate_check",
+    {
+      session_id: config.sessionId,
+      brief_id: config.briefId ?? null,
+      ticket_id: config.ticketId ?? null,
+      tool_name: event.toolName,
+      target: command,
+      owned_paths: [...config.ownedPaths],
+    },
+    // Held open for as long as the Worker may hold the decision (ADR-0013).
+    { timeoutMs: options.gateTimeoutMs ?? TIER2_GATE_CHECK_TIMEOUT_MS },
+  );
 
   switch (outcome.kind) {
     case "accepted": {
@@ -257,24 +449,25 @@ async function shellCallVerdict(
         };
       }
       if (verdict.decision === "allow") {
-        return undefined;
+        // In place, in this turn: the Commander approved the open card, or a one-shot grant from an
+        // earlier Escalation Resume is still unspent. `block: false` is the explicit allow — the
+        // live `tool_call` proceeds without the session ever being restarted (ADR-0013).
+        return { block: false };
       }
-      if (verdict.decision === "await_human_approval") {
-        // No waiter exists on this side: the Tier 2 gate answers synchronously and the card is what
-        // the Commander decides. The refusal is per **turn**. The approval does not come back as a
-        // held-open call either — that seam has no owner (`docs/adr/0006-decisions-are-delivered-
-        // by-the-ask-identity.md`) — it reaches the ticket on the Escalation Resume: the Hub
-        // re-dispatches the ticket with the approved operation, and `panel-worker` holds it as a
-        // one-shot Tier 2 approval for that ticket
-        // (`docs/adr/0009-a-tier2-approval-is-a-one-shot-grant.md`). So the model must stop here
-        // rather than retry or rephrase: the identical command in the *resumed* session is the one
-        // the gate lets through, once.
-        return {
-          block: true,
-          reason: `'${command}' needs Commander approval (${verdict.reason}). A Tier 2 approval card was queued in panel-web for the Commander, and the call is refused for this turn: this bridge does not hold it open. Do not retry or rephrase the command in this turn.`,
-        };
+      if (verdict.decision === "block") {
+        return { block: true, reason: `Tier 2 policy forbids '${command}': ${verdict.reason}` };
       }
-      return { block: true, reason: `Tier 2 policy forbids '${command}': ${verdict.reason}` };
+      // `await_human_approval`: the Worker answered without holding the call open, so this is a
+      // Worker that cannot block (`docs/adr/0013-…` replaced exactly this path). The card is queued,
+      // and the refusal is per **turn**: the Commander's later approval reaches the replacement
+      // session on the Escalation Resume, where `panel-worker` holds it as a one-shot Tier 2
+      // approval for that ticket (`docs/adr/0009-a-tier2-approval-is-a-one-shot-grant.md`). So the
+      // model must stop here rather than retry or rephrase — the identical command in the resumed
+      // session is the one the gate lets through, once.
+      return {
+        block: true,
+        reason: `'${command}' needs Commander approval (${verdict.reason}). A Tier 2 approval card was queued in panel-web for the Commander, and this Worker answered without holding the call open, so the command is refused for this turn. Do not retry or rephrase the command in this turn.`,
+      };
     }
     case "violations":
       return {
@@ -305,22 +498,16 @@ function parseGateDecision(body: unknown): GateDecision | undefined {
   const record = typeof body === "object" && body !== null ? (body as Record<string, unknown>) : undefined;
   const data = record?.["data"];
   const dataRecord = typeof data === "object" && data !== null ? (data as Record<string, unknown>) : undefined;
-  const decision = dataRecord?.["decision"];
+  const raw = dataRecord?.["decision"];
   const reason = dataRecord?.["reason"];
-  if (decision !== "allow" && decision !== "block" && decision !== "await_human_approval") {
+  // `deny` is the blocking Worker's spelling of the same verdict (`docs/adr/0013-…`); either one
+  // must stop the command, so both map to the one blocking branch.
+  const decision =
+    raw === "allow" || raw === "await_human_approval" ? raw : raw === "block" || raw === "deny" ? "block" : undefined;
+  if (decision === undefined) {
     return undefined;
   }
   return { decision, reason: typeof reason === "string" ? reason : "(no reason given)" };
-}
-
-/** `target` as a worktree-relative path, or `undefined` when it leaves the worktree. */
-function repoRelative(cwd: string, target: string): string | undefined {
-  const resolved = resolve(cwd, target);
-  const fromRoot = relative(cwd, resolved);
-  if (fromRoot.length === 0 || isAbsolute(fromRoot) || fromRoot === ".." || fromRoot.startsWith(`..${"/"}`)) {
-    return undefined;
-  }
-  return fromRoot;
 }
 
 function describeBoundary(ownedPaths: readonly string[]): string {
