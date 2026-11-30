@@ -169,6 +169,10 @@ async fn a_poisoned_stage2_submission_is_refused_and_repaired_in_the_same_turn()
         refused.turn, repaired.turn,
         "the repair happens in the same turn, not a fresh one"
     );
+    assert_eq!(
+        refused.turn, 1,
+        "the probe turn is the session's first prompt, so `turn` is 1-based as documented"
+    );
     let codes = &refused.violation_codes;
     for expected in [
         "sanitizer.secret_detected",

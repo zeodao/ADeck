@@ -25,7 +25,8 @@ use panel_e2e::support::fixtures::{
     DIAMOND_TICKETS,
 };
 use panel_e2e::support::pi_script::{
-    read_records, CompareScript, ExploreScript, PiScript, TicketRecord, TicketScript,
+    read_records, CompareScript, ExploreScript, PiScript, PromptRecord, SessionStart, TicketRecord,
+    TicketScript,
 };
 use panel_e2e::support::stack::{
     open_cards_of_kind, ticket_statuses, wait_for, Stack, STEP_TIMEOUT,
@@ -147,12 +148,18 @@ async fn both_phases_self_heal_without_a_human_decision() {
     );
     stack.expect_tickets(BRIEF_ID, &["T1", "T2", "T3", "T4"]);
 
-    // -- Part A: every ticket lands, and no human was ever asked ----------
+    part_a_the_diamond_self_heals(&stack).await;
+    part_b_the_conflict_self_heals(&stack).await;
+}
+
+/// Part A: every diamond ticket lands, and the two failing arms repair themselves in the session that
+/// attempted them — with no human decision anywhere in the stream or the inbox.
+async fn part_a_the_diamond_self_heals(stack: &Stack) {
     wait_for(
         "all four tickets to land",
         Duration::from_secs(240),
         || async {
-            let statuses = ticket_statuses(&stack, BRIEF_ID).await;
+            let statuses = ticket_statuses(stack, BRIEF_ID).await;
             statuses.len() == 4
                 && statuses
                     .iter()
@@ -184,6 +191,53 @@ async fn both_phases_self_heal_without_a_human_decision() {
                 "{ticket_id} needed no repair"
             );
         }
+    }
+
+    // The repair happened *in the same session* that attempted the ticket, and each arm ran in its own
+    // worktree. `TicketRecord` alone cannot show that — it is keyed by ticket id and merges across
+    // sessions — so the child's `PromptRecord`s (one per prompt, with the session id) and its
+    // `SessionStart`s (one per spawned session, with the working directory) are what make it falsifiable.
+    let prompts: Vec<PromptRecord> = read_records(&stack.agent_state(), "prompts");
+    let sessions: Vec<SessionStart> = read_records(&stack.agent_state(), "sessions");
+    let mut arm_worktrees = Vec::new();
+    for ticket_id in ["T2", "T3"] {
+        let ticket_prompts: Vec<&PromptRecord> = prompts
+            .iter()
+            .filter(|prompt| prompt.ticket_id.as_deref() == Some(ticket_id))
+            .collect();
+        assert_eq!(
+            ticket_prompts.len(),
+            2,
+            "{ticket_id} was prompted twice (the attempt and the repair): {ticket_prompts:?}"
+        );
+        let session_ids: Vec<&str> = ticket_prompts
+            .iter()
+            .map(|prompt| prompt.session_id.as_str())
+            .collect();
+        assert_eq!(
+            session_ids[0], session_ids[1],
+            "{ticket_id}'s repair was steered into the same session that attempted it"
+        );
+        let spawned: Vec<&SessionStart> = sessions
+            .iter()
+            .filter(|session| session.session_id == session_ids[0])
+            .collect();
+        assert_eq!(
+            spawned.len(),
+            1,
+            "{ticket_id} spawned one agent session, not a replacement: {spawned:?}"
+        );
+        arm_worktrees.push(spawned[0].cwd.clone());
+    }
+    assert_ne!(
+        arm_worktrees[0], arm_worktrees[1],
+        "the two arms ran in separate worktrees: {arm_worktrees:?}"
+    );
+    for worktree in &arm_worktrees {
+        assert!(
+            worktree.contains("brief-e2e-03-T"),
+            "an arm's worktree is the ticket worktree it was dispatched for: {worktree}"
+        );
     }
 
     // The Hub recorded one retry per repaired ticket and none for the others.
@@ -221,8 +275,11 @@ async fn both_phases_self_heal_without_a_human_decision() {
             "self-healing must not escalate: {card:?}"
         );
     }
+}
 
-    // -- Part B: a real Phase B merge conflict heals in the same session --
+/// Part B: a real Phase B merge conflict between two tickets that own the same path heals inside the
+/// retry budget, and neither the verifier's stream nor the Hub's inbox asks a human.
+async fn part_b_the_conflict_self_heals(stack: &Stack) {
     let base = stack.repo.git(&["rev-parse", "refs/heads/main"]);
     let worktrees =
         WorktreeManager::with_worktrees_dir(stack.repo.root(), stack.worker().worktrees_dir());
@@ -283,17 +340,14 @@ async fn both_phases_self_heal_without_a_human_decision() {
         conflict_writes: vec![("crates/beta/src/lib.rs".to_string(), union.to_string())],
         ..TicketScript::default()
     };
-    let mut script: PiScript = serde_json::from_str(
-        &std::fs::read_to_string(stack.script_path()).expect("the script is on disk"),
-    )
-    .expect("the script parses");
-    script
-        .tickets
-        .insert("C1".to_string(), colliding("C1", "left arm"));
-    script
-        .tickets
-        .insert("C2".to_string(), colliding("C2", "right arm"));
-    stack.write_script(script);
+    stack.edit_script(|script| {
+        script
+            .tickets
+            .insert("C1".to_string(), colliding("C1", "left arm"));
+        script
+            .tickets
+            .insert("C2".to_string(), colliding("C2", "right arm"));
+    });
 
     let spec = |ticket_id: &str| TicketSpec {
         brief_id: CONFLICT_BRIEF_ID.to_string(),
@@ -393,8 +447,11 @@ async fn both_phases_self_heal_without_a_human_decision() {
     assert_eq!(failed, 0, "no ticket exhausted its budget");
 
     // The same inbox property as Part A, asserted after the conflict arm: nothing the two colliding
-    // tickets did put a blocking decision in front of the Commander. (`TicketFailed` is the only
-    // producer of a Stage 3 escalation card, and neither arm emitted one.)
+    // tickets did put a blocking decision in front of the Commander. That scan covers the card kinds
+    // the Hub has; it cannot see a Stage 3 *failure*, because a failure opens no card at all
+    // (`WebRuntime::on_ticket_failed` only moves the ticket to `Failed`, and `AttentionKind` has no
+    // failure variant). The absence of `TicketFailed` asserted above is the separate half: it is the
+    // signal that the repair budget was never exhausted.
     let blocking: Vec<String> = stack
         .commander
         .inbox()

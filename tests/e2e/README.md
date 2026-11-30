@@ -53,10 +53,10 @@ product behaviour is weakened by them.
    upload of a real project id is refused. The harness renames the freshly created row (no dependent
    rows exist yet) so the rest of the workflow is exercised; see Finding 2.
 3. **The diamond's expected-ticket set is recorded up front.** `GLOSSARY.md` §"Expected Ticket Set"
-   defines the set as *dispatch-written*; the harness writes the same durable record
-   (`<worktrees>/<project>/<brief>/expected/<ticket_id>`) out of band, because the Worker's Stage 4
-   offer fires as soon as every ticket *it has been told to expect* has landed and the "already
-   offered" marker then suppresses later offers — after the root ticket of a diamond that is
+   defines the set as *dispatch-written* and names this harness as its one other writer; the record is
+   the same one (`<worktrees>/<project>/<brief>/expected/<ticket_id>`), written out of band because the
+   Worker's Stage 4 offer fires as soon as every ticket *it has been told to expect* has landed and the
+   "already offered" marker then suppresses later offers — after the root ticket of a diamond that is
    premature. Recorded in `docs/adr/0007-…` (Addendum) rather than only here; see also Finding 3.
 4. **Scenario 3 Part B drives `VerifyLoop::run_ticket` directly.** Two concurrent tickets whose
    `owned_paths` overlap is exactly what `TicketDAGDraft::validate()` forbids a Hub from freezing, so a
@@ -68,7 +68,10 @@ product behaviour is weakened by them.
    scripts the Worker side in TypeScript, with a `fast_track` brief. Its subject is the store's
    reduction of the Hub's real frames; the blind `solution-mcp` round, the Git repository and the real
    agent are the Rust scenarios' subject. Recorded in `docs/adr/0010-…` §"The console leg has its own
-   sandbox".
+   sandbox". Consequence, the mirror image of deviation 6: this leg shells out to
+   `cargo build -p panel-hub` (reading the artifact path from `--message-format=json`, so
+   `CARGO_TARGET_DIR` and the profile are honoured), which means `pnpm -r test` needs a Rust toolchain
+   as well as Node.
 6. **Stage 2 is submitted by a Node process running the L1 bridge**, not by the scripted child posting
    the IPC envelope itself. The child spawns `node web/bridge/submit_stage2.ts`, which mirrors one `pi`
    tool call: load `packages/pi-panel-bridge`, take the tool the profile registered, execute it against
@@ -81,8 +84,13 @@ product behaviour is weakened by them.
 ## Findings
 
 Defects observed while building the suite. None is fixed here, because the code that owns each is
-outside this ticket's `owned_paths` (`tests/e2e/**`, `docs/adr/0010-…`, the two lockfiles, `Cargo.toml`,
-`pnpm-workspace.yaml`, `package.json`).
+outside this ticket's `owned_paths` — `tests/e2e/**`, `Cargo.toml`, `Cargo.lock`, `pnpm-workspace.yaml`,
+`package.json`, `pnpm-lock.yaml`. The two record files this suite *adds*
+(`docs/adr/0010-…`, and the addendum on `docs/adr/0007-…`) are deliberately outside that set as well:
+they are decision records, sanctioned in substance by D14 and by review round 1, not test code, and the
+ticket's `owned_paths` were not widened to claim them. The plan's concurrency guarantee rests on
+`owned_paths` orthogonality, so an ADR added under this ticket is a coordination cost the orchestrator
+accepted rather than something the ticket silently absorbed.
 
 1. **Stage 2 directives are re-delivered for the whole round.** `worker_gateway::deliver_pending` hands
    out every unacked outbox row on every poll, and `HubLink::flush` returns early when the WAL holds no

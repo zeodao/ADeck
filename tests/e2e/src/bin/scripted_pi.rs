@@ -23,32 +23,22 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use panel_e2e::support::pi_script::{
-    state_dir_from, PiScript, PromptRecord, SessionStart, SnapshotObservation, SubmissionRecord,
-    TicketRecord, SCRIPT_FILE_NAME,
+    append_record, PiScript, PromptRecord, SessionStart, SnapshotObservation, SubmissionRecord,
+    TicketRecord,
 };
 use panel_protocol::{ComparisonReport, ProposalBody, SanitizedRepoFacts};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let Some(state_root) = state_dir_from(&cwd) else {
-        // No script: behave like a `pi` that has nothing to do, so a misconfigured run fails on an
-        // assertion instead of hanging the suite.
+    // No script: behave like a `pi` that has nothing to do, so a misconfigured run fails on an
+    // assertion instead of hanging the suite.
+    let Some((state_root, script)) = PiScript::discover(&cwd) else {
         eprintln!(
-            "scripted-pi: no agent-script directory found from {}",
+            "scripted-pi: no readable agent script found from {}",
             cwd.display()
         );
         return;
-    };
-    let script: PiScript = match std::fs::read_to_string(state_root.join(SCRIPT_FILE_NAME))
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-    {
-        Some(script) => script,
-        None => {
-            eprintln!("scripted-pi: could not read {}", SCRIPT_FILE_NAME);
-            return;
-        }
     };
     let state = state_root.join("state");
 
@@ -69,6 +59,7 @@ async fn main() {
     );
 
     let stdin = std::io::stdin();
+    let mut turn: u32 = 0;
     for line in stdin.lock().lines() {
         let Ok(line) = line else { break };
         let Ok(record) = serde_json::from_str::<serde_json::Value>(&line) else {
@@ -81,10 +72,11 @@ async fn main() {
                     .and_then(|message| message.as_str())
                     .unwrap_or_default()
                     .to_string();
+                turn += 1;
                 append_record(
                     &state,
                     "prompts",
-                    &format!("{session_id}-{}", now_sequence(&state, "prompts")),
+                    &format!("{session_id}-{turn}"),
                     &PromptRecord {
                         session_id: session_id.clone(),
                         profile: profile.clone(),
@@ -97,7 +89,7 @@ async fn main() {
                     state: &state,
                     script: &script,
                     session_id: &session_id,
-                    turn: now_sequence(&state, "prompts") as u32,
+                    turn,
                     ticket_id: ticket_id.as_deref(),
                     cwd: &cwd,
                 };
@@ -512,35 +504,11 @@ fn git_output(cwd: &Path, args: &[&str]) -> String {
     text
 }
 
-fn append_record<T: serde::Serialize>(state: &Path, dir: &str, name: &str, record: &T) {
-    let dir = state.join(dir);
-    std::fs::create_dir_all(&dir).expect("state directory");
-    std::fs::write(
-        dir.join(format!("{name}.json")),
-        serde_json::to_string_pretty(record).expect("record serializes"),
-    )
-    .expect("record written");
-}
-
-fn count_records(state: &Path, dir: &str) -> usize {
-    std::fs::read_dir(state.join(dir))
-        .map(|list| {
-            list.flatten()
-                .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
-                .count()
-        })
-        .unwrap_or(0)
-}
-
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_millis() as i64)
         .unwrap_or_default()
-}
-
-fn now_sequence(state: &Path, dir: &str) -> usize {
-    count_records(state, dir) + 1
 }
 
 /// Wait (bounded) for the harness's release file, so a scenario can act while the round is open.

@@ -22,7 +22,7 @@
 //! `POST /api/v1/worker/reconcile` + ordered WAL replay the offline-buffering scenario asserts.
 
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -43,7 +43,6 @@ const FLUSH_TICK: Duration = Duration::from_millis(50);
 pub struct Worker {
     config: DaemonConfig,
     daemon: Arc<Daemon>,
-    link: Arc<HubLink>,
     stop: Arc<AtomicBool>,
     join: JoinHandle<()>,
 }
@@ -77,15 +76,9 @@ impl Worker {
         Self {
             config,
             daemon,
-            link,
             stop,
             join,
         }
-    }
-
-    /// The configuration this daemon runs with.
-    pub fn config(&self) -> &DaemonConfig {
-        &self.config
     }
 
     /// The offline SQLite WAL the outbound events are buffered in.
@@ -98,11 +91,6 @@ impl Worker {
         &self.daemon
     }
 
-    /// The outbound link driving the long poll and the WAL replay.
-    pub fn link(&self) -> &HubLink {
-        &self.link
-    }
-
     /// Every event still sitting in the offline queue, in `seq_id` order.
     pub fn buffered_events(&self) -> Vec<WorkerEventEnvelope> {
         let queue = OutboundEventQueue::open(self.state_db()).expect("open the offline queue");
@@ -112,12 +100,6 @@ impl Worker {
         queue
             .pending(&self.config.worker_id, waiting)
             .expect("read the offline queue")
-    }
-
-    /// The highest `seq_id` the Worker has ever assigned.
-    pub fn highest_assigned_seq_id(&self) -> u64 {
-        let queue = OutboundEventQueue::open(self.state_db()).expect("open the offline queue");
-        queue.highest_assigned_seq_id().expect("read the sequence")
     }
 
     /// The `seq_id` the Hub has acknowledged so far, as the Worker recorded it.
@@ -296,12 +278,4 @@ fn now_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_millis() as u64)
         .unwrap_or_default()
-}
-
-/// The parent directory of the repository: the daemon's "home" for the IPC token and worktrees.
-pub fn panel_home_of(repo_root: &Path) -> PathBuf {
-    repo_root
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| repo_root.to_path_buf())
 }

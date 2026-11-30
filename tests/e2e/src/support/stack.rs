@@ -11,7 +11,6 @@ use std::time::Duration;
 use panel_protocol::ProposalBody;
 use panel_worker::DaemonConfig;
 
-use crate::support::fixtures;
 use crate::support::gate::TcpGate;
 use crate::support::hub::{CommanderClient, HubServer};
 use crate::support::mcp::McpStand;
@@ -133,6 +132,21 @@ impl Stack {
         .expect("write the agent script");
     }
 
+    /// Read the current script, hand it to `edit`, and write it back.
+    ///
+    /// A scenario that adds behaviour mid-run (a second requirement's ticket scripts) goes through the
+    /// same accessor the writer uses, so the child never sees a script no test wrote and no test
+    /// hand-parses the file the child reads.
+    pub fn edit_script<F>(&self, edit: F)
+    where
+        F: FnOnce(&mut PiScript),
+    {
+        let raw = std::fs::read_to_string(self.script_path()).expect("the agent script is on disk");
+        let mut script: PiScript = serde_json::from_str(&raw).expect("the agent script parses");
+        edit(&mut script);
+        self.write_script(script);
+    }
+
     /// The directory the agent child records what it did in.
     pub fn agent_state(&self) -> PathBuf {
         self.state_root.join("state")
@@ -192,7 +206,9 @@ impl Stack {
     ///
     /// The suite therefore makes the expectation explicit up front, which is the same durable record
     /// the dispatch stream writes, and the real `stage4_accept` then runs once, on a complete
-    /// requirement.
+    /// requirement. `GLOSSARY.md` §"Expected Ticket Set" names this as the term's one non-dispatch
+    /// writer, and `docs/adr/0007-…` (Addendum) records why the marker must not be armed by a partial
+    /// set.
     pub fn expect_tickets(&self, brief_id: &str, ticket_ids: &[&str]) -> PathBuf {
         let dir = self
             .worker()
@@ -286,9 +302,4 @@ pub async fn ticket_statuses(stack: &Stack, brief_id: &str) -> Vec<(String, Stri
         .into_iter()
         .map(|row| (row.ticket_id, format!("{:?}", row.status)))
         .collect()
-}
-
-/// The Stage 2.1 facts for `brief_id` at `head_commit_sha`.
-pub fn facts(brief_id: &str, head_commit_sha: &str) -> panel_protocol::SanitizedRepoFacts {
-    fixtures::sanitized_repo_facts(brief_id, head_commit_sha)
 }

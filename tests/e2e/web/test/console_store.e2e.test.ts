@@ -53,17 +53,37 @@ let client: PanelClient;
 let projectId: string;
 let sequence = 0;
 
+/**
+ * The `panel-hub` executable `cargo` produced, wherever the profile and `CARGO_TARGET_DIR` put it.
+ *
+ * `cargo build --message-format=json` reports the artifact's own path, so this leg obeys a custom
+ * `CARGO_TARGET_DIR`, a `--release` profile or a `target/<triple>` split instead of guessing
+ * `target/debug`. It also means the ticket's `pnpm -r test` needs a Rust toolchain: recorded in
+ * `tests/e2e/README.md` (deviation 5) and `docs/adr/0010-…` (the console paragraph).
+ */
+function buildHub(repoRoot: string): string {
+  const build = spawnSync(
+    "cargo",
+    ["build", "-p", "panel-hub", "--bin", "panel-hub", "--message-format=json-render-diagnostics"],
+    { cwd: repoRoot, encoding: "utf8" },
+  );
+  expect(build.status, `cargo build failed: ${build.stderr}`).toBe(0);
+  const artifact = build.stdout
+    .split("\n")
+    .filter((line) => line.startsWith("{"))
+    .map((line) => JSON.parse(line) as { reason?: string; executable?: string | null })
+    .find((message) => message.reason === "compiler-artifact" && message.executable != null);
+  expect(artifact?.executable, `cargo reported no panel-hub executable: ${build.stdout}`).toBeTruthy();
+  return artifact?.executable as string;
+}
+
 /** Build the Hub binary once and start it against a throwaway database. */
 async function startHub(): Promise<RunningHub> {
   const repoRoot = new URL("../../../../", import.meta.url).pathname;
-  const build = spawnSync("cargo", ["build", "-p", "panel-hub", "--bin", "panel-hub"], {
-    cwd: repoRoot,
-    encoding: "utf8",
-  });
-  expect(build.status, `cargo build failed: ${build.stderr}`).toBe(0);
+  const hubBinary = buildHub(repoRoot);
 
   const dir = mkdtempSync(join(tmpdir(), "panel-hub-e2e-"));
-  const child = spawn(join(repoRoot, "target", "debug", "panel-hub"), [], {
+  const child = spawn(hubBinary, [], {
     cwd: dir,
     env: {
       ...process.env,

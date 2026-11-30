@@ -176,8 +176,9 @@ pub struct SubmissionRecord {
     pub endpoint: String,
     /// Which attempt this was inside the same turn (1-based).
     pub attempt: u32,
-    /// Which prompt of the session the submission belonged to (1-based): two submissions with the
-    /// same `turn` were made in the same turn, which is what "in-turn self-repair" means.
+    /// Which prompt of the session the submission belonged to, 1-based (the first prompt of a session
+    /// is `1`). Two submissions with the same `turn` were made in the same turn, which is what
+    /// "in-turn self-repair" means.
     pub turn: u32,
     /// The status `packages/pi-panel-bridge` classified: `200` accepted, `422` violations, `0` when
     /// the bridge could not classify an answer (a transport failure or a non-422 rejection).
@@ -268,13 +269,16 @@ pub fn read_records<T: for<'de> Deserialize<'de>>(state_dir: &Path, name: &str) 
         .collect()
 }
 
-/// Number of `*.json` records currently in `<state>/<name>`.
-pub fn record_count(state_dir: &Path, name: &str) -> usize {
-    std::fs::read_dir(state_dir.join(name))
-        .map(|list| {
-            list.flatten()
-                .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
-                .count()
-        })
-        .unwrap_or(0)
+/// Write one record into `<state>/<dir>/<name>.json`, creating the directory.
+///
+/// The child and the scenarios share this so the on-disk record format has exactly one home: a field
+/// added to a record type does not have to be mirrored by a second writer.
+pub fn append_record<T: serde::Serialize>(state_dir: &Path, dir: &str, name: &str, record: &T) {
+    let dir = state_dir.join(dir);
+    std::fs::create_dir_all(&dir).expect("state directory");
+    std::fs::write(
+        dir.join(format!("{name}.json")),
+        serde_json::to_string_pretty(record).expect("record serializes"),
+    )
+    .expect("record written");
 }

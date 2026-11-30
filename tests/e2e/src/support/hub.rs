@@ -266,22 +266,6 @@ impl CommanderClient {
         assert_eq!(status, 200, "the inbox must answer: {body}");
         body
     }
-
-    /// The ids of the cards currently open in the inbox.
-    pub async fn open_card_ids(&self) -> Vec<String> {
-        self.inbox()
-            .await
-            .get("cards")
-            .and_then(Value::as_array)
-            .map(|cards| {
-                cards
-                    .iter()
-                    .filter_map(|card| card.get("card_id").and_then(Value::as_str))
-                    .map(str::to_string)
-                    .collect()
-            })
-            .unwrap_or_default()
-    }
 }
 
 async fn read(response: reqwest::Response) -> (u16, Value) {

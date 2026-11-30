@@ -46,34 +46,57 @@ fn integration_branch() -> String {
 async fn the_four_stages_run_end_to_end_and_merge_into_main() {
     let mut stack = Stack::boot(mcp_proposal()).await;
     let head = stack.repo.head_sha();
-    let base = requirement_brief(&stack.project_id, BRIEF_ID);
-    let facts = sanitized_repo_facts(BRIEF_ID, &head);
-    let report = comparison_report(&stack.project_id, BRIEF_ID, &head);
 
-    // -- the developer's dirty file, present before anything runs ----------
+    // The developer's uncommitted edit, present before anything runs: Stage 2.1 must see the commit,
+    // not this.
     let dirty = "pub fn beta_base() -> u32 {\n    7 // uncommitted local edit\n}\n";
     stack.repo.write("crates/beta/src/lib.rs", dirty);
+    stack.write_script(script_for(&stack, &head));
 
-    stack.write_script(PiScript {
+    // -- step 1/2: the baseline, then the frozen brief ---------------------
+    stack.start_worker().await;
+    assert_baseline_is_sanitized(&stack, &head).await;
+    freeze_the_brief(&stack, &head).await;
+
+    // -- step 3: Stage 2.1 ran in a detached, read-only, isolated snapshot --
+    assert_snapshot_isolation(&stack, &head, dirty).await;
+
+    // -- step 4: zero WorkerProposal bytes on the external wire ------------
+    assert_blind_round(&stack).await;
+
+    // -- step 5/6: the decision package, the gate, the frozen diamond ------
+    approve_the_spec_gate(&stack).await;
+
+    // -- step 7: Stage 3 → Stage 4 ----------------------------------------
+    let integration_head = assert_diamond_landed(&stack).await;
+    assert_sanitized_bundle_and_sign_off(&stack, &integration_head, dirty).await;
+}
+
+/// The agent's script for this scenario: the standard dual-proposal round and the plain diamond.
+fn script_for(stack: &Stack, head: &str) -> PiScript {
+    PiScript {
         repo_root: stack.repo.root().to_path_buf(),
         brief_id: BRIEF_ID.to_string(),
-        head_commit_sha: head.clone(),
+        head_commit_sha: head.to_string(),
         integration_branch: integration_branch(),
         explore: ExploreScript {
-            repo_facts: serde_json::to_value(&facts).expect("facts serialise"),
+            repo_facts: serde_json::to_value(sanitized_repo_facts(BRIEF_ID, head))
+                .expect("facts serialise"),
             worker_proposal: serde_json::to_value(worker_proposal()).expect("proposal serialises"),
             poison: None,
             hold_until: None,
         },
         compare: CompareScript {
-            report: serde_json::to_value(&report).expect("report serialises"),
+            report: serde_json::to_value(comparison_report(&stack.project_id, BRIEF_ID, head))
+                .expect("report serialises"),
         },
         tickets: diamond_ticket_scripts(),
         ..PiScript::default()
-    });
+    }
+}
 
-    // -- step 1: the Worker scans and uploads sanitized baseline facts -----
-    stack.start_worker().await;
+/// Step 1: the Worker scanned the repository and uploaded `<REPO_ROOT>`-normalized facts.
+async fn assert_baseline_is_sanitized(stack: &Stack, head: &str) {
     wait_for(
         "the baseline scan to reach the Hub",
         STEP_TIMEOUT,
@@ -82,7 +105,7 @@ async fn the_four_stages_run_end_to_end_and_merge_into_main() {
                 .commander
                 .get(&format!("/api/v1/projects/{}", stack.project_id))
                 .await;
-            detail["project"]["baseline_commit_sha"].as_str() == Some(head.as_str())
+            detail["project"]["baseline_commit_sha"].as_str() == Some(head)
         },
     )
     .await;
@@ -100,13 +123,17 @@ async fn the_four_stages_run_end_to_end_and_merge_into_main() {
             .any(|module| module["path"] == json!("<REPO_ROOT>/crates/alpha")),
         "module paths must be <REPO_ROOT>-normalized: {topology:?}"
     );
-    let raw_root = stack.repo.root().display().to_string();
     assert!(
-        !baseline.to_string().contains(&raw_root),
+        !baseline
+            .to_string()
+            .contains(&stack.repo.root().display().to_string()),
         "the baseline must not carry the absolute repository path"
     );
+}
 
-    // -- step 2: the Commander freezes the brief ---------------------------
+/// Step 2: the Commander froze the Stage 1 output on the standard (non-fast-track) path.
+async fn freeze_the_brief(stack: &Stack, head: &str) {
+    let base = requirement_brief(&stack.project_id, BRIEF_ID);
     let (status, created) = stack
         .commander
         .post(
@@ -123,8 +150,11 @@ async fn the_four_stages_run_end_to_end_and_merge_into_main() {
         json!(false),
         "Scenario 1 is the standard dual-proposal path"
     );
+}
 
-    // -- step 3: Stage 2.1 ran in a detached, read-only snapshot -----------
+/// Step 3: the snapshot Stage 2.1 ran in — detached, read-only, outside the repository, and isolated
+/// from the developer's uncommitted edit.
+async fn assert_snapshot_isolation(stack: &Stack, head: &str, dirty: &str) {
     wait_for("the Stage 2.1 submission", STEP_TIMEOUT, || async {
         let records: Vec<SubmissionRecord> = read_records(&stack.agent_state(), "submissions");
         records
@@ -182,8 +212,11 @@ async fn the_four_stages_run_end_to_end_and_merge_into_main() {
         dirty,
         "the read-only round must not disturb the developer's checkout"
     );
+}
 
-    // -- step 4: zero WorkerProposal bytes reached the external model ------
+/// Step 4: the Hub's blind external call carried the brief and the sanitized facts, and nothing of the
+/// Worker's own proposal.
+async fn assert_blind_round(stack: &Stack) {
     wait_for("the blind solution-mcp call", STEP_TIMEOUT, || async {
         stack.mcp.backend.calls() > 0
     })
@@ -222,10 +255,13 @@ async fn the_four_stages_run_end_to_end_and_merge_into_main() {
         submissions, 1,
         "the blind round submits exactly one solution"
     );
+}
 
-    // -- step 5: Stage 2.3's report is a complete decision package ---------
+/// Steps 5 and 6: the report is a complete decision package, the Commander answers the mandatory
+/// question, and the frozen graph is the diamond the report proposed.
+async fn approve_the_spec_gate(stack: &Stack) {
     wait_for("the Stage 2 spec-gate card", STEP_TIMEOUT, || async {
-        !open_cards_of_kind(&stack, "stage2_spec_gate")
+        !open_cards_of_kind(stack, "stage2_spec_gate")
             .await
             .is_empty()
     })
@@ -256,8 +292,7 @@ async fn the_four_stages_run_end_to_end_and_merge_into_main() {
         "the diamond reports four tickets"
     );
 
-    // -- step 6: answer the open question and approve the freeze -----------
-    let gate_card = open_cards_of_kind(&stack, "stage2_spec_gate")
+    let gate_card = open_cards_of_kind(stack, "stage2_spec_gate")
         .await
         .into_iter()
         .next()
@@ -280,7 +315,6 @@ async fn the_four_stages_run_end_to_end_and_merge_into_main() {
         "approving the spec must succeed: {status} {resolved}"
     );
 
-    // -- the frozen graph is the diamond the report proposed ---------------
     let frozen = stack.commander.brief(BRIEF_ID).await;
     let frozen_tickets = frozen["tickets"]
         .as_array()
@@ -305,14 +339,17 @@ async fn the_four_stages_run_end_to_end_and_merge_into_main() {
         vec!["T2".to_string(), "T3".to_string()],
         "T4 is the join of both arms"
     );
+}
 
-    // -- step 7: Stage 3 → Stage 4 ----------------------------------------
+/// Step 7: every ticket landed through Phase A and Phase B, in the graph's own order. Returns the
+/// integration head the sign-off must name.
+async fn assert_diamond_landed(stack: &Stack) -> String {
     stack.expect_tickets(BRIEF_ID, &["T1", "T2", "T3", "T4"]);
     wait_for(
         "the diamond's last ticket to land",
         Duration::from_secs(240),
         || async {
-            let statuses = ticket_statuses(&stack, BRIEF_ID).await;
+            let statuses = ticket_statuses(stack, BRIEF_ID).await;
             statuses.len() == 4
                 && statuses
                     .iter()
@@ -322,14 +359,13 @@ async fn the_four_stages_run_end_to_end_and_merge_into_main() {
     .await;
 
     let ticket_records: Vec<TicketRecord> = read_records(&stack.agent_state(), "tickets");
-    let t2 = ticket_records
-        .iter()
-        .find(|record| record.ticket_id == "T2")
-        .expect("T2 ran");
-    let t3 = ticket_records
-        .iter()
-        .find(|record| record.ticket_id == "T3")
-        .expect("T3 ran");
+    let record = |ticket_id: &str| -> &TicketRecord {
+        ticket_records
+            .iter()
+            .find(|record| record.ticket_id == ticket_id)
+            .unwrap_or_else(|| panic!("{ticket_id} ran"))
+    };
+    let (t1, t2, t3, t4) = (record("T1"), record("T2"), record("T3"), record("T4"));
     assert!(
         t2.started_at_ms < t3.finished_at_ms && t3.started_at_ms < t2.finished_at_ms,
         "T2 and T3 must overlap: T2 {}/{} , T3 {}/{}",
@@ -340,14 +376,6 @@ async fn the_four_stages_run_end_to_end_and_merge_into_main() {
     );
     // The join is unlocked by *both* arms, not by the first one to land: T4's session cannot start
     // before either of them has finished. A Hub that dispatched all four at once would fail here.
-    let t1 = ticket_records
-        .iter()
-        .find(|record| record.ticket_id == "T1")
-        .expect("T1 ran");
-    let t4 = ticket_records
-        .iter()
-        .find(|record| record.ticket_id == "T4")
-        .expect("T4 ran");
     assert!(
         t1.finished_at_ms <= t2.started_at_ms.min(t3.started_at_ms),
         "the arms are dispatched only after the root lands: T1 finished {}, T2/T3 started {}/{}",
@@ -382,10 +410,13 @@ async fn the_four_stages_run_end_to_end_and_merge_into_main() {
             "{file} must carry {marker} on the integration branch"
         );
     }
+    integration_head
+}
 
-    // -- Stage 4: the sanitized bundle, then the sign-off ------------------
+/// Stage 4: the sanitized bundle the sign-off reviews, then the merge that ships it.
+async fn assert_sanitized_bundle_and_sign_off(stack: &Stack, integration_head: &str, dirty: &str) {
     wait_for("the Stage 4 sign-off card", STEP_TIMEOUT, || async {
-        !open_cards_of_kind(&stack, "stage4_sign_off")
+        !open_cards_of_kind(stack, "stage4_sign_off")
             .await
             .is_empty()
     })
@@ -408,16 +439,18 @@ async fn the_four_stages_run_end_to_end_and_merge_into_main() {
         "four tickets × Phase A and Phase B: {reports:?}"
     );
     assert!(
-        !bundle.to_string().contains(&raw_root),
+        !bundle
+            .to_string()
+            .contains(&stack.repo.root().display().to_string()),
         "the bundle must be sanitized: no absolute repository path"
     );
     assert_eq!(
         bundle["head_commit_sha"].as_str(),
-        Some(integration_head.as_str()),
+        Some(integration_head),
         "the bundle describes the integration head"
     );
 
-    let signoff = open_cards_of_kind(&stack, "stage4_sign_off")
+    let signoff = open_cards_of_kind(stack, "stage4_sign_off")
         .await
         .into_iter()
         .next()
@@ -445,7 +478,7 @@ async fn the_four_stages_run_end_to_end_and_merge_into_main() {
         "FinalizeAcceptance moves refs only; the developer's checkout is untouched"
     );
     assert_eq!(
-        ticket_statuses(&stack, BRIEF_ID).await.len(),
+        ticket_statuses(stack, BRIEF_ID).await.len(),
         4,
         "the frozen diamond instantiated four tickets"
     );

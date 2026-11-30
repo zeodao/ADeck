@@ -40,9 +40,15 @@ criterion's *intent* — a self-healed verification that never escalates:
   `VerifyLoop::run_ticket` concurrently: the production `IntegrationMergeLock`, the production conflict
   diagnosis, the production steering prompt, the production union commit and the production retry
   budget, over the same real repository and the same real `pi` child the Hub-driven part uses. Exactly
-  one arm meets the conflict, both land, `repair_attempts ≤ 3`, and the verifier's own event stream
-  carries no `TicketFailed` — the only producer of a Stage 3 escalation card. The Hub's inbox is
-  asserted empty of blocking cards after this part too (Part B).
+  one arm meets the conflict, both land, and `repair_attempts ≤ 3`. Two *separate* facts are asserted
+  there, because they prove different things: the verifier's event stream carries **no
+  `TicketFailed`** — the signal that the repair budget was exhausted — and the Hub's Attention Inbox
+  holds **no blocking card**. They are separate because a Stage 3 failure does not open a card at all:
+  `WebRuntime::on_ticket_failed` (`crates/panel-hub/src/web_api.rs`) only moves the ticket to `Failed`
+  and publishes `ticket_status_changed`, and `AttentionKind` (`crates/panel-protocol/src/domain.rs`)
+  has no failure variant. The inbox scan therefore proves that none of the kinds that *do* exist —
+  `tier2_approval_gate`, `stage3_blocked_question`, `degraded_recovery`, the two stage gates — appeared;
+  the absence of `TicketFailed` is what proves the self-repair actually happened.
 
 The seam is `VerifyLoop::run_ticket` rather than the Hub because `VerifyLoop` is the component that owns
 Phase B: the conflict, the lock, the repair loop and the budget all live there, and the Hub's only role
@@ -58,7 +64,11 @@ collision `owned_paths` exists to prevent), so it is out of scope for a verifica
 the temporary Git repository, the Worker daemon and the real agent are the Rust scenarios' subject and
 stay there. The two legs are joined by the contract, not by a shared process: both drive the same
 `panel_hub::router`, and the console leg asserts the Hub's own persisted `AcceptanceBundle` (ADR-0008
-§1) rather than a fixture.
+§1) rather than a fixture. The boundary runs both ways: the console leg spawns the `panel-hub` binary,
+so `pnpm -r test` needs a Rust toolchain (`cargo build -p panel-hub`, with the artifact path taken from
+`--message-format=json` so `CARGO_TARGET_DIR` and the profile are honoured), and the Rust scenarios
+need Node for the L1 bridge (deviation 6 of `tests/e2e/README.md`). Each leg documents the other
+leg's toolchain as its own prerequisite rather than pretending the gate is single-language.
 
 ## Consequences
 
@@ -67,8 +77,11 @@ stay there. The two legs are joined by the contract, not by a shared process: bo
   Hub-dispatched diamond never needs to". A future reader must not read the split as a gap in coverage:
   the conflict path is covered by a test that would fail if the lock, the diagnosis, the feedback or the
   budget regressed.
-- The zero-blocking-card assertion is made twice, from the two sides that can produce a card: the Hub's
-  Attention Inbox (Part A) and the verifier's event stream plus the same inbox (Part B).
+- The zero-blocking-card assertion is made from both sides: the Hub's Attention Inbox in Part A, and the
+  same inbox after the verifier seam in Part B. Neither scan can see a Stage 3 *failure*, because the
+  Hub opens no card for one — so the absence of `TicketFailed` is asserted separately, and the two
+  together are the criterion's evidence. A future card kind for exhaustion would have to be added to
+  both the scan and this ADR.
 - The console leg's sandbox boundary is a test-architecture choice with a real cost: the shared
   sandbox's Hub and the console's Hub are two processes, so a Hub-side regression that only appears
   under Worker traffic is caught by the Rust scenarios, not by the console leg. The console leg's value
