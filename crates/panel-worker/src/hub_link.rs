@@ -2407,8 +2407,8 @@ mod tests {
         let hub = StubHub::spawn().await;
         let proxy = ConnectProxy::spawn().await;
 
-        // SAFETY: serialized by `PROXY_ENV_LOCK` against the only other test that reads a proxy from
-        // the environment, and restored before the guard is released.
+        // `set_var` is safe (not `unsafe`) but process-global, so it is serialized against the only
+        // other test that reads a proxy from the environment and restored before the guard is dropped.
         std::env::set_var("NO_PROXY", "localhost");
         let outcome = async {
             let link = HubLink::new(

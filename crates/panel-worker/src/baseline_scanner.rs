@@ -511,35 +511,58 @@ fn toml_string_value(text: &str, sections: &[&str], key: &str) -> Option<String>
 }
 
 /// One TOML string value (basic or literal form) at the start of `value`.
+///
+/// Basic strings decode the escape set that appears in a real manifest — `\"`, `\\`, `\n`, `\t`, `\r`,
+/// `\uXXXX` — and the literal form (`'…'`) keeps every character as written.
 fn toml_string_literal(value: &str) -> Option<String> {
-    let mut chars = value.chars();
-    match chars.next()? {
+    let chars: Vec<char> = value.chars().collect();
+    match chars.first()? {
         '"' => {
             let mut out = String::new();
-            let mut escaped = false;
-            for c in chars {
-                if escaped {
-                    out.push(match c {
-                        'n' => '\n',
-                        't' => '\t',
-                        'r' => '\r',
-                        '"' => '"',
-                        '\\' => '\\',
-                        other => other,
-                    });
-                    escaped = false;
-                    continue;
-                }
-                match c {
-                    '\\' => escaped = true,
+            let mut index = 1usize;
+            while index < chars.len() {
+                match chars[index] {
                     '"' => return Some(out),
-                    other => out.push(other),
+                    '\\' => {
+                        let escaped = *chars.get(index + 1)?;
+                        index += 2;
+                        match escaped {
+                            'n' => out.push('\n'),
+                            't' => out.push('\t'),
+                            'r' => out.push('\r'),
+                            '"' => out.push('"'),
+                            '\\' => out.push('\\'),
+                            // `\uXXXX` is one scalar: four hex digits, per the TOML basic string.
+                            'u' => {
+                                let digits: String = chars.get(index..index + 4)?.iter().collect();
+                                let scalar = u32::from_str_radix(&digits, 16)
+                                    .ok()
+                                    .and_then(char::from_u32);
+                                match scalar {
+                                    Some(character) => {
+                                        out.push(character);
+                                        index += 4;
+                                    }
+                                    // Not an escape this parser understands: keep it verbatim rather
+                                    // than dropping the text.
+                                    None => {
+                                        out.push('u');
+                                    }
+                                }
+                            }
+                            other => out.push(other),
+                        }
+                    }
+                    other => {
+                        out.push(other);
+                        index += 1;
+                    }
                 }
             }
             None
         }
         '\'' => {
-            let rest = chars.as_str();
+            let rest: String = chars[1..].iter().collect();
             let end = rest.find('\'')?;
             Some(rest[..end].to_string())
         }
@@ -1105,5 +1128,26 @@ mod tests {
         );
         assert_eq!(summary("<REPO_ROOT>/crates/app"), "the \"panel\" shell");
         assert_eq!(summary("<REPO_ROOT>/apps/web"), "the \"panel\" console");
+    }
+
+    /// The basic-string escape set the doc promises is really decoded: a `\uXXXX` scalar is one
+    /// character, not the literal `u00e9` a partial parser would emit.
+    #[test]
+    fn a_manifest_description_decodes_toml_unicode_escapes() {
+        let fixture = Fixture::new();
+        fixture.write(
+            "crates/app/Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\ndescription = \"caf\\u00e9 \\u4e16\"\n",
+        );
+        fixture.commit();
+
+        let facts = fixture.scanner().scan(&fixture.root).expect("clean scan");
+        let summary = facts
+            .module_topology
+            .iter()
+            .find(|entry| entry.path == "<REPO_ROOT>/crates/app")
+            .map(|entry| entry.summary.clone())
+            .expect("crates/app module");
+        assert_eq!(summary, "café 世");
     }
 }

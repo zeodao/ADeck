@@ -217,6 +217,21 @@ pub enum VerifyLoopError {
         /// The protocol's own explanation.
         detail: String,
     },
+    /// `pi` **rejected** a command (`{"type":"response","success":false,…}`), so the run never
+    /// started.
+    ///
+    /// Waiting for `agent_end` after a rejection waits out the whole turn timeout: the rejection is
+    /// the only signal the run will not begin (`crate::drivers::AgentTelemetryEvent::CommandRejected`).
+    #[error("session {session_id} on ticket {ticket_id} had its command rejected by pi: {error}")]
+    AgentCommandRejected {
+        /// The ticket being implemented.
+        ticket_id: String,
+        /// The session whose command was rejected.
+        session_id: String,
+        /// `pi`'s own message, verbatim. Whoever reports this to the Hub renders a sanitized
+        /// summary of it (as `Stage2RunError::RejectedPrompt` does), so it is not pre-scrubbed here.
+        error: String,
+    },
     /// The agent did not finish its turn inside [`VerifyLoop::agent_turn_timeout`].
     #[error(
         "session {session_id} running ticket {ticket_id} did not finish its turn within {after:?}"
@@ -2523,21 +2538,36 @@ impl VerifyLoop {
                     Ok(AgentTelemetryEvent::SessionEnded {
                         session_id: ended,
                         will_retry,
-                    }) if ended == session_id && !will_retry => return,
+                    }) if ended == session_id && !will_retry => return Ok(()),
+                    // (ticket 26 / #28 territory) `pi` refused the command, so the run never began.
+                    // Waiting for `agent_end` here would spend the whole turn timeout on a session
+                    // that is idle; the rejection is `pi`'s answer and the turn is over.
+                    Ok(AgentTelemetryEvent::CommandRejected {
+                        session_id: rejected,
+                        error,
+                        ..
+                    }) if rejected == session_id => {
+                        return Err(VerifyLoopError::AgentCommandRejected {
+                            ticket_id: ticket_id.to_string(),
+                            session_id: session_id.to_string(),
+                            error,
+                        });
+                    }
                     // Another session's event, a lagged receiver, or a run `pi` intends to retry.
                     Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
                     // The event source is gone: nothing more can arrive, so the run is over.
-                    Err(broadcast::error::RecvError::Closed) => return,
+                    Err(broadcast::error::RecvError::Closed) => return Ok(()),
                 }
             }
         };
-        tokio::time::timeout(self.agent_turn_timeout, wait)
-            .await
-            .map_err(|_| VerifyLoopError::AgentTurnTimedOut {
+        match tokio::time::timeout(self.agent_turn_timeout, wait).await {
+            Ok(outcome) => outcome,
+            Err(_) => Err(VerifyLoopError::AgentTurnTimedOut {
                 ticket_id: ticket_id.to_string(),
                 session_id: session_id.to_string(),
                 after: self.agent_turn_timeout,
-            })
+            }),
+        }
     }
 
     /// Give up on a ticket: emit the failure the Hub turns into a card, then hand the caller its
@@ -2922,6 +2952,9 @@ mod tests {
         },
         /// Finish the turn without touching the worktree.
         Idle,
+        /// Answer the prompt the way `pi` does when it refuses it
+        /// (`{"type":"response","success":false,…}`): no run starts.
+        RejectCommand(&'static str),
     }
 
     impl Step {
@@ -3136,6 +3169,16 @@ mod tests {
                     ));
                 }
                 Step::Idle => {}
+                Step::RejectCommand(error) => {
+                    // The rejection *is* the turn's outcome: no `SessionEnded` follows, which is
+                    // exactly why waiting for one hangs.
+                    let _ = self.events.send(AgentTelemetryEvent::CommandRejected {
+                        session_id: self.cfg.session_id.clone(),
+                        command_id: Some("cmd-1".to_string()),
+                        error: error.to_string(),
+                    });
+                    return;
+                }
             }
             let _ = self.events.send(AgentTelemetryEvent::SessionEnded {
                 session_id: self.cfg.session_id.clone(),
@@ -3548,6 +3591,52 @@ mod tests {
             "{error:?}"
         );
         assert!(!repo.temp_dir().join("worktrees").exists());
+    }
+
+    /// (ticket 26 / #28 territory) `pi` refusing the prompt must end the turn at once. Before the
+    /// consumer, the loop waited for an `agent_end` that never comes and spent the whole turn timeout.
+    #[tokio::test]
+    async fn a_rejected_prompt_fails_the_ticket_turn_immediately() {
+        let repo = TempRepo::init();
+        let sink = Arc::new(RecordingSink::default());
+        let driver = ScriptedDriver::new(Arc::new(Diary::default())).with_steps(
+            "T1",
+            vec![Step::RejectCommand(
+                "Agent is already processing. Specify streamingBehavior.",
+            )],
+        );
+        let loop_ = verify_loop(&repo, driver, Arc::clone(&sink));
+        loop_
+            .start_stage3(&stage3_request(&repo))
+            .await
+            .expect("start");
+
+        let started = std::time::Instant::now();
+        let error = loop_
+            .run_ticket(TicketRunRequest::new(
+                PROJECT_ID,
+                ticket("T1", &["src/auth/**"], &[AUTH_VERIFY]),
+            ))
+            .await
+            .expect_err("a rejected prompt never produced any work");
+
+        match error {
+            VerifyLoopError::AgentCommandRejected {
+                ticket_id, error, ..
+            } => {
+                assert_eq!(ticket_id, "T1");
+                assert!(
+                    error.contains("streamingBehavior"),
+                    "pi's own message is surfaced: {error}"
+                );
+            }
+            other => panic!("expected AgentCommandRejected, got {other:?}"),
+        }
+        assert!(
+            started.elapsed() < loop_.agent_turn_timeout,
+            "the rejection must not wait out the turn timeout ({:?})",
+            started.elapsed()
+        );
     }
 
     #[tokio::test]

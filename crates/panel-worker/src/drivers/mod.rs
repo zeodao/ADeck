@@ -40,12 +40,16 @@ pub mod rpc;
 pub mod telemetry;
 
 pub use pi::PiDriver;
+pub use profile::AgentSessionProfile;
+pub use telemetry::AgentTelemetryEvent;
 
 /// One `pi` `stderr` line, forwarded instead of discarded.
 ///
 /// `stderr` is diagnostics rather than protocol, but silently dropping it hides exactly the failures
-/// (a rejected prompt, a missing extension, an authentication error) a supervisor needs to see. The
-/// line is broadcast to subscribers and echoed to this process's `stderr` for the daemon log.
+/// (a rejected prompt, a missing extension, an authentication error) a supervisor needs to see. Every
+/// line is echoed to this process's `stderr` — that half is always reachable, with or without a
+/// subscriber — and broadcast on [`ManagedAgentSession::subscribe_diagnostics`] for the daemon log and
+/// the Fleet Monitor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentDiagnostic {
     /// The session whose child wrote the line.
@@ -53,8 +57,6 @@ pub struct AgentDiagnostic {
     /// The line, verbatim, without its trailing newline.
     pub line: String,
 }
-pub use profile::AgentSessionProfile;
-pub use telemetry::AgentTelemetryEvent;
 
 /// Everything a driver needs to spawn one managed session.
 ///
@@ -139,8 +141,10 @@ pub trait ManagedAgentSession: Send + Sync {
 
     /// Subscribe to the child's `stderr` diagnostics.
     ///
-    /// A driver that has no `stderr` channel of its own returns a closed receiver, so a caller can
-    /// subscribe unconditionally rather than downcasting to the concrete session type.
+    /// The seam a supervisor uses to attribute a diagnostic to a session; the `eprintln!` echo in
+    /// [`pi`] is the reachable half when nobody subscribes. A driver with no `stderr` channel of its
+    /// own returns a closed receiver, so a caller can subscribe unconditionally rather than
+    /// downcasting to the concrete session type.
     fn subscribe_diagnostics(&self) -> broadcast::Receiver<AgentDiagnostic> {
         let (_sender, receiver) = broadcast::channel(1);
         receiver

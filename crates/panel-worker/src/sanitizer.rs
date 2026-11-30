@@ -282,6 +282,9 @@ impl Sanitizer {
                 }
             }
             serde_json::Value::Object(fields) => {
+                // A JSON key is payload text on the way out: `{"ghp_…": "note"}` carries the same
+                // credential a value would, so keys are inspected too. They are *not* rewritten,
+                // because a key is a field name the receiving type deserializes by, not free text.
                 for (key, value) in fields.iter_mut() {
                     let child = if path.is_empty() {
                         key.clone()
@@ -296,11 +299,10 @@ impl Sanitizer {
         }
     }
 
-    /// Inspects one string leaf, and — for an object — the key that names it.
+    /// Inspects one string, reporting every L1/L2/L3 violation it carries.
     ///
-    /// A JSON key is payload text on the way out: `{"ghp_…": "note"}` carries the same credential
-    /// a value would, so keys are inspected too. They are *not* rewritten, because a key is a field
-    /// name the receiving type deserializes by, not free text.
+    /// Called for each string leaf by [`Self::scrub_node`], and by that same walk for the key that
+    /// names an object member.
     fn inspect_string(
         &self,
         text: &str,
@@ -723,14 +725,18 @@ fn private_network_leaks(text: &str) -> Vec<String> {
     leaks
 }
 
-/// True when the text around `host` shows it being *used* as a host: a URL authority, a port, a path
-/// after it, or an mDNS name with a domain in front of it (`nas.home.local`).
+/// True when the text around `host` shows it being *used* as a host: a port or a path after it, a URL
+/// authority in front of it (`https://host`), a credential-terminated scheme, or an mDNS name with a
+/// domain in front of it (`nas.home.local`).
 fn is_host_usage(text: &str, start: usize, end: usize) -> bool {
     let after = text[end..].chars().next();
     if matches!(after, Some('/') | Some(':')) {
         return true;
     }
-    let before = text[..start].trim_end_matches(['/', '@']);
+    // `before` keeps its slashes: a URL authority ends with `//`, and trimming them first would make
+    // that arm unreachable. Only the `@` of `user:pass@host` is dropped, so the `user:pass@` form
+    // still reads as an authority.
+    let before = text[..start].trim_end_matches('@');
     let authority = before.ends_with(':') || before.ends_with("//");
     let labels = text[start..end]
         .split('.')
@@ -832,11 +838,11 @@ fn implementation_blocks(text: &str, max_impl_lines: usize) -> Vec<Implementatio
     }
 
     let mut blocks = brace_blocks(text, max_impl_lines);
-    // A brace-less language (Python, Ruby, SQL, Bash) has no depth to track, so its implementation
-    // blocks are measured by indentation instead.
-    if !text.contains('{') {
-        blocks.extend(indented_blocks(text, max_impl_lines));
-    }
+    // A brace-less language (Python, Ruby, SQL, Bash) is measured by indentation as well. The scan is
+    // not conditioned on the payload being brace-free: a Python function that carries a dict literal,
+    // a set, or an f-string contains `{`, and skipping the whole payload because of it left exactly
+    // those bodies unmeasured.
+    blocks.extend(indented_blocks(text, max_impl_lines));
     blocks
 }
 
@@ -888,55 +894,105 @@ fn brace_blocks(text: &str, max_impl_lines: usize) -> Vec<ImplementationBlock> {
 }
 
 /// Headers that open an indentation-delimited body in a brace-less language.
+///
+/// Deliberately free of the keywords that only open *brace* bodies (`function`, `switch`, `case`,
+/// `do`, `loop`, `begin`): those languages are already measured by [`brace_blocks`], and listing them
+/// here would report one body twice.
 const INDENTED_BLOCK_KEYWORDS: &[&str] = &[
-    "def", "if", "elif", "else", "for", "while", "try", "except", "finally", "with", "case",
-    "switch", "function", "do", "loop", "begin", "SELECT", "select", "WHILE",
+    "def", "if", "elif", "else", "for", "while", "try", "except", "finally", "with", "SELECT",
+    "select", "WHILE",
 ];
+
+/// One line as the indentation scan sees it: what it says, how deep it is in a brace body, and how far
+/// it is indented.
+struct ScannedLine<'a> {
+    raw: &'a str,
+    depth_before: i32,
+    indent: usize,
+}
 
 /// Blocks delimited by indentation rather than braces: Python, Ruby, SQL, and Bash.
 ///
 /// A header line whose first word is one of [`INDENTED_BLOCK_KEYWORDS`] opens a body; the body is the
-/// following run of more-indented (or blank) lines. A body longer than `max_impl_lines` that carries a
+/// following run of lines that are more indented (blank lines and lines inside a literal kept) until
+/// the indentation returns to the header's. A body longer than `max_impl_lines` that carries a
 /// control-flow marker is implementation, exactly like a brace body. A contract-only listing
 /// (`def foo(self, a: int) -> int: ...` per line) opens bodies of zero lines, so arbitrarily long
 /// interface lists still pass.
+///
+/// Depth matters twice: a header only opens a body when it is **outside** every brace block (so a
+/// `for`/`if` inside a Rust or TypeScript function is not an indentation header), and a line at brace
+/// depth is still part of the body it sits in (so a Python dict literal spanning several lines does
+/// not end the block it appears in).
 fn indented_blocks(text: &str, max_impl_lines: usize) -> Vec<ImplementationBlock> {
-    let lines: Vec<&str> = text.lines().collect();
-    let mut blocks = Vec::new();
+    let mut lexer = LexState::default();
+    let mut depth = 0i32;
+    let mut lines: Vec<ScannedLine<'_>> = Vec::new();
+    for raw in text.lines() {
+        let analysed = strip_comment_and_string_literals(raw, &mut lexer);
+        lines.push(ScannedLine {
+            raw,
+            depth_before: depth,
+            indent: indent_of(raw),
+        });
+        depth = (depth + brace_delta(analysed.trim())).max(0);
+    }
+
+    // `(body start, body end, line count, header)` for every candidate, then only the outermost —
+    // a long Python body is reachable from its own `if` headers too, and one body is one finding.
+    let mut candidates: Vec<(usize, usize, usize, String)> = Vec::new();
     for (index, line) in lines.iter().enumerate() {
-        let trimmed = line.trim();
+        let trimmed = line.raw.trim();
         if trimmed.is_empty() || is_code_fence(trimmed) || is_comment_line(trimmed) {
             continue;
         }
-        if !opens_indented_block(trimmed) {
+        if line.depth_before != 0 || !opens_indented_block(trimmed) {
             continue;
         }
-        let header_indent = indent_of(line);
+        let header_indent = line.indent;
         let mut body: Vec<&str> = Vec::new();
-        for following in &lines[index + 1..] {
-            let candidate = following.trim();
+        let mut body_end = index + 1;
+        for (offset, following) in lines[index + 1..].iter().enumerate() {
+            let candidate = following.raw.trim();
+            if is_code_fence(candidate) {
+                break;
+            }
             if candidate.is_empty() {
-                body.push(candidate);
                 continue;
             }
-            if is_code_fence(candidate) || indent_of(following) <= header_indent {
+            if following.depth_before == 0 && following.indent <= header_indent {
                 break;
             }
             body.push(candidate);
+            body_end = index + 1 + offset + 1;
         }
-        let meaningful: Vec<&&str> = body.iter().filter(|line| !line.is_empty()).collect();
-        if meaningful.len() <= max_impl_lines {
+        if body.len() <= max_impl_lines {
             continue;
         }
-        let has_control_flow = meaningful
+        if !body
             .iter()
-            .any(|line| has_control_flow(&strip_sql_literal(line)));
-        if has_control_flow {
-            blocks.push(ImplementationBlock {
-                line_count: meaningful.len(),
-                snippet_head: truncate_head(trimmed),
-            });
+            .any(|line| has_control_flow(&strip_sql_literal(line)))
+        {
+            continue;
         }
+        candidates.push((index + 1, body_end, body.len(), truncate_head(trimmed)));
+    }
+
+    candidates.sort_by(|left, right| {
+        (left.0, std::cmp::Reverse(left.1)).cmp(&(right.0, std::cmp::Reverse(right.1)))
+    });
+    let mut blocks = Vec::new();
+    let mut reported_through = 0usize;
+    for (start, end, line_count, snippet_head) in candidates {
+        if start < reported_through {
+            // Already covered by the block reported above it.
+            continue;
+        }
+        blocks.push(ImplementationBlock {
+            line_count,
+            snippet_head,
+        });
+        reported_through = end;
     }
     blocks
 }
@@ -2262,6 +2318,89 @@ pub async fn settle(orders: &[Order], queue: &mut Queue, cap: u64) -> Result<Sum
                 SanitizerViolation::ImplementationCodeBlock { .. }
             ),
             "a long Bash body is implementation"
+        );
+    }
+
+    /// A brace-less body that happens to carry braces — a Python dict literal, a set, an f-string —
+    /// is still measured. Conditioning the indentation scan on the payload being brace-free let
+    /// exactly those bodies through.
+    #[test]
+    fn l3_measures_a_brace_less_body_that_carries_braces() {
+        let mut python = vec![
+            "def settle(orders, queue):".to_string(),
+            "    config = {\"retries\": 3, \"mode\": \"fast\"}".to_string(),
+        ];
+        for index in 0..16 {
+            python.push(format!("    if order[{index}].cancelled:"));
+            python.push(format!("        log(f\"skipped {{order[{index}].id}}\")"));
+        }
+        python.push("    return config".to_string());
+        let body = format!("```python\n{}\n```", python.join("\n"));
+        assert!(body.contains('{'), "the fixture carries braces on purpose");
+
+        let mut payload = envelope_with(&body);
+        match single_violation(&mut payload) {
+            SanitizerViolation::ImplementationCodeBlock { line_count, .. } => assert!(
+                line_count > DEFAULT_MAX_IMPL_LINES,
+                "line_count was {line_count}"
+            ),
+            other => panic!("a Python body with a dict literal is implementation: {other:?}"),
+        }
+
+        // The same for Ruby, whose blocks end with `end` rather than by dedenting to a keyword.
+        let mut ruby = vec![
+            "def settle(orders)".to_string(),
+            "  config = { retries: 3 }".to_string(),
+            "  orders.each do |order|".to_string(),
+        ];
+        for index in 0..16 {
+            ruby.push(format!("    if order[{index}].cancelled"));
+            ruby.push(format!("      log(\"skipped #{{order[{index}].id}}\")"));
+        }
+        ruby.push("    end".to_string());
+        ruby.push("  end".to_string());
+        ruby.push("end".to_string());
+        let ruby_body = format!("```ruby\n{}\n```", ruby.join("\n"));
+        let mut payload = envelope_with(&ruby_body);
+        assert!(
+            matches!(
+                single_violation(&mut payload),
+                SanitizerViolation::ImplementationCodeBlock { .. }
+            ),
+            "a Ruby body with a hash literal is implementation"
+        );
+    }
+
+    /// One long body is one finding: the indentation scan must not re-report the body a brace scan
+    /// already reported (a `for`/`if` inside a Rust or TypeScript function is not an indentation
+    /// header).
+    #[test]
+    fn l3_reports_a_braced_implementation_body_exactly_once() {
+        let mut payload = envelope_with(IMPLEMENTATION_BLOCK);
+        let violation = single_violation(&mut payload);
+        assert!(
+            matches!(
+                violation,
+                SanitizerViolation::ImplementationCodeBlock { .. }
+            ),
+            "one body, one violation: {violation:?}"
+        );
+
+        let mut lines = vec!["function settle(queue) {".to_string()];
+        for index in 0..18 {
+            lines.push(format!("  if (queue.pending({index})) {{"));
+            lines.push(format!("    queue.commit({index});"));
+            lines.push("  }".to_string());
+        }
+        lines.push("}".to_string());
+        let body = format!("```js\n{}\n```", lines.join("\n"));
+        let mut payload = envelope_with(&body);
+        assert!(
+            matches!(
+                single_violation(&mut payload),
+                SanitizerViolation::ImplementationCodeBlock { .. }
+            ),
+            "a JavaScript body is reported by the brace scan alone"
         );
     }
 

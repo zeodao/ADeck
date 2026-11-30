@@ -276,6 +276,21 @@ pub enum Stage2RunError {
         /// The timeout that elapsed.
         after: Duration,
     },
+    /// `pi` **rejected** the round's `prompt`, so the run never started and no submission can
+    /// arrive.
+    ///
+    /// Without this variant the round would wait out its whole timeout for a session that is idle:
+    /// `{"type":"response","success":false,…}` is the only signal that nothing is coming
+    /// (`crate::drivers::AgentTelemetryEvent::CommandRejected`).
+    #[error("pi rejected the {kind} prompt for session {session_id}: {error}")]
+    RejectedPrompt {
+        /// The session whose prompt was rejected.
+        session_id: String,
+        /// Which round was running.
+        kind: Stage2RoundKind,
+        /// `pi`'s own message.
+        error: String,
+    },
     /// The agent's run ended without a validated submission — a crash, or an agent that gave up.
     #[error("session {session_id} ended without a validated stage 2 {kind} submission")]
     SessionEndedWithoutSubmission {
@@ -484,6 +499,11 @@ impl ExploreCompareRunner {
                 "the stage 2 {kind} agent session `{session_id}` ended without \
                  a validated submission"
             ),
+            Stage2RunError::RejectedPrompt {
+                session_id, error, ..
+            } => format!(
+                "the stage 2 {kind} agent session `{session_id}` had its prompt rejected: {error}"
+            ),
             Stage2RunError::ArtifactPipelineClosed => {
                 "no stage 2 submission can arrive: the loopback IPC \
                  accepted-artifact channel closed"
@@ -553,6 +573,20 @@ impl ExploreCompareRunner {
                             return Err(Stage2RunError::SessionEndedWithoutSubmission {
                                 session_id: session_id.to_string(),
                                 kind,
+                            });
+                        }
+                        // (ticket 26 / #28 territory) `pi` refused the prompt: the run never started,
+                        // so waiting for the timeout would spend the round's whole budget on an idle
+                        // session. A rejection for another session is not this round's business.
+                        Ok(AgentTelemetryEvent::CommandRejected {
+                            session_id: rejected,
+                            error,
+                            ..
+                        }) if rejected == session_id => {
+                            return Err(Stage2RunError::RejectedPrompt {
+                                session_id: session_id.to_string(),
+                                kind,
+                                error,
                             });
                         }
                         Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
@@ -837,6 +871,9 @@ mod tests {
         Submit(Box<LocalIpcRequest>),
         /// Report the run as finished without submitting anything (a crash).
         EndWithoutSubmit,
+        /// Answer the prompt the way `pi` does when it refuses it
+        /// (`{"type":"response","success":false,…}`): the run never starts.
+        RejectPrompt(&'static str),
         /// Wait until the test opens the gate, observe the snapshot, then submit.
         AwaitGateThenSubmit(Box<LocalIpcRequest>),
         /// Wait until the test opens the gate and then keep waiting: the timeout path.
@@ -977,6 +1014,14 @@ mod tests {
                     let _ = self.events.send(AgentTelemetryEvent::SessionEnded {
                         session_id: self.cfg.session_id.clone(),
                         will_retry: false,
+                    });
+                    Ok(())
+                }
+                Step::RejectPrompt(error) => {
+                    let _ = self.events.send(AgentTelemetryEvent::CommandRejected {
+                        session_id: self.cfg.session_id.clone(),
+                        command_id: Some("cmd-1".to_string()),
+                        error: error.to_string(),
                     });
                     Ok(())
                 }
@@ -1339,6 +1384,55 @@ mod tests {
                         && event.error.contains("ended without a validated submission")
             ),
             "a dead session reports Stage2Failed so the Hub can open its recovery card: {:?}",
+            harness.sink.events()
+        );
+        assert!(
+            !harness.snapshot_path(1).exists(),
+            "the snapshot is reclaimed"
+        );
+        assert_eq!(diary.aborts(), 1);
+    }
+
+    /// (ticket 26 / #28 territory) A rejected prompt ends the round at once instead of waiting out the
+    /// Stage 2 timeout for a session that never started.
+    #[tokio::test]
+    async fn a_rejected_prompt_fails_the_round_immediately() {
+        let harness = Harness::start().await;
+        let head = harness.repo.head_sha();
+        let request = explore_request(&head);
+        let diary = Arc::new(Diary::default());
+        let driver = Arc::new(ScriptedDriver::new(
+            Step::RejectPrompt("Agent is already processing. Specify streamingBehavior."),
+            Arc::clone(&diary),
+        ));
+        // A timeout far longer than the test: only an immediate failure can pass.
+        let runner = harness.runner(driver, Duration::from_secs(30));
+
+        let started = std::time::Instant::now();
+        let error = runner
+            .run(request)
+            .await
+            .expect_err("a rejected prompt produces no submission");
+
+        match error {
+            Stage2RunError::RejectedPrompt { error, kind, .. } => {
+                assert_eq!(kind, Stage2RoundKind::Explore);
+                assert!(
+                    error.contains("streamingBehavior"),
+                    "pi's own message is surfaced: {error}"
+                );
+            }
+            other => panic!("expected RejectedPrompt, got {other:?}"),
+        }
+        assert!(started.elapsed() < Duration::from_secs(30));
+        assert!(diary.submissions().is_empty());
+        assert!(
+            matches!(
+                harness.sink.events().as_slice(),
+                [WorkerEvent::Stage2Failed(event)]
+                    if event.error.contains("had its prompt rejected")
+            ),
+            "the Hub still gets a Stage2Failed so it can open its recovery card: {:?}",
             harness.sink.events()
         );
         assert!(

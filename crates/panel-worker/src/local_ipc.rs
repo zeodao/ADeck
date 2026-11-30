@@ -373,11 +373,13 @@ impl Tier2Policy {
     ///
     /// The pattern lists are fixed, so the same request produces the same verdict — except when the
     /// Commander has already allowed **that exact operation for that ticket**, in which case the grant
-    /// is spent here and the verdict is `allow`. That is what makes an approval executable: a Tier 2
-    /// gate registers no waiter, so the Commander's decision reaches the Worker on the resolution that
-    /// resumes the ticket, and the resumed session re-issues the identical command
-    /// (`docs/adr/0009-a-tier2-approval-is-a-one-shot-grant.md`). Every other command, and the same
-    /// command a second time, still gates.
+    /// is spent here and the verdict is `allow`. That is what makes an approval executable *after*
+    /// the fact: a gate that timed out (or a Worker that restarted) has already refused the call, so
+    /// the Commander's decision reaches the Worker on the resolution that resumes the ticket and the
+    /// resumed session re-issues the identical command
+    /// (`docs/adr/0009-a-tier2-approval-is-a-one-shot-grant.md`). The primary path does not need this
+    /// ledger at all: `POST /ipc/v1/tier2/gate-check` blocks in place and answers `allow` directly
+    /// (`docs/adr/0013-…`). Every other command, and the same command a second time, still gates.
     ///
     /// The forbidden list is consulted first: a grant can only ever be issued for a command that
     /// needed approval, so a pattern that is never allowed stays blocked even if it appears in the
@@ -488,13 +490,15 @@ impl Tier2Verdict {
 /// The Commander's one-shot Tier 2 approvals, keyed by
 /// `(brief_id, ticket_id, tool_name, normalized command)`.
 ///
-/// A gate check is answered synchronously and registers no waiter, so the Commander's approval always
-/// arrives *after* the gesture that asked for it — on the resolution the Hub resumes the ticket with
+/// This ledger is the **fallback**, not the primary path. A gate that blocks in place answers from the
+/// Commander's `DecisionReply` directly (`docs/adr/0013-…`), so a grant only has to be spent when that
+/// wait expired or the Worker restarted before an answer arrived: the approval then travels on the
+/// resolution the Hub resumes the ticket with
 /// ([`panel_protocol::domain::AttentionResolution::tier2_approval`],
 /// `docs/adr/0009-a-tier2-approval-is-a-one-shot-grant.md`). Holding the grants beside the loopback
-/// surface the gate is consulted through is what makes that approval executable: the resumed session
-/// re-issues the identical command, this ledger answers it `allow` once, and any other command — or
-/// the same command a second time — still gates. It is a `Mutex` over a `BTreeMap` because a directive
+/// surface the gate is consulted through is what makes that late approval executable: the resumed
+/// session re-issues the identical command, this ledger answers it `allow` once, and any other
+/// command — or the same command a second time — still gates. It is a `Mutex` over a `BTreeMap` because a directive
 /// and a gate check are two tasks racing for one ticket, and a grant must never be spendable twice.
 #[derive(Debug, Default)]
 pub struct Tier2Approvals {
@@ -631,13 +635,21 @@ const GIT_GLOBAL_VALUE_FLAGS: &[&str] = &[
     "--super-prefix",
 ];
 
+/// `git` global options whose value may be **attached** to the flag instead of separate.
+///
+/// git accepts `-C<path>` and `-c<name>=<value>` exactly like `-C <path>` and `-c name=value`, so
+/// `git -C. push` and `git -cuser.name=x push` are the same operation as `git push`. Leaving the
+/// attached spelling in the operation form would make both bypass the approval patterns.
+const GIT_ATTACHED_VALUE_FLAGS: &[&str] = &["-C", "-c"];
+
 /// The operation a normalized command line really performs, for pattern matching and grant keys.
 ///
 /// [`normalize_command`] already collapses one operation's whitespace and quoting variants. This adds
 /// the *flag* variants, which are the ones an agent reaches for when a plain spelling is refused:
 ///
-/// * `git -C . push`, `git --no-pager reset --hard`, `git --git-dir=… checkout`: git's global flags
-///   sit between `git` and the subcommand, so the pattern `git push` never appeared in the command;
+/// * `git -C . push`, `git -C. push`, `git -cuser.name=x push`, `git --no-pager reset --hard`,
+///   `git --git-dir=… checkout`: git's global flags sit between `git` and the subcommand, so the
+///   pattern `git push` never appeared in the command;
 /// * `rm -Rf /`, `rm -fr /`, `rm -r -f /`, `rm --recursive --force /`: one flag set has many
 ///   spellings, so a recursive-and-force `rm` is rewritten to `rm -rf …`;
 /// * `sh -c '…'`, `bash -c '…'`, `eval '…'`, `python3 -c '…'`, `node -e '…'`: once quoting is
@@ -661,10 +673,15 @@ fn operation_form(command: &str) -> String {
                     index += 2;
                     continue;
                 }
+                // `--git-dir=/x` (inline long form) and `-C/x`, `-cuser.name=x` (attached short
+                // form) are the same global option with the value glued on.
                 let inline_value = GIT_GLOBAL_VALUE_FLAGS
                     .iter()
                     .any(|flag| option.starts_with(&format!("{flag}=")));
-                if GIT_GLOBAL_FLAGS.contains(&option) || inline_value {
+                let attached_value = GIT_ATTACHED_VALUE_FLAGS
+                    .iter()
+                    .any(|flag| option.len() > flag.len() && option.starts_with(flag));
+                if GIT_GLOBAL_FLAGS.contains(&option) || inline_value || attached_value {
                     index += 1;
                     continue;
                 }
@@ -770,7 +787,27 @@ struct DecisionInbox {
 #[derive(Debug, Default)]
 struct DecisionPending {
     next_ask_id: u64,
-    waiters: std::collections::BTreeMap<String, (String, oneshot::Sender<AttentionResolution>)>,
+    waiters: std::collections::BTreeMap<String, Waiter>,
+}
+
+/// Which request a registered waiter belongs to.
+///
+/// The kind is a field, not a spelling of the id: the session-scoped fallback in
+/// [`DecisionInbox::resolve`] must be able to skip every Tier 2 gate, and an id prefix would make that
+/// rule depend on string formatting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WaiterKind {
+    /// `POST /ipc/v1/human/ask`.
+    Ask,
+    /// `POST /ipc/v1/tier2/gate-check`, holding a live `tool_call` open.
+    Gate,
+}
+
+#[derive(Debug)]
+struct Waiter {
+    kind: WaiterKind,
+    session_id: String,
+    sender: oneshot::Sender<AttentionResolution>,
 }
 
 impl Default for DecisionInbox {
@@ -785,7 +822,7 @@ impl Default for DecisionInbox {
 
 impl DecisionInbox {
     fn register(&self, session_id: &str) -> (String, oneshot::Receiver<AttentionResolution>) {
-        self.register_with("ask", session_id, |inbox, id| {
+        self.register_with(WaiterKind::Ask, session_id, |inbox, id| {
             let _ = inbox.ask_events.send(id.to_string());
         })
     }
@@ -796,14 +833,14 @@ impl DecisionInbox {
     /// `answer_to.ask_id`, and the Commander's `DecisionReply` comes back addressed to it — which is
     /// what lets this exactly-one request be woken out of many (`docs/adr/0013-…`).
     fn register_gate(&self, session_id: &str) -> (String, oneshot::Receiver<AttentionResolution>) {
-        self.register_with("gate", session_id, |inbox, id| {
+        self.register_with(WaiterKind::Gate, session_id, |inbox, id| {
             let _ = inbox.gate_events.send(id.to_string());
         })
     }
 
     fn register_with(
         &self,
-        prefix: &str,
+        kind: WaiterKind,
         session_id: &str,
         announce: impl FnOnce(&Self, &str),
     ) -> (String, oneshot::Receiver<AttentionResolution>) {
@@ -811,10 +848,19 @@ impl DecisionInbox {
         let ask_id = {
             let mut pending = self.lock();
             pending.next_ask_id += 1;
+            let prefix = match kind {
+                WaiterKind::Ask => "ask",
+                WaiterKind::Gate => "gate",
+            };
             let ask_id = format!("{prefix}-{:06}", pending.next_ask_id);
-            pending
-                .waiters
-                .insert(ask_id.clone(), (session_id.to_string(), sender));
+            pending.waiters.insert(
+                ask_id.clone(),
+                Waiter {
+                    kind,
+                    session_id: session_id.to_string(),
+                    sender,
+                },
+            );
             ask_id
         };
         // Announced outside the lock: a receiver must never be able to re-enter this type.
@@ -824,12 +870,16 @@ impl DecisionInbox {
 
     /// Delivers `resolution` to the ask `identity` names.
     ///
-    /// An exact `ask_id` wins: that is the ask that is waiting. Without one, the resolution goes to
-    /// the oldest open ask of `session_id` — the **Tier 2 rule**, for a `Tier2ApprovalGate` card whose
-    /// gate blocks a tool call and registers no ask, not a fallback for a Stage 3 card that lost its
-    /// id (`docs/adr/0006-decisions-are-delivered-by-the-ask-identity.md`). A resolution with no
-    /// identity at all matches nothing, because guessing would deliver one Commander's answer to
-    /// another agent's question.
+    /// An exact `ask_id` wins: that is the waiter the card was addressed to, and it is the only
+    /// delivery rule a Tier 2 gate accepts — its `gate_id` is what tells several gates of one session
+    /// apart (`docs/adr/0013-…`).
+    ///
+    /// Without an `ask_id` the resolution goes to the session's oldest open **ask**, never to a gate:
+    /// a legacy `/ipc/v1/human/ask` card may arrive without one
+    /// (`docs/adr/0006-decisions-are-delivered-by-the-ask-identity.md`), while a gate that cannot name
+    /// itself has no safe receiver — answering it from a session-scoped resolution would run a gated
+    /// command the Commander never saw. A resolution with no identity at all matches nothing, because
+    /// guessing would deliver one Commander's answer to another agent's question.
     fn resolve(
         &self,
         identity: Option<&HumanAskIdentity>,
@@ -846,18 +896,22 @@ impl DecisionInbox {
                 Some(ask_id) => pending
                     .waiters
                     .get(ask_id)
-                    .is_some_and(|(owner, _)| owner == &identity.session_id)
+                    .is_some_and(|waiter| waiter.session_id == identity.session_id)
                     .then(|| ask_id.clone()),
+                // The session-scoped fallback is ask-only: a gate that cannot name itself must not be
+                // answered from a card that never saw it (`docs/adr/0013-…`).
                 None => pending
                     .waiters
                     .iter()
-                    .find(|(_, (owner, _))| owner == &identity.session_id)
+                    .find(|(_, waiter)| {
+                        waiter.kind == WaiterKind::Ask && waiter.session_id == identity.session_id
+                    })
                     .map(|(ask_id, _)| ask_id.clone()),
             };
             ask_id.and_then(|ask_id| pending.waiters.remove(&ask_id))
         };
         match waiter {
-            Some((_, sender)) => sender.send(resolution).is_ok(),
+            Some(waiter) => waiter.sender.send(resolution).is_ok(),
             None => false,
         }
     }
@@ -868,19 +922,19 @@ impl DecisionInbox {
 
     /// How many `/ipc/v1/human/ask` requests are waiting (Tier 2 gates are counted separately).
     fn waiting_asks(&self) -> usize {
-        self.lock()
-            .waiters
-            .keys()
-            .filter(|id| id.starts_with("ask-"))
-            .count()
+        self.waiting(WaiterKind::Ask)
     }
 
     /// How many `/ipc/v1/tier2/gate-check` requests are holding a `tool_call` open.
     fn waiting_gates(&self) -> usize {
+        self.waiting(WaiterKind::Gate)
+    }
+
+    fn waiting(&self, kind: WaiterKind) -> usize {
         self.lock()
             .waiters
-            .keys()
-            .filter(|id| id.starts_with("gate-"))
+            .values()
+            .filter(|waiter| waiter.kind == kind)
             .count()
     }
 
@@ -1754,24 +1808,35 @@ async fn handle_gate_check(state: IpcState, request: Tier2GateCheckRequest) -> R
         return gate_decision(verdict.decision, verdict.reason);
     }
 
-    // ADR-0013: hold the live `tool_call` open. The Commander's answer arrives as a `DecisionReply`
-    // addressed to this exact `gate_id`, so exactly one tool call wakes up.
-    let (gate_id, receiver) = state.decisions.register_gate(&scrubbed.session_id);
+    await_tier2_decision(&state, &scrubbed, verdict.reason).await
+}
+
+/// Hold one gated `tool_call` open until the Commander decides, and answer from that decision.
+///
+/// Split out of [`handle_gate_check`] so the three exits read as one decision point: approved, refused,
+/// and failed-closed on timeout. The card is emitted **before** the wait, because a card the Hub never
+/// received can never be answered and holding the call open would only stall the agent.
+async fn await_tier2_decision(
+    state: &IpcState,
+    request: &Tier2GateCheckRequest,
+    reason: String,
+) -> Response {
+    // ADR-0013: the Commander's answer arrives as a `DecisionReply` addressed to this exact `gate_id`,
+    // so exactly one tool call wakes up.
+    let (gate_id, receiver) = state.decisions.register_gate(&request.session_id);
     let event = WorkerEvent::Tier2ApprovalRequested(Tier2ApprovalRequestedEvent {
-        brief_id: scrubbed.brief_id.clone(),
+        brief_id: request.brief_id.clone(),
         gate_id: Some(gate_id.clone()),
-        session_id: scrubbed.session_id.clone(),
-        ticket_id: scrubbed
+        session_id: request.session_id.clone(),
+        ticket_id: request
             .ticket_id
             .clone()
             .unwrap_or_else(|| UNBOUND_TICKET.to_string()),
-        tool_name: scrubbed.tool_name.clone(),
-        target: scrubbed.target.clone(),
-        reason: verdict.reason.clone(),
+        tool_name: request.tool_name.clone(),
+        target: request.target.clone(),
+        reason,
     });
-    if let Err(response) = enqueue_sanitized(&state, event) {
-        // Nothing was asked, so nothing may wait: a card the Hub never received can never be
-        // answered, and holding the call open would only stall the agent for the full timeout.
+    if let Err(response) = enqueue_sanitized(state, event) {
         state.decisions.forget(&gate_id);
         return *response;
     }
@@ -1787,7 +1852,7 @@ async fn handle_gate_check(state: IpcState, request: Tier2GateCheckRequest) -> R
                 Tier2Decision::Block,
                 format!(
                     "no Commander decision on gate {gate_id} for `{}` within {}s, so the call is refused (fail-closed); if the Commander approves later, the approval reaches the resumed session",
-                    scrubbed.target,
+                    request.target,
                     state.tier2_gate_timeout.as_secs()
                 ),
             );
@@ -1795,27 +1860,26 @@ async fn handle_gate_check(state: IpcState, request: Tier2GateCheckRequest) -> R
     };
 
     if commander_approved(&resolution) {
-        gate_decision(
+        return gate_decision(
             Tier2Decision::Allow,
             format!(
                 "the Commander approved `{}` for this call (gate {gate_id}); it may run now",
-                scrubbed.target
+                request.target
             ),
-        )
-    } else {
-        gate_decision(
-            Tier2Decision::Block,
-            format!(
-                "the Commander refused `{}` (gate {gate_id}){}",
-                scrubbed.target,
-                if resolution.note.trim().is_empty() {
-                    String::new()
-                } else {
-                    format!(": {}", resolution.note.trim())
-                }
-            ),
-        )
+        );
     }
+    gate_decision(
+        Tier2Decision::Block,
+        format!(
+            "the Commander refused `{}` (gate {gate_id}){}",
+            request.target,
+            if resolution.note.trim().is_empty() {
+                String::new()
+            } else {
+                format!(": {}", resolution.note.trim())
+            }
+        ),
+    )
 }
 
 /// True when the Commander's resolution allows the gated operation.
@@ -1973,6 +2037,22 @@ async fn handle_human_ask(state: IpcState, request: HumanAskRequest) -> Response
     }))
 }
 
+/// The `cwd` a heartbeat may forward: only a directory the sanitizer rewrote into a placeholder.
+///
+/// [`Sanitizer::scrub_str`](crate::sanitizer::Sanitizer::scrub_str) rewrites exactly two absolute
+/// roots — the bound `repo_root` and `home_dir` — and production binds `home_dir = repo_root.parent()`,
+/// so a directory outside the work tree survives scrubbing verbatim: `/mnt/c/Users/<name>/proj` on
+/// WSL, a sibling checkout, an NFS mount. Forwarding that would put a raw host path on the Hub, which
+/// is exactly what the `<REPO_ROOT>`/`<HOME>` placeholders exist to prevent, so an un-normalized
+/// directory is reported as `None` instead. The Fleet Monitor then shows the session without a
+/// directory rather than the workstation's file-system layout — a missing column beats a leak.
+fn forwarded_cwd(cwd: Option<&str>) -> Option<String> {
+    let cwd = cwd?;
+    let normalized = cwd.starts_with(crate::sanitizer::REPO_ROOT_PLACEHOLDER)
+        || cwd.starts_with(crate::sanitizer::HOME_PLACEHOLDER);
+    normalized.then(|| cwd.to_string())
+}
+
 /// The resolution returned when no Commander answer arrived in time.
 ///
 /// `Superseded` is the honest wire value: the card left the inbox without a decision, so the agent
@@ -2070,11 +2150,9 @@ async fn handle_heartbeat(state: IpcState, request: UnmanagedHeartbeatRequest) -
     }
 
     let event = WorkerEvent::AgentHeartbeat(AgentHeartbeatEvent {
-        // `AgentHeartbeatEvent.cwd` exists on the wire (`docs/adr/0008` §5) but this Worker does not
-        // fill it: the sanitizer only rewrites paths under this repository, so forwarding an
-        // arbitrary terminal directory would send the Hub a raw host path. Populating it is the
-        // fleet work in ticket 26.
-        cwd: None,
+        // `AgentHeartbeatEvent.cwd` is what the Fleet Monitor shows (`docs/adr/0008` §5), so it is
+        // forwarded — but only once the sanitizer has actually rewritten it. See `forwarded_cwd`.
+        cwd: forwarded_cwd(scrubbed.cwd.as_deref()),
         session_id: scrubbed.session_id.clone(),
         managed: false,
         state: scrubbed.state,
@@ -3384,6 +3462,65 @@ mod tests {
         );
     }
 
+    /// A resolution that names only its session is a legacy Stage 3 ask, never a Tier 2 gate: the gate
+    /// must be answered by its own `gate_id`, or a session-scoped card would approve a command the
+    /// Commander never saw (`docs/adr/0013-…`).
+    #[tokio::test]
+    async fn a_session_scoped_resolution_never_wakes_a_tier2_gate() {
+        let ipc = TestIpc::start_with(|config| {
+            config
+                .with_tier2_gate_timeout(Duration::from_secs(10))
+                .with_human_ask_timeout(Duration::from_secs(10))
+        })
+        .await;
+        let mut gates = ipc.server.subscribe_tier2_gates();
+        let mut asks = ipc.server.subscribe_human_asks();
+
+        let gate_call = spawn_post(&ipc, &gate_check("bash", "git push origin main", vec![]));
+        let gate_id = gates.recv().await.expect("the gate registers");
+        let ask_call = spawn_post(
+            &ipc,
+            &human_ask("Reuse the glob helper?", "it normalises both"),
+        );
+        let ask_id = asks.recv().await.expect("the ask registers");
+        assert_ne!(ask_id, gate_id);
+        assert_eq!(ipc.server.pending_tier2_gates(), 1);
+        assert_eq!(ipc.server.pending_human_asks(), 1);
+
+        // Only the session, no ask id: the oldest *ask* takes it.
+        assert!(ipc.server.resolve_human_ask(commander_resolution(
+            Some(HumanAskIdentity {
+                session_id: SESSION_ID.to_string(),
+                ask_id: None,
+            }),
+            "reuse",
+        )));
+
+        let (status, body) = tokio::time::timeout(Duration::from_secs(5), ask_call)
+            .await
+            .expect("the ask wakes up")
+            .expect("the ask completed");
+        assert_eq!(status, 200);
+        assert_eq!(body["data"]["resolution"]["chosen_option_id"], "reuse");
+        assert_eq!(
+            ipc.server.pending_tier2_gates(),
+            1,
+            "the gate is still waiting: a session-scoped resolution is not an approval"
+        );
+        assert!(!gate_call.is_finished());
+
+        assert!(ipc.server.resolve_human_ask(commander_resolution(
+            Some(ask_identity(SESSION_ID, &gate_id)),
+            panel_protocol::CARD_OPTION_TIER2_APPROVE,
+        )));
+        let (status, body) = tokio::time::timeout(Duration::from_secs(5), gate_call)
+            .await
+            .expect("the gate wakes up")
+            .expect("the gate completed");
+        assert_eq!(status, 200);
+        assert_eq!(body["data"]["decision"], "allow");
+    }
+
     /// Two concurrent briefs may declare the same `ticket_id`, so an approval is scoped by the brief
     /// that asked (`docs/adr/0011-…`).
     #[tokio::test]
@@ -3795,10 +3932,8 @@ mod tests {
     async fn unmanaged_heartbeat_sanitizes_the_submitted_payload() {
         let ipc = TestIpc::start().await;
 
-        // `AgentHeartbeatEvent.cwd` is still unpopulated by this Worker (ticket 26 wires it), so the
-        // path can only be observed on the request: an absolute in-repo directory is normalized (and
-        // therefore accepted), while a private-network fingerprint is rejected before anything
-        // reaches the Hub.
+        // An absolute in-repo directory is normalized (and therefore accepted and forwarded), while a
+        // private-network fingerprint is rejected before anything reaches the Hub.
         let cwd = format!("{}/services/api", ipc.repo_root.display());
         let (status, body) = ipc.post(&heartbeat(1, &cwd)).await;
         assert_eq!(status, 200, "a plain in-repo cwd is accepted: {body}");
@@ -3816,6 +3951,43 @@ mod tests {
             ipc.sink.events().len(),
             1,
             "only the accepted heartbeat is buffered"
+        );
+    }
+
+    /// The Fleet Monitor's directory column is fed from `AgentHeartbeatEvent.cwd` — but only with a
+    /// path the sanitizer actually rewrote. An out-of-tree directory is dropped rather than shipped
+    /// verbatim, because `scrub_str` only knows the bound `repo_root` and `home_dir`.
+    #[tokio::test]
+    async fn a_heartbeat_forwards_only_a_directory_the_sanitizer_normalized() {
+        let ipc = TestIpc::start().await;
+
+        let in_repo = format!("{}/services/api", ipc.repo_root.display());
+        let (status, body) = ipc.post(&heartbeat(1, &in_repo)).await;
+        assert_eq!(status, 200, "{body}");
+        let in_home = format!("{}/notes", ipc.home_dir.display());
+        let (status, body) = ipc.post(&heartbeat(2, &in_home)).await;
+        assert_eq!(status, 200, "{body}");
+        // A real WSL terminal directory: nothing under this repository, so nothing safe to forward.
+        let (status, body) = ipc.post(&heartbeat(3, "/mnt/c/Users/alice/proj")).await;
+        assert_eq!(status, 200, "the session is still reported: {body}");
+
+        let forwarded: Vec<Option<String>> = ipc
+            .sink
+            .events()
+            .iter()
+            .map(|event| match event {
+                WorkerEvent::AgentHeartbeat(heartbeat) => heartbeat.cwd.clone(),
+                other => panic!("expected AgentHeartbeat, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            forwarded,
+            vec![
+                Some("<REPO_ROOT>/services/api".to_string()),
+                Some("<HOME>/notes".to_string()),
+                None,
+            ],
+            "only a normalized directory reaches the Hub"
         );
     }
 
@@ -4121,6 +4293,31 @@ mod tests {
                 check("bash", target),
                 Tier2Decision::Block,
                 "{target} is the forbidden wipe"
+            );
+        }
+
+        // git also accepts the value *attached* to a short global flag: `-C.`, `-C/tmp`,
+        // `-cuser.name=x`. Those are the same operation and must not slip past the patterns.
+        for target in [
+            "git -C. push origin main",
+            "git -C/tmp push origin main",
+            "git -cuser.name=x push origin main",
+            "git -C. --no-pager reset --hard HEAD~1",
+        ] {
+            assert_eq!(
+                check("bash", target),
+                Tier2Decision::AwaitHumanApproval,
+                "{target} is the same push/rearrange with the value glued on"
+            );
+        }
+        for target in [
+            "git -C. status --short",
+            "git -cuser.name=x log --oneline -1",
+        ] {
+            assert_eq!(
+                check("bash", target),
+                Tier2Decision::Allow,
+                "dropping the global flag must not make a benign command look gated: {target}"
             );
         }
 
