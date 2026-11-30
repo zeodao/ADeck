@@ -1603,22 +1603,25 @@ fn unanswered_resolution(
 // ---------------------------------------------------------------------------
 
 async fn handle_heartbeat(state: IpcState, request: UnmanagedHeartbeatRequest) -> Response {
-    let mut violations = require_text(&[
-        RequiredText::new(
-            "session_id",
-            &request.session_id,
-            "heartbeat.empty_session_id",
-            "the heartbeat carries no session id",
-            "report the session id pi-panel-bridge derived for this terminal session",
-        ),
-        RequiredText::new(
+    let mut violations = require_text(&[RequiredText::new(
+        "session_id",
+        &request.session_id,
+        "heartbeat.empty_session_id",
+        "the heartbeat carries no session id",
+        "report the session id pi-panel-bridge derived for this terminal session",
+    )]);
+    // `None` means the bridge could not resolve its directory, which is a legitimate state rather
+    // than a violation (`docs/adr/0008` §5). A field that is *present* must carry something: an
+    // unmanaged session that names a directory has to name a real one.
+    if let Some(cwd) = request.cwd.as_deref() {
+        violations.extend(require_text(&[RequiredText::new(
             "cwd",
-            &request.cwd,
+            cwd,
             "heartbeat.empty_cwd",
-            "the heartbeat carries no working directory",
-            "report the <REPO_ROOT>-normalised directory the unmanaged session runs in",
-        ),
-    ]);
+            "the heartbeat carries an empty working directory",
+            "report the <REPO_ROOT>-normalised directory the unmanaged session runs in, or omit cwd when it is unknown",
+        )]));
+    }
     if request.reported_at_ms <= 0 {
         violations.push(schema_violation(
             "reported_at_ms",
@@ -1661,7 +1664,9 @@ async fn handle_heartbeat(state: IpcState, request: UnmanagedHeartbeatRequest) -
     }
 
     let event = WorkerEvent::AgentHeartbeat(AgentHeartbeatEvent {
-        cwd: None,
+        // Carried onward so the Fleet Monitor can spell `Unmanaged · Terminal <cwd>`; it is the
+        // scrubbed value, so the Hub only ever sees a `<REPO_ROOT>`-normalized path.
+        cwd: scrubbed.cwd.clone(),
         session_id: scrubbed.session_id.clone(),
         managed: false,
         state: scrubbed.state,
@@ -1844,9 +1849,13 @@ mod tests {
     }
 
     fn heartbeat(seq_id: u64, cwd: &str) -> LocalIpcRequest {
+        heartbeat_with_cwd(seq_id, Some(cwd))
+    }
+
+    fn heartbeat_with_cwd(seq_id: u64, cwd: Option<&str>) -> LocalIpcRequest {
         LocalIpcRequest::UnmanagedHeartbeat(UnmanagedHeartbeatRequest {
             session_id: "sess-terminal".to_string(),
-            cwd: cwd.to_string(),
+            cwd: cwd.map(ToString::to_string),
             state: AgentRunState::Running,
             active_tool: Some("edit".to_string()),
             seq_id,
@@ -2937,6 +2946,11 @@ mod tests {
                 assert!(!heartbeat.managed, "a terminal session is unmanaged");
                 assert_eq!(heartbeat.state, AgentRunState::Running);
                 assert_eq!(
+                    heartbeat.cwd.as_deref(),
+                    Some("<REPO_ROOT>/services/api"),
+                    "the scrubbed directory travels onward so the fleet can spell `Unmanaged · Terminal <cwd>`"
+                );
+                assert_eq!(
                     heartbeat.reported_at_ms, 1_732_000_000_000,
                     "the observation time is the client's, not the server's"
                 );
@@ -2956,6 +2970,41 @@ mod tests {
         assert_eq!(codes(&body), vec!["heartbeat.stale_seq_id"]);
         assert_eq!(field_paths(&body), vec!["seq_id"]);
         assert_eq!(ipc.sink.events().len(), 2);
+    }
+
+    /// `cwd` is optional: an unknown directory is a silent `None`, an explicitly blank one is still
+    /// malformed (`docs/adr/0008` §5).
+    #[tokio::test]
+    async fn a_heartbeat_without_a_known_cwd_is_accepted_and_an_empty_one_is_rejected() {
+        let ipc = TestIpc::start().await;
+
+        let (status, body) = ipc.post(&heartbeat_with_cwd(1, None)).await;
+        assert_eq!(
+            status, 200,
+            "a bridge that cannot resolve its directory still reports the session: {body}"
+        );
+        let events = ipc.sink.events();
+        let WorkerEvent::AgentHeartbeat(heartbeat) = &events[0] else {
+            panic!("expected an AgentHeartbeat, got {:?}", events[0]);
+        };
+        assert_eq!(heartbeat.cwd, None, "an unknown cwd stays unknown");
+
+        for blank in ["", "   "] {
+            let (status, body) = ipc
+                .post(&heartbeat_with_cwd(2 + blank.len() as u64, Some(blank)))
+                .await;
+            assert_eq!(
+                status, 422,
+                "a heartbeat that names a blank directory is malformed: {body}"
+            );
+            assert_eq!(codes(&body), vec!["heartbeat.empty_cwd"]);
+            assert_eq!(field_paths(&body), vec!["cwd"]);
+        }
+        assert_eq!(
+            ipc.sink.events().len(),
+            1,
+            "only the accepted heartbeat is buffered"
+        );
     }
 
     #[tokio::test]
@@ -3013,9 +3062,9 @@ mod tests {
     async fn unmanaged_heartbeat_sanitizes_the_submitted_payload() {
         let ipc = TestIpc::start().await;
 
-        // `AgentHeartbeatEvent` carries no cwd, so the path can only be observed on the request:
-        // an absolute in-repo directory is normalized (and therefore accepted), while a
-        // private-network fingerprint is rejected before anything reaches the Hub.
+        // The submitted directory is scrubbed on the way through: an absolute in-repo path is
+        // normalized (and therefore accepted), while a private-network fingerprint is rejected
+        // before anything reaches the Hub.
         let cwd = format!("{}/services/api", ipc.repo_root.display());
         let (status, body) = ipc.post(&heartbeat(1, &cwd)).await;
         assert_eq!(status, 200, "a plain in-repo cwd is accepted: {body}");

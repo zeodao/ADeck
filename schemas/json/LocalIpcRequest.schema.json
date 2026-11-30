@@ -783,8 +783,11 @@
           ]
         },
         "cwd": {
-          "description": "The `<REPO_ROOT>`-normalized working directory it runs in.\n\nRequired, and it stays required: an unmanaged session *is* its working directory, so a\nheartbeat without one cannot be placed on the Fleet Monitor at all (the Worker rejects it\nwith a `heartbeat.empty_cwd` violation). The optional counterpart is\n[`AgentHeartbeatEvent::cwd`](crate::wire::AgentHeartbeatEvent::cwd), which the Hub-side\nevent carries because a managed session's worktree is implied by its ticket.",
-          "type": "string"
+          "description": "The `<REPO_ROOT>`-normalized working directory it runs in, when the bridge knows it.\n\n`None` means *unknown*, not *invalid*: a bridge that cannot resolve its directory still\nreports the session, and the Fleet Monitor renders it without the `cwd` suffix. A bridge that\ndoes send the field must send something in it — an explicitly empty or blank `cwd` is still\nrejected by the Worker (`heartbeat.empty_cwd`), because an unmanaged session that claims a\ndirectory has to name one. The `panel-hub`-side counterpart is\n[`AgentHeartbeatEvent::cwd`](crate::wire::AgentHeartbeatEvent::cwd), which carries the same\nvalue onward to the Fleet Monitor (`docs/adr/0008` §5).",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "reported_at_ms": {
           "description": "Observation timestamp in Unix milliseconds.",
@@ -808,7 +811,6 @@
       },
       "required": [
         "session_id",
-        "cwd",
         "state",
         "seq_id",
         "reported_at_ms"

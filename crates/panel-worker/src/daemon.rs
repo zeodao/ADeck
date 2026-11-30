@@ -660,12 +660,13 @@ impl Daemon {
                 }
             }
             HubCommand::InjectFeedback(command) => {
-                // Live `steer` injection into a running `PiSession` lands with the daemon's fleet
-                // work (ticket 28); until then the directive is answered and dropped rather than
-                // silently unhandled, so a Commander's message is never mistaken for delivered.
+                // Steering a live `PiSession` arrives with the daemon's fleet work (ticket 28).
+                // Until then this arm only observes the directive locally, in stderr: nothing is
+                // forwarded to the session and nothing is reported back to the Hub, so a Commander
+                // seeing the command leave the outbox has no evidence the agent received it.
                 eprintln!(
-                    "panel-worker: feedback for session `{}` was not delivered ({} bytes); live \
-                     steering is not wired into this Worker build",
+                    "panel-worker: inject_feedback for session `{}` dropped ({} bytes): live \
+                     steering is not wired into this Worker build yet",
                     command.session_id,
                     command.message.len()
                 );

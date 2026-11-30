@@ -752,9 +752,10 @@ mod tests {
             head_commit_sha: head.to_string(),
             fast_track: false,
             worker_proposal: sample_proposal(),
-            // A 2.3 compare round is a real comparison, so both proposals are present: the
-            // standard-mode report validator now refuses a report that claims one without
-            // carrying the blind external half (`report.missing_mcp_proposal`).
+            // This fixture is a genuine, non-degraded 2.3 compare round — the Commander asked for a
+            // comparison and `solution-mcp` answered — so it is held to the standard-mode report
+            // rules and must carry the blind external half; `degraded_single_proposal: false` stays
+            // because the external proposal never failed (`report.missing_mcp_proposal`).
             mcp_proposal: Some(sample_proposal()),
             reality_checks: vec![RealityCheckItem {
                 assumption: "the snapshot is read-only".to_string(),

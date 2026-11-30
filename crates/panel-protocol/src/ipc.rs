@@ -216,14 +216,17 @@ pub struct HumanAskRequest {
 pub struct UnmanagedHeartbeatRequest {
     /// The unmanaged session reporting.
     pub session_id: String,
-    /// The `<REPO_ROOT>`-normalized working directory it runs in.
+    /// The `<REPO_ROOT>`-normalized working directory it runs in, when the bridge knows it.
     ///
-    /// Required, and it stays required: an unmanaged session *is* its working directory, so a
-    /// heartbeat without one cannot be placed on the Fleet Monitor at all (the Worker rejects it
-    /// with a `heartbeat.empty_cwd` violation). The optional counterpart is
-    /// [`AgentHeartbeatEvent::cwd`](crate::wire::AgentHeartbeatEvent::cwd), which the Hub-side
-    /// event carries because a managed session's worktree is implied by its ticket.
-    pub cwd: String,
+    /// `None` means *unknown*, not *invalid*: a bridge that cannot resolve its directory still
+    /// reports the session, and the Fleet Monitor renders it without the `cwd` suffix. A bridge that
+    /// does send the field must send something in it — an explicitly empty or blank `cwd` is still
+    /// rejected by the Worker (`heartbeat.empty_cwd`), because an unmanaged session that claims a
+    /// directory has to name one. The `panel-hub`-side counterpart is
+    /// [`AgentHeartbeatEvent::cwd`](crate::wire::AgentHeartbeatEvent::cwd), which carries the same
+    /// value onward to the Fleet Monitor (`docs/adr/0008` §5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
     /// The session's run state.
     pub state: AgentRunState,
     /// The tool it is currently executing, when it is inside one.
@@ -755,7 +758,7 @@ mod tests {
                 "unmanaged_heartbeat",
                 LocalIpcRequest::UnmanagedHeartbeat(UnmanagedHeartbeatRequest {
                     session_id: "sess-term".to_string(),
-                    cwd: "<REPO_ROOT>".to_string(),
+                    cwd: Some("<REPO_ROOT>".to_string()),
                     state: AgentRunState::Running,
                     active_tool: Some("edit".to_string()),
                     seq_id: 7,
@@ -961,6 +964,36 @@ mod tests {
         });
         assert_eq!(acknowledged.http_status(), LocalIpcProtocol::OK);
         assert_eq!(round_trip(&acknowledged)["data"]["acknowledged_seq_id"], 7);
+    }
+
+    /// A heartbeat from a bridge that cannot resolve its directory is still a heartbeat: `None`
+    /// means unknown, so it is neither required nor serialised as a null.
+    #[test]
+    fn an_unmanaged_heartbeat_may_omit_its_cwd() {
+        let json = round_trip(&sample_requests()[4].1);
+        assert_eq!(json["data"]["cwd"], "<REPO_ROOT>");
+
+        let mut unknown_cwd = json["data"].clone();
+        unknown_cwd
+            .as_object_mut()
+            .expect("the payload is an object")
+            .remove("cwd");
+        let request: UnmanagedHeartbeatRequest =
+            serde_json::from_value(unknown_cwd).expect("a heartbeat without a cwd deserialises");
+        assert_eq!(
+            request.cwd, None,
+            "an absent cwd is unknown, not a deserialisation failure"
+        );
+
+        let serialized = serde_json::to_value(UnmanagedHeartbeatRequest {
+            cwd: None,
+            ..request
+        })
+        .expect("serialise the request");
+        assert!(
+            serialized.get("cwd").is_none(),
+            "an unknown cwd is omitted rather than serialised as null: {serialized}"
+        );
     }
 
     #[test]

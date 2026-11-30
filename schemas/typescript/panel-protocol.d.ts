@@ -2,8 +2,9 @@
 // Do not edit by hand: the Rust types in `panel-protocol` are the single source of truth.
 // Every declaration below is derived from the Rust type of the same name.
 
-// Canonical wire values: one constant per `AttentionCard` option id `panel-hub` routes
-// (`panel_protocol::CARD_OPTION_CONSTANTS`). Send these ids, never a literal.
+// Generated wire values: one constant per `AttentionCard` option id, derived from
+// `panel_protocol::CARD_OPTION_CONSTANTS`. Import these instead of writing a literal; the
+// hand-written copies in `panel-hub` and `panel-web` are transitional and are being removed.
 export const CARD_OPTION_APPROVE_AND_FREEZE = "approve_and_freeze";
 export const CARD_OPTION_REJECT_AND_RE_EXPLORE = "reject_and_re_explore";
 export const CARD_OPTION_REFINE_MCP_SOLUTION = "refine_mcp_solution";
@@ -653,7 +654,7 @@ export interface Tier2GateDecision {
 
 export interface UnmanagedHeartbeatRequest {
   active_tool?: string | null;
-  cwd: string;
+  cwd?: string | null;
   reported_at_ms: number;
   seq_id: number;
   session_id: string;
