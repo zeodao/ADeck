@@ -16,6 +16,9 @@ use std::sync::{Arc, Mutex};
 
 use sha2::{Digest, Sha256};
 
+/// How many characters a lowercase hex SHA-256 digest has.
+pub const TOKEN_SHA256_HEX_LEN: usize = 64;
+
 /// Lowercase hex SHA-256 of `input`, the only form in which a token secret is stored.
 pub fn sha256_hex(input: &str) -> String {
     let digest = Sha256::digest(input.as_bytes());
@@ -25,6 +28,25 @@ pub fn sha256_hex(input: &str) -> String {
         let _ = write!(hex, "{byte:02x}");
     }
     hex
+}
+
+/// Why a configured token was refused at registration time.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum TokenConfigError {
+    /// The identifier is empty, so no diagnostic line could name the credential.
+    #[error("token_id must not be empty")]
+    EmptyTokenId,
+    /// The stored hash is not a SHA-256 digest in hex; a wrong-length or non-hex value can never
+    /// match a caller, so registering it would silently create a dead credential.
+    #[error(
+        "token `{token_id}`'s sha256 must be {TOKEN_SHA256_HEX_LEN} hex characters, found {found:?}"
+    )]
+    MalformedHash {
+        /// The credential being registered.
+        token_id: String,
+        /// What the operator supplied.
+        found: String,
+    },
 }
 
 /// One configured Domain C credential.
@@ -120,22 +142,31 @@ impl TokenRegistry {
         Self::default()
     }
 
-    /// Registers (or replaces) a token.
-    /// True when no Domain C token is registered, so every request would answer `401`.
+    /// Registers a token, refusing an unregisterable configuration.
     ///
-    /// The binary reports this at startup instead of failing: an operator may legitimately boot the
-    /// server before the Hub's token is known.
-    pub fn is_empty(&self) -> bool {
-        self.tables
-            .lock()
-            .map(|tables| tables.by_hash.is_empty())
-            .unwrap_or(false)
-    }
+    /// A 64-character hex hash is the only secret form this registry can ever match, so the value is
+    /// validated and lowercased before it is stored: an uppercase digest pasted from a hex dump used
+    /// to register a credential that could never authenticate, which reads as a client bug.
+    ///
+    /// Registering an existing `token_id` again **removes the old hash first**, so rotating a token
+    /// revokes the previous secret instead of leaving it live forever in `by_hash`.
+    pub fn try_register(&mut self, config: McpTokenConfig) -> Result<(), TokenConfigError> {
+        if config.token_id.is_empty() {
+            return Err(TokenConfigError::EmptyTokenId);
+        }
+        let normalized = config.token_sha256.trim().to_ascii_lowercase();
+        if normalized.len() != TOKEN_SHA256_HEX_LEN
+            || !normalized.chars().all(|c| c.is_ascii_hexdigit())
+        {
+            return Err(TokenConfigError::MalformedHash {
+                token_id: config.token_id,
+                found: config.token_sha256,
+            });
+        }
 
-    pub fn register(&mut self, config: McpTokenConfig) {
         let entry = Arc::new(TokenEntry {
             token_id: config.token_id,
-            token_sha256: config.token_sha256,
+            token_sha256: normalized,
             max_concurrent_jobs: config.max_concurrent_jobs,
             active_jobs: AtomicUsize::new(0),
             revoked: AtomicBool::new(false),
@@ -145,10 +176,41 @@ impl TokenRegistry {
             .tables
             .get_mut()
             .unwrap_or_else(|poison| poison.into_inner());
+        // Rotation: the old secret must stop working the moment the new one is configured.
+        if let Some(previous) = tables.by_id.get(&entry.token_id) {
+            let stale = previous.token_sha256.clone();
+            tables.by_hash.remove(&stale);
+        }
         tables
             .by_hash
             .insert(entry.token_sha256.clone(), Arc::clone(&entry));
         tables.by_id.insert(entry.token_id.clone(), entry);
+        Ok(())
+    }
+
+    /// Registers a token, dropping a configuration this registry cannot match.
+    ///
+    /// The infallible form exists because a caller that only wants `"this token works"` (a test, a
+    /// fixture) should not have to handle a `Result`; the binary uses [`Self::try_register`] so an
+    /// operator's typo is a startup failure rather than a silently dead credential.
+    pub fn register(&mut self, config: McpTokenConfig) {
+        if let Err(error) = self.try_register(config) {
+            eprintln!(
+                "{} refused a token configuration: {error}",
+                crate::diagnostics::PREFIX
+            );
+        }
+    }
+
+    /// True when no Domain C token is registered, so every request would answer `401`.
+    ///
+    /// The binary reports this at startup instead of failing: an operator may legitimately boot the
+    /// server before the Hub's token is known.
+    pub fn is_empty(&self) -> bool {
+        self.tables
+            .lock()
+            .map(|tables| tables.by_hash.is_empty())
+            .unwrap_or(false)
     }
 
     /// Revokes a token. Its next request is refused with [`TokenAuthError::RevokedToken`];
@@ -393,5 +455,96 @@ mod tests {
         let _held = a.try_acquire().expect("a's only slot");
         assert!(a.try_acquire().is_err(), "a is at its quota");
         assert!(b.try_acquire().is_ok(), "a's saturation never blocks b");
+    }
+
+    #[test]
+    fn a_hash_must_be_sixty_four_hex_characters() {
+        let mut registry = TokenRegistry::new();
+
+        for malformed in ["", "abc", &"z".repeat(64), &"a".repeat(63), &"a".repeat(65)] {
+            let refused = registry
+                .try_register(McpTokenConfig::new("hub-client-a", malformed, 1))
+                .expect_err("a hash that can never match is refused at registration");
+            assert!(
+                matches!(refused, TokenConfigError::MalformedHash { .. }),
+                "{malformed:?} -> {refused:?}"
+            );
+        }
+        assert!(registry.is_empty(), "nothing was registered");
+
+        registry
+            .try_register(McpTokenConfig::new("hub-client-a", "A".repeat(64), 1))
+            .expect("an uppercase digest is normalised, not refused");
+        assert!(!registry.is_empty());
+    }
+
+    #[test]
+    fn an_empty_token_id_is_refused() {
+        let mut registry = TokenRegistry::new();
+
+        assert_eq!(
+            registry
+                .try_register(McpTokenConfig::new("", "a".repeat(64), 1))
+                .unwrap_err(),
+            TokenConfigError::EmptyTokenId
+        );
+    }
+
+    #[test]
+    fn an_uppercase_digest_authenticates_after_normalisation() {
+        let mut registry = TokenRegistry::new();
+        let digest = sha256_hex(MCP_TOKEN);
+        registry
+            .try_register(McpTokenConfig::new(
+                "hub-client-a",
+                digest.to_uppercase(),
+                1,
+            ))
+            .expect("accepted");
+
+        let grant = registry
+            .authenticate(Some(&bearer(MCP_TOKEN)))
+            .expect("the lowercase form the caller's secret hashes to now matches");
+
+        assert_eq!(grant.token_id(), "hub-client-a");
+    }
+
+    #[test]
+    fn re_registering_a_token_id_revokes_the_previous_hash() {
+        let mut registry = TokenRegistry::new();
+        registry.register(McpTokenConfig::from_plaintext("hub-client-a", MCP_TOKEN, 4));
+        assert!(registry.authenticate(Some(&bearer(MCP_TOKEN))).is_ok());
+
+        // Rotation: the same token_id with a new secret.
+        registry.register(McpTokenConfig::from_plaintext(
+            "hub-client-a",
+            "mcp_live_rotated",
+            2,
+        ));
+
+        assert_eq!(
+            registry.authenticate(Some(&bearer(MCP_TOKEN))).unwrap_err(),
+            TokenAuthError::UnknownToken,
+            "the retired secret stops working the moment the new one is configured"
+        );
+        let grant = registry
+            .authenticate(Some(&bearer("mcp_live_rotated")))
+            .expect("the new secret authenticates");
+        assert_eq!(grant.max_concurrent_jobs(), 2);
+    }
+
+    #[test]
+    fn the_infallible_register_never_installs_a_dead_credential() {
+        let mut registry = TokenRegistry::new();
+        registry.register(McpTokenConfig::new("hub-client-a", "not-a-digest", 1));
+
+        assert!(
+            registry.is_empty(),
+            "a malformed hash is dropped, not stored"
+        );
+        assert_eq!(
+            registry.authenticate(Some(&bearer(MCP_TOKEN))).unwrap_err(),
+            TokenAuthError::UnknownToken
+        );
     }
 }

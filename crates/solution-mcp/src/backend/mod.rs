@@ -7,22 +7,22 @@
 //!   [`ProposalBody`] schema, the [`ProposalSource::SolutionMcp`] provenance tag, and the
 //!   non-empty `assumptions` invariant, and it re-asks the inner backend exactly once with the
 //!   validation diagnostic before the job is allowed to fail.
-//! * [`AntigravitySdkBackend`] is the shipped backend: one stateless `runners/agy_runner.py`
-//!   subprocess per job, `McpSolutionInput` JSON on `stdin`, proposal JSON on `stdout`, the whole
-//!   process group SIGKILLed when the job timeout elapses.
+//! * [`AgyCliBackend`] is the shipped backend: one stateless `agy --print` child process per job, in
+//!   a fresh empty temp directory and its own process group, with the proposal read back from
+//!   `stdout` under a byte cap (`docs/adr/0012-solution-mcp-uses-pure-rust-agy-cli-backend.md`).
 //! * [`MockSolutionBackend`] is the deterministic double used by `panel-hub` and the integration
 //!   tests, so every Stage 2 state transition is reproducible without the network.
 //!
-//! [`process_group`] holds the group-signalling helper the SDK backend depends on.
+//! [`process_group`] holds the group-signalling helper the CLI backend depends on.
 
-pub mod agy_sdk;
+pub mod agy_cli;
 pub mod mock;
 // The process-group helper is shared with `panel-worker` through `panel-process`: one copy, so the
 // two supervisors cannot drift.
 pub use panel_process::process_group;
 pub mod validating;
 
-pub use agy_sdk::{default_runner_path, AntigravitySdkBackend};
+pub use agy_cli::{AgyCliBackend, AgyCliConfig};
 pub use mock::{mock_proposal_body, MockMode, MockSolutionBackend};
 pub use validating::{validate_output, ValidatingBackendWrapper};
 
@@ -114,7 +114,9 @@ mod tests {
     async fn await_terminal(manager: &JobManager, task_id: &str) -> GetSolutionStatusResult {
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
-                let status = manager.status(task_id).expect("the task is known");
+                let status = manager
+                    .status(task_id, "hub-client-a")
+                    .expect("the task is known");
                 if matches!(
                     status.status,
                     McpJobStatus::Succeeded | McpJobStatus::Failed

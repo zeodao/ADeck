@@ -1,9 +1,9 @@
 //! `solution-mcp` server entry point.
 //!
 //! The shipped server is the Domain C blind-proposal service: Bearer authentication, the per-token
-//! concurrency quota, the asynchronous job manager, and the real
-//! [`AntigravitySdkBackend`] — one stateless `runners/agy_runner.py` subprocess per job — behind
-//! the [`ValidatingBackendWrapper`] that enforces the `ProposalBody` schema, the
+//! concurrency quota, the asynchronous job manager, and the real [`AgyCliBackend`] — one stateless
+//! `agy --print` child process per job, in a fresh empty temp directory and its own process group —
+//! behind the [`ValidatingBackendWrapper`] that enforces the `ProposalBody` schema, the
 //! `ProposalSource::SolutionMcp` provenance tag and the non-empty `assumptions` invariant with
 //! exactly one repair attempt.
 //!
@@ -14,32 +14,78 @@
 //! | :--- | :--- | :--- |
 //! | `SOLUTION_MCP_ADDR` | `127.0.0.1:8787` | bind address |
 //! | `SOLUTION_MCP_TOKENS` | — | comma-separated `token_id:sha256_hex:max_concurrent_jobs` |
-//! | `SOLUTION_MCP_JOB_TIMEOUT_SECS` | `180` | hard per-job timeout; the runner's process group is SIGKILLed when it elapses |
-//! | `SOLUTION_MCP_RUNNER_PATH` | `runners/agy_runner.py` | the runner script to execute |
-//! | `SOLUTION_MCP_RUNNER_MODE` | — | passed to the runner as `AGY_RUNNER_MODE` (e.g. `mock` for the deterministic dry run) |
+//! | `SOLUTION_MCP_BACKEND` | `agy_cli` | `agy_cli` (the host CLI) or `mock` (deterministic) |
+//! | `SOLUTION_MCP_AGY_BINARY` | `agy` | the `agy` executable, resolved through `PATH` |
+//! | `SOLUTION_MCP_AGY_PROJECT` | `panel-solution-mcp` | the isolated `agy` project |
+//! | `SOLUTION_MCP_AGY_MODEL` | — | optional `--model` |
+//! | `SOLUTION_MCP_AGY_EFFORT` | — | optional `--effort` |
+//! | `SOLUTION_MCP_JOB_TIMEOUT_SECS` | `180` | per-**attempt** timeout; `agy` also receives it as `--print-timeout` |
 //!
-//! A missing runner script is a startup failure rather than a runtime one: the server refuses to
-//! listen if it could not answer a `submit_solution` call.
+//! The per-attempt budget is deliberately not the per-job budget: a job may spend one attempt plus
+//! the wrapper's single repair retry, so [`JobManager::with_attempt_budget`] sizes the outer
+//! supervisor above both. Nothing about `agy` is checked at startup — an absent CLI is a per-job
+//! transport failure that names `SOLUTION_MCP_AGY_BINARY`, not a reason to refuse to listen; a
+//! missing *credential* is likewise a warning, because the Hub's token may not exist yet.
+//!
+//! `GET /health` answerers without a credential for the same reason a probe exists at all.
 
 use std::net::SocketAddr;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use solution_mcp::backend::{default_runner_path, AntigravitySdkBackend, ValidatingBackendWrapper};
+use solution_mcp::backend::{AgyCliBackend, ValidatingBackendWrapper};
 use solution_mcp::job_manager::JobManager;
 use solution_mcp::mcp_server::McpServer;
 use solution_mcp::token_auth::{McpTokenConfig, TokenRegistry};
-use solution_mcp::SolutionBackend;
+use solution_mcp::{MockMode, MockSolutionBackend, SolutionBackend};
 
-/// The environment variable that relocates the shipped runner script.
-pub const RUNNER_PATH_ENV: &str = "SOLUTION_MCP_RUNNER_PATH";
+/// The environment variable that selects the reasoning backend.
+pub const BACKEND_ENV: &str = "SOLUTION_MCP_BACKEND";
 
-/// The environment variable forwarded to the runner as `AGY_RUNNER_MODE`.
-pub const RUNNER_MODE_ENV: &str = "SOLUTION_MCP_RUNNER_MODE";
+/// The backend a deployment gets when nothing is selected.
+pub const DEFAULT_BACKEND: &str = "agy_cli";
 
-/// The runner's own dry-run/mode switch.
-pub const RUNNER_MODE_VAR: &str = "AGY_RUNNER_MODE";
+/// Which reasoning backend this process installs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackendKind {
+    /// The host's Antigravity CLI, one `agy --print` process per job (`docs/adr/0012-…`).
+    AgyCli,
+    /// The in-process deterministic double, for offline and end-to-end runs.
+    Mock,
+}
+
+impl BackendKind {
+    /// Reads the selection from `lookup` (the environment, injected so it is testable).
+    pub fn from_env<F>(lookup: F) -> Result<Self, String>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let raw = lookup(BACKEND_ENV)
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| DEFAULT_BACKEND.to_string());
+        Self::parse(&raw)
+    }
+
+    /// Parses one selection, naming the variable and the legal values when it is not one of them.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw {
+            "agy_cli" => Ok(Self::AgyCli),
+            "mock" => Ok(Self::Mock),
+            other => Err(format!(
+                "{BACKEND_ENV} must be `agy_cli` or `mock`, found `{other}`"
+            )),
+        }
+    }
+
+    /// The spelling this backend is configured with.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::AgyCli => "agy_cli",
+            Self::Mock => "mock",
+        }
+    }
+}
 
 /// Parses `token_id:sha256_hex:max_concurrent_jobs` entries.
 fn parse_tokens(raw: &str) -> Result<Vec<McpTokenConfig>, String> {
@@ -67,33 +113,27 @@ fn parse_tokens(raw: &str) -> Result<Vec<McpTokenConfig>, String> {
         .collect()
 }
 
-/// Builds the production backend stack: the Antigravity SDK runner behind the validating wrapper.
+/// Builds the selected backend behind the validating wrapper: exactly what `JobManager` supervises.
 ///
 /// `lookup` is the environment, injected so the startup configuration is testable without touching
-/// the process environment. The result is exactly what [`JobManager`] supervises, so a test can
-/// drive a real job through it.
-fn backend_from_env<F>(
+/// the process environment.
+pub fn backend_from_env<F>(
     lookup: F,
-    job_timeout: Duration,
-) -> Result<ValidatingBackendWrapper<AntigravitySdkBackend>, String>
+    attempt_timeout: Duration,
+) -> Result<Arc<dyn SolutionBackend>, String>
 where
     F: Fn(&str) -> Option<String>,
 {
-    let script = lookup(RUNNER_PATH_ENV)
-        .map(PathBuf::from)
-        .unwrap_or_else(default_runner_path);
-    if !script.is_file() {
-        return Err(format!(
-            "the Antigravity runner script {} does not exist; set {RUNNER_PATH_ENV}",
-            script.display()
-        ));
-    }
-
-    let mut backend = AntigravitySdkBackend::with_python_runner(script, job_timeout);
-    if let Some(mode) = lookup(RUNNER_MODE_ENV) {
-        backend = backend.with_env(RUNNER_MODE_VAR, mode);
-    }
-    Ok(ValidatingBackendWrapper::new(backend))
+    let kind = BackendKind::from_env(&lookup)?;
+    Ok(match kind {
+        BackendKind::AgyCli => Arc::new(ValidatingBackendWrapper::new(AgyCliBackend::from_env(
+            &lookup,
+            attempt_timeout,
+        ))),
+        BackendKind::Mock => Arc::new(ValidatingBackendWrapper::new(MockSolutionBackend::new(
+            MockMode::Valid,
+        ))),
+    })
 }
 
 #[tokio::main]
@@ -101,22 +141,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let addr: SocketAddr = std::env::var("SOLUTION_MCP_ADDR")
         .unwrap_or_else(|_| "127.0.0.1:8787".to_string())
         .parse()?;
-    let job_timeout = Duration::from_secs(
+    let attempt_timeout = Duration::from_secs(
         std::env::var("SOLUTION_MCP_JOB_TIMEOUT_SECS")
             .ok()
             .and_then(|raw| raw.parse::<u64>().ok())
             .unwrap_or(180),
     );
+    let lookup = |name: &str| std::env::var(name).ok();
 
     let mut tokens = TokenRegistry::new();
     for config in parse_tokens(&std::env::var("SOLUTION_MCP_TOKENS").unwrap_or_default())? {
-        tokens.register(config);
+        // An operator's typo is a startup failure, not a credential that silently never matches.
+        tokens.try_register(config)?;
     }
 
-    let backend: Arc<dyn SolutionBackend> = Arc::new(backend_from_env(
-        |name| std::env::var(name).ok(),
-        job_timeout,
-    )?);
+    let backend = backend_from_env(lookup, attempt_timeout)?;
     if tokens.is_empty() {
         eprintln!(
             "solution-mcp: no SOLUTION_MCP_TOKENS configured; every request will be rejected \
@@ -124,20 +163,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
-    let jobs = Arc::new(JobManager::new(Arc::clone(&backend), job_timeout));
+    let jobs = Arc::new(JobManager::with_attempt_budget(
+        Arc::clone(&backend),
+        attempt_timeout,
+    ));
     let server = McpServer::new(Arc::new(tokens), jobs);
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
     println!(
-        "solution-mcp {} listening on {addr}/mcp (jobs timed out after {}s)",
+        "solution-mcp {} listening on {addr}/mcp (backend {}, {}s per agy attempt, jobs timed out \
+         after {}s, health at /health)",
         env!("CARGO_PKG_VERSION"),
-        job_timeout.as_secs()
+        BackendKind::from_env(lookup)
+            .map(BackendKind::as_str)
+            .unwrap_or("unknown"),
+        attempt_timeout.as_secs(),
+        JobManager::outer_timeout_for(attempt_timeout).as_secs(),
     );
-    axum::serve(listener, server.router())
-        // The signal itself is `panel-process`'s: both binaries stop on `Ctrl-C` and on
-        // `SIGTERM`, which is what `systemctl stop` sends.
-        .with_graceful_shutdown(panel_process::shutdown_signal())
-        .await?;
+    axum::serve(
+        listener,
+        // `connect_info` is what lets an auth-rejection diagnostic name the peer address.
+        server
+            .router()
+            .into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    // The signal itself is `panel-process`'s: both binaries stop on `Ctrl-C` and on
+    // `SIGTERM`, which is what `systemctl stop` sends.
+    .with_graceful_shutdown(panel_process::shutdown_signal())
+    .await?;
     Ok(())
 }
 
@@ -148,7 +201,6 @@ mod tests {
     use panel_protocol::{
         AssumptionProvenance, McpJobStatus, RequirementBrief, SanitizedRepoFacts,
     };
-    use solution_mcp::backend::AntigravitySdkBackend;
     use solution_mcp::job_manager::JobManager;
     use solution_mcp::token_auth::{McpTokenConfig, TokenRegistry};
 
@@ -181,64 +233,55 @@ mod tests {
         }
     }
 
-    /// The backend the shipped configuration builds is the Antigravity SDK runner behind the
-    /// validating wrapper, running the crate's own `runners/agy_runner.py`.
+    /// The shipped configuration installs the `agy` CLI backend and does not require the binary to
+    /// exist yet: an absent CLI fails the individual job, it does not stop the server from starting.
     #[test]
-    fn the_shipped_configuration_installs_the_antigravity_backend() {
-        let backend = backend_from_env(|_| None, Duration::from_secs(30))
-            .expect("the shipped runner exists next to the crate");
-
-        let script = backend
-            .inner()
-            .runner_script()
-            .expect("the Antigravity backend runs a Python script");
+    fn the_default_backend_is_the_agy_cli() {
+        assert_eq!(BackendKind::from_env(|_| None), Ok(BackendKind::AgyCli));
+        assert_eq!(
+            BackendKind::from_env(|_| Some(String::new())),
+            Ok(BackendKind::AgyCli),
+            "an empty variable means `unset`"
+        );
         assert!(
-            script.ends_with("runners/agy_runner.py"),
-            "unexpected runner script: {script}"
+            backend_from_env(|_| None, Duration::from_secs(30)).is_ok(),
+            "no `agy` on PATH is a per-job failure, not a startup one"
         );
     }
 
-    /// `SOLUTION_MCP_RUNNER_PATH` relocates the script, and `SOLUTION_MCP_RUNNER_MODE` reaches the
-    /// runner as `AGY_RUNNER_MODE`; a missing script is a startup error rather than a per-job one.
     #[test]
-    fn the_runner_path_and_mode_come_from_the_environment() {
-        let script = default_runner_path();
-        let relocated = script.display().to_string();
-        let backend = backend_from_env(
-            |name| match name {
-                RUNNER_PATH_ENV => Some(relocated.clone()),
-                RUNNER_MODE_ENV => Some("mock".to_string()),
-                _ => None,
-            },
-            Duration::from_secs(30),
-        )
-        .expect("the relocated runner exists");
-        assert_eq!(backend.inner().runner_script(), Some(relocated.as_str()));
+    fn the_backend_selection_and_its_overrides_come_from_the_environment() {
+        assert_eq!(
+            BackendKind::from_env(|name| (name == BACKEND_ENV).then(|| "mock".to_string())),
+            Ok(BackendKind::Mock)
+        );
+        assert_eq!(BackendKind::parse("agy_cli"), Ok(BackendKind::AgyCli));
+        assert_eq!(BackendKind::AgyCli.as_str(), "agy_cli");
+        assert_eq!(BackendKind::Mock.as_str(), "mock");
 
-        let missing = backend_from_env(
-            |name| (name == RUNNER_PATH_ENV).then(|| "/nonexistent/agy_runner.py".to_string()),
-            Duration::from_secs(30),
-        )
-        .err()
-        .expect("a missing runner is a startup failure");
+        let refused =
+            BackendKind::from_env(|name| (name == BACKEND_ENV).then(|| "sdk".to_string()))
+                .expect_err("the removed Python SDK backend is not a legal selection");
         assert!(
-            missing.contains("does not exist"),
-            "the error names the missing script: {missing}"
+            refused.contains(BACKEND_ENV)
+                && refused.contains("agy_cli")
+                && refused.contains("mock"),
+            "the refusal names the variable and the legal values: {refused}"
         );
     }
 
-    /// The shipped stack answers a real job: `JobManager` → validating wrapper → the dry-run
-    /// runner, so the M3-T2 invariant (one proposal, schema-checked, source-tagged) is reachable
-    /// from the binary's own configuration.
+    /// The shipped stack answers a real job end to end: `JobManager` → validating wrapper → the
+    /// selected backend. `mock` is the deterministic selection here; the real `agy` seam is the
+    /// stub-`agy` tests in `backend::agy_cli`.
     #[tokio::test]
-    async fn a_job_through_the_shipped_stack_succeeds_on_the_dry_run_runner() {
+    async fn a_job_through_the_mock_backend_succeeds() {
         let backend = backend_from_env(
-            |name| (name == RUNNER_MODE_ENV).then(|| "mock".to_string()),
+            |name| (name == BACKEND_ENV).then(|| "mock".to_string()),
             Duration::from_secs(60),
         )
-        .expect("the shipped runner exists");
-        let backend: Arc<dyn SolutionBackend> = Arc::new(backend);
-        let manager = JobManager::new(Arc::clone(&backend), Duration::from_secs(60));
+        .expect("the mock backend needs no host CLI");
+        let manager =
+            JobManager::with_attempt_budget(Arc::clone(&backend), Duration::from_secs(60));
 
         let mut registry = TokenRegistry::new();
         registry.register(McpTokenConfig::from_plaintext(
@@ -246,16 +289,21 @@ mod tests {
             "mcp_live_test_token",
             1,
         ));
-        let permit = registry
+        let grant = registry
             .authenticate(Some("Bearer mcp_live_test_token"))
-            .expect("the test token is registered")
-            .try_acquire()
-            .expect("the quota has a free slot");
+            .expect("the test token is registered");
+        let token_id = grant.token_id().to_string();
 
-        let queued = manager.submit(sample_brief(), sample_repo_facts(), permit);
+        let queued = manager.submit(
+            sample_brief(),
+            sample_repo_facts(),
+            grant.try_acquire().expect("the quota has a free slot"),
+        );
         let finished = tokio::time::timeout(Duration::from_secs(60), async {
             loop {
-                let status = manager.status(&queued.task_id).expect("the task is known");
+                let status = manager
+                    .status(&queued.task_id, &token_id)
+                    .expect("the task is known");
                 if matches!(
                     status.status,
                     McpJobStatus::Succeeded | McpJobStatus::Failed
@@ -276,10 +324,6 @@ mod tests {
         );
         let proposal = finished.proposal.expect("a validated proposal");
         assert!(
-            !proposal.understanding.trim().is_empty(),
-            "the runner restated the requirement"
-        );
-        assert!(
             !proposal.assumptions.is_empty(),
             "the wrapper refuses a proposal with no assumptions"
         );
@@ -288,26 +332,36 @@ mod tests {
                 .assumptions
                 .iter()
                 .any(|assumption| assumption.provenance == AssumptionProvenance::VerifiedInRepo),
-            "the dry-run runner classifies the premises it can cite: {proposal:?}"
+            "the proposal classifies the premises it can cite: {proposal:?}"
         );
     }
 
-    /// `AntigravitySdkBackend` exposes what it will execute, which is what makes the startup
-    /// configuration assertable.
-    #[test]
-    fn the_backend_reports_its_runner_script() {
-        let backend =
-            AntigravitySdkBackend::with_python_runner("/tmp/runner.py", Duration::from_secs(1));
-        assert_eq!(backend.program().to_string_lossy(), "python3");
-        assert_eq!(backend.runner_script(), Some("/tmp/runner.py"));
-    }
-
-    /// `parse_tokens` is the only place a Domain C credential is read.
+    /// `parse_tokens` is the only place a Domain C credential is read, and the registry refuses a
+    /// hash that could never match.
     #[test]
     fn token_entries_are_token_id_sha256_and_a_quota() {
-        let tokens = parse_tokens("hub-client-a:abc123:4, hub-client-b:def456:1").expect("parsed");
+        let digest_a = "a".repeat(64);
+        let digest_b = "b".repeat(64);
+        let tokens = parse_tokens(&format!(
+            "hub-client-a:{digest_a}:4, hub-client-b:{digest_b}:1"
+        ))
+        .expect("parsed");
         assert_eq!(tokens.len(), 2);
         assert!(parse_tokens("hub-client-a:abc123").is_err());
         assert!(parse_tokens("hub-client-a:abc123:not-a-number").is_err());
+
+        let mut registry = TokenRegistry::new();
+        for config in tokens {
+            registry
+                .try_register(config)
+                .expect("a well-formed 64-hex digest is accepted");
+        }
+        assert!(!registry.is_empty());
+        assert!(
+            registry
+                .try_register(McpTokenConfig::new("hub-client-c", "abc123", 1))
+                .is_err(),
+            "a short hash is a startup failure rather than a dead credential"
+        );
     }
 }

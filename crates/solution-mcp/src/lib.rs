@@ -8,10 +8,14 @@
 //!   and [`mcp_server`] (the `POST /mcp` JSON-RPC surface exposing `submit_solution`,
 //!   `get_solution_status`, and `refine_solution`).
 //! * `M3-T2` (this slice): the backend module — the one-retry schema self-repair wrapper
-//!   ([`ValidatingBackendWrapper`]), the Antigravity Python SDK subprocess supervisor
-//!   ([`AntigravitySdkBackend`] over `runners/agy_runner.py`), the deterministic test double
+//!   ([`ValidatingBackendWrapper`]), the Antigravity CLI subprocess supervisor
+//!   ([`AgyCliBackend`] driving `agy --print` directly), the deterministic test double
 //!   ([`MockSolutionBackend`]), and its process-group hygiene — all behind the
 //!   [`SolutionBackend`] trait declared here.
+//!
+//! There is no Python in the shipped path: `docs/adr/0012-solution-mcp-uses-pure-rust-agy-cli-backend.md`
+//! removed `runners/agy_runner.py` and its `AntigravitySdkBackend`, so this crate is one Rust binary
+//! whose only external dependency at runtime is an authenticated `agy` on the host.
 //!
 //! Observability is [`diagnostics`]: every authentication failure, quota rejection and job state
 //! transition writes one `solution-mcp: …` line to `stderr`, and there is deliberately no durable
@@ -40,7 +44,7 @@ use panel_protocol::{ProposalBody, RequirementBrief, SanitizedRepoFacts};
 use serde::{Deserialize, Serialize};
 
 pub use backend::{
-    AntigravitySdkBackend, McpProposal, MockMode, MockSolutionBackend, ProposalSource,
+    AgyCliBackend, AgyCliConfig, McpProposal, MockMode, MockSolutionBackend, ProposalSource,
     ValidatingBackendWrapper,
 };
 pub use job_manager::{JobError, JobManager};
@@ -144,6 +148,8 @@ pub(crate) mod support {
         Raw(String),
         /// A backend-side failure.
         Fail(String),
+        /// The backend panics instead of answering, which is what proves the quota is panic-safe.
+        Panic,
     }
 
     /// The two gates of a [`MockBackend::gated`] double, held by the test.
@@ -161,6 +167,7 @@ pub(crate) mod support {
     pub(crate) struct MockBackend {
         reply: Reply,
         gate: Option<(Arc<Notify>, Arc<Notify>)>,
+        delay: Option<std::time::Duration>,
         inputs: Mutex<Vec<McpSolutionInput>>,
         calls: AtomicUsize,
     }
@@ -170,9 +177,18 @@ pub(crate) mod support {
             reply: impl Fn() -> MockReply + Send + Sync + 'static,
             gate: Option<(Arc<Notify>, Arc<Notify>)>,
         ) -> Arc<Self> {
+            Self::build_with(reply, gate, None)
+        }
+
+        fn build_with(
+            reply: impl Fn() -> MockReply + Send + Sync + 'static,
+            gate: Option<(Arc<Notify>, Arc<Notify>)>,
+            delay: Option<std::time::Duration>,
+        ) -> Arc<Self> {
             Arc::new(Self {
                 reply: Box::new(reply),
                 gate,
+                delay,
                 inputs: Mutex::new(Vec::new()),
                 calls: AtomicUsize::new(0),
             })
@@ -210,6 +226,36 @@ pub(crate) mod support {
             (backend, MockGate { started, release })
         }
 
+        /// Always panics instead of answering.
+        pub(crate) fn panicking() -> Arc<Self> {
+            Self::build(|| MockReply::Panic, None)
+        }
+
+        /// Answers malformed JSON first and a valid proposal afterwards, each after `delay`.
+        ///
+        /// This is the shape the repair loop sees from a real backend: two attempts inside one job,
+        /// which is what the manager's outer timeout must not cut short.
+        pub(crate) fn slow_repair(delay: std::time::Duration) -> Arc<Self> {
+            let attempt = Arc::new(AtomicUsize::new(0));
+            let proposal = sample_proposal();
+            let repaired = serde_json::to_string(&crate::backend::McpProposal {
+                source: crate::backend::ProposalSource::SolutionMcp,
+                body: proposal,
+            })
+            .expect("a proposal always serializes");
+            Self::build_with(
+                move || {
+                    if attempt.fetch_add(1, Ordering::SeqCst) == 0 {
+                        MockReply::Raw("{\"understanding\": \"a reply that".to_string())
+                    } else {
+                        MockReply::Raw(repaired.clone())
+                    }
+                },
+                None,
+                Some(delay),
+            )
+        }
+
         /// How many times the backend was invoked.
         pub(crate) fn calls(&self) -> usize {
             self.calls.load(Ordering::SeqCst)
@@ -241,6 +287,9 @@ pub(crate) mod support {
                 started.notify_one();
                 release.notified().await;
             }
+            if let Some(delay) = self.delay {
+                tokio::time::sleep(delay).await;
+            }
 
             match (self.reply)() {
                 MockReply::Proposal(proposal) => {
@@ -248,6 +297,7 @@ pub(crate) mod support {
                 }
                 MockReply::Raw(raw) => Ok(raw),
                 MockReply::Fail(message) => Err(BackendError::Failed(message)),
+                MockReply::Panic => panic!("the mock backend panicked mid-proposal"),
             }
         }
     }

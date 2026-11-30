@@ -2,7 +2,7 @@
 //!
 //! `panel-hub` and the integration tests must be able to drive `submit_solution` through
 //! `succeeded`, through one schema self-repair, through exhausted retries, and through a hang,
-//! with no network and no Python. [`MockSolutionBackend`] answers from a mode table and records
+//! with no network and no host `agy` CLI. [`MockSolutionBackend`] answers from a mode table and records
 //! every call together with the `schema_error_feedback` it was handed, so a test can assert the
 //! wrapper passed the exact validation diagnostic.
 
@@ -135,9 +135,7 @@ fn valid_document(body: &ProposalBody) -> String {
 pub fn mock_proposal_body() -> ProposalBody {
     ProposalBody {
         understanding: "Expose a blind proposal endpoint over the MCP surface".to_string(),
-        architecture_changes: vec![
-            "supervise one Antigravity Python Runner subprocess per job".to_string()
-        ],
+        architecture_changes: vec!["supervise one `agy --print` child process per job".to_string()],
         interface_and_data_flow: "hub submits a brief, polls task_id, reads the proposal"
             .to_string(),
         ux_or_interaction_design: "no new UI; the Stage 2 studio shows both proposals".to_string(),
@@ -147,7 +145,7 @@ pub fn mock_proposal_body() -> ProposalBody {
                 provenance: AssumptionProvenance::VerifiedInRepo,
             },
             ProposalAssumption {
-                statement: "the external host can reach the Antigravity model endpoint".to_string(),
+                statement: "the external host runs an authenticated agy CLI".to_string(),
                 provenance: AssumptionProvenance::Inferred,
             },
         ],
