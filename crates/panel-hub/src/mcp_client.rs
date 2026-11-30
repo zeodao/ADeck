@@ -824,6 +824,7 @@ pub(crate) mod fixtures {
     /// A `ComparisonReport` that passes `ComparisonReport::validate()`.
     pub fn sample_report(fast_track: bool, proposal_round: u32) -> ComparisonReport {
         ComparisonReport {
+            degraded_single_proposal: false,
             schema_version: STAGE2_SCHEMA_VERSION.to_string(),
             project_id: "project-panel".to_string(),
             brief_id: "brief-stage2".to_string(),

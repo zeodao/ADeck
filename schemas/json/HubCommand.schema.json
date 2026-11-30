@@ -206,6 +206,13 @@
     "DispatchTicketCommand": {
       "description": "Stage 3: implement one frozen ticket in its own worktree.",
       "properties": {
+        "all_ticket_ids": {
+          "description": "Every ticket id the frozen brief declares, so the Worker records the complete expected set\non the first dispatch instead of inferring it from the directives it happens to receive\n(`docs/adr/0007-…`, addendum).\n\n`#[serde(default, skip_serializing_if = \"Vec::is_empty\")]` for the deploy order: a Hub\nbuilt before this field existed dispatches an empty set, which the Worker reads as \"this\nbrief declares only the ticket in `ticket`\".",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "integration_head_sha": {
           "description": "Current head of `panel/<brief_id>/integration`, the worktree's base commit.",
           "type": "string"
@@ -332,6 +339,24 @@
       },
       "required": [
         "session_id"
+      ],
+      "type": "object"
+    },
+    "InjectFeedbackCommand": {
+      "description": "Live steering feedback for one running managed session (`docs/adr/0008` §4).\n\nThe Worker hands `message` to the live `pi` session as a `steer` feedback turn, so the\nCommander can correct course without aborting and restarting the session. Only a managed\nsession can be steered: an unmanaged terminal session is observed, never driven.",
+      "properties": {
+        "message": {
+          "description": "What the Commander wants different, delivered mid-turn.",
+          "type": "string"
+        },
+        "session_id": {
+          "description": "The managed session to steer, from `PANEL_SESSION_ID`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id",
+        "message"
       ],
       "type": "object"
     },
@@ -612,6 +637,13 @@
     "Tier2ApprovalTarget": {
       "description": "The Tier 2 operation an [`AttentionCard`] gates, so an approval can be replayed.\n\nA Tier 2 gate blocks a `tool_call` rather than a registered ask, and\n`POST /ipc/v1/tier2/gate-check` answers synchronously: nothing on the Worker side remembers the\ncommand by the time the Commander decides. Carrying the operation on the card — and, only when\nthe Commander allowed it, on the [`AttentionResolution`] — is what lets the Worker turn the\ndecision into a one-shot approval for the resuming session instead of grading the identical\ncommand a second time and opening a second card\n(`docs/adr/0009-a-tier2-approval-is-a-one-shot-grant.md`).",
       "properties": {
+        "brief_id": {
+          "description": "The requirement whose ticket asked, so two concurrent briefs declaring the same\n`ticket_id` never share a one-shot grant (`docs/adr/0011-…`).\n\n`#[serde(default, skip_serializing_if = \"Option::is_none\")]` for the deploy order: a\nresolution persisted before this field existed still deserialises, and its grant is then\nscoped by `ticket_id` alone, exactly as before.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "target": {
           "description": "The command line or path the tool wants to act on, as the gate check reported it.",
           "type": "string"
@@ -746,6 +778,23 @@
         },
         "type": {
           "const": "finalize_acceptance",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Fleet Monitor: inject live steering feedback into one running managed session.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/InjectFeedbackCommand"
+        },
+        "type": {
+          "const": "inject_feedback",
           "type": "string"
         }
       },

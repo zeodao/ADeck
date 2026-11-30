@@ -1376,6 +1376,7 @@ impl TicketScheduler {
                 worker_id,
                 Some(&brief.project_id),
                 HubCommand::DispatchTicket(DispatchTicketCommand {
+                    all_ticket_ids: vec![],
                     ticket: spec,
                     integration_head_sha,
                     resume,
@@ -1580,6 +1581,7 @@ fn tier2_approval_card(
         // The operation itself, so an approval can be replayed to the resumed session: the Commander's
         // allow is echoed onto the resolution and the Worker turns it into a one-shot grant.
         tier2_approval: Some(Tier2ApprovalTarget {
+            brief_id: None,
             ticket_id: row.ticket_id.clone(),
             tool_name: event.tool_name.clone(),
             target: event.target.clone(),
@@ -2944,6 +2946,7 @@ mod tests {
 
     fn ticket_moved(ticket_id: &str, from: TicketStatus, to: TicketStatus) -> WorkerEvent {
         WorkerEvent::TicketStatusChanged(TicketStatusChangedEvent {
+            brief_id: None,
             ticket_id: ticket_id.to_string(),
             from,
             to,
@@ -2960,6 +2963,7 @@ mod tests {
         repairs: u32,
     ) -> WorkerEvent {
         WorkerEvent::TicketStatusChanged(TicketStatusChangedEvent {
+            brief_id: None,
             ticket_id: ticket_id.to_string(),
             from,
             to,
@@ -2970,6 +2974,7 @@ mod tests {
 
     fn ticket_succeeded(ticket_id: &str, commit: &str) -> WorkerEvent {
         WorkerEvent::TicketSucceeded(TicketSucceededEvent {
+            brief_id: None,
             ticket_id: ticket_id.to_string(),
             integration_commit_sha: commit.to_string(),
             verify_report: verify_report(ticket_id, VerifyPhase::PhaseB),
@@ -2980,6 +2985,8 @@ mod tests {
     /// than a registered ask, so it registers no waiter at all on the Worker side.
     fn tier2_ask(ticket_id: &str) -> WorkerEvent {
         WorkerEvent::Tier2ApprovalRequested(Tier2ApprovalRequestedEvent {
+            brief_id: None,
+            gate_id: None,
             session_id: format!("sess-{ticket_id}"),
             ticket_id: ticket_id.to_string(),
             tool_name: "bash".to_string(),
@@ -2990,6 +2997,7 @@ mod tests {
 
     fn question(ticket_id: &str, options: &[&str]) -> WorkerEvent {
         WorkerEvent::HumanDecisionRequested(HumanDecisionRequestedEvent {
+            brief_id: None,
             session_id: format!("sess-{ticket_id}"),
             ask_id: format!("ask-{ticket_id}"),
             ticket_id: ticket_id.to_string(),
@@ -4131,6 +4139,8 @@ mod tests {
         h.publish(vec![
             ticket_moved("T1", TicketStatus::Ready, TicketStatus::Running),
             WorkerEvent::Tier2ApprovalRequested(Tier2ApprovalRequestedEvent {
+                brief_id: None,
+                gate_id: None,
                 session_id: "sess-T1".to_string(),
                 ticket_id: "T1".to_string(),
                 tool_name: "bash".to_string(),
@@ -4627,6 +4637,8 @@ mod tests {
         h.publish(vec![
             ticket_moved("T1", TicketStatus::Ready, TicketStatus::Running),
             WorkerEvent::Tier2ApprovalRequested(Tier2ApprovalRequestedEvent {
+                brief_id: None,
+                gate_id: None,
                 session_id: "sess-T1".to_string(),
                 ticket_id: "T1".to_string(),
                 tool_name: "bash".to_string(),
@@ -4703,6 +4715,7 @@ mod tests {
         assert_eq!(
             answer.tier2_approval,
             Some(Tier2ApprovalTarget {
+                brief_id: None,
                 ticket_id: "T1".to_string(),
                 tool_name: "bash".to_string(),
                 target: "git push origin main".to_string(),
@@ -5068,6 +5081,7 @@ mod tests {
         )])
         .await;
         h.publish(vec![WorkerEvent::AgentHeartbeat(AgentHeartbeatEvent {
+            cwd: None,
             session_id: "sess-t1".to_string(),
             managed: true,
             state: AgentRunState::Running,

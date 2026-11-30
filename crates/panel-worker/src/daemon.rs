@@ -566,6 +566,7 @@ impl Daemon {
                     ticket,
                     integration_head_sha,
                     resume,
+                    ..
                 } = command;
                 let request = Stage3Request {
                     project_id: self.config.project_id.clone(),
@@ -657,6 +658,17 @@ impl Daemon {
                 if let Err(error) = self.finalize(command).await {
                     eprintln!("panel-worker: finalizing the acceptance failed: {error}");
                 }
+            }
+            HubCommand::InjectFeedback(command) => {
+                // Live `steer` injection into a running `PiSession` lands with the daemon's fleet
+                // work (ticket 28); until then the directive is answered and dropped rather than
+                // silently unhandled, so a Commander's message is never mistaken for delivered.
+                eprintln!(
+                    "panel-worker: feedback for session `{}` was not delivered ({} bytes); live \
+                     steering is not wired into this Worker build",
+                    command.session_id,
+                    command.message.len()
+                );
             }
         }
     }
@@ -1428,6 +1440,7 @@ mod tests {
                 seq_id: 1,
                 issued_at_ms: 1_732_000_000_000,
                 command: HubCommand::DispatchTicket(panel_protocol::DispatchTicketCommand {
+                    all_ticket_ids: vec![],
                     ticket,
                     integration_head_sha: "0".repeat(40),
                     resume: None,
@@ -1495,6 +1508,7 @@ mod tests {
             seq_id,
             issued_at_ms: 1_732_000_000_000,
             command: HubCommand::DispatchTicket(panel_protocol::DispatchTicketCommand {
+                all_ticket_ids: vec![],
                 ticket: ticket.clone(),
                 integration_head_sha: head_sha.clone(),
                 resume: resume.then(|| panel_protocol::AttentionResolution {
@@ -1648,6 +1662,7 @@ mod tests {
         };
         let resume = |resume: Option<panel_protocol::AttentionResolution>| {
             HubCommand::DispatchTicket(panel_protocol::DispatchTicketCommand {
+                all_ticket_ids: vec![],
                 ticket: ticket.clone(),
                 integration_head_sha: head_sha.clone(),
                 resume,
@@ -1666,6 +1681,7 @@ mod tests {
         daemon
             .execute(resume(Some(resolution(Some(
                 panel_protocol::Tier2ApprovalTarget {
+                    brief_id: None,
                     ticket_id: "T1".to_string(),
                     tool_name: "bash".to_string(),
                     target: "git push origin main".to_string(),
@@ -1703,6 +1719,7 @@ mod tests {
                             ask_id: None,
                         }),
                         tier2_approval: Some(panel_protocol::Tier2ApprovalTarget {
+                            brief_id: None,
                             ticket_id: "T1".to_string(),
                             tool_name: "bash".to_string(),
                             target: "git push origin main".to_string(),

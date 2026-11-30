@@ -243,6 +243,7 @@ pub fn comparison_report(
     head_commit_sha: &str,
 ) -> ComparisonReport {
     ComparisonReport {
+        degraded_single_proposal: false,
         schema_version: STAGE2_SCHEMA_VERSION.to_string(),
         project_id: project_id.to_string(),
         brief_id: brief_id.to_string(),

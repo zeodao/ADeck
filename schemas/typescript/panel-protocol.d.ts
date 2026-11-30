@@ -2,6 +2,19 @@
 // Do not edit by hand: the Rust types in `panel-protocol` are the single source of truth.
 // Every declaration below is derived from the Rust type of the same name.
 
+// Canonical wire values: one constant per `AttentionCard` option id `panel-hub` routes
+// (`panel_protocol::CARD_OPTION_CONSTANTS`). Send these ids, never a literal.
+export const CARD_OPTION_APPROVE_AND_FREEZE = "approve_and_freeze";
+export const CARD_OPTION_REJECT_AND_RE_EXPLORE = "reject_and_re_explore";
+export const CARD_OPTION_REFINE_MCP_SOLUTION = "refine_mcp_solution";
+export const CARD_OPTION_RETRY_MCP = "retry_mcp";
+export const CARD_OPTION_DEGRADE_TO_SINGLE_PROPOSAL = "degrade_to_single_proposal";
+export const CARD_OPTION_RETRY_STAGE2_SESSION = "retry_stage2_session";
+export const CARD_OPTION_ACCEPT_AND_MERGE = "accept_and_merge";
+export const CARD_OPTION_ACCEPT_AND_TAG = "accept_and_tag";
+export const CARD_OPTION_TIER2_APPROVE = "tier2_approve";
+export const CARD_OPTION_TIER2_DENY = "tier2_deny";
+
 export interface AbortSessionCommand {
   reason: string;
   session_id: string;
@@ -23,6 +36,13 @@ export interface AcceptanceBundleReadyEvent {
   bundle: AcceptanceBundle;
 }
 
+export interface AcceptanceFinalizeFailedEvent {
+  brief_id: string;
+  head_commit_sha: string;
+  reason: string;
+  target_branch: string;
+}
+
 export interface ActiveSessionReport {
   brief_id?: string | null;
   proposal_round?: number | null;
@@ -40,6 +60,7 @@ export interface AdoptedIdea {
 
 export interface AgentHeartbeatEvent {
   active_tool?: string | null;
+  cwd?: string | null;
   managed: boolean;
   reported_at_ms: number;
   session_id: string;
@@ -132,6 +153,7 @@ export interface BaselineScannedEvent {
 export interface ComparisonReport {
   adopted_from_mcp: Array<AdoptedIdea>;
   brief_id: string;
+  degraded_single_proposal?: boolean;
   execution_plan: TicketDAGDraft;
   fast_track: boolean;
   head_commit_sha: string;
@@ -187,6 +209,7 @@ export interface DispatchExploreCommand {
 }
 
 export interface DispatchTicketCommand {
+  all_ticket_ids?: Array<string>;
   integration_head_sha: string;
   resume?: AttentionResolution | null;
   ticket: TicketSpec;
@@ -248,7 +271,8 @@ export type HubCommand =
   | { type: "dispatch_ticket"; data: DispatchTicketCommand }
   | { type: "decision_reply"; data: DecisionReplyCommand }
   | { type: "abort_session"; data: AbortSessionCommand }
-  | { type: "finalize_acceptance"; data: FinalizeAcceptanceCommand };
+  | { type: "finalize_acceptance"; data: FinalizeAcceptanceCommand }
+  | { type: "inject_feedback"; data: InjectFeedbackCommand };
 
 export interface HubCommandEnvelope {
   cmd_id: string;
@@ -278,12 +302,18 @@ export interface HumanAskRequest {
 
 export interface HumanDecisionRequestedEvent {
   ask_id?: string;
+  brief_id?: string | null;
   context: string;
   options: Array<string>;
   question: string;
   recommended_option: string;
   session_id: string;
   ticket_id: string;
+}
+
+export interface InjectFeedbackCommand {
+  message: string;
+  session_id: string;
 }
 
 export interface IpcValidationErrorResponse {
@@ -325,6 +355,10 @@ export interface OpenQuestion {
   options: Array<string>;
   question: string;
   question_id: string;
+}
+
+export interface ProjectSyncEvent {
+  projects: Array<WorkerProjectDescriptor>;
 }
 
 export interface ProposalAssumption {
@@ -536,6 +570,7 @@ export interface TicketDraftItem {
 }
 
 export interface TicketFailedEvent {
+  brief_id?: string | null;
   reason: string;
   ticket_id: string;
 }
@@ -565,6 +600,7 @@ export type TicketStatus =
   | "failed";
 
 export interface TicketStatusChangedEvent {
+  brief_id?: string | null;
   from: TicketStatus;
   repair_count?: number | null;
   ticket_id: string;
@@ -573,12 +609,15 @@ export interface TicketStatusChangedEvent {
 }
 
 export interface TicketSucceededEvent {
+  brief_id?: string | null;
   integration_commit_sha: string;
   ticket_id: string;
   verify_report: VerifyReport;
 }
 
 export interface Tier2ApprovalRequestedEvent {
+  brief_id?: string | null;
+  gate_id?: string | null;
   reason: string;
   session_id: string;
   target: string;
@@ -587,6 +626,7 @@ export interface Tier2ApprovalRequestedEvent {
 }
 
 export interface Tier2ApprovalTarget {
+  brief_id?: string | null;
   target: string;
   ticket_id: string;
   tool_name: string;
@@ -598,6 +638,7 @@ export type Tier2Decision =
   | "await_human_approval";
 
 export interface Tier2GateCheckRequest {
+  brief_id?: string | null;
   owned_paths: Array<string>;
   session_id: string;
   target: string;
@@ -665,7 +706,10 @@ export type WorkerEvent =
   | { type: "human_decision_requested"; data: HumanDecisionRequestedEvent }
   | { type: "acceptance_bundle_ready"; data: AcceptanceBundleReadyEvent }
   | { type: "agent_heartbeat"; data: AgentHeartbeatEvent }
-  | { type: "session_ended"; data: SessionEndedEvent };
+  | { type: "session_ended"; data: SessionEndedEvent }
+  | { type: "project_sync"; data: ProjectSyncEvent }
+  | { type: "acceptance_finalize_failed"; data: AcceptanceFinalizeFailedEvent }
+  | { type: "wsl_mount_warning"; data: WslMountWarningEvent };
 
 export interface WorkerEventBatch {
   ack_cmd_ids: Array<string>;
@@ -680,9 +724,26 @@ export interface WorkerEventEnvelope {
   worker_id: string;
 }
 
+export interface WorkerProjectDescriptor {
+  default_target_branch: string;
+  name: string;
+  project_id: string;
+}
+
 export type WorkflowStage =
   | "discuss"
   | "specify"
   | "implement"
   | "accept";
+
+export interface WslMountWarningEvent {
+  code: string;
+  detected_at_ms: number;
+  drive_letter: string;
+  message: string;
+  mount_root: string;
+  remediation: string;
+  repo_path: string;
+  wsl_kernel: boolean;
+}
 

@@ -177,6 +177,13 @@ pub struct Stage2CompareSubmitRequest {
 pub struct Tier2GateCheckRequest {
     /// The managed session about to act.
     pub session_id: String,
+    /// The requirement that owns the ticket being implemented, when the session is ticket-scoped.
+    ///
+    /// The gate scopes its blocking waiter and the one-shot grant by `(brief_id, ticket_id)`, so
+    /// two concurrent briefs declaring the same `ticket_id` never share an approval
+    /// (`docs/adr/0011-…`, `docs/adr/0013-…`). Absent from a bridge built before the field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brief_id: Option<String>,
     /// The ticket the session is implementing, when it is ticket-scoped.
     pub ticket_id: Option<String>,
     /// The tool being invoked, e.g. `bash` or `edit`.
@@ -210,6 +217,12 @@ pub struct UnmanagedHeartbeatRequest {
     /// The unmanaged session reporting.
     pub session_id: String,
     /// The `<REPO_ROOT>`-normalized working directory it runs in.
+    ///
+    /// Required, and it stays required: an unmanaged session *is* its working directory, so a
+    /// heartbeat without one cannot be placed on the Fleet Monitor at all (the Worker rejects it
+    /// with a `heartbeat.empty_cwd` violation). The optional counterpart is
+    /// [`AgentHeartbeatEvent::cwd`](crate::wire::AgentHeartbeatEvent::cwd), which the Hub-side
+    /// event carries because a managed session's worktree is implied by its ticket.
     pub cwd: String,
     /// The session's run state.
     pub state: AgentRunState,
@@ -378,6 +391,12 @@ impl ViolationEntry {
                 "dag.empty_tickets",
                 "declare at least one ticket in execution_plan.tickets".to_string(),
             ),
+            DagValidationError::EmptyTicketId { index } => (
+                format!("execution_plan.tickets[{index}].ticket_id"),
+                "dag.empty_ticket_id",
+                "give the ticket a non-blank ticket_id, because it is the identity every dispatch, ledger row and depends_on edge uses"
+                    .to_string(),
+            ),
             DagValidationError::DuplicateTicketId { ticket_id } => (
                 "execution_plan.tickets[*].ticket_id".to_string(),
                 "dag.duplicate_ticket_id",
@@ -457,6 +476,19 @@ impl ViolationEntry {
                         "report.missing_reality_checks",
                         "record at least one reality_check verdict against real repository code"
                             .to_string(),
+                    ),
+                    ReportValidationError::MissingMcpProposal => (
+                        "mcp_proposal".to_string(),
+                        "report.missing_mcp_proposal",
+                        "carry the blind external proposal, or set degraded_single_proposal when the external half failed"
+                            .to_string(),
+                    ),
+                    ReportValidationError::RealityCheckMissingCodeReference { index, assumption } => (
+                        format!("reality_checks[{index}].code_reference"),
+                        "report.reality_check_missing_code_reference",
+                        format!(
+                            "cite the <REPO_ROOT>/path:line code that decides {assumption:?}"
+                        ),
                     ),
                     ReportValidationError::RejectionMissingCodeReference { index, idea } => (
                         format!("rejected_from_mcp[{index}].code_reference"),
@@ -649,6 +681,7 @@ mod tests {
             parent_round: None,
             head_commit_sha: "c41031e".to_string(),
             fast_track: false,
+            degraded_single_proposal: false,
             worker_proposal: sample_proposal(),
             mcp_proposal: Some(sample_proposal()),
             reality_checks: vec![],
@@ -700,6 +733,7 @@ mod tests {
                 "tier2_gate_check",
                 LocalIpcRequest::Tier2GateCheck(Tier2GateCheckRequest {
                     session_id: "sess-9".to_string(),
+                    brief_id: Some("brief-42".to_string()),
                     ticket_id: Some("T1".to_string()),
                     tool_name: "bash".to_string(),
                     target: "git push origin main".to_string(),
@@ -863,6 +897,27 @@ mod tests {
             assert_eq!(response.http_status(), LocalIpcProtocol::OK);
             assert_eq!(round_trip(&response)["data"]["decision"], wire);
         }
+    }
+
+    /// The gate check carries the brief that owns the ticket, so the Worker can scope the
+    /// blocking waiter and the one-shot grant by `(brief_id, ticket_id)` (`docs/adr/0011-…`).
+    #[test]
+    fn a_gate_check_is_scoped_by_the_brief_that_owns_the_ticket() {
+        let json = round_trip(&sample_requests()[2].1);
+        assert_eq!(json["data"]["brief_id"], "brief-42");
+
+        let mut pre_upgrade = json["data"].clone();
+        pre_upgrade
+            .as_object_mut()
+            .expect("the payload is an object")
+            .remove("brief_id");
+        let request: Tier2GateCheckRequest =
+            serde_json::from_value(pre_upgrade).expect("a pre-upgrade gate check deserialises");
+        assert_eq!(
+            request.brief_id, None,
+            "a bridge built before the field existed still asks the gate"
+        );
+        assert_eq!(request.ticket_id.as_deref(), Some("T1"));
     }
 
     #[test]

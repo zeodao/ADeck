@@ -1409,6 +1409,8 @@ async fn handle_gate_check(state: IpcState, request: Tier2GateCheckRequest) -> R
 
     if verdict.needs_approval() {
         let event = WorkerEvent::Tier2ApprovalRequested(Tier2ApprovalRequestedEvent {
+            brief_id: None,
+            gate_id: None,
             session_id: scrubbed.session_id.clone(),
             ticket_id: scrubbed
                 .ticket_id
@@ -1535,6 +1537,7 @@ async fn handle_human_ask(state: IpcState, request: HumanAskRequest) -> Response
 
     let (ask_id, receiver) = state.decisions.register(&scrubbed.session_id);
     let event = WorkerEvent::HumanDecisionRequested(HumanDecisionRequestedEvent {
+        brief_id: None,
         session_id: scrubbed.session_id.clone(),
         ask_id: ask_id.clone(),
         ticket_id: scrubbed
@@ -1658,6 +1661,7 @@ async fn handle_heartbeat(state: IpcState, request: UnmanagedHeartbeatRequest) -
     }
 
     let event = WorkerEvent::AgentHeartbeat(AgentHeartbeatEvent {
+        cwd: None,
         session_id: scrubbed.session_id.clone(),
         managed: false,
         state: scrubbed.state,
@@ -1742,6 +1746,7 @@ mod tests {
 
     fn sample_report() -> ComparisonReport {
         ComparisonReport {
+            degraded_single_proposal: false,
             schema_version: STAGE2_SCHEMA_VERSION.to_string(),
             project_id: "project-7".to_string(),
             brief_id: "brief-42".to_string(),
@@ -1796,6 +1801,7 @@ mod tests {
 
     fn gate_check(tool_name: &str, target: &str, owned_paths: Vec<&str>) -> LocalIpcRequest {
         LocalIpcRequest::Tier2GateCheck(Tier2GateCheckRequest {
+            brief_id: None,
             session_id: SESSION_ID.to_string(),
             ticket_id: Some("T1".to_string()),
             tool_name: tool_name.to_string(),
@@ -1807,6 +1813,7 @@ mod tests {
     /// The gate check a resumed session sends: the same command, for the same ticket.
     fn gate_check_for(ticket_id: &str, tool_name: &str, target: &str) -> LocalIpcRequest {
         LocalIpcRequest::Tier2GateCheck(Tier2GateCheckRequest {
+            brief_id: None,
             session_id: SESSION_ID.to_string(),
             ticket_id: Some(ticket_id.to_string()),
             tool_name: tool_name.to_string(),
@@ -1818,6 +1825,7 @@ mod tests {
     /// The operation a Tier 2 card's approval names, as the Hub sends it back on the resolution.
     fn approved(ticket_id: &str, tool_name: &str, target: &str) -> Tier2ApprovalTarget {
         Tier2ApprovalTarget {
+            brief_id: None,
             ticket_id: ticket_id.to_string(),
             tool_name: tool_name.to_string(),
             target: target.to_string(),
@@ -3149,6 +3157,7 @@ mod tests {
         let check = |target: &str, owned_paths: Vec<String>| {
             policy.evaluate(
                 &Tier2GateCheckRequest {
+                    brief_id: None,
                     session_id: SESSION_ID.to_string(),
                     ticket_id: None,
                     tool_name: "edit".to_string(),
@@ -3189,6 +3198,7 @@ mod tests {
         let check = |tool: &str, target: &str| {
             policy.evaluate(
                 &Tier2GateCheckRequest {
+                    brief_id: None,
                     session_id: SESSION_ID.to_string(),
                     ticket_id: None,
                     tool_name: tool.to_string(),
@@ -3238,6 +3248,7 @@ mod tests {
             permissive
                 .evaluate(
                     &Tier2GateCheckRequest {
+                        brief_id: None,
                         session_id: SESSION_ID.to_string(),
                         ticket_id: None,
                         tool_name: "bash".to_string(),

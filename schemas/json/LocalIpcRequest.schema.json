@@ -82,6 +82,11 @@
           "description": "The requirement this round belongs to.",
           "type": "string"
         },
+        "degraded_single_proposal": {
+          "default": false,
+          "description": "Set when Stage 2 fell back to the Worker's proposal alone because the external proposal\nnever arrived.\n\nThis is **not** fast-track mode: the Commander asked for a comparison and the external half\nfailed, so the round is degraded rather than exempt by design. It is what lets\n[`ComparisonReport::validate`](crate::validation::ComparisonReport::validate) accept a\nreport with no `mcp_proposal` and therefore no external evidence lists (P0-8).",
+          "type": "boolean"
+        },
         "execution_plan": {
           "$ref": "#/$defs/TicketDAGDraft",
           "description": "The executable ticket graph proposed alongside the synthesis."
@@ -725,6 +730,13 @@
     "Tier2GateCheckRequest": {
       "description": "A `tool_call` hook's pre-execution policy question.",
       "properties": {
+        "brief_id": {
+          "description": "The requirement that owns the ticket being implemented, when the session is ticket-scoped.\n\nThe gate scopes its blocking waiter and the one-shot grant by `(brief_id, ticket_id)`, so\ntwo concurrent briefs declaring the same `ticket_id` never share an approval\n(`docs/adr/0011-…`, `docs/adr/0013-…`). Absent from a bridge built before the field existed.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "owned_paths": {
           "description": "The globs this ticket may modify, from `PANEL_OWNED_PATHS`.",
           "items": {
@@ -771,7 +783,7 @@
           ]
         },
         "cwd": {
-          "description": "The `<REPO_ROOT>`-normalized working directory it runs in.",
+          "description": "The `<REPO_ROOT>`-normalized working directory it runs in.\n\nRequired, and it stays required: an unmanaged session *is* its working directory, so a\nheartbeat without one cannot be placed on the Fleet Monitor at all (the Worker rejects it\nwith a `heartbeat.empty_cwd` violation). The optional counterpart is\n[`AgentHeartbeatEvent::cwd`](crate::wire::AgentHeartbeatEvent::cwd), which the Hub-side\nevent carries because a managed session's worktree is implied by its ticket.",
           "type": "string"
         },
         "reported_at_ms": {

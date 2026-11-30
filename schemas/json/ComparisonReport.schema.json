@@ -382,6 +382,11 @@
       "description": "The requirement this round belongs to.",
       "type": "string"
     },
+    "degraded_single_proposal": {
+      "default": false,
+      "description": "Set when Stage 2 fell back to the Worker's proposal alone because the external proposal\nnever arrived.\n\nThis is **not** fast-track mode: the Commander asked for a comparison and the external half\nfailed, so the round is degraded rather than exempt by design. It is what lets\n[`ComparisonReport::validate`](crate::validation::ComparisonReport::validate) accept a\nreport with no `mcp_proposal` and therefore no external evidence lists (P0-8).",
+      "type": "boolean"
+    },
     "execution_plan": {
       "$ref": "#/$defs/TicketDAGDraft",
       "description": "The executable ticket graph proposed alongside the synthesis."

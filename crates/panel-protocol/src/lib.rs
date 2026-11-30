@@ -6,6 +6,7 @@
 //!
 //! Modules:
 //!
+//! * [`card_options`] — the canonical `AttentionCard` option ids, exported as TypeScript constants.
 //! * [`state`] — the workflow state machines and their transition guards.
 //! * [`domain`] — the Stage 1-4 payloads every module compiles against.
 //! * [`dag`] / [`validation`] — the `TicketDAGDraft` and `ComparisonReport` invariants.
@@ -25,6 +26,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod card_options;
 pub mod dag;
 pub mod domain;
 pub mod ipc;
@@ -32,6 +34,7 @@ pub mod state;
 pub mod validation;
 pub mod wire;
 
+pub use card_options::*;
 pub use dag::*;
 pub use domain::*;
 pub use ipc::*;

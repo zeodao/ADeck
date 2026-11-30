@@ -73,6 +73,8 @@ pub enum HubCommand {
     AbortSession(AbortSessionCommand),
     /// Stage 4: finish the acceptance — local merge or tag archival.
     FinalizeAcceptance(FinalizeAcceptanceCommand),
+    /// Fleet Monitor: inject live steering feedback into one running managed session.
+    InjectFeedback(InjectFeedbackCommand),
 }
 
 impl HubCommand {
@@ -86,6 +88,7 @@ impl HubCommand {
             HubCommand::DecisionReply(_) => "decision_reply",
             HubCommand::AbortSession(_) => "abort_session",
             HubCommand::FinalizeAcceptance(_) => "finalize_acceptance",
+            HubCommand::InjectFeedback(_) => "inject_feedback",
         }
     }
 }
@@ -161,6 +164,15 @@ pub struct DispatchTicketCommand {
     /// ignores the duplicate directive itself (`docs/adr/0006-…`).
     #[serde(default)]
     pub resume: Option<AttentionResolution>,
+    /// Every ticket id the frozen brief declares, so the Worker records the complete expected set
+    /// on the first dispatch instead of inferring it from the directives it happens to receive
+    /// (`docs/adr/0007-…`, addendum).
+    ///
+    /// `#[serde(default, skip_serializing_if = "Vec::is_empty")]` for the deploy order: a Hub
+    /// built before this field existed dispatches an empty set, which the Worker reads as "this
+    /// brief declares only the ticket in `ticket`".
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub all_ticket_ids: Vec<String>,
 }
 
 /// Hand Commander decisions to the Worker so it can unblock waiting sessions.
@@ -177,6 +189,19 @@ pub struct AbortSessionCommand {
     pub session_id: String,
     /// Why it is being aborted, for the Worker log.
     pub reason: String,
+}
+
+/// Live steering feedback for one running managed session (`docs/adr/0008` §4).
+///
+/// The Worker hands `message` to the live `pi` session as a `steer` feedback turn, so the
+/// Commander can correct course without aborting and restarting the session. Only a managed
+/// session can be steered: an unmanaged terminal session is observed, never driven.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct InjectFeedbackCommand {
+    /// The managed session to steer, from `PANEL_SESSION_ID`.
+    pub session_id: String,
+    /// What the Commander wants different, delivered mid-turn.
+    pub message: String,
 }
 
 /// Stage 4: finish the accepted requirement.
@@ -243,6 +268,13 @@ pub enum WorkerEvent {
     AgentHeartbeat(AgentHeartbeatEvent),
     /// A session ended, for whatever reason.
     SessionEnded(SessionEndedEvent),
+    /// The Worker declared the projects it runs from its own configuration.
+    ProjectSync(ProjectSyncEvent),
+    /// Stage 4 could not finish: landing the integration commit would have rewritten or clobbered
+    /// the target branch, so nothing was changed and the Commander must choose a recovery.
+    AcceptanceFinalizeFailed(AcceptanceFinalizeFailedEvent),
+    /// The Worker's repository lives on a WSL `/mnt/<drive>` 9p mount, which cannot lock files.
+    WslMountWarning(WslMountWarningEvent),
 }
 
 impl WorkerEvent {
@@ -261,6 +293,9 @@ impl WorkerEvent {
             WorkerEvent::AcceptanceBundleReady(_) => "acceptance_bundle_ready",
             WorkerEvent::AgentHeartbeat(_) => "agent_heartbeat",
             WorkerEvent::SessionEnded(_) => "session_ended",
+            WorkerEvent::ProjectSync(_) => "project_sync",
+            WorkerEvent::AcceptanceFinalizeFailed(_) => "acceptance_finalize_failed",
+            WorkerEvent::WslMountWarning(_) => "wsl_mount_warning",
         }
     }
 }
@@ -372,6 +407,11 @@ pub struct Stage2FailedEvent {
 /// A ticket changed lifecycle state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct TicketStatusChangedEvent {
+    /// The requirement that owns this ticket, so two concurrent briefs declaring the same
+    /// `ticket_id` never share a row (`docs/adr/0011-…`). Absent from a Worker built before the
+    /// field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brief_id: Option<String>,
     /// The ticket that moved.
     pub ticket_id: String,
     /// The state it left.
@@ -392,6 +432,9 @@ pub struct TicketStatusChangedEvent {
 /// Phase B is green: the integration branch advanced past this ticket.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct TicketSucceededEvent {
+    /// The requirement that owns this ticket (`docs/adr/0011-…`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brief_id: Option<String>,
     /// The ticket that succeeded.
     pub ticket_id: String,
     /// The integration commit the ticket landed as.
@@ -403,6 +446,9 @@ pub struct TicketSucceededEvent {
 /// A ticket cannot proceed: the retry budget is exhausted or the work was rejected.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct TicketFailedEvent {
+    /// The requirement that owns this ticket (`docs/adr/0011-…`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brief_id: Option<String>,
     /// The ticket that failed.
     pub ticket_id: String,
     /// Sanitized failure summary.
@@ -412,6 +458,10 @@ pub struct TicketFailedEvent {
 /// A Tier 2 gate check needs the Commander before the operation may run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Tier2ApprovalRequestedEvent {
+    /// The requirement that owns this ticket, which scopes the one-shot grant
+    /// (`docs/adr/0011-…`, `docs/adr/0009-…`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brief_id: Option<String>,
     /// The session that wants to run the operation.
     pub session_id: String,
     /// The ticket the session is implementing.
@@ -422,6 +472,14 @@ pub struct Tier2ApprovalRequestedEvent {
     pub target: String,
     /// Why the local policy classified it as Tier 2.
     pub reason: String,
+    /// The waiting `POST /ipc/v1/tier2/gate-check` this approval answers, when the gate is
+    /// blocking in place.
+    ///
+    /// `panel-hub` addresses the `HubCommand::DecisionReply` back to this id, which wakes exactly
+    /// that request and lets the live `tool_call` proceed (`docs/adr/0013-…`). `None` on the
+    /// non-blocking path, where the decision travels as an Escalation Resume instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_id: Option<String>,
 }
 
 /// A Stage 3 agent asks a structured question that only the Commander can answer.
@@ -439,6 +497,10 @@ pub struct HumanDecisionRequestedEvent {
     /// (`docs/adr/0006-decisions-are-delivered-by-the-ask-identity.md`).
     #[serde(default)]
     pub ask_id: String,
+    /// The requirement that owns this ticket, so the answer is addressed to the right brief
+    /// (`docs/adr/0011-…`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brief_id: Option<String>,
     /// The ticket the session is implementing.
     pub ticket_id: String,
     /// The question.
@@ -469,6 +531,13 @@ pub struct AgentHeartbeatEvent {
     pub state: AgentRunState,
     /// The tool the agent is currently executing, when it is inside one.
     pub active_tool: Option<String>,
+    /// The `<REPO_ROOT>`-normalized directory the session runs in, when the Worker knows it.
+    ///
+    /// This is what lets the Fleet Monitor spell `Unmanaged · Terminal <cwd>` (`docs/adr/0008`
+    /// §5). Absent for a managed session, whose worktree is already implied by its ticket, and for
+    /// a Worker built before the field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
     /// Observation timestamp in Unix milliseconds.
     pub reported_at_ms: i64,
 }
@@ -482,6 +551,76 @@ pub struct SessionEndedEvent {
     pub managed: bool,
     /// The state it ended in.
     pub final_state: AgentRunState,
+}
+
+/// One project a multi-project Worker runs, as it declares itself to the Hub.
+///
+/// The descriptor is sanitized **by construction**: it carries the Hub's own `project_id`, a
+/// display name and the branch acceptance lands on. There is deliberately no field able to
+/// transport the Worker's local `repo_root` or any other filesystem path — the Hub learns which
+/// projects exist without ever learning where they live.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkerProjectDescriptor {
+    /// The Hub's project identifier the Worker is bound to.
+    pub project_id: String,
+    /// Human-facing project name, as the Commander configured it.
+    pub name: String,
+    /// The local branch Stage 4 lands on unless the Commander says otherwise.
+    pub default_target_branch: String,
+}
+
+/// The projects a Worker runs, reported on startup and whenever its configuration changes.
+///
+/// This is the auto-registration half of multi-project support: a Worker started against a
+/// `worker.toml` declares every project in it, so the Hub needs no manual binding step and no
+/// knowledge of the Worker's disk layout.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProjectSyncEvent {
+    /// Every project the Worker currently runs, in configuration order.
+    pub projects: Vec<WorkerProjectDescriptor>,
+}
+
+/// Stage 4 could not land the accepted requirement, so nothing was changed.
+///
+/// The Worker fails closed when landing the integration commit would conflict with the target
+/// branch: an already-signed-off branch is never rewritten or silently overwritten
+/// (`docs/adr/0011-…`). The Hub opens a recovery card from this diagnostic and lets the Commander
+/// choose `accept_and_tag` or resolve locally and retry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AcceptanceFinalizeFailedEvent {
+    /// The requirement that could not be finished.
+    pub brief_id: String,
+    /// The branch the integration commit was to land on.
+    pub target_branch: String,
+    /// The integration commit that could not be landed, unchanged.
+    pub head_commit_sha: String,
+    /// Sanitized conflict diagnostic, naming the paths that conflicted.
+    pub reason: String,
+}
+
+/// The Worker's repository sits on a WSL `/mnt/<drive>` 9p mount, where Git cannot lock reliably.
+///
+/// The fields are the ones `panel-worker`'s local detector already produces, plus the detection
+/// timestamp the Hub and the console need; the console renders this as its banner
+/// (`docs/adr/0008` §3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WslMountWarningEvent {
+    /// Stable warning code, e.g. `wsl_mnt_9p_path`.
+    pub code: String,
+    /// The `<REPO_ROOT>`-normalized path that triggered the warning.
+    pub repo_path: String,
+    /// The mount root the path lives under, e.g. `/mnt/c`.
+    pub mount_root: String,
+    /// The single-letter Windows drive the mount root names.
+    pub drive_letter: String,
+    /// True when `/proc/version` identifies a WSL kernel, i.e. this really is the 9p path.
+    pub wsl_kernel: bool,
+    /// Human-readable description of the performance and locking risk.
+    pub message: String,
+    /// What the Commander should do about it.
+    pub remediation: String,
+    /// When the Worker detected the mount, in Unix milliseconds.
+    pub detected_at_ms: i64,
 }
 
 // ---------------------------------------------------------------------------
@@ -671,6 +810,21 @@ pub struct McpToolSchemas {
     pub refine_solution_args: Schema,
 }
 
+/// The JSON Schema of [`ProposalBody`], rendered as one compact JSON document.
+///
+/// `solution-mcp`'s `AgyCliBackend` passes this string straight to `agy --json-schema`
+/// (`docs/adr/0012-…`), so the CLI's contract is the same Rust type the Worker and the Hub
+/// validate against: no second schema, no extra crate dependency on `schemars`, no drift.
+///
+/// # Panics
+///
+/// Panics only if `schemars` renders a schema `serde_json` cannot serialise, which the
+/// crate-wide `export_schemas` artifacts already prove cannot happen.
+pub fn proposal_body_schema_json() -> String {
+    serde_json::to_string(&schema_for!(ProposalBody))
+        .expect("a rendered ProposalBody schema is serialisable JSON")
+}
+
 impl McpToolSchemas {
     /// MCP tool name of `submit_solution`.
     pub const SUBMIT_SOLUTION: &'static str = SUBMIT_SOLUTION_TOOL;
@@ -843,6 +997,7 @@ mod tests {
             parent_round: None,
             head_commit_sha: "c41031e".to_string(),
             fast_track: false,
+            degraded_single_proposal: false,
             worker_proposal: sample_proposal(),
             mcp_proposal: Some(sample_proposal()),
             reality_checks: vec![],
@@ -934,6 +1089,27 @@ mod tests {
         }
     }
 
+    fn sample_dispatch_ticket() -> DispatchTicketCommand {
+        DispatchTicketCommand {
+            ticket: sample_ticket_spec(),
+            integration_head_sha: "c41031e".to_string(),
+            resume: None,
+            all_ticket_ids: vec!["T1".to_string(), "T2".to_string()],
+        }
+    }
+
+    /// The `brief_id` a Stage 3 event carries, or `None` when it predates the field.
+    fn event_brief_id(event: &WorkerEvent) -> Option<&str> {
+        match event {
+            WorkerEvent::TicketStatusChanged(event) => event.brief_id.as_deref(),
+            WorkerEvent::TicketSucceeded(event) => event.brief_id.as_deref(),
+            WorkerEvent::TicketFailed(event) => event.brief_id.as_deref(),
+            WorkerEvent::HumanDecisionRequested(event) => event.brief_id.as_deref(),
+            WorkerEvent::Tier2ApprovalRequested(event) => event.brief_id.as_deref(),
+            _ => None,
+        }
+    }
+
     /// Every `HubCommand` directive, paired with its wire tag.
     fn sample_commands() -> Vec<(&'static str, HubCommand)> {
         vec![
@@ -964,9 +1140,8 @@ mod tests {
             (
                 "dispatch_ticket",
                 HubCommand::DispatchTicket(DispatchTicketCommand {
-                    ticket: sample_ticket_spec(),
-                    integration_head_sha: "c41031e".to_string(),
                     resume: Some(sample_resolution()),
+                    ..sample_dispatch_ticket()
                 }),
             ),
             (
@@ -978,6 +1153,13 @@ mod tests {
             (
                 "abort_session",
                 HubCommand::AbortSession(sample_abort_session()),
+            ),
+            (
+                "inject_feedback",
+                HubCommand::InjectFeedback(InjectFeedbackCommand {
+                    session_id: "sess-9".to_string(),
+                    message: "keep the schema_version field".to_string(),
+                }),
             ),
             (
                 "finalize_acceptance",
@@ -1038,6 +1220,7 @@ mod tests {
             (
                 "ticket_status_changed",
                 WorkerEvent::TicketStatusChanged(TicketStatusChangedEvent {
+                    brief_id: Some("brief-42".to_string()),
                     ticket_id: "T1".to_string(),
                     from: TicketStatus::Running,
                     to: TicketStatus::VerifyingTicket,
@@ -1048,6 +1231,7 @@ mod tests {
             (
                 "ticket_succeeded",
                 WorkerEvent::TicketSucceeded(TicketSucceededEvent {
+                    brief_id: Some("brief-42".to_string()),
                     ticket_id: "T1".to_string(),
                     integration_commit_sha: "c41031e".to_string(),
                     verify_report: sample_verify_report(VerifyPhase::PhaseB),
@@ -1056,6 +1240,7 @@ mod tests {
             (
                 "ticket_failed",
                 WorkerEvent::TicketFailed(TicketFailedEvent {
+                    brief_id: Some("brief-42".to_string()),
                     ticket_id: "T1".to_string(),
                     reason: "Phase B exhausted max_verify_retries".to_string(),
                 }),
@@ -1063,11 +1248,13 @@ mod tests {
             (
                 "tier2_approval_requested",
                 WorkerEvent::Tier2ApprovalRequested(Tier2ApprovalRequestedEvent {
+                    brief_id: Some("brief-42".to_string()),
                     session_id: "sess-9".to_string(),
                     ticket_id: "T1".to_string(),
                     tool_name: "bash".to_string(),
                     target: "git push origin main".to_string(),
                     reason: "Tier 2 high-risk command".to_string(),
+                    gate_id: Some("gate-000001".to_string()),
                 }),
             ),
             (
@@ -1075,6 +1262,7 @@ mod tests {
                 WorkerEvent::HumanDecisionRequested(HumanDecisionRequestedEvent {
                     session_id: "sess-9".to_string(),
                     ask_id: "ask-000001".to_string(),
+                    brief_id: Some("brief-42".to_string()),
                     ticket_id: "T1".to_string(),
                     question: "Should T2 reuse the existing glob helper?".to_string(),
                     options: vec!["reuse".to_string(), "extract".to_string()],
@@ -1095,6 +1283,7 @@ mod tests {
                     managed: true,
                     state: AgentRunState::Running,
                     active_tool: Some("edit".to_string()),
+                    cwd: Some("<REPO_ROOT>".to_string()),
                     reported_at_ms: 1_732_000_000_000,
                 }),
             ),
@@ -1104,6 +1293,39 @@ mod tests {
                     session_id: "sess-9".to_string(),
                     managed: false,
                     final_state: AgentRunState::Completed,
+                }),
+            ),
+            (
+                "project_sync",
+                WorkerEvent::ProjectSync(ProjectSyncEvent {
+                    projects: vec![WorkerProjectDescriptor {
+                        project_id: "project-7".to_string(),
+                        name: "ADeck".to_string(),
+                        default_target_branch: "main".to_string(),
+                    }],
+                }),
+            ),
+            (
+                "acceptance_finalize_failed",
+                WorkerEvent::AcceptanceFinalizeFailed(AcceptanceFinalizeFailedEvent {
+                    brief_id: "brief-42".to_string(),
+                    target_branch: "main".to_string(),
+                    head_commit_sha: "c41031e".to_string(),
+                    reason: "merge conflict in <REPO_ROOT>/crates/panel-protocol/src/wire.rs"
+                        .to_string(),
+                }),
+            ),
+            (
+                "wsl_mount_warning",
+                WorkerEvent::WslMountWarning(WslMountWarningEvent {
+                    code: "wsl_mnt_9p_path".to_string(),
+                    repo_path: "<REPO_ROOT>".to_string(),
+                    mount_root: "/mnt/c".to_string(),
+                    drive_letter: "c".to_string(),
+                    wsl_kernel: true,
+                    message: "a 9p mount cannot lock files reliably".to_string(),
+                    remediation: "clone the repository inside the Linux filesystem".to_string(),
+                    detected_at_ms: 1_732_000_000_000,
                 }),
             ),
         ]
@@ -1129,9 +1351,9 @@ mod tests {
     }
 
     #[test]
-    fn hub_command_envelope_tags_all_seven_directives() {
+    fn hub_command_envelope_tags_every_directive() {
         let commands = sample_commands();
-        assert_eq!(commands.len(), 7, "the control plane has seven directives");
+        assert_eq!(commands.len(), 8, "the control plane has eight directives");
 
         let mut seen = Vec::new();
         for (expected_tag, command) in commands {
@@ -1167,6 +1389,7 @@ mod tests {
             "decision_reply",
             "abort_session",
             "finalize_acceptance",
+            "inject_feedback",
         ]
         .into_iter()
         .map(str::to_string)
@@ -1219,9 +1442,8 @@ mod tests {
     #[test]
     fn a_dispatch_ticket_carries_the_commanders_answer_only_on_a_resume() {
         let resume = HubCommand::DispatchTicket(DispatchTicketCommand {
-            ticket: sample_ticket_spec(),
-            integration_head_sha: "c41031e".to_string(),
             resume: Some(sample_resolution()),
+            ..sample_dispatch_ticket()
         });
         let json = round_trip(&envelope(5, resume));
         assert_eq!(json["command"]["type"], "dispatch_ticket");
@@ -1234,11 +1456,7 @@ mod tests {
             "the Commander's note travels with the option: {json}"
         );
 
-        let first = HubCommand::DispatchTicket(DispatchTicketCommand {
-            ticket: sample_ticket_spec(),
-            integration_head_sha: "c41031e".to_string(),
-            resume: None,
-        });
+        let first = HubCommand::DispatchTicket(sample_dispatch_ticket());
         let json = round_trip(&envelope(6, first));
         assert!(
             json["command"]["data"]["resume"].is_null(),
@@ -1300,7 +1518,7 @@ mod tests {
     #[test]
     fn worker_event_envelope_tags_every_event() {
         let events = sample_events();
-        assert_eq!(events.len(), 12, "every worker event is covered");
+        assert_eq!(events.len(), 15, "every worker event is covered");
 
         for (expected_tag, event) in events {
             assert_eq!(event.event_kind(), expected_tag);
@@ -1314,6 +1532,336 @@ mod tests {
         }
     }
 
+    /// Live Fleet Monitor steering: the Commander's message reaches one running managed session.
+    #[test]
+    fn inject_feedback_carries_the_commanders_message_to_one_session() {
+        let json = round_trip(&envelope(
+            9,
+            HubCommand::InjectFeedback(InjectFeedbackCommand {
+                session_id: "sess-9".to_string(),
+                message: "keep the schema_version field".to_string(),
+            }),
+        ));
+
+        assert_eq!(json["command"]["type"], "inject_feedback");
+        assert_eq!(json["command"]["data"]["session_id"], "sess-9");
+        assert_eq!(
+            json["command"]["data"]["message"], "keep the schema_version field",
+            "the feedback text is the whole point of the directive: {json}"
+        );
+        assert_eq!(
+            json["command"]["data"]
+                .as_object()
+                .expect("the payload is an object")
+                .len(),
+            2,
+            "a feedback directive addresses a session and carries its message, nothing else"
+        );
+    }
+
+    /// A multi-project Worker declares the projects it runs, and the declaration is sanitized by
+    /// construction: there is no field able to carry a local filesystem path.
+    #[test]
+    fn project_sync_declares_projects_with_no_local_paths() {
+        let json = round_trip(&event_envelope(
+            3,
+            WorkerEvent::ProjectSync(ProjectSyncEvent {
+                projects: vec![
+                    WorkerProjectDescriptor {
+                        project_id: "project-7".to_string(),
+                        name: "ADeck".to_string(),
+                        default_target_branch: "main".to_string(),
+                    },
+                    WorkerProjectDescriptor {
+                        project_id: "project-8".to_string(),
+                        name: "panel".to_string(),
+                        default_target_branch: "trunk".to_string(),
+                    },
+                ],
+            }),
+        ));
+
+        let tagged = &json["event"];
+        assert_eq!(tagged["type"], "project_sync");
+        assert_eq!(tagged["data"]["projects"][0]["project_id"], "project-7");
+        assert_eq!(tagged["data"]["projects"][1]["name"], "panel");
+        assert_eq!(
+            tagged["data"]["projects"][1]["default_target_branch"],
+            "trunk"
+        );
+
+        for project in tagged["data"]["projects"]
+            .as_array()
+            .expect("projects is an array")
+        {
+            let descriptor = project.as_object().expect("a descriptor is an object");
+            let mut keys: Vec<&String> = descriptor.keys().collect();
+            keys.sort();
+            assert_eq!(
+                keys,
+                vec!["default_target_branch", "name", "project_id"],
+                "a descriptor carries identity and a branch, never a local path: {project}"
+            );
+            assert!(
+                descriptor.values().all(|value| {
+                    value
+                        .as_str()
+                        .is_some_and(|text| !text.contains('/') && !text.contains('\\'))
+                }),
+                "a descriptor value is never a filesystem path: {project}"
+            );
+        }
+    }
+
+    /// A Stage 4 `main` merge that would have to rewrite an already-signed-off branch fails
+    /// closed and reports the diagnostic instead (`docs/adr/0011-…`).
+    #[test]
+    fn acceptance_finalize_failed_carries_the_conflict_diagnostic() {
+        let json = round_trip(&event_envelope(
+            4,
+            WorkerEvent::AcceptanceFinalizeFailed(AcceptanceFinalizeFailedEvent {
+                brief_id: "brief-42".to_string(),
+                target_branch: "main".to_string(),
+                head_commit_sha: "c41031e".to_string(),
+                reason: "merge conflict in <REPO_ROOT>/crates/panel-protocol/src/wire.rs"
+                    .to_string(),
+            }),
+        ));
+
+        let tagged = &json["event"];
+        assert_eq!(tagged["type"], "acceptance_finalize_failed");
+        assert_eq!(tagged["data"]["brief_id"], "brief-42");
+        assert_eq!(tagged["data"]["target_branch"], "main");
+        assert_eq!(
+            tagged["data"]["head_commit_sha"], "c41031e",
+            "the recovery card needs the integration commit that could not land"
+        );
+        assert!(tagged["data"]["reason"]
+            .as_str()
+            .expect("a reason")
+            .contains("merge conflict"));
+    }
+
+    /// The console's WSL banner has a producer once this frame exists (`docs/adr/0008` §3).
+    #[test]
+    fn wsl_mount_warning_carries_every_banner_field() {
+        let json = round_trip(&event_envelope(
+            5,
+            WorkerEvent::WslMountWarning(WslMountWarningEvent {
+                code: "wsl_mnt_9p_path".to_string(),
+                repo_path: "<REPO_ROOT>".to_string(),
+                mount_root: "/mnt/c".to_string(),
+                drive_letter: "c".to_string(),
+                wsl_kernel: true,
+                message: "a 9p mount cannot lock files reliably".to_string(),
+                remediation: "clone the repository inside the Linux filesystem".to_string(),
+                detected_at_ms: 1_732_000_000_000,
+            }),
+        ));
+
+        let data = &json["event"]["data"];
+        assert_eq!(json["event"]["type"], "wsl_mount_warning");
+        assert_eq!(data["code"], "wsl_mnt_9p_path");
+        assert_eq!(data["repo_path"], "<REPO_ROOT>");
+        assert_eq!(data["mount_root"], "/mnt/c");
+        assert_eq!(data["drive_letter"], "c");
+        assert_eq!(data["wsl_kernel"], true);
+        assert!(data["message"].as_str().expect("a message").contains("9p"));
+        assert!(data["remediation"]
+            .as_str()
+            .expect("a remediation")
+            .contains("Linux filesystem"));
+        assert_eq!(data["detected_at_ms"], 1_732_000_000_000i64);
+    }
+
+    /// Two concurrent briefs may both declare `T1`, so every Stage 3 event that names a ticket is
+    /// scoped by its brief (`docs/adr/0011-…`).
+    #[test]
+    fn stage_3_events_are_scoped_by_the_brief_that_owns_the_ticket() {
+        let scoped: Vec<WorkerEvent> = sample_events()
+            .into_iter()
+            .map(|(_, event)| event)
+            .filter(|event| {
+                matches!(
+                    event,
+                    WorkerEvent::TicketStatusChanged(_)
+                        | WorkerEvent::TicketSucceeded(_)
+                        | WorkerEvent::TicketFailed(_)
+                        | WorkerEvent::HumanDecisionRequested(_)
+                        | WorkerEvent::Tier2ApprovalRequested(_)
+                )
+            })
+            .collect();
+        assert_eq!(scoped.len(), 5, "five Stage 3 events carry a ticket id");
+
+        for event in scoped {
+            let json = serde_json::to_value(&event).expect("serialise the event");
+            assert_eq!(
+                json["data"]["brief_id"],
+                "brief-42",
+                "{} must scope its ticket by brief: {json}",
+                event.event_kind()
+            );
+
+            let mut pre_upgrade = json.clone();
+            pre_upgrade["data"]
+                .as_object_mut()
+                .expect("the payload is an object")
+                .remove("brief_id");
+            let event: WorkerEvent =
+                serde_json::from_value(pre_upgrade).expect("a pre-upgrade event deserialises");
+            assert_eq!(
+                event_brief_id(&event),
+                None,
+                "an absent brief_id is None, not a deserialisation failure"
+            );
+        }
+    }
+
+    /// The blocking Tier 2 gate wakes the exact `POST /ipc/v1/tier2/gate-check` that is waiting
+    /// (`docs/adr/0013-…`), so the approval event carries the gate's own id.
+    #[test]
+    fn a_tier2_approval_request_carries_the_gate_id_that_is_waiting() {
+        let event = WorkerEvent::Tier2ApprovalRequested(Tier2ApprovalRequestedEvent {
+            brief_id: Some("brief-42".to_string()),
+            session_id: "sess-9".to_string(),
+            ticket_id: "T1".to_string(),
+            tool_name: "bash".to_string(),
+            target: "git push origin main".to_string(),
+            reason: "Tier 2 high-risk command".to_string(),
+            gate_id: Some("gate-000001".to_string()),
+        });
+
+        let json = serde_json::to_value(&event).expect("serialise the event");
+        assert_eq!(json["data"]["gate_id"], "gate-000001");
+        assert_eq!(json["data"]["brief_id"], "brief-42");
+
+        let mut pre_upgrade = json.clone();
+        let payload = pre_upgrade["data"]
+            .as_object_mut()
+            .expect("the payload is an object");
+        payload.remove("gate_id");
+        payload.remove("brief_id");
+        let event: WorkerEvent =
+            serde_json::from_value(pre_upgrade).expect("a pre-upgrade event deserialises");
+
+        let WorkerEvent::Tier2ApprovalRequested(request) = event else {
+            panic!("the tag selects the variant");
+        };
+        assert_eq!(
+            request.gate_id, None,
+            "a Worker built before the blocking gate is still a non-blocking approval"
+        );
+        assert_eq!(request.brief_id, None);
+    }
+
+    /// ADR 0007's addendum: the first dispatch carries every frozen ticket id, so the Worker can
+    /// write `expected/` once instead of guessing from the tickets it happens to be handed.
+    #[test]
+    fn a_dispatch_ticket_carries_every_frozen_ticket_id() {
+        let mut command = sample_dispatch_ticket();
+        command.all_ticket_ids = vec!["T1".to_string(), "T2".to_string(), "T3".to_string()];
+
+        let json = round_trip(&envelope(8, HubCommand::DispatchTicket(command.clone())));
+        assert_eq!(
+            json["command"]["data"]["all_ticket_ids"],
+            serde_json::json!(["T1", "T2", "T3"])
+        );
+
+        let mut pre_upgrade = json["command"].clone();
+        pre_upgrade["data"]
+            .as_object_mut()
+            .expect("the payload is an object")
+            .remove("all_ticket_ids");
+        let directive: HubCommand =
+            serde_json::from_value(pre_upgrade).expect("a pre-upgrade directive deserialises");
+        let HubCommand::DispatchTicket(directive) = directive else {
+            panic!("the tag selects the variant");
+        };
+        assert!(
+            directive.all_ticket_ids.is_empty(),
+            "a Hub built before this field existed dispatches an empty frozen set"
+        );
+    }
+
+    /// `Unmanaged · Terminal <cwd>` needs the working directory on the fleet heartbeat
+    /// (`docs/adr/0008` §5).
+    #[test]
+    fn a_heartbeat_carries_the_cwd_only_when_it_is_known() {
+        let known = WorkerEvent::AgentHeartbeat(AgentHeartbeatEvent {
+            session_id: "sess-term".to_string(),
+            managed: false,
+            state: AgentRunState::Running,
+            active_tool: None,
+            cwd: Some("<REPO_ROOT>".to_string()),
+            reported_at_ms: 1_732_000_000_000,
+        });
+        let json = serde_json::to_value(&known).expect("serialise the event");
+        assert_eq!(json["data"]["cwd"], "<REPO_ROOT>");
+
+        let unknown = WorkerEvent::AgentHeartbeat(AgentHeartbeatEvent {
+            session_id: "sess-9".to_string(),
+            managed: true,
+            state: AgentRunState::Running,
+            active_tool: Some("edit".to_string()),
+            cwd: None,
+            reported_at_ms: 1_732_000_000_000,
+        });
+        let json = serde_json::to_value(&unknown).expect("serialise the event");
+        assert!(
+            json["data"].get("cwd").is_none(),
+            "an unknown cwd is omitted rather than serialised as null: {json}"
+        );
+
+        let mut pre_upgrade =
+            serde_json::to_value(&known).expect("serialise the pre-upgrade heartbeat");
+        pre_upgrade["data"]
+            .as_object_mut()
+            .expect("the payload is an object")
+            .remove("cwd");
+        let event: WorkerEvent =
+            serde_json::from_value(pre_upgrade).expect("a pre-upgrade event deserialises");
+        let WorkerEvent::AgentHeartbeat(heartbeat) = event else {
+            panic!("the tag selects the variant");
+        };
+        assert_eq!(heartbeat.cwd, None);
+    }
+
+    /// `solution-mcp`'s `AgyCliBackend` passes this string straight to `agy --json-schema`
+    /// (`docs/adr/0012-…`), so it must be the schema of `ProposalBody` and nothing else.
+    #[test]
+    fn proposal_body_schema_json_is_the_proposal_body_schema() {
+        let rendered = proposal_body_schema_json();
+        let schema: serde_json::Value =
+            serde_json::from_str(&rendered).expect("the helper returns JSON");
+        assert_eq!(schema["title"], "ProposalBody");
+
+        let mut properties: Vec<&String> = schema["properties"]
+            .as_object()
+            .expect("ProposalBody is an object schema")
+            .keys()
+            .collect();
+        properties.sort();
+        assert_eq!(
+            properties,
+            vec![
+                "architecture_changes",
+                "assumptions",
+                "estimated_scope",
+                "interface_and_data_flow",
+                "risks_and_mitigations",
+                "understanding",
+                "ux_or_interaction_design",
+            ],
+            "the CLI backend constrains the agent to the proposal's own fields"
+        );
+        assert_eq!(
+            rendered,
+            proposal_body_schema_json(),
+            "two calls must render byte-identical schemas"
+        );
+    }
+
     #[test]
     fn worker_event_batch_carries_ack_cmd_ids_and_the_highest_seq_id() {
         let batch = WorkerEventBatch {
@@ -1323,6 +1871,7 @@ mod tests {
                 event_envelope(
                     1,
                     WorkerEvent::TicketFailed(TicketFailedEvent {
+                        brief_id: Some("brief-42".to_string()),
                         ticket_id: "T0".to_string(),
                         reason: "owned_paths boundary violated".to_string(),
                     }),
@@ -1330,6 +1879,7 @@ mod tests {
                 event_envelope(
                     2,
                     WorkerEvent::TicketFailed(TicketFailedEvent {
+                        brief_id: Some("brief-42".to_string()),
                         ticket_id: "T1".to_string(),
                         reason: "Phase A exhausted max_verify_retries".to_string(),
                     }),
@@ -1606,6 +2156,7 @@ mod tests {
                     managed: true,
                     state: AgentRunState::Running,
                     active_tool: None,
+                    cwd: None,
                     reported_at_ms: 1_732_000_000_000,
                 }),
             )],

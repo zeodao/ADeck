@@ -272,6 +272,15 @@ pub struct ComparisonReport {
     pub head_commit_sha: String,
     /// Mirrors `RequirementBrief::fast_track`.
     pub fast_track: bool,
+    /// Set when Stage 2 fell back to the Worker's proposal alone because the external proposal
+    /// never arrived.
+    ///
+    /// This is **not** fast-track mode: the Commander asked for a comparison and the external half
+    /// failed, so the round is degraded rather than exempt by design. It is what lets
+    /// [`ComparisonReport::validate`](crate::validation::ComparisonReport::validate) accept a
+    /// report with no `mcp_proposal` and therefore no external evidence lists (P0-8).
+    #[serde(default)]
+    pub degraded_single_proposal: bool,
     /// The Worker's own proposal, authored with full access to the source tree.
     pub worker_proposal: ProposalBody,
     /// The blind external proposal; absent in fast-track mode.
@@ -562,6 +571,14 @@ pub struct HumanAskIdentity {
 /// (`docs/adr/0009-a-tier2-approval-is-a-one-shot-grant.md`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Tier2ApprovalTarget {
+    /// The requirement whose ticket asked, so two concurrent briefs declaring the same
+    /// `ticket_id` never share a one-shot grant (`docs/adr/0011-…`).
+    ///
+    /// `#[serde(default, skip_serializing_if = "Option::is_none")]` for the deploy order: a
+    /// resolution persisted before this field existed still deserialises, and its grant is then
+    /// scoped by `ticket_id` alone, exactly as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brief_id: Option<String>,
     /// The ticket whose gate asked.
     pub ticket_id: String,
     /// The tool the operation belongs to, e.g. `bash` or `edit`.
@@ -765,6 +782,7 @@ mod tests {
             parent_round: Some(1),
             head_commit_sha: "c41031e".to_string(),
             fast_track,
+            degraded_single_proposal: false,
             worker_proposal: sample_proposal_body(),
             mcp_proposal: if fast_track {
                 None
@@ -1101,6 +1119,7 @@ mod tests {
                 ask_id: None,
             }),
             tier2_approval: Some(Tier2ApprovalTarget {
+                brief_id: Some("brief-42".to_string()),
                 ticket_id: "T1".to_string(),
                 tool_name: "bash".to_string(),
                 target: "git push origin main".to_string(),

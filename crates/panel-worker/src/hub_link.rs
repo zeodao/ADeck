@@ -1266,6 +1266,7 @@ mod tests {
 
     fn sample_status_event(ticket_id: &str) -> WorkerEvent {
         WorkerEvent::TicketStatusChanged(TicketStatusChangedEvent {
+            brief_id: None,
             ticket_id: ticket_id.to_string(),
             from: TicketStatus::Running,
             to: TicketStatus::Succeeded,
