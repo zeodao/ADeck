@@ -49,6 +49,7 @@ import type { AcceptanceBundle, AttentionCard, VerifyReport } from "../api/clien
 import type { PanelClient } from "../api/client";
 import type { TicketResponse } from "../api/hub_rest";
 import type { PanelState } from "../api/sse_store";
+import { selectOpenCards } from "../api/sse_store";
 import { messageOf } from "../lib/format";
 
 /**
@@ -436,12 +437,10 @@ export function ticketStatusLabel(status: TicketResponse["status"]): string {
 
 /** The newest open `Stage4SignOff` card of `briefId`, when the Hub has offered one. */
 function signOffCardFor(state: PanelState, briefId: string | undefined): AttentionCard | undefined {
-  return Object.values(state.attentionCardsById)
+  return selectOpenCards(state)
     .filter(
       (card) =>
-        card.kind === "stage4_sign_off" &&
-        (briefId === undefined || card.brief_id === briefId) &&
-        card.status === "open",
+        card.kind === "stage4_sign_off" && (briefId === undefined || card.brief_id === briefId),
     )
     .sort((a, b) => b.created_at_ms - a.created_at_ms)[0];
 }

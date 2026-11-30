@@ -45,6 +45,7 @@ import type { AcceptanceBundle } from "./api/client";
 import type { SessionResponse } from "./api/hub_rest";
 import { SseStore } from "./api/sse_store";
 import type { PanelState } from "./api/sse_store";
+import { selectOpenCards } from "./api/sse_store";
 import { messageOf } from "./lib/format";
 import { usePanelState } from "./lib/use_panel_state";
 import { AttentionInbox } from "./views/AttentionInbox";
@@ -192,10 +193,11 @@ export function App({ client, store, now, clipboard }: AppProps): ReactElement {
 
   // The Stage 4 bundle is a REST read, not a frame (`panel_hub::web_api::acceptance_bundle_route`):
   // it is fetched once for the requirement on screen, and only when a sign-off card is actually open.
+  // "Open" is `selectOpenCards`'s rule, the same one the inbox renders.
   const signOffOffered =
     state !== null &&
-    Object.values(state.attentionCardsById).some(
-      (card) => card.kind === "stage4_sign_off" && card.brief_id === briefId && card.status === "open",
+    selectOpenCards(state).some(
+      (card) => card.kind === "stage4_sign_off" && card.brief_id === briefId,
     );
   useEffect(() => {
     setBundle(null);

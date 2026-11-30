@@ -39,7 +39,8 @@ export const SHELL_TOOL_NAMES = ["bash", "shell", "exec", "run_command"] as cons
  *
  * They are deliberately the same substrings: the bridge decides only *whether to ask*, and the
  * Worker decides what the answer is, so a drift here would show up as a command that is silently
- * never gated. Substring matching is what the Worker's policy does, so it is what the bridge does.
+ * never gated. The Worker's policy matches substrings of the command in [`normalizeCommand`]'s form,
+ * so that is the form this list is matched against.
  */
 export const HIGH_RISK_COMMAND_PATTERNS = [
   // Commander approval required.
@@ -72,9 +73,51 @@ export interface ToolCallGuardOptions {
   readonly client?: IpcTransport;
 }
 
-/** True when `command` matches the Tier 2 pattern list. */
+/**
+ * A run of Unicode `White_Space` characters — the set Rust's `char::is_whitespace` (and so
+ * `str::split_whitespace`) splits on, spelled out so the two normal forms cannot differ on an exotic
+ * space: JavaScript's `\s` also matches `\uFEFF`, which Rust does not.
+ */
+const WHITESPACE_RUN = /[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+/u;
+
+/**
+ * A command line in the form the Tier 2 gate compares patterns against.
+ *
+ * This is a line-for-line mirror of `local_ipc::normalize_command`, and the test beside it asserts
+ * the same fixture table that function's test asserts. The bridge asks and the Worker answers, so a
+ * spelling the bridge does not recognise is a command that runs with no card at all: `git  push`,
+ * `git\tpush`, `git\ push` and `git "push"` must all be `git push` here too.
+ *
+ * Shell quoting is dropped — quote characters and backslashes, a backslash-escaped space staying a
+ * space — and every whitespace run collapses to one space. That can only widen the match (a quoted
+ * `'rm -rf /'` inside an `echo` is gated too), which is the fail-closed direction for a hook whose
+ * whole job is to ask before a command runs.
+ */
+export function normalizeCommand(command: string): string {
+  const unquoted: string[] = [];
+  let escaped = false;
+  for (const character of command) {
+    if (escaped) {
+      unquoted.push(character);
+      escaped = false;
+      continue;
+    }
+    if (character === "\\") {
+      escaped = true;
+      continue;
+    }
+    if (character === '"' || character === "'") {
+      continue;
+    }
+    unquoted.push(character);
+  }
+  return unquoted.join("").split(WHITESPACE_RUN).filter((word) => word.length > 0).join(" ");
+}
+
+/** True when `command` matches the Tier 2 pattern list, in the gate's normal form. */
 export function isHighRiskBashCommand(command: string): boolean {
-  return HIGH_RISK_COMMAND_PATTERNS.some((pattern) => command.includes(pattern));
+  const normalized = normalizeCommand(command);
+  return HIGH_RISK_COMMAND_PATTERNS.some((pattern) => normalized.includes(pattern));
 }
 
 /** The `tool_call` handler `pi.on("tool_call", …)` registers. */

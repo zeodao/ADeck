@@ -165,8 +165,28 @@ describe("FleetMonitor", () => {
     expect(within(row).getByTestId("session-tag")).toHaveTextContent("Managed · Worktree T1");
   });
 
-  test("a managed session inside Stage 2 is bound to its proposal round", async () => {
-    const roundCard = attentionCard({
+  // "Open" is one rule (`sse_store::isOpenCard`, through `selectOpenCards`), so the fleet binding
+  // cannot read a card as binding evidence while the Attention Inbox omits it. The Hub's projection
+  // only carries `Open` cards; this is the store holding a status the inbox would not render.
+  test("a card that is not open does not bind a session to its ticket", async () => {
+    const resolved = attentionCard({
+      card_id: "card-resolved",
+      kind: "stage3_blocked_question",
+      ticket_id: "T1",
+      status: "resolved",
+      answer_to: { session_id: "sess-T1", ask_id: "ask-000007" },
+      question: "The integration branch conflicts with T2 — rebase or merge?",
+    });
+    const { store } = await live(scriptedHub([resolved]), [managedHeartbeat]);
+
+    renderMonitor(store);
+
+    const row = screen.getByTestId("session-sess-T1");
+    expect(within(row).getByTestId("session-tag")).toHaveTextContent(/^Managed$/);
+    expect(within(row).getByTestId("session-binding")).toHaveTextContent("—");
+  });
+
+  test("a managed session inside Stage 2 is bound to its proposal round", async () => {    const roundCard = attentionCard({
       card_id: "card-round",
       kind: "stage2_spec_gate",
       proposal_round: 2,

@@ -1689,7 +1689,16 @@ enum ResolveRoute {
     Stage2,
     /// A `Stage4SignOff` choice: land the integration branch.
     Finalize,
-    /// Anything else: record the answer and hand it to the Worker as a `DecisionReply`.
+    /// Anything else: record the answer — and reply to the Worker only when the card carries an ask.
+    ///
+    /// A `Tier2ApprovalGate` card routes here too, and it is the exception the wording above has to
+    /// keep in view: it registered no `/ipc/v1/human/ask`, so [`TicketScheduler::reply_to_worker`]
+    /// sends it **no** `DecisionReply` (one naming its session would answer an unrelated question).
+    /// The Escalation Resume is its delivery path, and the approved operation on it is what the
+    /// Worker turns into a one-shot grant
+    /// (`docs/adr/0009-a-tier2-approval-is-a-one-shot-grant.md`). No behaviour is wrong today; the
+    /// distinction is written down because re-adding a reply for this kind is the misaddressed
+    /// answer that ADR forbids.
     DecisionReply,
 }
 
@@ -1716,15 +1725,15 @@ fn resolve_route(card: &AttentionCard, option_id: &str) -> ResolveRoute {
 ///
 /// This is the *routability* half of the Quick Batch eligibility rule, and it is the same routing
 /// rule the single-card path uses: a batch is one transaction, so it can only carry decisions whose
-/// whole effect is "record the answer, reply to the Worker". A Stage 2 option advances the round, and
-/// a Stage 4 option lands a branch — both are individual decisions, so neither is ever offered as a
-/// batch member.
+/// whole effect is "record the answer" — decisions that neither advance a Stage 2 round nor land a
+/// Stage 4 branch. A Stage 2 option advances the round, and a Stage 4 option lands a branch, so
+/// neither is ever offered as a batch member.
 ///
-/// The other half is `attention_ranker::quick_batches`, which is what actually keeps a Tier 2 card
-/// out of a batch (`card.tier != AttentionTier::TierOne`, `GLOSSARY.md` §5: a high-risk operation is
-/// reviewed on its own) and drops a group with a single member. This predicate says yes to a Tier 2
-/// card whose options are all plain answers; the ranker is why such a card still reaches the
-/// Commander alone.
+/// A `Tier2ApprovalGate` card passes this predicate — its options are plain answers — and is kept
+/// out of every batch by the second half of the rule, `attention_ranker::quick_batches`
+/// (`card.tier != AttentionTier::TierOne`, `GLOSSARY.md` §5: a high-risk operation is reviewed on its
+/// own), which also drops a group of one. That is also why a batch never has to deal with the
+/// `DecisionReply` exception: a Tier 2 card is resolved on its own and resumed, not replied to.
 fn is_batchable(card: &AttentionCard) -> bool {
     card.options
         .iter()

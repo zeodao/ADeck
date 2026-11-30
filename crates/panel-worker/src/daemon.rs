@@ -615,6 +615,11 @@ impl Daemon {
                     // so it goes to the gate's ledger and never to the ask inbox — delivering it
                     // there would answer whichever `/ipc/v1/human/ask` that session happens to have
                     // open (`docs/adr/0009-a-tier2-approval-is-a-one-shot-grant.md`).
+                    //
+                    // Unreachable from the shipped Hub, deliberately kept: `reply_to_worker` sends
+                    // no `DecisionReply` for a `Tier2ApprovalGate` card and such a card cannot join
+                    // a Quick Batch, so an approval always travels on the Escalation Resume. This
+                    // arm is what keeps a reply that ever did carry one out of the ask inbox.
                     if resolution.tier2_approval.is_some() {
                         self.grant_tier2_approval(Some(&resolution));
                         continue;
@@ -1677,6 +1682,12 @@ mod tests {
     /// A `DecisionReply` that carries an approval is the grant, not an answer: a Tier 2 card has no
     /// ask waiter, so delivering it to the session's oldest open `/ipc/v1/human/ask` would answer
     /// somebody else's question (`docs/adr/0009-a-tier2-approval-is-a-one-shot-grant.md`).
+    ///
+    /// Defence in depth, not a production path: the shipped Hub sends no `DecisionReply` for a
+    /// `Tier2ApprovalGate` card at all (`TicketScheduler::reply_to_worker` returns early for that
+    /// kind) and a Tier 2 card can never enter a Quick Batch, so the approval always arrives on the
+    /// Escalation Resume. The arm is kept because a Hub that did reply would otherwise deliver a
+    /// Commander's approval into an unrelated ask; this test is what pins that down.
     #[tokio::test]
     async fn a_tier2_approval_on_a_reply_arms_the_gate_and_answers_no_ask() {
         let dir = tempfile::tempdir().expect("temp dir");

@@ -22,6 +22,10 @@
  * `Managed · Worktree T1` or `Managed · Stage 2 round 2`. A session with no open ask is simply
  * `Managed`: nothing claims a binding it cannot prove.
  *
+ * "Open" is [`selectOpenCards`]'s answer, not this view's: the binding reads the same selector the
+ * Attention Inbox renders, so a card that is not waiting for the Commander cannot bind a row here
+ * while being absent there.
+ *
  * # Two inputs with no channel yet
  *
  * * **Feedback and abort.** The Hub's console island has no route for either — its worker-facing
@@ -49,7 +53,7 @@ import type { ReactElement } from "react";
 
 import type { AgentHeartbeatEvent } from "../api/client";
 import type { PanelState } from "../api/sse_store";
-import { selectAgentFleet } from "../api/sse_store";
+import { selectAgentFleet, selectOpenCards } from "../api/sse_store";
 import { formatHeartbeatAge } from "../lib/format";
 
 /**
@@ -345,11 +349,12 @@ export interface SessionBinding {
  * `AttentionCard.answer_to` is the Agent Ask Identity (`GLOSSARY.md` §5): the Hub stores which
  * session asked, so an open card is proof of the ticket or the Stage 2 round the session is on. When
  * a session has several open asks the oldest wins, and a session with none is left unbound rather
- * than guessed at.
+ * than guessed at. The cards are `selectOpenCards(state)`'s, so "open" means here exactly what it
+ * means in the Attention Inbox rather than a second definition kept in step by hand.
  */
 export function sessionBindings(state: PanelState): Record<string, SessionBinding> {
   const bindings: Record<string, SessionBinding> = {};
-  const cards = Object.values(state.attentionCardsById).sort((a, b) => a.created_at_ms - b.created_at_ms);
+  const cards = selectOpenCards(state).sort((a, b) => a.created_at_ms - b.created_at_ms);
   for (const card of cards) {
     const sessionId = card.answer_to?.session_id;
     if (sessionId === undefined || bindings[sessionId] !== undefined) continue;

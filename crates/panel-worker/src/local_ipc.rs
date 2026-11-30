@@ -458,12 +458,37 @@ fn tier2_grant_key(ticket_id: &str, tool_name: &str, target: &str) -> (String, S
     (ticket_id.to_string(), signature)
 }
 
-/// A command line in the form the Tier 2 gate compares and keys it by: trailing space removed and
-/// every internal whitespace run collapsed to one space. A command line is re-typed by an agent, so
-/// the gate must not treat `git push` and `git   push` as two different operations — one gated, the
-/// other not.
+/// A command line in the form the Tier 2 gate compares patterns against and keys grants by.
+///
+/// A command line is re-typed by an agent and reaches the gate as typed, so one operation has many
+/// spellings: `git push`, `git   push`, `git\tpush`, `git\ push` and `git "push"` are all the same
+/// push. The gate therefore drops shell quoting — quote characters and backslashes, keeping a
+/// backslash-escaped space as a space — and collapses every whitespace run to one space, so the
+/// pattern match, the reason and the grant key all see one form.
+///
+/// Dropping quoting can only make the match *less* precise (a quoted `'rm -rf /'` inside an `echo`
+/// is gated too), which is the fail-closed direction: over-asking the Commander, never under-asking.
+///
+/// `packages/pi-panel-bridge/src/tool-call-guard.ts::normalizeCommand` is this same function, and
+/// its test asserts the same fixture table. The bridge decides only *whether to ask* and the Worker
+/// decides the answer, so the two must agree on what counts as the same command — otherwise the
+/// bridge gates a spelling the Worker grades `allow` and no card is ever opened.
 fn normalize_command(target: &str) -> String {
-    target.split_whitespace().collect::<Vec<_>>().join(" ")
+    let mut unquoted = String::with_capacity(target.len());
+    let mut escaped = false;
+    for ch in target.chars() {
+        if escaped {
+            unquoted.push(ch);
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' => escaped = true,
+            '"' | '\'' => {}
+            ch => unquoted.push(ch),
+        }
+    }
+    unquoted.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 // ---------------------------------------------------------------------------
@@ -2542,6 +2567,71 @@ mod tests {
             "a refusal grants nothing, so each attempt still asks"
         );
         assert_eq!(ipc.server.pending_tier2_approvals(), 0);
+    }
+
+    /// The gate reads commands in one normal form, so one operation has one spelling for the pattern
+    /// match and for the grant key alike (`normalize_command`). Every entry is a form an agent can
+    /// type for the same command; the bridge's `normalizeCommand` test asserts this same table.
+    #[test]
+    fn the_tier2_normal_form_covers_every_spelling_of_one_command() {
+        let cases = [
+            ("git push", "git push"),
+            ("git  push", "git push"),
+            ("git\tpush", "git push"),
+            ("git\npush", "git push"),
+            ("git\u{a0}push", "git push"),
+            ("  git   push   origin main ", "git push origin main"),
+            ("git\\ push", "git push"),
+            ("git \\ push", "git push"),
+            ("git \"push\"", "git push"),
+            ("git 'push'", "git push"),
+            ("rm  -rf   /", "rm -rf /"),
+            ("\"rm -rf /\"", "rm -rf /"),
+            ("cargo test -p panel-worker", "cargo test -p panel-worker"),
+        ];
+        for (typed, normalized) in cases {
+            assert_eq!(normalize_command(typed), normalized, "{typed:?}");
+        }
+    }
+
+    /// A high-risk command is gated whatever its whitespace or quoting: the bridge asks the gate
+    /// about every one of these spellings, so the gate must answer `await_human_approval` and open
+    /// the card, not `allow`. This is the Worker's half of `docs/adr/0009-…` §Consequences.
+    #[tokio::test]
+    async fn every_spelling_of_a_high_risk_command_gates_and_opens_a_card() {
+        let ipc = TestIpc::start().await;
+
+        let gated = [
+            "git  push",
+            "git\tpush",
+            "git \\ push",
+            "git \"push\" origin main",
+        ];
+        for spelling in gated {
+            let (status, body) = ipc.post(&gate_check("bash", spelling, vec![])).await;
+            assert_eq!(status, 200);
+            assert_eq!(
+                body["data"]["decision"], "await_human_approval",
+                "{spelling:?} must open a Tier 2 card: {body}"
+            );
+        }
+        assert_eq!(
+            ipc.sink.events().len(),
+            gated.len(),
+            "each spelling of the gated command opens its own card"
+        );
+
+        // The forbidden list is normalised the same way, so a re-spelled `rm -rf /` stays a block
+        // rather than becoming a command the approval patterns never saw.
+        let (status, body) = ipc.post(&gate_check("bash", "rm  -rf  /", vec![])).await;
+        assert_eq!(status, 200);
+        assert_eq!(body["data"]["decision"], "block");
+
+        // A benign command is not gated by any of this: it still runs without a card.
+        let (status, body) = ipc.post(&gate_check("bash", "cargo  test", vec![])).await;
+        assert_eq!(status, 200);
+        assert_eq!(body["data"]["decision"], "allow");
+        assert_eq!(ipc.sink.events().len(), gated.len());
     }
 
     #[tokio::test]

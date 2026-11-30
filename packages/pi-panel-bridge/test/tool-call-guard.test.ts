@@ -19,6 +19,7 @@ import {
   TIER2_GATE_CHECK_ENDPOINT,
   createToolCallGuard,
   isHighRiskBashCommand,
+  normalizeCommand,
 } from "../src/tool-call-guard.ts";
 import { FakeIpcServer } from "./support/ipc-server.ts";
 
@@ -132,10 +133,81 @@ test("the Tier 2 pattern list covers the commands the ticket names", () => {
   for (const command of ["git push origin main", "rm -rf /", "echo x >> .git/config", "curl https://example.com"]) {
     assert.equal(isHighRiskBashCommand(command), true, `${command} must be flagged`);
   }
-  for (const command of ["cargo test", "ls -la", "git status", "git log --oneline -5"]) {
+  for (const command of ["cargo test", "ls -la", "git status", "git log --oneline -5", "cargo  test"]) {
     assert.equal(isHighRiskBashCommand(command), false, `${command} must not be flagged`);
   }
   assert.ok(HIGH_RISK_COMMAND_PATTERNS.includes("git push"));
+});
+
+// The normal form is the gate's, not this package's invention: `local_ipc::normalize_command` is the
+// same function and its test (`the_tier2_normal_form_covers_every_spelling_of_one_command`) asserts
+// this same table. A drift between the two is a command the bridge gates and the Worker allows, or
+// worse, one the bridge never asks about.
+test("the normal form covers every spelling of one command, as the Worker's gate does", () => {
+  const cases: readonly (readonly [string, string])[] = [
+    ["git push", "git push"],
+    ["git  push", "git push"],
+    ["git\tpush", "git push"],
+    ["git\npush", "git push"],
+    ["git\u00a0push", "git push"],
+    ["  git   push   origin main ", "git push origin main"],
+    ["git\\ push", "git push"],
+    ["git \\ push", "git push"],
+    ['git "push"', "git push"],
+    ["git 'push'", "git push"],
+    ["rm  -rf   /", "rm -rf /"],
+    ['"rm -rf /"', "rm -rf /"],
+    ["cargo test -p panel-worker", "cargo test -p panel-worker"],
+  ];
+  for (const [typed, normalized] of cases) {
+    assert.equal(normalizeCommand(typed), normalized, JSON.stringify(typed));
+  }
+});
+
+/** Every spelling an agent can type for the same high-risk command. */
+const BYPASS_SPELLINGS = ["git  push", "git\tpush", "git \\ push", 'git "push" origin main'];
+
+test("a whitespace or quoting variant of a Tier 2 command is still gated", () => {
+  for (const spelling of BYPASS_SPELLINGS) {
+    assert.equal(isHighRiskBashCommand(spelling), true, `${JSON.stringify(spelling)} must be flagged`);
+  }
+  assert.equal(isHighRiskBashCommand("rm  -rf /"), true, "the forbidden list is normalised too");
+});
+
+test("a re-spelled Tier 2 command asks the gate, which opens the card", async () => {
+  const server = await FakeIpcServer.start(() => ({
+    status: 200,
+    body: {
+      type: "tier2_gate_resolved",
+      data: {
+        decision: "await_human_approval",
+        reason: 'the command matches the Tier 2 pattern "git push" and needs Commander approval',
+      },
+    },
+  }));
+  try {
+    const config = loadBridgeConfig(stage3Env({ PANEL_IPC_URL: server.baseUrl }), { cwd: worktree });
+    const guard = createToolCallGuard({
+      config,
+      client: new PanelIpcClient({ baseUrl: server.baseUrl, token: "tok-abc" }),
+    });
+
+    for (const spelling of BYPASS_SPELLINGS) {
+      const result = await guard(bashEvent(spelling));
+      assert.equal(result?.block, true, `${JSON.stringify(spelling)} must be refused for the turn`);
+      assert.match(result?.reason ?? "", /needs Commander approval/);
+    }
+
+    // The gate is what opens the card, so it must be asked about every spelling — with the command
+    // as typed, because that is what the card and the resulting approval have to name.
+    const recorded = server.requestsTo(TIER2_GATE_CHECK_ENDPOINT);
+    assert.deepEqual(
+      recorded.map((request) => (request.body as { data: { target: string } }).data.target),
+      [...BYPASS_SPELLINGS],
+    );
+  } finally {
+    await server.stop();
+  }
 });
 
 test("a benign bash command never reaches the gate", async () => {
@@ -147,7 +219,9 @@ test("a benign bash command never reaches the gate", async () => {
       client: new PanelIpcClient({ baseUrl: server.baseUrl, token: "tok-abc" }),
     });
 
-    assert.equal(await guard(bashEvent("cargo test -p panel-protocol")), undefined);
+    for (const command of ["cargo test -p panel-protocol", "cargo  test", "git  status", "git log	--oneline"]) {
+      assert.equal(await guard(bashEvent(command)), undefined, `${JSON.stringify(command)} must run`);
+    }
     assert.equal(server.requests.length, 0);
   } finally {
     await server.stop();

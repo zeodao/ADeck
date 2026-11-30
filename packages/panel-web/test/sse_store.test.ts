@@ -7,7 +7,7 @@ import { describe, expect, test } from "vitest";
 
 import { PanelClient } from "../src/api/client";
 import type { PanelState } from "../src/api/sse_store";
-import { SseStore, selectOpenCards } from "../src/api/sse_store";
+import { SseStore, isOpenCard, selectOpenCards } from "../src/api/sse_store";
 import {
   MockEventSourceFactory,
   MockHub,
@@ -502,17 +502,22 @@ describe("SseStore", () => {
     ]);
   });
 
-  // The status filter belongs to the selector, not to every view that reads it: a snapshot read can
-  // hand the store a card the Hub no longer calls open, and "open only" must mean one thing.
-  test("the open-card selector drops a card the store still holds as resolved", async () => {
+  // The status filter belongs to the selector, not to every view that reads it. The Hub's inbox
+  // projection only carries `Open` cards (`db::open_attention_cards` binds `status = Open`), so this
+  // is the store holding a status the projection would not have sent — and "open only" must mean one
+  // thing to the inbox, the fleet binding and the sign-off offer alike (`isOpenCard`).
+  test("the open-card rule is one predicate, and it drops a card the store holds as resolved", async () => {
     const { streams, state } = await live();
 
+    const resolved = attentionCard({ card_id: "card-9", status: "resolved", priority_score: 99 });
     stream(streams).emit("attention_card_created", {
       type: "attention_card_created",
-      data: { card: attentionCard({ card_id: "card-9", status: "resolved", priority_score: 99 }) },
+      data: { card: resolved },
     });
 
     expect(Object.keys(state().attentionCardsById)).toContain("card-9");
     expect(selectOpenCards(state()).map((card) => card.card_id)).not.toContain("card-9");
+    expect(isOpenCard(resolved)).toBe(false);
+    expect(isOpenCard(attentionCard({ status: "open" }))).toBe(true);
   });
 });

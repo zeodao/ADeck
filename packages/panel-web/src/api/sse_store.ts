@@ -361,17 +361,31 @@ export class SseStore {
 // ---------------------------------------------------------------------------
 
 /**
+ * True when `card` is still waiting for the Commander.
+ *
+ * This is the console's one statement of what "open" means, and every view asks it through
+ * [`selectOpenCards`] rather than re-deciding for itself. The Hub's inbox projection only ever
+ * carries `Open` cards (`db::open_attention_cards` binds `status = Open`) and the store deletes an
+ * entry on its `attention_card_resolved` / `attention_card_superseded` frame, so a card held here is
+ * open in practice as well as in name. The predicate is stated once anyway: a rule three views keep
+ * in step by hand is a rule that drifts, and a frame that ever did carry a status must not silently
+ * change what the inbox, the fleet binding and the sign-off offer each render.
+ */
+export function isOpenCard(card: AttentionCard): boolean {
+  return card.status === "open";
+}
+
+/**
  * The **open** cards only, in the Hub's inbox order: descending `priority_score`, then the card that
  * has waited longest, then the identifier (`attention_ranker::AttentionRanker::rank`).
  *
- * The status filter is part of the selector and not of each view: `attention_card_resolved` and
- * `attention_card_superseded` delete the entry, but a snapshot read can hold any status, and a rule
- * two files have to keep in step is a rule that drifts. A view that wants one brief's cards filters
- * by `brief_id` on top of this; it never re-decides what "open" means.
+ * The status filter is part of the selector and not of each view ([`isOpenCard`]): a view that wants
+ * one brief's cards, one kind of card or one session's binding filters on top of this; it never
+ * re-decides what "open" means.
  */
 export function selectOpenCards(state: PanelState): AttentionCard[] {
   return Object.values(state.attentionCardsById)
-    .filter((card) => card.status === "open")
+    .filter(isOpenCard)
     .sort(
       (a, b) =>
         b.priority_score - a.priority_score ||
