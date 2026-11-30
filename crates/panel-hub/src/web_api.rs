@@ -4432,8 +4432,12 @@ mod tests {
 
         h.resolve_option(&card_id, CARD_OPTION_TIER2_APPROVE).await;
         assert_eq!(h.ticket_status("T1").await, "running");
+        // One long-poll cycle. The re-dispatch is a single in-flight directive, so both views below
+        // describe what that *same* poll was handed: the Hub does not hand an in-flight command out
+        // twice (`worker_gateway::deliver_pending`).
+        let polled = h.poll().await;
         assert_eq!(
-            h.polled_tickets().await,
+            Harness::dispatched(&polled),
             vec![("T1".to_string(), HEAD_COMMIT.to_string())],
             "the answered escalation re-dispatches the ticket, so a session that already ended is \
              replaced instead of leaving the row `Running` with no agent behind it"
@@ -4442,7 +4446,7 @@ mod tests {
         // And the directive carries the answer: the session it starts is a *replacement* for the one
         // that asked, so it must learn the decision instead of raising the same question again
         // (`docs/adr/0006-…`, `panel_worker::verify_loop::stage3_resume_prompt`).
-        let resumed = h.polled_resumes().await;
+        let resumed = Harness::resumed(&polled);
         assert_eq!(resumed.len(), 1, "{resumed:?}");
         assert_eq!(resumed[0].0, "T1");
         let answer = resumed[0]

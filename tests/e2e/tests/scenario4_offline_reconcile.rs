@@ -12,13 +12,15 @@
 //! `(worker_id, seq_id)`, and no state transition is lost or duplicated — by replaying the captured
 //! batch a second time and requiring the Hub to ignore every event in it.
 //!
-//! "No duplicate command" is asserted from **both ends**, because the harness absorbs duplicates: the
-//! Hub hands the same `DispatchExplore` out on every poll until its ack leaves, and this suite's drive
-//! loop does not execute a `cmd_id` it has already run (deviation 1 of `tests/e2e/README.md`). So the
-//! scenario counts the Hub's own poll answers — the tap buffers them — to show the directive really
-//! was delivered more than once, and then asserts the *effects* are singular (one explore session, one
-//! submission, one completed event, one round). Removing the absorption fails the effect assertions;
-//! removing the Hub's re-delivery fails the delivery assertion. Neither half is self-reported.
+//! "No duplicate command" is asserted from **both ends**: the Hub hands a directive out exactly once
+//! (`worker_gateway::deliver_pending` stamps `dispatched_at_ms`, so only reconcile makes it pending
+//! again), and this suite's drive loop still refuses to execute a `cmd_id` it has already run
+//! (deviation 1 of `tests/e2e/README.md`). So the scenario counts the Hub's own poll answers — the tap
+//! buffers them — to show the directive was delivered exactly once, and then asserts the *effects* are
+//! singular (one explore session, one submission, one completed event, one round), so neither half is
+//! self-reported. Before the P0-5 fix the same wire count was `> 1`, because the Hub re-delivered every
+//! unacked directive on each poll; the harness's executed-set is what absorbed it then, and it stays as
+//! defence in depth.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -262,12 +264,15 @@ async fn a_severed_link_buffers_events_and_replays_them_exactly_once() {
         "the brief is still on its first Stage 2 round: {round}"
     );
 
-    // -- the Hub delivered the directive more than once, and it ran once ----
+    // -- the Hub handed the directive out exactly once, and it ran once ----------
     //
-    // The first half is the Hub's own behaviour, read off the wire: an unacknowledged directive is
-    // handed out on every poll (an ack only leaves on a batch that carries an event, and nothing was
-    // uploaded while the round was held). If this count were 1, "no duplicate command" would be
-    // vacuously true and the absorption below would be untested.
+    // The first half is the Hub's own behaviour, read off the wire: a directive becomes *in flight* the
+    // moment a poll returns it (`dispatched_at_ms`), and only reconcile — which this round never
+    // needed — puts it back in the pending set. So an unacked directive appears in exactly one poll
+    // answer. The count is what used to be `> 1` (the P0-5 redelivery defect, recorded as Finding 1 of
+    // this suite's README): before the fix the same `DispatchExplore` was handed out on every poll for
+    // the whole round, and a real `Daemon::execute` spawned a second `ExploreCompareRunner` on the same
+    // `stage2-ro-r<n>` snapshot path.
     let deliveries = directive_deliveries(&stack);
     let explore: Vec<&usize> = deliveries
         .iter()
@@ -279,15 +284,16 @@ async fn a_severed_link_buffers_events_and_replays_them_exactly_once() {
         1,
         "one explore directive existed for the round: {deliveries:?}"
     );
-    assert!(
-        *explore[0] > 1,
-        "the Hub re-delivers an unacknowledged directive, so the duplicate the harness absorbs really \
-         exists: {deliveries:?}. If the Hub ever stops re-delivering, this probe is obsolete rather \
-         than broken — retire it together with deviation 1 of tests/e2e/README.md."
+    assert_eq!(
+        *explore[0],
+        1,
+        "the Hub hands an unacked directive out exactly once; a second delivery is what re-ran the \
+         round on the snapshot path: {deliveries:?}"
     );
-    // The second half is the consequences, and none of it is the harness's executed set: a duplicate
-    // execution would spawn a second explore session (on the same deterministic snapshot path, which
-    // is why the product's own re-delivery is a defect) and submit a second time.
+    // The second half is the consequences: the directive the Hub handed out once produced one
+    // session, one submission and one completed round. A duplicate execution would spawn a second
+    // explore session on the same deterministic snapshot path and submit a second time, which is what
+    // the P0-5 redelivery defect did.
     let sessions: Vec<SessionStart> = read_records(&stack.agent_state(), "sessions");
     let explore_sessions = sessions
         .iter()
@@ -295,16 +301,13 @@ async fn a_severed_link_buffers_events_and_replays_them_exactly_once() {
         .count();
     assert_eq!(
         explore_sessions, 1,
-        "the re-delivered directive executed once: a second execution spawns a second explore session"
+        "the directive executed once: a second execution spawns a second explore session"
     );
     let explore_submissions = read_records::<SubmissionRecord>(&stack.agent_state(), "submissions")
         .iter()
         .filter(|record| record.endpoint == "/ipc/v1/stage2/submit-explore")
         .count();
-    assert_eq!(
-        explore_submissions, 1,
-        "the re-delivered directive submitted once"
-    );
+    assert_eq!(explore_submissions, 1, "the directive submitted once");
 
     // -- replaying the captured batch is a no-op --------------------------
     let worker_client = WorkerClient::new(&stack.hub);

@@ -45,6 +45,13 @@ const NODE_TOKEN_PREFIX: &str = "node_";
 /// Bytes of entropy behind a session token, a CSRF token or a `Node Token`.
 const CREDENTIAL_ENTROPY_BYTES: usize = 32;
 
+/// How often `workers.last_seen_at_ms` is allowed to be written, in milliseconds.
+///
+/// Liveness is a diagnostic, and every Worker request would otherwise take SQLite's single write
+/// lock to record a timestamp nothing reads at millisecond resolution — with a poll per Worker every
+/// 25 s that is a write per Worker per poll, contending with the ingest and outbox writes.
+pub const WORKER_LIVENESS_THROTTLE_MS: i64 = 10_000;
+
 /// The session cookie's attributes.
 ///
 /// `Secure` is unconditional: the ticket's criterion is that a Web session cookie is always
@@ -65,11 +72,16 @@ pub enum ClientAddressSource {
     /// cannot be observed simply contributes no per-address key.
     #[default]
     Peer,
-    /// Behind a reverse proxy that *rewrites* `X-Forwarded-For`: trust its first hop, falling
-    /// back to the peer address when the header is absent.
+    /// Behind a *single* trusted reverse proxy: read the **rightmost** `X-Forwarded-For` entry, i.e.
+    /// the address that proxy reports it saw, falling back to the peer address when the header is
+    /// absent.
     ///
-    /// Only correct when the proxy overwrites (not appends to) the header; otherwise a client can
-    /// choose its own limiter bucket.
+    /// The rightmost entry is the only one a client cannot forge: the proxy appends what it observed
+    /// to the end of whatever the client sent, so the leftmost entries are the client's own claim. A
+    /// limiter that trusted the leftmost value would let an attacker choose its own bucket on every
+    /// request. Reading the rightmost is only sound for exactly one trusted hop — behind two proxies
+    /// the rightmost entry is the *inner* proxy's address, which is still unspoofable but collides
+    /// every client into one bucket.
     TrustedProxy,
 }
 
@@ -85,6 +97,12 @@ pub struct AuthConfig {
     pub login_failure_threshold: u32,
     /// Sliding window the failure counter is measured over, in milliseconds.
     pub login_failure_window_ms: i64,
+    /// How many distinct `(username, client address)` keys the failure window may hold.
+    ///
+    /// Both axes are client-supplied, so an attacker can mint keys at will; the cap is what keeps the
+    /// limiter's own memory bounded (the oldest key is evicted when it is reached). Sized for far more
+    /// clients than one Hub serves rather than for the memory it saves.
+    pub login_failure_capacity: usize,
     /// Where the per-client limiter key comes from.
     pub client_address_source: ClientAddressSource,
 }
@@ -96,25 +114,42 @@ impl Default for AuthConfig {
             session_ttl_ms: 12 * 60 * 60 * 1_000,
             login_failure_threshold: 5,
             login_failure_window_ms: 15 * 60 * 1_000,
+            login_failure_capacity: 4_096,
             client_address_source: ClientAddressSource::Peer,
         }
     }
 }
 
 /// The sliding-window login-failure counter shared by all requests.
+///
+/// Two properties make it safe under concurrency, because the check and the record used to be two
+/// separate lock acquisitions with an `await` (the password verification) between them, so a burst of
+/// parallel attempts all passed the check before any of them recorded a failure:
+///
+/// * [`FailureWindow::reserve`] performs the check **and** the record in one call, so an attempt
+///   occupies its slot before the expensive verification runs and the (threshold + 1)-th attempt can
+///   never reach it;
+/// * the map is bounded by `capacity`, evicting the oldest keys first. Every key is derived from
+///   client-supplied data, so without a cap an attacker grows the limiter's memory without limit.
 #[derive(Debug)]
 struct FailureWindow {
     window_ms: i64,
     threshold: u32,
+    capacity: usize,
     entries: HashMap<String, VecDeque<i64>>,
+    /// Keys in the order they were first seen, so eviction has an oldest-first answer even after
+    /// [`FailureWindow::prune`] dropped entries. Names may be stale; eviction skips the absent ones.
+    order: VecDeque<String>,
 }
 
 impl FailureWindow {
-    fn new(window_ms: i64, threshold: u32) -> Self {
+    fn new(window_ms: i64, threshold: u32, capacity: usize) -> Self {
         Self {
             window_ms,
             threshold,
+            capacity: capacity.max(1),
             entries: HashMap::new(),
+            order: VecDeque::new(),
         }
     }
 
@@ -132,6 +167,18 @@ impl FailureWindow {
         });
     }
 
+    /// Drop the oldest keys until the window fits inside its capacity.
+    fn evict_to_capacity(&mut self) {
+        while self.entries.len() > self.capacity {
+            let Some(oldest) = self.order.pop_front() else {
+                // Nothing left to inspect: the remaining keys are the ones just inserted, and there
+                // are `capacity` of them at most, so the loop is already satisfied.
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+    }
+
     /// Milliseconds until `key` may try again, when it is currently locked out.
     fn retry_after_ms(&mut self, key: &str, now_ms: i64) -> Option<i64> {
         self.prune(now_ms);
@@ -143,12 +190,34 @@ impl FailureWindow {
         Some((oldest + self.window_ms - now_ms).max(1))
     }
 
-    fn record(&mut self, key: &str, now_ms: i64) {
+    /// Claim one attempt against every key in `keys`: `Err(retry_after_ms)` when any of them is
+    /// already saturated, `Ok` when the attempt may proceed — and, in that case, the failure is
+    /// *already* recorded against all of them.
+    ///
+    /// A caller that goes on to succeed clears its keys ([`FailureWindow::clear`]), so a successful
+    /// login leaves no trace; a caller that fails has nothing left to do. Because the check and the
+    /// record happen under one lock acquisition, `threshold` is a real ceiling on concurrent in-flight
+    /// attempts, not a ceiling on attempts that merely reached the check first.
+    fn reserve(&mut self, keys: &[String], now_ms: i64) -> std::result::Result<(), i64> {
+        if let Some(retry_after_ms) = keys
+            .iter()
+            .filter_map(|key| self.retry_after_ms(key, now_ms))
+            .max()
+        {
+            return Err(retry_after_ms);
+        }
         self.prune(now_ms);
-        self.entries
-            .entry(key.to_string())
-            .or_default()
-            .push_back(now_ms);
+        for key in keys {
+            if !self.entries.contains_key(key) {
+                self.order.push_back(key.clone());
+            }
+            self.entries
+                .entry(key.clone())
+                .or_default()
+                .push_back(now_ms);
+        }
+        self.evict_to_capacity();
+        Ok(())
     }
 
     fn clear(&mut self, key: &str) {
@@ -170,6 +239,7 @@ impl AuthService {
             failures: Mutex::new(FailureWindow::new(
                 config.login_failure_window_ms,
                 config.login_failure_threshold,
+                config.login_failure_capacity,
             )),
             config,
         }
@@ -180,23 +250,27 @@ impl AuthService {
         &self.config
     }
 
-    /// Milliseconds the caller must wait, when any of `keys` is locked out.
-    fn lockout_ms(&self, keys: &[String], now_ms: i64) -> Option<i64> {
-        let mut window = self.failures.lock().expect("rate limiter poisoned");
-        keys.iter()
-            .filter_map(|key| window.retry_after_ms(key, now_ms))
-            .max()
-    }
-
-    fn record_failure(&self, keys: &[String], now_ms: i64) {
-        let mut window = self.failures.lock().expect("rate limiter poisoned");
-        for key in keys {
-            window.record(key, now_ms);
-        }
+    /// Count one login attempt against `keys`, or say how long the caller must wait.
+    ///
+    /// The attempt is counted *before* the password is verified, which is what closes the check-then-
+    /// record race: with the check and the record on either side of an `await`, a burst of parallel
+    /// attempts all saw an unsaturated window and all went on to spend Argon2id work.
+    ///
+    /// A poisoned lock is recovered rather than propagated: a panic in an unrelated handler must not
+    /// turn every future login into a `500`.
+    fn reserve_attempt(&self, keys: &[String], now_ms: i64) -> std::result::Result<(), i64> {
+        let mut window = self
+            .failures
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        window.reserve(keys, now_ms)
     }
 
     fn clear_failures(&self, keys: &[String]) {
-        let mut window = self.failures.lock().expect("rate limiter poisoned");
+        let mut window = self
+            .failures
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         for key in keys {
             window.clear(key);
         }
@@ -263,6 +337,27 @@ pub fn verify_password(stored_hash: &str, password: &str) -> bool {
             .verify_password(password.as_bytes(), &parsed)
             .is_ok(),
         Err(_) => false,
+    }
+}
+
+/// Verify `password` against `stored_hash` without occupying a Tokio worker thread.
+///
+/// Argon2id is memory-hard on purpose (`m = 19 MiB`, `t = 2`), i.e. tens of milliseconds of pure CPU
+/// with no `.await` inside it. Run inline on a runtime worker it blocks every other task scheduled on
+/// that thread — the 25 s long polls, the SSE fan-out, other logins — so concurrent logins would
+/// serialize the whole Hub behind the hasher (`P1-7`). `spawn_blocking` hands the work to Tokio's
+/// blocking pool, which exists for exactly this.
+///
+/// A failed or panicked blocking task is a failed login, never a panic in the route: an unverifiable
+/// credential must fail closed.
+async fn verify_password_off_thread(stored_hash: &str, password: &str) -> bool {
+    let (stored_hash, password) = (stored_hash.to_string(), password.to_string());
+    match tokio::task::spawn_blocking(move || verify_password(&stored_hash, &password)).await {
+        Ok(verified) => verified,
+        Err(error) => {
+            eprintln!("panel-hub: the Argon2id verification task failed: {error}");
+            false
+        }
     }
 }
 
@@ -584,16 +679,25 @@ pub async fn require_worker_node(
         Err(err) => return ApiError::internal(err).into_response(),
     };
 
+    // Liveness is throttled: recording it on every poll would take SQLite's single write lock once
+    // per Worker per 25 s poll, contending with the ingest and outbox writes for a timestamp nothing
+    // reads at that resolution. The principal reports the value the row actually holds.
     let seen_at_ms = now_ms();
-    if let Err(err) = state.db.touch_worker(&worker.worker_id, seen_at_ms).await {
-        return ApiError::internal(err).into_response();
-    }
+    let last_seen_at_ms = match worker.last_seen_at_ms {
+        Some(recorded) if seen_at_ms - recorded < WORKER_LIVENESS_THROTTLE_MS => recorded,
+        _ => {
+            if let Err(err) = state.db.touch_worker(&worker.worker_id, seen_at_ms).await {
+                return ApiError::internal(err).into_response();
+            }
+            seen_at_ms
+        }
+    };
 
     request.extensions_mut().insert(WorkerNode {
         worker_id: worker.worker_id,
         name: worker.name,
         last_ack_seq_id: worker.last_ack_seq_id,
-        last_seen_at_ms: Some(seen_at_ms),
+        last_seen_at_ms: Some(last_seen_at_ms),
     });
     next.run(request).await
 }
@@ -641,7 +745,9 @@ fn client_address(
         ClientAddressSource::TrustedProxy => headers
             .get("x-forwarded-for")
             .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.split(',').next())
+            // The rightmost hop: what the trusted proxy saw. Everything left of it is the client's
+            // own claim and is therefore spoofable.
+            .and_then(|value| value.rsplit(',').next())
             .map(|hop| hop.trim().to_string())
             .filter(|hop| !hop.is_empty())
             .or(peer_ip),
@@ -701,7 +807,7 @@ pub async fn login(
     let client = client_address(&headers, peer, config.client_address_source);
     let keys = login_keys(&body.username, client.as_deref());
 
-    if let Some(retry_after_ms) = state.auth.lockout_ms(&keys, now) {
+    if let Err(retry_after_ms) = state.auth.reserve_attempt(&keys, now) {
         return ApiError::too_many_requests((retry_after_ms + 999) / 1_000).into_response();
     }
 
@@ -711,20 +817,30 @@ pub async fn login(
     };
 
     let verified = match &user {
-        Some(user) => verify_password(&user.password_argon2id, &body.password),
+        Some(user) => verify_password_off_thread(&user.password_argon2id, &body.password).await,
         None => {
             // Spend the same Argon2id work for an unknown username.
-            let _ = verify_password(dummy_password_hash(), &body.password);
+            let _ = verify_password_off_thread(dummy_password_hash(), &body.password).await;
             false
         }
     };
 
     let Some(user) = user.filter(|_| verified) else {
-        state.auth.record_failure(&keys, now);
+        // The failure is already recorded: `reserve_attempt` counted this attempt up front.
         return ApiError::invalid_credentials().into_response();
     };
 
     state.auth.clear_failures(&keys);
+
+    // A successful login is the one moment sessions are created, so it is also the moment the ones
+    // that can no longer authenticate are swept: `web_sessions` is keyed by a hash the browser throws
+    // away, so an expired row would otherwise live for ever. Best effort — a stale row is litter, not
+    // a reason to refuse a valid credential.
+    match state.db.prune_expired_sessions(now).await {
+        Ok(0) => {}
+        Ok(pruned) => eprintln!("panel-hub: swept {pruned} expired web session(s)"),
+        Err(err) => eprintln!("panel-hub: could not sweep expired web sessions: {err}"),
+    }
 
     let session_token = random_hex(CREDENTIAL_ENTROPY_BYTES);
     let csrf_token = random_hex(CREDENTIAL_ENTROPY_BYTES);
@@ -1007,6 +1123,8 @@ mod tests {
     use axum::Router;
     use serde_json::{json, Value};
     use std::net::SocketAddr;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
     use tower::ServiceExt;
 
     const USERNAME: &str = "commander";
@@ -1113,6 +1231,25 @@ mod tests {
 
     async fn login(h: &Harness, password: &str) -> (StatusCode, HeaderMap, Value) {
         login_from(h, USERNAME, password, None).await
+    }
+
+    /// Log in as `username` behind a proxy that set `X-Forwarded-For: <forwarded_for>`.
+    async fn login_forwarded(
+        h: &Harness,
+        username: &str,
+        password: &str,
+        forwarded_for: &str,
+    ) -> (StatusCode, HeaderMap, Value) {
+        let mut request = json_request(
+            "POST",
+            "/api/v1/auth/login",
+            &json!({ "username": username, "password": password }),
+        );
+        request.headers_mut().insert(
+            "x-forwarded-for",
+            header::HeaderValue::from_str(forwarded_for).expect("forwarded header"),
+        );
+        send(&h.app, request).await
     }
 
     /// Extract `panel_session=<token>` from a `Set-Cookie` header.
@@ -1226,6 +1363,59 @@ mod tests {
         );
     }
 
+    /// Argon2id is deliberately expensive (tens of milliseconds of pure CPU). Run inline on a Tokio
+    /// worker it stalls everything else on that thread — the 25 s long polls, the SSE fan-out, the
+    /// next login — so verification is moved to the blocking pool. The assertion is *relative* to the
+    /// measured cost of one verification, so it holds on a fast machine and a slow one alike.
+    #[tokio::test(flavor = "current_thread")]
+    async fn login_verifies_the_password_off_the_async_thread() {
+        let h = harness().await;
+
+        let hash = hash_password(PASSWORD).expect("hash");
+        let started = Instant::now();
+        let verified = tokio::task::spawn_blocking({
+            let hash = hash.clone();
+            move || verify_password(&hash, PASSWORD)
+        })
+        .await
+        .expect("the blocking task runs");
+        assert!(verified, "the fixture hash must verify");
+        let argon = started.elapsed();
+        assert!(
+            argon >= Duration::from_millis(5),
+            "one Argon2id verification is too cheap to measure ({argon:?}); the test cannot tell a \
+             free runtime from a blocked one"
+        );
+
+        let app = h.app.clone();
+        let pending = tokio::spawn(async move {
+            send(
+                &app,
+                json_request(
+                    "POST",
+                    "/api/v1/auth/login",
+                    &json!({ "username": USERNAME, "password": PASSWORD }),
+                ),
+            )
+            .await
+        });
+
+        // Let the login task run up to its verification, then require the single runtime thread to
+        // keep serving timers. Inline Argon2 would hold it for the whole hashing cost.
+        tokio::task::yield_now().await;
+        let ticked = Instant::now();
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        let drift = ticked.elapsed();
+
+        let (status, _headers, body) = pending.await.expect("the login task finishes");
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(
+            drift * 2 < argon,
+            "the runtime was unavailable for {drift:?} while one Argon2id verification costs \
+             {argon:?}: the password was verified on the async thread"
+        );
+    }
+
     #[tokio::test]
     async fn login_rejects_a_wrong_password_without_issuing_a_cookie() {
         let h = harness().await;
@@ -1313,6 +1503,271 @@ mod tests {
             status,
             StatusCode::OK,
             "another address must still log in: {body}"
+        );
+    }
+
+    /// The failure window is a `HashMap` keyed by `(username, client address)`, and both axes are
+    /// attacker-controlled, so it is bounded: the oldest key is evicted rather than letting a spray of
+    /// usernames grow the limiter without limit.
+    #[tokio::test]
+    async fn the_failure_window_is_bounded_and_evicts_the_oldest_key() {
+        let h = harness_with(AuthConfig {
+            login_failure_threshold: 2,
+            login_failure_capacity: 2,
+            ..AuthConfig::default()
+        })
+        .await;
+
+        for _ in 0..2 {
+            let (status, _headers, body) = login_from(&h, "ghost-a", "bad-password", None).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+        }
+        let (status, _headers, body) = login_from(&h, "ghost-a", "bad-password", None).await;
+        assert_eq!(
+            status,
+            StatusCode::TOO_MANY_REQUESTS,
+            "the key is saturated: {body}"
+        );
+
+        // Two more keys fill the window past its capacity, which evicts `ghost-a` — the oldest entry.
+        for ghost in ["ghost-b", "ghost-c"] {
+            let (status, _headers, body) = login_from(&h, ghost, "bad-password", None).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+        }
+        let (status, _headers, body) = login_from(&h, "ghost-a", "bad-password", None).await;
+        assert_eq!(
+            status,
+            StatusCode::UNAUTHORIZED,
+            "the evicted key starts over instead of being locked out for the window's lifetime: \
+             {body}"
+        );
+    }
+
+    /// Checking the window and recording the failure used to be two separate lock acquisitions with
+    /// an `await` between them, so a burst of parallel attempts all passed the check before any of
+    /// them recorded one. The attempt is now reserved *before* the password is verified, which caps
+    /// how many attempts can ever reach Argon2id.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_burst_of_failed_logins_cannot_outrun_the_limiter() {
+        const THRESHOLD: u32 = 3;
+        const ATTEMPTS: i32 = 12;
+        let h = harness_with(AuthConfig {
+            login_failure_threshold: THRESHOLD,
+            ..AuthConfig::default()
+        })
+        .await;
+
+        let mut attempts = Vec::new();
+        for _ in 0..ATTEMPTS {
+            let app = h.app.clone();
+            attempts.push(tokio::spawn(async move {
+                send(
+                    &app,
+                    json_request(
+                        "POST",
+                        "/api/v1/auth/login",
+                        &json!({ "username": USERNAME, "password": "bad-password" }),
+                    ),
+                )
+                .await
+                .0
+            }));
+        }
+        let mut rejected = 0;
+        let mut verified = 0;
+        for attempt in attempts {
+            match attempt.await.expect("the login attempt finishes") {
+                StatusCode::UNAUTHORIZED => verified += 1,
+                StatusCode::TOO_MANY_REQUESTS => rejected += 1,
+                other => panic!("unexpected status {other}"),
+            }
+        }
+
+        assert_eq!(
+            verified, THRESHOLD as i32,
+            "exactly the threshold's worth of attempts may reach the password check"
+        );
+        assert_eq!(
+            rejected,
+            ATTEMPTS - THRESHOLD as i32,
+            "every other attempt is refused up front"
+        );
+    }
+
+    /// A panic while the limiter's mutex is held poisons it. The login route must survive that: a
+    /// poisoned lock is an outage of the *rate limiter*, not of the Hub.
+    #[tokio::test]
+    async fn a_poisoned_rate_limiter_does_not_take_the_login_route_down() {
+        let h = harness().await;
+        let auth = Arc::clone(&h.state.auth);
+        let poisoned = std::thread::spawn(move || {
+            let _held = auth
+                .failures
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            panic!("poison the rate limiter");
+        })
+        .join();
+        assert!(poisoned.is_err(), "the helper thread must poison the lock");
+
+        let (status, _headers, body) = login(&h, PASSWORD).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "a poisoned limiter must not fail the whole login route: {body}"
+        );
+    }
+
+    /// `web_sessions` only ever grows: a session row outlives the cookie it was issued for, so a
+    /// successful login sweeps the ones that can no longer authenticate.
+    #[tokio::test]
+    async fn a_login_prunes_the_sessions_that_already_expired() {
+        let h = harness().await;
+        let user = h
+            .state
+            .db
+            .user_by_username(USERNAME)
+            .await
+            .expect("lookup")
+            .expect("the commander exists");
+        let now = crate::now_ms();
+        for (hash, expires_at_ms) in [("stale-1", now - 1), ("live-1", now + 60_000)] {
+            h.state
+                .db
+                .insert_session(NewSession {
+                    session_id_sha256: hash,
+                    user_id: &user.user_id,
+                    csrf_token: "csrf",
+                    expires_at_ms,
+                    created_at_ms: now,
+                })
+                .await
+                .expect("seed a session");
+        }
+
+        let (status, _headers, body) = login(&h, PASSWORD).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        assert_eq!(
+            h.state.db.session_count().await.expect("count"),
+            2,
+            "the expired row is swept and the live one plus the new session remain"
+        );
+        assert!(
+            h.state
+                .db
+                .session_by_hash("live-1", now)
+                .await
+                .expect("lookup")
+                .is_some(),
+            "a session that can still authenticate is never pruned"
+        );
+        assert!(h
+            .state
+            .db
+            .session_by_hash("stale-1", now)
+            .await
+            .expect("lookup")
+            .is_none());
+    }
+
+    /// Behind a reverse proxy the *rightmost* `X-Forwarded-For` entry is the one the trusted proxy
+    /// appended — the address it actually saw. Everything to its left was written by the client and
+    /// is trivially spoofable, so reading it would let an attacker pick their own limiter bucket.
+    #[tokio::test]
+    async fn a_trusted_proxy_counts_the_rightmost_forwarded_hop() {
+        let h = harness_with(AuthConfig {
+            login_failure_threshold: 2,
+            client_address_source: ClientAddressSource::TrustedProxy,
+            ..AuthConfig::default()
+        })
+        .await;
+
+        // The proxy appends the real peer; the client-supplied prefix is a decoy.
+        let (status, _headers, body) =
+            login_forwarded(&h, "ghost-a", "bad-password", "1.2.3.4, 203.0.113.7").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+        let (status, _headers, body) =
+            login_forwarded(&h, "ghost-b", "bad-password", "203.0.113.7").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+
+        let (status, _headers, body) =
+            login_forwarded(&h, USERNAME, PASSWORD, "9.9.9.9, 203.0.113.7").await;
+        assert_eq!(
+            status,
+            StatusCode::TOO_MANY_REQUESTS,
+            "both attempts counted against the rightmost hop, so a fresh decoy prefix cannot \
+             escape the limit: {body}"
+        );
+
+        // A genuinely different client address is still served.
+        let (status, _headers, body) =
+            login_forwarded(&h, USERNAME, PASSWORD, "198.51.100.9").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    /// `last_seen_at_ms` is a write, and every poll would otherwise take SQLite's single write lock to
+    /// record a timestamp nothing reads at that resolution.
+    #[tokio::test]
+    async fn worker_liveness_writes_are_throttled() {
+        let h = harness().await;
+        let (worker_id, node_token) = issue_worker_token(&h, "work-wsl-01").await;
+        let stored = || {
+            let db = h.state.db.clone();
+            let worker_id = worker_id.clone();
+            async move {
+                db.worker_by_id(&worker_id)
+                    .await
+                    .expect("lookup")
+                    .expect("the worker exists")
+                    .last_seen_at_ms
+                    .expect("the worker has connected")
+            }
+        };
+
+        let (status, _headers, body) = send(
+            &h.app,
+            worker_request("/api/v1/worker/identity", &node_token),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let first = stored().await;
+
+        // Rewind the recorded liveness to inside the throttle window: the next request must not write.
+        let inside = first - WORKER_LIVENESS_THROTTLE_MS / 2;
+        h.state
+            .db
+            .touch_worker(&worker_id, inside)
+            .await
+            .expect("rewind");
+        let (status, _headers, body) = send(
+            &h.app,
+            worker_request("/api/v1/worker/identity", &node_token),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            stored().await,
+            inside,
+            "a poll inside the throttle window must not rewrite `workers.last_seen_at_ms`"
+        );
+
+        // Once the recorded value is older than the throttle, the write happens again.
+        let stale = first - WORKER_LIVENESS_THROTTLE_MS - 1;
+        h.state
+            .db
+            .touch_worker(&worker_id, stale)
+            .await
+            .expect("age the liveness");
+        let (status, _headers, body) = send(
+            &h.app,
+            worker_request("/api/v1/worker/identity", &node_token),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(
+            stored().await > stale,
+            "a stale liveness must be refreshed by the next authenticated request"
         );
     }
 

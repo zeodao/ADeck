@@ -47,17 +47,22 @@ one: they live in `src/support/**`, `src/bin/scripted_pi.rs`, `web/` and `tests/
 4), and deviations 2, 3, 4 and 7 narrow what a run demonstrates. No product behaviour is weakened by
 any of them, and none of the four scenarios skips a step of the workflow it claims to drive.
 
-1. **The Worker loop is driven here, not by `Daemon::run`.** The Hub re-delivers every unacknowledged
-   directive until the Worker's `ack_cmd_ids` arrives, and `HubLink::flush` only uploads acks on a
-   batch that also carries an event — so a `DispatchExplore` stays owed for the whole round. The flush
-   loop therefore only runs inside a live `Active` session (which is how `HubLink::run` is structured
-   anyway: `Connecting` → reconcile → drain), and directives whose `cmd_id` was already executed are
-   not executed twice. `DispatchTicket` gets the same protection from the daemon's own
-   `SessionRegistry`; Stage 2 has none (Finding 1). *Cost*: the harness, not the product, is what
-   absorbs a duplicate `DispatchExplore` — so scenario 4 does not take "no duplicate command" from
-   this loop's bookkeeping. It counts the Hub's own poll answers on the wire (the tap buffers them) to
-   show the directive really was delivered more than once, and then asserts the effects are singular:
-   one explore session, one submission, one `stage2_explore_completed`, one round.
+1. **The Worker loop is driven here, not by `Daemon::run`.** `HubLink::flush` only uploads acks on a
+   batch that also carries an event, so the flush loop only runs inside a live `Active` session
+   (which is how `HubLink::run` is structured anyway: `Connecting` → reconcile → drain), and
+   directives whose `cmd_id` was already executed are not executed twice. `DispatchTicket` gets the
+   same protection from the daemon's own `SessionRegistry`. *Cost*: the harness, not the product, is
+   what walks the outbox — so scenario 4 does not take "no duplicate command" from this loop's
+   bookkeeping. It counts the Hub's own poll answers on the wire (the tap buffers them) instead.
+   That count used to assert the opposite: `worker_gateway::deliver_pending` handed out every unacked
+   row on *every* poll, so an unacked `DispatchExplore` was re-delivered for the whole round (the
+   defect recorded as Finding 1) and the scenario proved the harness absorbed the duplicate. Since
+   the P0-5 fix the dispatch predicate is `dispatched_at_ms IS NULL AND acked_at_ms IS NULL`, so the
+   same wire count now carries the evidence for the invariant that replaced it — an unacked directive
+   is handed out **exactly once**, and only reconcile (`SET dispatched_at_ms = NULL`) makes it pending
+   again — followed, as before, by the singular effects: one explore session, one submission, one
+   `stage2_explore_completed`, one round. The `cmd_id` executed-set is kept as defence in depth; it
+   no longer masks anything the product does.
 2. **The project id is adopted as a plain identifier.** The Hub mints `project_<16 hex>`, and the
    Worker's L1 `high_entropy_token` rule classifies that shape as a credential, so a real baseline
    upload of a real project id is refused. The harness renames the freshly created row (no dependent
