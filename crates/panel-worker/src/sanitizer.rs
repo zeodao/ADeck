@@ -9,30 +9,46 @@
 //!   become `<REPO_ROOT>` and occurrences of [`SanitizerConfig::home_dir`] become `<HOME>`, for
 //!   every nested string of any `Serialize + DeserializeOwned` payload. `repo_root` is rewritten
 //!   first so a repository living under the home directory keeps its more specific placeholder.
-//! * **L1 blocking** — AWS/OpenAI/Anthropic/GitHub credentials, PEM private keys, URL basic-auth
-//!   credentials, `.env` secret assignments, and high-entropy tokens become
-//!   [`SanitizerViolation::SecretDetected`].
-//! * **L2 blocking** — RFC1918 IPv4 addresses (loopback `127.0.0.0/8` excepted) and corporate
-//!   internal domains (`*.internal`, `*.corp`, `*.local`) become
-//!   [`SanitizerViolation::PrivateNetworkLeak`].
+//! * **L1 blocking** — AWS/OpenAI/Anthropic/GitHub credentials, GCP/Slack/GitLab/Stripe/npm tokens,
+//!   PEM private keys, URL basic-auth credentials, quoted or unquoted `.env` secret assignments,
+//!   Base64 secrets that carry `/` (AWS Secret Access Keys), and high-entropy tokens become
+//!   [`SanitizerViolation::SecretDetected`]. Both the values **and the keys** of a JSON object are
+//!   inspected: a credential pasted as a key is outbound text like any other.
+//! * **L2 blocking** — RFC1918, CGNAT (`100.64.0.0/10`) and link-local (`169.254.0.0/16`, where
+//!   cloud metadata lives) IPv4 addresses, IPv6 unique-local (`fc00::/7`) and link-local
+//!   (`fe80::/10`) addresses, and corporate internal domains (`*.internal`, `*.corp`, `*.local`)
+//!   become [`SanitizerViolation::PrivateNetworkLeak`]. Loopback is exempt: every `local_ipc` URL
+//!   on this machine is one.
 //! * **L3 blocking** — a run of more than [`SanitizerConfig::max_impl_lines`] contiguous
 //!   implementation lines inside a `{ … }` body that contains control flow becomes
 //!   [`SanitizerViolation::ImplementationCodeBlock`]; pure public contract signatures
-//!   (`trait`/`struct`/`enum`/`interface`/`type`/bodiless `fn`) may be arbitrarily long.
+//!   (`trait`/`struct`/`enum`/`interface`/`type`/bodiless `fn`) may be arbitrarily long. A
+//!   brace-less language (Python, Ruby, SQL, Bash) is measured by indentation instead.
 //!
 //! # Known heuristics (deterministic, documented on purpose)
 //!
 //! * A string that matches a named L1 rule reports that rule and skips the high-entropy sweep, so
 //!   one field reports one credential kind instead of stacking near-duplicates.
-//! * Lower-case hex content hashes (git SHAs, checksums) and canonical UUIDs are excluded from
-//!   the high-entropy sweep: they are high entropy but public by design, and `RepoBaselineFacts`
-//!   carries a `HEAD` SHA.
+//! * Lower-case hex content hashes (git SHAs, checksums), canonical UUIDs, and Hub-minted entity
+//!   identifiers (`^(project|brief|card|ticket|session|cmd|worker)_[0-9a-f]{8,32}$`) are excluded
+//!   from the high-entropy sweep: they are high entropy but public by design, and
+//!   `RepoBaselineFacts` carries both a `HEAD` SHA and a `project_<16 hex>` id.
+//! * A Base64 blob only counts as a secret when it mixes upper case, lower case, and digits and uses
+//!   at least one `/` or `+`; a repository path has no upper case and no digits, so `<REPO_ROOT>/…`
+//!   can never match.
+//! * `.local` is both an mDNS suffix and a common config-file suffix (`env.local`), so a `.local`
+//!   name is only a leak when the text around it shows host usage (a port, a trailing path, a URL
+//!   authority, or a third label).
 //! * Credential candidates never span path/URL separators, so hostnames and file paths are not
 //!   mistaken for opaque tokens.
 //! * L3 counts implementation lines inside a brace body and requires at least one control-flow
 //!   marker in the run, so a long `struct`/`trait`/`interface` body passes while a long function
-//!   body does not. `for<'a>` bounds and `name?:` optional members are contract syntax and are not
-//!   counted as control flow.
+//!   body does not. `for<'a>` bounds, `name?:` optional members, and `*const u8` pointer types are
+//!   contract syntax and are not counted as control flow.
+//! * L3's brace-depth tracking reads every literal form (`"…"`, `'…'`, `` `…` ``, Rust raw strings
+//!   `r#"…"#`) and both comment forms (`//`, `/* … */`) so a brace inside a string or a comment is
+//!   never mistaken for code depth. A payload whose newlines arrive half literal and half escaped
+//!   (`\n`) is normalized before it is measured.
 
 use std::path::PathBuf;
 use std::sync::LazyLock;
@@ -272,6 +288,7 @@ impl Sanitizer {
                     } else {
                         format!("{path}.{key}")
                     };
+                    self.inspect_string(key.as_str(), &child, violations);
                     self.scrub_node(value, &child, violations);
                 }
             }
@@ -279,6 +296,11 @@ impl Sanitizer {
         }
     }
 
+    /// Inspects one string leaf, and — for an object — the key that names it.
+    ///
+    /// A JSON key is payload text on the way out: `{"ghp_…": "note"}` carries the same credential
+    /// a value would, so keys are inspected too. They are *not* rewritten, because a key is a field
+    /// name the receiving type deserializes by, not free text.
     fn inspect_string(
         &self,
         text: &str,
@@ -350,9 +372,34 @@ static PEM_PRIVATE_KEY: LazyLock<Regex> = LazyLock::new(|| {
 static URL_BASIC_AUTH: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"://[^/\s:@]+:[^/\s@]+@").expect("valid basic-auth regex"));
 
-/// `.env`-style assignment; the name must look secret-bearing and the value literal-like.
+/// Google Cloud API key: `AIza` plus 35 URL-safe characters.
+static GCP_API_KEY: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\bAIza[0-9A-Za-z_-]{35}\b").expect("valid GCP key regex"));
+
+/// Slack bot/user/app token: `xoxb-`, `xoxp-`, `xoxa-` plus the id triple.
+static SLACK_TOKEN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\bxox[bpa]-[A-Za-z0-9-]{10,}").expect("valid Slack token regex"));
+
+/// GitLab personal access token: `glpat-` plus 20+ URL-safe characters.
+static GITLAB_TOKEN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\bglpat-[A-Za-z0-9_-]{20,}").expect("valid GitLab token regex"));
+
+/// Stripe secret or restricted key: `sk_live_` / `rk_live_` plus the key body.
+static STRIPE_KEY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b(?:sk|rk)_live_[A-Za-z0-9]{16,}").expect("valid Stripe key regex")
+});
+
+/// npm access token: `npm_` plus 30+ alphanumerics.
+static NPM_TOKEN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\bnpm_[A-Za-z0-9]{30,}").expect("valid npm token regex"));
+
+/// `.env`-style assignment; the value may be quoted with `"` or `'`.
+///
+/// Quoting is the normal way a `.env` file carries a value with spaces or shell punctuation
+/// (`API_SECRET="a b!c"`), so the value alternative accepts a quoted run as one capture.
 static ENV_ASSIGNMENT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"([A-Za-z_][A-Za-z0-9_.]*)\s*=\s*(\S+)").expect("valid env-assignment regex")
+    Regex::new(r#"([A-Za-z_][A-Za-z0-9_.]*)\s*=\s*("[^"]*"|'[^']*'|\S+)"#)
+        .expect("valid env-assignment regex")
 });
 
 /// Key-name fragments that mark a `.env` assignment as secret-bearing.
@@ -439,10 +486,63 @@ fn l1_rules() -> Vec<SecretRule> {
             matches: |text| first_match(&URL_BASIC_AUTH, text),
         },
         SecretRule {
+            name: "gcp_api_key",
+            matches: |text| first_match(&GCP_API_KEY, text),
+        },
+        SecretRule {
+            name: "slack_token",
+            matches: |text| first_match(&SLACK_TOKEN, text),
+        },
+        SecretRule {
+            name: "gitlab_token",
+            matches: |text| first_match(&GITLAB_TOKEN, text),
+        },
+        SecretRule {
+            name: "stripe_key",
+            matches: |text| first_match(&STRIPE_KEY, text),
+        },
+        SecretRule {
+            name: "npm_token",
+            matches: |text| first_match(&NPM_TOKEN, text),
+        },
+        SecretRule {
+            name: "base64_secret",
+            matches: base64_secret,
+        },
+        SecretRule {
             name: "dotenv_secret",
             matches: dotenv_secret,
         },
     ]
+}
+
+/// A long Base64/Base64url blob: the alphabet secrets like an AWS Secret Access Key use.
+static BASE64_BLOB: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\b[A-Za-z0-9+/]{32,}={0,2}").expect("valid base64 blob regex"));
+
+/// Base64 secrets carrying `/` or `+`, which the path-safe token candidate deliberately drops.
+///
+/// The classifier is deliberately narrow, because `/` is also the path separator: a blob only counts
+/// when it mixes upper case, lower case, and digits, uses at least one `/` or `+`, and is dense enough
+/// to be random. A repository path (`<REPO_ROOT>/crates/panelworker/src/…`) has no upper case and no
+/// digits, so it can never match.
+fn base64_secret(text: &str) -> Option<String> {
+    for candidate in BASE64_BLOB.find_iter(text) {
+        let blob = candidate.as_str();
+        if !blob.contains('/') && !blob.contains('+') {
+            continue;
+        }
+        let has_upper = blob.chars().any(|c| c.is_ascii_uppercase());
+        let has_lower = blob.chars().any(|c| c.is_ascii_lowercase());
+        let has_digit = blob.chars().any(|c| c.is_ascii_digit());
+        if !(has_upper && has_lower && has_digit) {
+            continue;
+        }
+        if shannon_entropy(blob) >= 4.0 {
+            return Some(blob.to_string());
+        }
+    }
+    None
 }
 
 fn first_match(pattern: &Regex, text: &str) -> Option<String> {
@@ -476,15 +576,29 @@ fn dotenv_secret(text: &str) -> Option<String> {
 }
 
 fn looks_like_secret_value(value: &str) -> bool {
-    let lowered = value.to_ascii_lowercase();
+    // A quoted value is one value: `API_SECRET="a!b"` is the secret `a!b`.
+    let unquoted = value
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+        .or_else(|| {
+            value
+                .strip_prefix('\'')
+                .and_then(|rest| rest.strip_suffix('\''))
+        })
+        .unwrap_or(value);
+    let lowered = unquoted.to_ascii_lowercase();
     if NON_SECRET_VALUES.contains(&lowered.as_str()) {
         return false;
     }
-    if value.chars().count() < 8 || value.chars().all(|c| c.is_ascii_digit()) {
+    if unquoted.chars().count() < 8 || unquoted.chars().all(|c| c.is_ascii_digit()) {
         return false;
     }
-    value.chars().all(|c| {
-        c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+' | '/' | '=' | '.' | ':' | '@')
+    unquoted.chars().all(|c| {
+        c.is_ascii_alphanumeric()
+            || matches!(
+                c,
+                '_' | '-' | '+' | '/' | '=' | '.' | ':' | '@' | '!' | '$' | '%' | '#' | '?' | '&'
+            )
     })
 }
 
@@ -514,9 +628,27 @@ fn high_entropy_token(text: &str) -> Option<String> {
     None
 }
 
+/// A Hub-minted entity identifier: a typed prefix plus lower-case hex.
+///
+/// `panel-hub` mints `project_<16 hex>` (and the same shape for every other entity). That is high
+/// entropy by arithmetic but public by construction — it is an identifier the Hub itself handed out,
+/// and `RepoBaselineFacts.project_id` is one — so the L1 sweep exempts exactly this shape
+/// (`docs/specs/production-hardening-and-fixes.md` P0-4). The prefix is not enough on its own: the
+/// suffix must be 8–32 lower-case hex characters, which a random secret almost never is.
+static CONTROLLED_ENTITY_ID: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:project|brief|card|ticket|session|cmd|worker)_[0-9a-f]{8,32}$")
+        .expect("valid entity-id regex")
+});
+
 fn looks_like_opaque_token(token: &str) -> bool {
     let length = token.chars().count();
-    if !(20..=256).contains(&length) {
+    // No upper bound: a JWT is routinely longer than 256 characters, and a long credential is
+    // *more* dangerous to leak, not less.
+    if length < 20 {
+        return false;
+    }
+    if CONTROLLED_ENTITY_ID.is_match(token) {
+        // A Hub-minted identifier: high entropy, public by design.
         return false;
     }
     let is_opaque_char =
@@ -562,20 +694,64 @@ fn private_network_leaks(text: &str) -> Vec<String> {
     };
 
     for found in IPV4.find_iter(text) {
-        if is_rfc1918(found.as_str()) {
+        if is_blocked_private_ipv4(found.as_str()) {
             push(found.as_str().to_string());
+        }
+    }
+    for found in IPV6_CANDIDATE.find_iter(text) {
+        let address = found.as_str();
+        // `::1` and `2001:…` are not candidates for the two blocked prefixes.
+        if !address.contains("::") && address.matches(':').count() < 2 {
+            continue;
+        }
+        if is_blocked_private_ipv6(address) {
+            push(address.to_ascii_lowercase());
         }
     }
     for found in HOST_LIKE.find_iter(text) {
         let host = found.as_str();
-        if is_internal_domain(host) {
-            push(host.to_string());
+        if !is_internal_domain(host) {
+            continue;
         }
+        if host_suffix(host) == "local" && !is_host_usage(text, found.start(), found.end()) {
+            // `.local` is also the suffix of an ordinary config file name (`env.local`,
+            // `.env.local`), so the suffix alone is not evidence of a leaked host.
+            continue;
+        }
+        push(host.to_string());
     }
     leaks
 }
 
-fn is_rfc1918(candidate: &str) -> bool {
+/// True when the text around `host` shows it being *used* as a host: a URL authority, a port, a path
+/// after it, or an mDNS name with a domain in front of it (`nas.home.local`).
+fn is_host_usage(text: &str, start: usize, end: usize) -> bool {
+    let after = text[end..].chars().next();
+    if matches!(after, Some('/') | Some(':')) {
+        return true;
+    }
+    let before = text[..start].trim_end_matches(['/', '@']);
+    let authority = before.ends_with(':') || before.ends_with("//");
+    let labels = text[start..end]
+        .split('.')
+        .filter(|label| !label.is_empty())
+        .count();
+    authority || labels >= 3
+}
+
+fn host_suffix(host: &str) -> String {
+    host.split('.')
+        .rfind(|label| !label.is_empty())
+        .map(|label| label.to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+/// Every IPv4 range a Work PC must not disclose: RFC1918 private space, the CGNAT block, and the
+/// cloud metadata link-local block (`169.254.0.0/16`, which is where `169.254.169.254` lives).
+///
+/// Loopback `127.0.0.0/8` stays allowed: every `local_ipc` URL on this machine is one, and it says
+/// nothing about the corporate network.
+fn is_blocked_private_ipv4(candidate: &str) -> bool {
     let octets: Vec<u8> = candidate
         .split('.')
         .filter_map(|octet| octet.parse::<u8>().ok())
@@ -586,11 +762,34 @@ fn is_rfc1918(candidate: &str) -> bool {
     let [first, second, _, _] = [octets[0], octets[1], octets[2], octets[3]];
     match first {
         10 => true,
+        100 => (64..=127).contains(&second), // 100.64.0.0/10 carrier-grade NAT
+        169 => second == 254,                // 169.254.0.0/16 link-local, incl. cloud IMDS
         172 => (16..=31).contains(&second),
         192 => second == 168,
-        // 127.0.0.0/8 loopback and every public range stay allowed.
         _ => false,
     }
+}
+
+/// An IPv6 address candidate: two or more colon-separated groups.
+static IPV6_CANDIDATE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7}").expect("valid IPv6 candidate regex")
+});
+
+/// Unique-local (`fc00::/7`) and link-local (`fe80::/10`) IPv6 addresses: the v6 equivalents of
+/// RFC1918 and `169.254.0.0/16`. Global unicast and `::1` stay allowed.
+fn is_blocked_private_ipv6(candidate: &str) -> bool {
+    let lowered = candidate.to_ascii_lowercase();
+    let Some(first_group) = lowered.split(':').next() else {
+        return false;
+    };
+    if first_group.is_empty() {
+        return false;
+    }
+    // `fc00::/7` is any first byte in `fc…`/`fd…`; `fe80::/10` is `fe8…` through `feb…`.
+    (first_group.starts_with("fc") || first_group.starts_with("fd"))
+        || ["fe8", "fe9", "fea", "feb"]
+            .iter()
+            .any(|prefix| first_group.starts_with(prefix))
 }
 
 fn is_internal_domain(host: &str) -> bool {
@@ -618,10 +817,11 @@ struct ImplementationBlock {
 /// A body that arrives as an escaped JSON string (`"fn x() {\n let mut … \n}"`) is *not* a single
 /// line: the literal `\n` sequences are line breaks in the payload the model produced, so they are
 /// normalized before the scan. Without that, a >15-line straight-line body pasted into a single JSON
-/// string would score as one line and pass the redline.
+/// string would score as one line and pass the redline. Mixed payloads (half the body with real
+/// newlines, half escaped) are normalized the same way, so the run is measured as a whole.
 fn implementation_blocks(text: &str, max_impl_lines: usize) -> Vec<ImplementationBlock> {
     let normalized;
-    let text = if !text.contains('\n') && text.contains("\\n") {
+    let text = if text.contains("\\n") {
         normalized = text.replace("\\r\\n", "\n").replace("\\n", "\n");
         normalized.as_str()
     } else {
@@ -631,10 +831,21 @@ fn implementation_blocks(text: &str, max_impl_lines: usize) -> Vec<Implementatio
         return Vec::new();
     }
 
+    let mut blocks = brace_blocks(text, max_impl_lines);
+    // A brace-less language (Python, Ruby, SQL, Bash) has no depth to track, so its implementation
+    // blocks are measured by indentation instead.
+    if !text.contains('{') {
+        blocks.extend(indented_blocks(text, max_impl_lines));
+    }
+    blocks
+}
+
+fn brace_blocks(text: &str, max_impl_lines: usize) -> Vec<ImplementationBlock> {
     let mut blocks = Vec::new();
     let mut depth: i32 = 0;
     let mut run: Vec<String> = Vec::new();
     let mut run_has_control_flow = false;
+    let mut lexer = LexState::default();
 
     for raw in text.lines() {
         let line = raw.trim();
@@ -650,7 +861,7 @@ fn implementation_blocks(text: &str, max_impl_lines: usize) -> Vec<Implementatio
             );
         }
 
-        let analysed = strip_comment_and_string_literals(raw);
+        let analysed = strip_comment_and_string_literals(raw, &mut lexer);
         let trimmed = analysed.trim();
         if depth >= 1
             && !trimmed.is_empty()
@@ -676,6 +887,93 @@ fn implementation_blocks(text: &str, max_impl_lines: usize) -> Vec<Implementatio
     blocks
 }
 
+/// Headers that open an indentation-delimited body in a brace-less language.
+const INDENTED_BLOCK_KEYWORDS: &[&str] = &[
+    "def", "if", "elif", "else", "for", "while", "try", "except", "finally", "with", "case",
+    "switch", "function", "do", "loop", "begin", "SELECT", "select", "WHILE",
+];
+
+/// Blocks delimited by indentation rather than braces: Python, Ruby, SQL, and Bash.
+///
+/// A header line whose first word is one of [`INDENTED_BLOCK_KEYWORDS`] opens a body; the body is the
+/// following run of more-indented (or blank) lines. A body longer than `max_impl_lines` that carries a
+/// control-flow marker is implementation, exactly like a brace body. A contract-only listing
+/// (`def foo(self, a: int) -> int: ...` per line) opens bodies of zero lines, so arbitrarily long
+/// interface lists still pass.
+fn indented_blocks(text: &str, max_impl_lines: usize) -> Vec<ImplementationBlock> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut blocks = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || is_code_fence(trimmed) || is_comment_line(trimmed) {
+            continue;
+        }
+        if !opens_indented_block(trimmed) {
+            continue;
+        }
+        let header_indent = indent_of(line);
+        let mut body: Vec<&str> = Vec::new();
+        for following in &lines[index + 1..] {
+            let candidate = following.trim();
+            if candidate.is_empty() {
+                body.push(candidate);
+                continue;
+            }
+            if is_code_fence(candidate) || indent_of(following) <= header_indent {
+                break;
+            }
+            body.push(candidate);
+        }
+        let meaningful: Vec<&&str> = body.iter().filter(|line| !line.is_empty()).collect();
+        if meaningful.len() <= max_impl_lines {
+            continue;
+        }
+        let has_control_flow = meaningful
+            .iter()
+            .any(|line| has_control_flow(&strip_sql_literal(line)));
+        if has_control_flow {
+            blocks.push(ImplementationBlock {
+                line_count: meaningful.len(),
+                snippet_head: truncate_head(trimmed),
+            });
+        }
+    }
+    blocks
+}
+
+fn opens_indented_block(trimmed: &str) -> bool {
+    let first_word = trimmed
+        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .find(|word| !word.is_empty())
+        .unwrap_or_default();
+    if !INDENTED_BLOCK_KEYWORDS.contains(&first_word) {
+        return false;
+    }
+    // A declaration that opens and closes on one line (`def f(): ...`) has no body to measure.
+    !trimmed.ends_with("...")
+}
+
+fn indent_of(line: &str) -> usize {
+    line.chars().take_while(|c| *c == ' ' || *c == '\t').count()
+}
+
+/// Drops SQL string literals so a quoted `'if'` inside a `SELECT` is not read as control flow.
+fn strip_sql_literal(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut in_string = false;
+    for c in line.chars() {
+        if c == '\'' {
+            in_string = !in_string;
+            out.push(' ');
+            continue;
+        }
+        if !in_string {
+            out.push(c);
+        }
+    }
+    out
+}
+
 fn flush_block(
     run: &mut Vec<String>,
     run_has_control_flow: &mut bool,
@@ -696,20 +994,30 @@ fn flush_block(
 ///
 /// The marker set is the one `docs/specs/m4-panel-worker.md` §"L3 Control-Flow Implementation Block
 /// Classifier" names: the control-flow keywords, `.await`, a `?` propagation operator, and the
-/// statement forms `let mut ` / `const `. Three of those are narrowed so contract syntax stays
+/// statement forms `let mut ` / `const `. Four of those are narrowed so contract syntax stays
 /// exempt:
 ///
 /// * `for<'a> Fn(&'a str)` is a higher-ranked trait bound, not a loop, so `for` followed by `<` does
 ///   not count;
 /// * `name?: string` is a TypeScript optional member, so `?` followed by `:` does not count;
-/// * a `const` declaration at type level (`const MAX: u32 = 15;`) is skipped by
-///   [`CONTRACT_DECL`], and the marker only fires on `const` inside a brace body.
+/// * `*const u8` is a pointer type, not a `const` declaration, so `const` is matched
+///   word-bounded and ignored when it follows a `*`;
+/// * a `const` declaration at type level (`const MAX: u32 = 15;`) is skipped by [`CONTRACT_DECL`],
+///   and the marker only fires on `const` inside a brace body.
 fn has_control_flow(line: &str) -> bool {
     if line.contains(".await") || contains_propagation_operator(line) {
         return true;
     }
-    if line.contains("let mut ") || line.contains("const ") {
+    if line.contains("let mut ") {
         return true;
+    }
+    // Word-bounded, and never a pointer type: `*const u8` in a Rust signature is a type, not a
+    // `const` declaration.
+    if let Some(at) = find_standalone(line, "const") {
+        let before = line[..at].trim_end().chars().next_back();
+        if !matches!(before, Some('*') | Some('.')) {
+            return true;
+        }
     }
     if CONTROL_FLOW_KEYWORDS
         .iter()
@@ -788,33 +1096,151 @@ fn is_comment_line(line: &str) -> bool {
         || line.starts_with("<!--")
 }
 
-/// Drops a trailing `//` comment and any double-quoted literal so brace counting and marker
-/// detection never see prose or string contents.
-fn strip_comment_and_string_literals(line: &str) -> String {
+/// Lexical state that outlives one line: `/* … */` blocks span lines.
+#[derive(Debug, Default)]
+struct LexState {
+    in_block_comment: bool,
+}
+
+/// Drops comments and string literals so brace counting and marker detection never see prose or the
+/// contents of a literal.
+///
+/// Every literal form the classifier meets is handled, because each one can carry a brace that would
+/// otherwise be counted as code depth and hide a real implementation body:
+///
+/// * `"…"` double-quoted strings (with `\` escapes) and `'…'` single-quoted ones;
+/// * `` `…` `` template literals (a `${…}` placeholder is part of the literal);
+/// * Rust raw strings, `r"…"`, `r#"…"#`, `br##"…"##`;
+/// * `//` line comments and `/* … */` block comments, the latter across lines.
+///
+/// A `'` is only a literal start when a closing `'` follows on the same line and the text between
+/// them cannot be a Rust lifetime (`&'a str`, `for<'a>`), so lifetimes keep their braces.
+fn strip_comment_and_string_literals(line: &str, state: &mut LexState) -> String {
+    let chars: Vec<char> = line.chars().collect();
     let mut out = String::with_capacity(line.len());
-    let mut chars = line.chars().peekable();
-    let mut in_string = false;
-    while let Some(c) = chars.next() {
-        if in_string {
-            if c == '\\' {
-                chars.next();
-            } else if c == '"' {
-                in_string = false;
-                out.push(' ');
+    let mut index = 0usize;
+
+    while index < chars.len() {
+        let c = chars[index];
+        if state.in_block_comment {
+            if c == '*' && chars.get(index + 1) == Some(&'/') {
+                state.in_block_comment = false;
+                index += 2;
+            } else {
+                index += 1;
             }
             continue;
         }
-        if c == '/' && chars.peek() == Some(&'/') {
-            break;
-        }
-        if c == '"' {
-            in_string = true;
+
+        if c == '/' && chars.get(index + 1) == Some(&'*') {
+            state.in_block_comment = true;
+            index += 2;
             out.push(' ');
             continue;
         }
+        if c == '/' && chars.get(index + 1) == Some(&'/') {
+            break;
+        }
+        if let Some(end) = raw_string_end(&chars, index) {
+            out.push(' ');
+            index = end;
+            continue;
+        }
+        if c == '"' || c == '`' {
+            out.push(' ');
+            index = quoted_literal_end(&chars, index, c);
+            continue;
+        }
+        if c == '\'' {
+            if let Some(end) = single_quoted_literal_end(&chars, index) {
+                out.push(' ');
+                index = end;
+                continue;
+            }
+            out.push(c);
+            index += 1;
+            continue;
+        }
         out.push(c);
+        index += 1;
     }
     out
+}
+
+/// The end index (exclusive) of the raw string starting at `start`, or `None` if there is none.
+///
+/// Shapes: `r"…"`, `r#"…"#`, `br", `br#"…"#`. The prefix must not continue an identifier, so an
+/// ordinary name ending in `r` (`var"x"` never occurs) cannot be mistaken for one.
+fn raw_string_end(chars: &[char], start: usize) -> Option<usize> {
+    let mut cursor = start;
+    let mut bytes_prefix = false;
+    if chars.get(cursor) == Some(&'b') {
+        bytes_prefix = true;
+        cursor += 1;
+    }
+    if chars.get(cursor) != Some(&'r') {
+        return None;
+    }
+    if start > 0 {
+        let previous = chars[start - 1];
+        if previous.is_alphanumeric() || previous == '_' {
+            return None;
+        }
+    }
+    cursor += 1;
+    let hash_start = cursor;
+    while chars.get(cursor) == Some(&'#') {
+        cursor += 1;
+    }
+    let hashes = cursor - hash_start;
+    if chars.get(cursor) != Some(&'"') {
+        // `r#` may also open a Rust reserved identifier (`r#match`): not a string.
+        return None;
+    }
+    let _ = bytes_prefix;
+    cursor += 1;
+    while cursor < chars.len() {
+        if chars[cursor] == '"'
+            && (0..hashes).all(|offset| chars.get(cursor + 1 + offset) == Some(&'#'))
+        {
+            return Some(cursor + 1 + hashes);
+        }
+        cursor += 1;
+    }
+    Some(chars.len())
+}
+
+/// The end index (exclusive) of the `quote`-delimited literal starting at `start`.
+fn quoted_literal_end(chars: &[char], start: usize, quote: char) -> usize {
+    let mut cursor = start + 1;
+    while cursor < chars.len() {
+        match chars[cursor] {
+            '\\' => cursor += 2,
+            c if c == quote => return cursor + 1,
+            _ => cursor += 1,
+        }
+    }
+    chars.len()
+}
+
+/// The end index of a single-quoted literal, or `None` when the quote opens a Rust lifetime.
+///
+/// A lifetime (`&'a str`, `for<'a> fn`) has no closing quote on the line, and a line that carries
+/// several lifetimes has `&`/`<`/`>`/`;` between them — neither shape is a string literal.
+fn single_quoted_literal_end(chars: &[char], start: usize) -> Option<usize> {
+    let mut cursor = start + 1;
+    while cursor < chars.len() {
+        match chars[cursor] {
+            '\\' => cursor += 2,
+            '\'' => {
+                let content = &chars[start + 1..cursor];
+                let lifetime_like = content.iter().any(|c| matches!(c, '&' | '<' | '>' | ';'));
+                return (!lifetime_like).then_some(cursor + 1);
+            }
+            _ => cursor += 1,
+        }
+    }
+    None
 }
 
 fn brace_delta(line: &str) -> i32 {
@@ -1495,6 +1921,367 @@ pub async fn settle(orders: &[Order], queue: &mut Queue, cap: u64) -> Result<Sum
         let mut payload = "aws AKIAIOSFODNN7EXAMPLE".to_string();
         let violation = single_violation(&mut payload);
         assert_eq!(violation.field_path(), "$");
+    }
+
+    // -- P0-4: Hub-minted entity identifiers are not secrets -----------------
+
+    /// `panel-hub` mints `project_<16 hex>` ids (and the same shape for every other entity). Such
+    /// an id is high entropy by the L1 sweep's arithmetic but is public by construction, so it must
+    /// never block a baseline scan (`docs/specs/production-hardening-and-fixes.md` P0-4).
+    #[test]
+    fn l1_lets_hub_minted_entity_identifiers_through() {
+        for id in [
+            "project_0c79b19a95a84841",
+            "brief_9f3a1c2b7d4e5f60",
+            "card_0c79b19a95a84841",
+            "ticket_a1b2c3d4e5f60718",
+            "session_0123456789abcdef",
+            "cmd_deadbeefcafebabe",
+            "worker_0123456789abcdef",
+            "project_0123456789abcdef0123456789abcdef",
+        ] {
+            let mut payload = envelope_with(&format!("scanned {id} for the baseline"));
+            assert!(
+                violations_of(&mut payload).is_empty(),
+                "{id} is a Hub-minted identifier, not a secret"
+            );
+        }
+
+        // The exemption is the identifier *shape*, not the prefix: a look-alike with secret-grade
+        // content behind the prefix is still a credential.
+        let mut payload =
+            envelope_with("scanned project_Zk3vB9mZx2Lp7RtW1YcHn6Dd for the baseline");
+        assert_eq!(
+            violations_of(&mut payload).len(),
+            1,
+            "a non-hex suffix is not a Hub-minted id"
+        );
+    }
+
+    // -- P1-4 / P2-1: L1 hardening -------------------------------------------
+
+    #[test]
+    fn l1_catches_quoted_dotenv_secrets() {
+        for secret in [
+            "API_SECRET=\"s3cr3t-value-9\"",
+            "PASSWORD='hunter2-super-secret'",
+            "CLIENT_SECRET=\"a1b2c3d4e5f6\"",
+            "AWS_PRIVATE_KEY=\"MIIEowIBAAKCAQEAz9\"",
+        ] {
+            let mut payload = envelope_with(&format!(".env line: {secret}"));
+            match single_violation(&mut payload) {
+                SanitizerViolation::SecretDetected { rule_name, .. } => {
+                    assert_eq!(rule_name, "dotenv_secret", "for {secret}");
+                }
+                other => panic!("expected SecretDetected for {secret}, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn l1_catches_dotenv_values_carrying_shell_punctuation() {
+        for secret in ["APP_PASSWORD=hunter2!$%#?&", "DB_PASSWORD='p@ss!word&?#'"] {
+            let mut payload = envelope_with(&format!("export {secret}"));
+            assert!(
+                !violations_of(&mut payload).is_empty(),
+                "{secret} is a quoted secret and must be blocked"
+            );
+        }
+    }
+
+    /// A Base64 secret uses the `/` and `+` alphabet, so it is exactly the shape the path-safe token
+    /// candidate drops; AWS Secret Access Keys are 40 such characters.
+    #[test]
+    fn l1_catches_base64_secrets_that_carry_path_separators() {
+        let mut payload =
+            envelope_with("the AWS secret key wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY leaked");
+        match single_violation(&mut payload) {
+            SanitizerViolation::SecretDetected { rule_name, .. } => {
+                assert_eq!(rule_name, "base64_secret")
+            }
+            other => panic!("expected SecretDetected, got {other:?}"),
+        }
+
+        // A deep repository path is slash-separated text, not a Base64 blob.
+        let mut allowed =
+            envelope_with("<REPO_ROOT>/crates/panelworker/src/drivers/telemetryx/streamreader.rs");
+        assert!(violations_of(&mut allowed).is_empty());
+    }
+
+    #[test]
+    fn l1_catches_long_jwts_past_the_old_length_ceiling() {
+        let header = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9";
+        let claims = "eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyfQ";
+        let signature = "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
+        let jwt = format!("{header}.{claims}.{signature}");
+        assert!(
+            jwt.chars().count() > 100,
+            "a real JWT is long: {}",
+            jwt.len()
+        );
+
+        let long_claims = claims.repeat(3);
+        let long_jwt = format!("{header}.{long_claims}.{signature}");
+        assert!(
+            long_jwt.chars().count() > 256,
+            "the fixture must exceed the removed 256-character ceiling: {}",
+            long_jwt.len()
+        );
+
+        for token in [jwt, long_jwt] {
+            let mut payload = envelope_with(&format!("Authorization used {token} for one call"));
+            match single_violation(&mut payload) {
+                SanitizerViolation::SecretDetected { rule_name, .. } => {
+                    assert_eq!(
+                        rule_name,
+                        "high_entropy_token",
+                        "for a {}-char JWT",
+                        token.len()
+                    )
+                }
+                other => panic!("expected SecretDetected for a JWT, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn l1_detects_gcp_slack_gitlab_stripe_and_npm_tokens() {
+        for (secret, rule) in [
+            ("AIzaSyD-9tSrke72PouQMnMX-a7eZSW0jkFMBWY", "gcp_api_key"),
+            (
+                "xoxb-123456789012-1234567890123-AbCdEfGhIjKlMnOpQrStUvWx",
+                "slack_token",
+            ),
+            ("glpat-Zx9vB2mQ4rT7wY1pL6nK", "gitlab_token"),
+            ("rk_live_51H8xQ2LmNoPqRsTuVwXyZ012", "stripe_key"),
+            ("npm_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8", "npm_token"),
+        ] {
+            let mut payload = envelope_with(&format!("deploy used {secret} today"));
+            match single_violation(&mut payload) {
+                SanitizerViolation::SecretDetected { rule_name, .. } => {
+                    assert_eq!(rule_name, rule, "for {secret}")
+                }
+                other => panic!("expected SecretDetected for {secret}, got {other:?}"),
+            }
+        }
+    }
+
+    /// A credential pasted as a JSON *key* is outbound text like any other, so the L1 sweep reads
+    /// keys too — otherwise `{"ghp_…": "note"}` would leave the workstation.
+    #[test]
+    fn l1_inspects_json_object_keys_as_well_as_values() {
+        let mut value = serde_json::json!({
+            "ghp_0123456789abcdefghijABCDEFGHIJ012345": "rotated yesterday",
+            "summary": "clean"
+        });
+        let violations = sanitizer().scrub_value(&mut value);
+        assert_eq!(violations.len(), 1, "{violations:?}");
+        match &violations[0] {
+            SanitizerViolation::SecretDetected { rule_name, .. } => {
+                assert_eq!(rule_name, "github_token")
+            }
+            other => panic!("expected SecretDetected, got {other:?}"),
+        }
+        // The key itself must survive: the payload is still deserializeable into its own type.
+        assert!(value.get("summary").is_some());
+    }
+
+    // -- P1-4 / P2-1: L2 hardening -------------------------------------------
+
+    #[test]
+    fn l2_blocks_cgnat_and_cloud_metadata_link_local_addresses() {
+        for leaked in ["100.64.0.7", "100.127.255.254", "169.254.169.254"] {
+            let mut payload = envelope_with(&format!("service reachable at {leaked}:8080"));
+            match single_violation(&mut payload) {
+                SanitizerViolation::PrivateNetworkLeak {
+                    matched_host_or_ip, ..
+                } => assert_eq!(matched_host_or_ip, leaked),
+                other => panic!("expected PrivateNetworkLeak for {leaked}, got {other:?}"),
+            }
+        }
+
+        // Just outside the CGNAT block, and a public address: still allowed.
+        for allowed in ["100.63.255.255", "100.128.0.1", "169.255.0.1"] {
+            let mut payload = envelope_with(&format!("listen on {allowed}"));
+            assert!(
+                violations_of(&mut payload).is_empty(),
+                "{allowed} must not be treated as a private range"
+            );
+        }
+    }
+
+    #[test]
+    fn l2_blocks_ipv6_ula_and_link_local_addresses() {
+        for leaked in ["fc00::1", "fd12:3456:789a::1", "fe80::1", "FE80::abcd"] {
+            let mut payload = envelope_with(&format!("service reachable at [{leaked}]:8080"));
+            match single_violation(&mut payload) {
+                SanitizerViolation::PrivateNetworkLeak {
+                    matched_host_or_ip, ..
+                } => assert_eq!(matched_host_or_ip, leaked.to_lowercase()),
+                other => panic!("expected PrivateNetworkLeak for {leaked}, got {other:?}"),
+            }
+        }
+
+        for allowed in ["2001:4860:4860::8888", "::1"] {
+            let mut payload = envelope_with(&format!("listen on [{allowed}]"));
+            assert!(
+                violations_of(&mut payload).is_empty(),
+                "{allowed} is a public (or loopback) address"
+            );
+        }
+    }
+
+    /// `.local` is both an mDNS suffix and a very common file-name suffix (`.env.local`), so the
+    /// suffix alone is not evidence of a leaked host: the surrounding text has to show host usage.
+    #[test]
+    fn l2_lets_benign_local_filenames_through_but_catches_local_hosts() {
+        for benign in [
+            "keep env.local out of git",
+            "the .env.local file is gitignored",
+            "load config/env.local for local overrides",
+            "copied settings.local before running",
+        ] {
+            let mut payload = envelope_with(benign);
+            assert!(
+                violations_of(&mut payload).is_empty(),
+                "{benign:?} names a file, not a host"
+            );
+        }
+
+        for leaked in [
+            "mirror at printer.local/v2",
+            "http://build.local:8080/status",
+            "http://nas.home.local/share",
+        ] {
+            let mut payload = envelope_with(leaked);
+            assert!(
+                !violations_of(&mut payload).is_empty(),
+                "{leaked:?} leaks an internal host"
+            );
+        }
+    }
+
+    // -- P2-1: L3 hardening --------------------------------------------------
+
+    /// Brace-depth tracking has to survive every literal form Rust, JS, and SQL actually use, or a
+    /// brace inside a string is counted as code depth and the real body is never measured.
+    #[test]
+    fn l3_ignores_braces_inside_single_quoted_backtick_raw_strings_and_block_comments() {
+        let mut lines = vec!["fn settle(queue: &mut Queue) -> Result<(), Error> {".to_string()];
+        for index in 0..18 {
+            lines.push(format!("    let row{index} = load({index})?;"));
+        }
+        lines.push("    Ok(())".to_string());
+        lines.push("}".to_string());
+        let body = format!(
+            "```rust\n/* the contract this body implements:\n   {{ let mut stash = 1; }}\n*/\n{}\n",
+            lines.join("\n")
+        );
+
+        let mut payload = envelope_with(&body);
+        assert!(
+            matches!(
+                single_violation(&mut payload),
+                SanitizerViolation::ImplementationCodeBlock { .. }
+            ),
+            "a block comment must not be counted as a brace body"
+        );
+
+        // The same body preceded by literals carrying unbalanced braces stays measurable.
+        let with_literals = format!(
+            "```rust\nlet raw = r#\"{{ not code }}\"#;\nlet single = '{{';\nlet tpl = `${{a}} {{`;\n{}\n```",
+            lines.join("\n")
+        );
+        let mut payload = envelope_with(&with_literals);
+        match single_violation(&mut payload) {
+            SanitizerViolation::ImplementationCodeBlock { line_count, .. } => assert_eq!(
+                line_count, 19,
+                "the measured body is the function lines, not the literals above them"
+            ),
+            other => panic!("literal braces must not shift the depth: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn l3_counts_mixed_literal_and_escaped_newlines() {
+        let mut lines = vec!["fn settle() -> Result<(), Error> {".to_string()];
+        for index in 0..9 {
+            lines.push(format!("    let row{index} = load({index})?;"));
+        }
+        // Half the body arrives with real newlines, half with escaped ones.
+        let first = lines.join("\n");
+        let second = (9..18)
+            .map(|index| format!("    let row{index} = load({index})?;"))
+            .collect::<Vec<_>>()
+            .join("\\n");
+        let mixed = format!("{first}\\n{second}\\n    Ok(())\\n}}");
+
+        let mut payload = envelope_with(&mixed);
+        assert!(
+            matches!(
+                single_violation(&mut payload),
+                SanitizerViolation::ImplementationCodeBlock { .. }
+            ),
+            "20 implementation lines with mixed escaping are one long body"
+        );
+    }
+
+    /// Not every language has braces. A >15-line `def`/`if`/`for` body in Python, Ruby, SQL, or
+    /// Bash is implementation too, so the classifier measures an indented block as well.
+    #[test]
+    fn l3_rejects_long_implementation_blocks_in_brace_less_languages() {
+        let mut python = vec!["def settle(orders, queue):".to_string()];
+        python.push("    total = queue.pending_total()".to_string());
+        for index in 0..16 {
+            python.push(format!("    if order[{index}].cancelled:"));
+            python.push(format!("        queue.release(order[{index}].id)"));
+        }
+        python.push("    return total".to_string());
+        let python_body = format!("```python\n{}\n```", python.join("\n"));
+        let mut payload = envelope_with(&python_body);
+        assert!(
+            matches!(
+                single_violation(&mut payload),
+                SanitizerViolation::ImplementationCodeBlock { .. }
+            ),
+            "a long Python body is implementation"
+        );
+
+        let mut bash = vec![r#"for file in "$@"; do"#.to_string()];
+        for index in 0..16 {
+            bash.push(format!(
+                "  if [ -f \"$file\" ]; then echo \"line {index}\"; fi"
+            ));
+        }
+        bash.push("done".to_string());
+        let bash_body = format!("```bash\n{}\n```", bash.join("\n"));
+        let mut payload = envelope_with(&bash_body);
+        assert!(
+            matches!(
+                single_violation(&mut payload),
+                SanitizerViolation::ImplementationCodeBlock { .. }
+            ),
+            "a long Bash body is implementation"
+        );
+    }
+
+    /// `*const u8` is a pointer type, not a `const` declaration: a 40-line contract that mentions it
+    /// must stay contract syntax.
+    #[test]
+    fn l3_does_not_mistake_a_const_pointer_type_for_a_const_declaration() {
+        let mut lines = vec!["pub struct Slice {".to_string()];
+        for index in 0..24 {
+            lines.push(format!("    pub field{index}: *const u8,"));
+        }
+        lines.push("}".to_string());
+        let body = format!("```rust\n{}\n```", lines.join("\n"));
+
+        let mut payload = envelope_with(&body);
+        assert!(
+            violations_of(&mut payload).is_empty(),
+            "`*const u8` is a type, not control flow: {:?}",
+            violations_of(&mut payload)
+        );
     }
 
     #[test]
