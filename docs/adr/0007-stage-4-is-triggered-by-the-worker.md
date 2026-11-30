@@ -66,3 +66,31 @@ requirement at all.
 - Clearing the marker depends on an explicit re-run (`restart_stage3`, `M4-T4` AC1's "or resets"),
   which still has no production caller — a deliberate re-run of an accepted requirement is a
   follow-up entry point, and the marker is cleared with the ledgers when it lands.
+
+## Addendum (INT-T1, ticket 20): the expected set is not the requirement's ticket set
+
+The decision above is sound, and one consequence of it is visible only with a real diamond DAG: the
+expected set is written by *dispatch*, and a diamond is dispatched one edge at a time. After the root
+ticket of `T1 → (T2, T3) → T4` lands, the Worker's expected set is `{T1}`, so
+`accept_when_complete` sees a complete requirement, builds a bundle for a brief that still owes three
+tickets, and writes the `stage4-offered` marker. The Hub refuses that bundle (`AcceptanceNotReady`,
+because its own ticket table is the authority on completeness) — but the refused event keeps its row in
+the applied-event ledger and is replayed the moment the last ticket lands. The result is that
+`GET /api/v1/briefs/{brief_id}/acceptance-bundle` returns the *stale* bundle: its `head_commit_sha` and
+its `ticket_reports` describe the requirement as it stood after the first ticket, and
+`FinalizeAcceptance` names a head the integration branch has moved past (`SignedOffCommitMismatch`).
+
+Two directions would fix it, both outside ticket 20's `owned_paths`:
+
+1. **Arm the marker only for a complete expectation.** The Worker cannot know the graph (ADR-0007's
+   premise), so this would need the Hub to tell it — a `HubCommand` carrying the frozen ticket set at
+   Stage 3 start, which is the "no new protocol" property this ADR chose against.
+2. **Make `enter_accept_stage` refuse (and not persist) a bundle whose reports do not cover the
+   brief's tickets**, so a premature offer leaves no stale record to replay and the next landing offers
+   again. The Hub already computes exactly this check; the change is to reject rather than to accept
+   and log.
+
+Until one lands, `tests/e2e` records the diamond's expected ticket set up front
+(`Stack::expect_tickets`, the same durable record a dispatch writes) so the one offer it makes is
+complete, and this note is where an operator reading ADR-0007 learns that the marker can be armed
+prematurely.
