@@ -6,9 +6,10 @@
 //! the agent is going to do before the first Stage 2 session starts.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use panel_protocol::ProposalBody;
+use panel_protocol::{ProposalBody, TicketStatus};
 use panel_worker::DaemonConfig;
 
 use crate::support::gate::TcpGate;
@@ -24,6 +25,16 @@ pub const WORKER_NAME: &str = "work-e2e-01";
 pub const PROJECT_ID: &str = "project-e2e-01";
 /// The Worker `Node Token` the Hub issues and the Worker is configured with.
 pub const NODE_TOKEN: &str = "node_e2e_01_8f2b6c41";
+
+/// Whether this test binary has already booted a [`Stack`].
+///
+/// [`Stack::boot`] publishes the agent's state directory through `PANEL_E2E_DIR` (the scripted child
+/// inherits this process's environment, and that variable is the only channel into a child the
+/// production spawn code builds), which mutates process-global state. That is sound here for exactly
+/// one reason: **one [`Stack`] per test binary** — every scenario is its own binary with exactly one
+/// `#[tokio::test]`, so nothing races a second boot. This flag states the invariant where it is
+/// relied on and fails loudly if a future scenario adds a second `Stack` to one binary.
+static STACK_BOOTED: AtomicBool = AtomicBool::new(false);
 
 /// Everything a scenario drives.
 pub struct Stack {
@@ -48,11 +59,17 @@ pub struct Stack {
 impl Stack {
     /// Boot the platform up to (but not including) the Worker.
     pub async fn boot(mcp_proposal: ProposalBody) -> Self {
+        assert!(
+            !STACK_BOOTED.swap(true, Ordering::SeqCst),
+            "one Stack per test binary: PANEL_E2E_DIR is process-global, so a second boot would \
+             repoint the first stack's agent child at the wrong state directory"
+        );
         let repo = TempRepo::init();
         let state_root = repo.temp_dir().join(STATE_DIR_NAME);
         std::fs::create_dir_all(&state_root).expect("state dir");
         // The agent child inherits the harness's environment, and this is the fallback that keeps a
-        // reclaimed working directory from looking like an agent that never spoke.
+        // reclaimed working directory from looking like an agent that never spoke. Process-global,
+        // which is why `STACK_BOOTED` above enforces one Stack per binary.
         std::env::set_var(STATE_DIR_ENV, &state_root);
 
         let mcp = McpStand::start(mcp_proposal).await;
@@ -119,12 +136,25 @@ impl Stack {
             .join("submit_stage2.ts")
     }
 
+    /// The L1 bridge entry point the scripted agent runs to ask the `tool_call` hook about a write.
+    ///
+    /// Same extension, same `PANEL_*` environment; it executes the hook `pi` would have run before
+    /// the write instead of a tool.
+    pub fn gate_entry() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("web")
+            .join("bridge")
+            .join("tool_call_gate.ts")
+    }
+
     /// Write (or replace) the script the next managed session will execute.
     ///
-    /// The L1 bridge entry point is filled in here rather than by each scenario: every Stage 2
-    /// submission goes through `packages/pi-panel-bridge`, so no scenario can forget it.
+    /// Both L1 entry points are filled in here rather than by each scenario: every Stage 2 submission
+    /// goes through `packages/pi-panel-bridge` and every out-of-bounds write attempt is judged by its
+    /// hook, so no scenario can forget either.
     pub fn write_script(&self, mut script: PiScript) {
         script.bridge_cli = Some(Self::bridge_entry());
+        script.gate_cli = Some(Self::gate_entry());
         std::fs::write(
             self.script_path(),
             serde_json::to_string_pretty(&script).expect("the script serialises"),
@@ -232,6 +262,11 @@ impl Stack {
 }
 
 /// Rename the freshly created project row to `wanted`, returning the id in use.
+///
+/// This is the harness's one direct *write* past the Hub's HTTP surface (deviation 7 records the one
+/// direct read), and it is forced: no route renames a project, and the Hub's minted `project_<16 hex>`
+/// shape trips the Worker's L1 `high_entropy_token` rule (Finding 2). Recorded as deviation 2 of
+/// `tests/e2e/README.md`.
 fn adopt_project_id(db_path: &Path, created: &str, wanted: &str) -> String {
     let connection = rusqlite::Connection::open(db_path).expect("open the Hub database");
     connection
@@ -292,7 +327,10 @@ pub async fn open_cards_of_kind(stack: &Stack, kind: &str) -> Vec<String> {
 pub const STEP_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// Read the hub's persisted ticket rows for `brief_id` as `(ticket_id, status)` pairs.
-pub async fn ticket_statuses(stack: &Stack, brief_id: &str) -> Vec<(String, String)> {
+///
+/// The status is the typed [`TicketStatus`], not its `Debug` spelling: an assertion written against
+/// a renamed variant then fails to compile instead of passing on a string nobody compares.
+pub async fn ticket_statuses(stack: &Stack, brief_id: &str) -> Vec<(String, TicketStatus)> {
     stack
         .hub
         .db
@@ -300,6 +338,6 @@ pub async fn ticket_statuses(stack: &Stack, brief_id: &str) -> Vec<(String, Stri
         .await
         .expect("read the ticket rows")
         .into_iter()
-        .map(|row| (row.ticket_id, format!("{:?}", row.status)))
+        .map(|row| (row.ticket_id, row.status))
         .collect()
 }

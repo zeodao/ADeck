@@ -185,11 +185,11 @@ function proposalBody() {
 }
 
 /** The fast-track `ComparisonReport` for round 1, with the mandatory question unresolved. */
-function comparisonReport(headCommitSha: string) {
+function comparisonReport(headCommitSha: string, briefId = BRIEF_ID) {
   return {
     schema_version: "stage2.v2",
     project_id: projectId,
-    brief_id: BRIEF_ID,
+    brief_id: briefId,
     proposal_round: 1,
     parent_round: null,
     head_commit_sha: headCommitSha,
@@ -202,7 +202,7 @@ function comparisonReport(headCommitSha: string) {
     rejected_from_mcp: [],
     synthesized_proposal: proposalBody(),
     execution_plan: {
-      brief_id: BRIEF_ID,
+      brief_id: briefId,
       tickets: ["T1", "T2"].map((ticketId, index) => ({
         ticket_id: ticketId,
         title: `implement ${ticketId}`,
@@ -318,11 +318,7 @@ describe("the console state store against a real Hub", () => {
 
     // -- the spec gate arrives as a card frame ------------------------------
     const gate = await waitForCard(store, "stage2_spec_gate");
-    const cards = selectOpenCards(store.getState());
-    expect(cards.every(isOpenCard)).toBe(true);
-    expect(cards.map((card) => card.priority_score)).toEqual(
-      [...cards.map((card) => card.priority_score)].sort((left, right) => right - left),
-    );
+    expect(selectOpenCards(store.getState()).every(isOpenCard)).toBe(true);
 
     // -- approving the gate closes the card through the Hub's own frame -----
     const resolved = await client.resolveCard(gate.card_id, {
@@ -451,7 +447,30 @@ describe("the console state store against a real Hub", () => {
         },
       ])
     );
+    // -- the inbox ranks: two open cards, ranked against the Hub's own order --
+    //
+    // Rank-order evidence needs at least two open cards with distinct scores, so a second requirement
+    // is driven to its own Stage 2 gate while this one waits at its sign-off. The store's order is
+    // compared with the Hub's own `GET /api/v1/attention-inbox` answer — an independent source, not a
+    // sorted copy of the array the selector just produced (which only restates the selector).
+    await openSecondRequirement();
+    await waitForCard(store, "stage2_spec_gate");
     const signoff = await waitForCard(store, "stage4_sign_off");
+    const hubCards = (await client.inbox()).cards;
+    expect(hubCards.map((card) => card.kind).sort()).toEqual(["stage2_spec_gate", "stage4_sign_off"]);
+    // The score carries a saturating wait-age term recomputed per request, so the two reads cannot
+    // agree to the last bit — what they must agree on is the *order*, and the scores must be distinct
+    // for that order to mean anything.
+    const hubScores = hubCards.map((card) => card.priority_score);
+    expect(new Set(hubScores).size).toBe(hubCards.length);
+    expect(hubScores[0]).toBeGreaterThan(hubScores[1] as number);
+    const ranked = selectOpenCards(store.getState());
+    expect(ranked.map((card) => card.card_id)).toEqual(hubCards.map((card) => card.card_id));
+    for (let index = 1; index < ranked.length; index += 1) {
+      expect(ranked[index - 1]?.priority_score).toBeGreaterThanOrEqual(
+        ranked[index]?.priority_score as number,
+      );
+    }
     const persisted = await client.acceptanceBundle(BRIEF_ID);
     expect(persisted.bundle?.head_commit_sha).toBe(head);
     expect(
@@ -468,6 +487,59 @@ describe("the console state store against a real Hub", () => {
     store.disconnect();
   }, 180_000);
 });
+
+/**
+ * Drive a second requirement of the same project to its own open `stage2_spec_gate` card.
+ *
+ * It exists for the ranking assertion: one open card cannot show an order. The events are the
+ * Worker's, uploaded through the same bearer route, so the Hub opens this gate exactly as it opens the
+ * first one — no fixture and no direct row write.
+ */
+async function openSecondRequirement(): Promise<string> {
+  const briefId = "brief-console-02";
+  const head = "3".repeat(40);
+  const created = await client.createBrief(projectId, {
+    head_commit_sha: head,
+    brief: {
+      project_id: projectId,
+      brief_id: briefId,
+      title: "the second requirement",
+      goal: "give the inbox two cards to rank",
+      target_modules: ["<REPO_ROOT>/crates/beta"],
+      constraints: ["stay inside owned_paths"],
+      fast_track: true,
+      created_at_ms: 1_732_000_000_000,
+    },
+  });
+  expect(created.brief.brief_id).toBe(briefId);
+  expectStatus(
+    await uploadEvents([
+      {
+        type: "stage2_explore_completed",
+        data: {
+          brief_id: briefId,
+          proposal_round: 1,
+          repo_facts: {
+            brief_id: briefId,
+            head_commit_sha: head,
+            public_contracts: [],
+            constraints_and_debt: [],
+          },
+          worker_proposal: proposalBody(),
+        },
+      },
+    ]),
+  );
+  expectStatus(
+    await uploadEvents([
+      {
+        type: "stage2_compare_completed",
+        data: { brief_id: briefId, proposal_round: 1, report: comparisonReport(head, briefId) },
+      },
+    ]),
+  );
+  return briefId;
+}
 
 /** Assert an upload was accepted, quoting the Hub's error body when it was not. */
 async function expectStatus(response: Response, expected = 200): Promise<void> {

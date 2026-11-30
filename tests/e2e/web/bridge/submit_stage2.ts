@@ -6,7 +6,8 @@
  * `submit_stage2_explore` / `submit_stage2_compare` tools `docs/specs/m6-agent-plugins.md` describes,
  * registered by the extension factory from the session's `PANEL_*` environment, over the same
  * `PanelIpcClient` transport. `packages/pi-panel-bridge`'s own suite proves the mapping against a fake
- * Worker; this proves it against `panel_worker::local_ipc` with the production sanitizer.
+ * Worker; this proves it against `panel_worker::local_ipc` with the production sanitizer. The factory
+ * and the host double live in `./host.ts`, shared with `./tool_call_gate.ts`, the hook leg.
  *
  * Input on stdin: `{"tool": "submit_stage2_explore", "params": {...}}`.
  * Output on stdout: the tool result, flattened —
@@ -17,8 +18,8 @@
  */
 import { readFileSync } from "node:fs";
 
-import piPanelBridge from "../../../../packages/pi-panel-bridge/src/index.ts";
-import type { BridgeHost, ToolDefinition } from "../../../../packages/pi-panel-bridge/src/pi-api.ts";
+import { loadBridge } from "./host.ts";
+import type { ToolDefinition } from "../../../../packages/pi-panel-bridge/src/pi-api.ts";
 
 /** What one tool execution may return. */
 interface ToolResult {
@@ -37,25 +38,10 @@ interface BridgeRequest {
   readonly params: Record<string, unknown>;
 }
 
-/** A `pi` host double: it records the tools the extension registers instead of showing them to a model. */
-function host(): { tools: Map<string, ToolDefinition>; api: BridgeHost } {
-  const tools = new Map<string, ToolDefinition>();
-  const api: BridgeHost = {
-    on: () => () => {},
-    registerTool: (tool) => {
-      tools.set(tool.name, tool as ToolDefinition);
-    },
-  };
-  return { tools, api };
-}
-
 const request: BridgeRequest = JSON.parse(readFileSync(0, "utf8"));
-const registered = host();
-// The extension factory is what `pi` calls: it reads the profile from the environment and registers
-// the tools that profile may use. Nothing here re-implements that decision.
-piPanelBridge(registered.api, { env: process.env, cwd: process.cwd() });
+const registered = loadBridge();
 
-const tool = registered.tools.get(request.tool);
+const tool: ToolDefinition | undefined = registered.tools.get(request.tool);
 if (tool === undefined) {
   throw new Error(
     `the bridge registered ${JSON.stringify([...registered.tools.keys()])} for PANEL_PROFILE=${String(

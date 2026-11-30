@@ -8,6 +8,12 @@
 //!   on the wire;
 //! * every request the Hub makes to `solution-mcp`, so "zero `WorkerProposal` bytes" is a statement
 //!   about the external call.
+//!
+//! The tap also buffers the Hub's *answers* to the two directive-carrying Worker routes (the long
+//! poll and the reconcile), because "this directive was handed out three times and executed once" is
+//! a statement about what the Hub delivered, which the receiving side's own bookkeeping cannot make.
+//! Only those two paths are buffered: every other answer is left untouched, so a streamed SSE frame
+//! can never be collected here.
 
 use std::sync::{Arc, Mutex};
 
@@ -28,10 +34,20 @@ pub struct RecordedRequest {
     pub body: String,
 }
 
+/// One response a tap buffered: the Hub's answer to a directive-carrying Worker route.
+#[derive(Debug, Clone)]
+pub struct RecordedResponse {
+    /// The path that was answered, without the query string.
+    pub path: String,
+    /// The answer body, as text (empty for a `204 No Content` poll).
+    pub body: String,
+}
+
 /// A thread-safe recorder shared by the middleware and the test.
 #[derive(Clone, Default)]
 pub struct Tap {
     records: Arc<Mutex<Vec<RecordedRequest>>>,
+    responses: Arc<Mutex<Vec<RecordedResponse>>>,
 }
 
 impl Tap {
@@ -54,6 +70,17 @@ impl Tap {
             .into_iter()
             .filter(|record| record.path.starts_with(prefix))
             .map(|record| record.body)
+            .collect()
+    }
+
+    /// Every buffered response whose path starts with `prefix`, oldest first.
+    pub fn responses_for(&self, prefix: &str) -> Vec<RecordedResponse> {
+        self.responses
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .iter()
+            .filter(|response| response.path.starts_with(prefix))
+            .cloned()
             .collect()
     }
 
@@ -81,6 +108,21 @@ impl Tap {
             .unwrap_or_else(|poison| poison.into_inner())
             .push(record);
     }
+
+    fn push_response(&self, response: RecordedResponse) {
+        self.responses
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .push(response);
+    }
+}
+
+/// Whether this path's answer is buffered: the two routes that carry directives to the Worker.
+///
+/// Deliberately a whitelist. The console's `/api/v1/events` answer is an open SSE stream, so a tap
+/// that collected answers generally would block on it forever.
+fn captures_response(path: &str) -> bool {
+    path == "/api/v1/worker/poll" || path == "/api/v1/worker/reconcile"
 }
 
 /// Buffer a request body, record it, and hand the request on unchanged.
@@ -94,11 +136,27 @@ pub async fn tap_requests(State(tap): State<Tap>, request: Request, next: Next) 
         Ok(collected) => collected.to_bytes(),
         Err(_) => Bytes::new(),
     };
+    let path = parts.uri.path().to_string();
     tap.push(RecordedRequest {
         method: parts.method.as_str().to_string(),
-        path: parts.uri.path().to_string(),
+        path: path.clone(),
         body: String::from_utf8_lossy(&bytes).into_owned(),
     });
-    next.run(Request::from_parts(parts, axum::body::Body::from(bytes)))
-        .await
+    let response = next
+        .run(Request::from_parts(parts, axum::body::Body::from(bytes)))
+        .await;
+    if !captures_response(&path) {
+        return response;
+    }
+    // Buffered the same way the request body is: the record is the actual bytes the Worker received.
+    let (parts, body) = response.into_parts();
+    let bytes: Bytes = match body.collect().await {
+        Ok(collected) => collected.to_bytes(),
+        Err(_) => Bytes::new(),
+    };
+    tap.push_response(RecordedResponse {
+        path,
+        body: String::from_utf8_lossy(&bytes).into_owned(),
+    });
+    Response::from_parts(parts, axum::body::Body::from(bytes))
 }

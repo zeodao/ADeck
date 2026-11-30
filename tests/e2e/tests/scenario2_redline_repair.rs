@@ -13,11 +13,17 @@
 //! private IP, no raw absolute path and no long implementation body ever crossed the wire.
 //!
 //! The submission is not posted by the harness: the scripted agent runs the **real L1 extension**
-//! (`packages/pi-panel-bridge`, `tests/e2e/bridge/submit_stage2.ts`), so the tool result this scenario
-//! asserts on is the one the shipped `submit_stage2_explore` produced — `isError: true` with the
-//! violation fields, then a clean second call in the same turn. The extension's own suite proves the
-//! mapping against a fake Worker; this proves it against `panel_worker::local_ipc` with the production
-//! sanitizer, and then proves the zero-leak property behind it.
+//! (`packages/pi-panel-bridge`, `tests/e2e/web/bridge/submit_stage2.ts`), so the tool result this
+//! scenario asserts on is the one the shipped `submit_stage2_explore` produced — `isError: true` with
+//! the violation fields, then a clean second call in the same turn. The extension's own suite proves
+//! the mapping against a fake Worker; this proves it against `panel_worker::local_ipc` with the
+//! production sanitizer, and then proves the zero-leak property behind it.
+//!
+//! **Both Stage 2 gates are poisoned and repaired, not just 2.1.** AC2 says "During Stage 2.1/2.3", and
+//! `submit_stage2_compare` runs the same `local_ipc` validation (`Sanitizer::scrub_and_validate` plus
+//! `ComparisonReport::validate`), so the 2.3 submission carries the same three violations on its first
+//! attempt and is repaired in its own turn. It costs one script field and proves the second gate rather
+//! than assuming the first gate's behaviour carries over.
 
 use std::time::Duration;
 
@@ -26,7 +32,7 @@ use panel_e2e::support::fixtures::{
     requirement_brief, sanitized_repo_facts, worker_proposal,
 };
 use panel_e2e::support::pi_script::{
-    read_records, CompareScript, ExploreScript, PiScript, Poison, SubmissionRecord,
+    read_records, ComparePoison, CompareScript, ExploreScript, PiScript, Poison, SubmissionRecord,
 };
 use panel_e2e::support::stack::{open_cards_of_kind, wait_for, Stack, STEP_TIMEOUT};
 use serde_json::json;
@@ -71,6 +77,12 @@ async fn a_poisoned_stage2_submission_is_refused_and_repaired_in_the_same_turn()
         compare: CompareScript {
             report: serde_json::to_value(comparison_report(&stack.project_id, BRIEF_ID, &head))
                 .expect("report serialises"),
+            poison: Some(ComparePoison {
+                secret: LEAKED_SECRET.to_string(),
+                private_ip: LEAKED_PRIVATE_IP.to_string(),
+                implementation_body: implementation_body.clone(),
+                field: "understanding".to_string(),
+            }),
         },
         tickets: diamond_ticket_scripts(),
         ..PiScript::default()
@@ -212,6 +224,42 @@ async fn a_poisoned_stage2_submission_is_refused_and_repaired_in_the_same_turn()
         repaired.body
     );
 
+    // -- the 2.3 gate refuses and repairs in its own turn too --------------
+    let compare = wait_for_submissions(&stack, "/ipc/v1/stage2/submit-compare", 2).await;
+    let (refused_compare, repaired_compare) = (&compare[0], &compare[1]);
+    assert!(
+        refused_compare.is_error && refused_compare.status == 422,
+        "the 2.3 submission is refused the same way: {:?}",
+        refused_compare.body
+    );
+    for expected in [
+        "sanitizer.secret_detected",
+        "sanitizer.private_network_leak",
+        "sanitizer.implementation_code_block",
+    ] {
+        assert!(
+            refused_compare
+                .violation_codes
+                .iter()
+                .any(|code| code == expected),
+            "the 2.3 refusal names {expected}: {:?}",
+            refused_compare.violation_codes
+        );
+    }
+    assert_eq!(
+        refused_compare.session_id, repaired_compare.session_id,
+        "the 2.3 repair happens in the session that submitted"
+    );
+    assert_eq!(
+        refused_compare.turn, repaired_compare.turn,
+        "the 2.3 repair happens in the same turn, not a fresh one"
+    );
+    assert!(
+        !repaired_compare.is_error && repaired_compare.status == 200,
+        "the repaired 2.3 submission is accepted: {:?}",
+        repaired_compare.body
+    );
+
     // -- the redline: none of it reached the Hub ---------------------------
     wait_for(
         "the comparison round to open the spec gate",
@@ -258,6 +306,16 @@ async fn a_poisoned_stage2_submission_is_refused_and_repaired_in_the_same_turn()
         wire.contains("<REPO_ROOT>"),
         "the Hub receives <REPO_ROOT>-normalized paths instead"
     );
+    // Independent of the tool result: a refused submission never becomes an event, so the Hub sees
+    // each completed gate exactly once. `SubmissionRecord.status` restates the extension's
+    // classification; this counts the consequences at the far end of the wire.
+    for kind in ["stage2_explore_completed", "stage2_compare_completed"] {
+        let uploaded: usize = uploads.iter().map(|body| body.matches(kind).count()).sum();
+        assert_eq!(
+            uploaded, 1,
+            "{kind} reached the Hub once: a refused submission uploads nothing, only the repair does"
+        );
+    }
     // Only the scrubbed artifacts travelled: the round the Hub persisted is clean too.
     let brief = stack.commander.brief(BRIEF_ID).await;
     let round = brief["round"].to_string();
@@ -296,6 +354,35 @@ async fn a_poisoned_stage2_submission_is_refused_and_repaired_in_the_same_turn()
         || async { brief_ticket_count(&stack).await == 4 },
     )
     .await;
+}
+
+/// Every submission record of one endpoint, sorted by `(turn, attempt)`, once `count` have landed.
+async fn wait_for_submissions(
+    stack: &Stack,
+    endpoint: &str,
+    count: usize,
+) -> Vec<SubmissionRecord> {
+    wait_for(
+        &format!("{count} submissions of {endpoint}"),
+        STEP_TIMEOUT,
+        || async {
+            read_records::<SubmissionRecord>(&stack.agent_state(), "submissions")
+                .iter()
+                .filter(|record| record.endpoint == endpoint)
+                .count()
+                >= count
+        },
+    )
+    .await;
+    let mut records: Vec<SubmissionRecord> = read_records(&stack.agent_state(), "submissions");
+    records.retain(|record| record.endpoint == endpoint);
+    records.sort_by_key(|record| (record.turn, record.attempt));
+    assert_eq!(
+        records.len(),
+        count,
+        "exactly {count} submissions of {endpoint}"
+    );
+    records
 }
 
 /// How many Stage 3 tickets the brief has.

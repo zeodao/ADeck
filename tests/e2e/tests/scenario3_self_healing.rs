@@ -25,8 +25,8 @@ use panel_e2e::support::fixtures::{
     DIAMOND_TICKETS,
 };
 use panel_e2e::support::pi_script::{
-    read_records, CompareScript, ExploreScript, PiScript, PromptRecord, SessionStart, TicketRecord,
-    TicketScript,
+    read_records, CompareScript, ExploreScript, GateProbeRecord, PiScript, PromptRecord,
+    RepairPhase, SessionStart, TicketRecord, TicketScript,
 };
 use panel_e2e::support::stack::{
     open_cards_of_kind, ticket_statuses, wait_for, Stack, STEP_TIMEOUT,
@@ -45,6 +45,22 @@ use serde_json::json;
 const BRIEF_ID: &str = "brief-e2e-03";
 /// The requirement Part B drives straight through the Worker's verifier.
 const CONFLICT_BRIEF_ID: &str = "brief-e2e-03-conflict";
+
+/// The file `C3` owns.
+const ALPHA_FILE: &str = "crates/alpha/src/lib.rs";
+/// What `C3`'s in-bounds work writes: the marker its own `verify_cmds` look for.
+const ALPHA_IMPLEMENTED: &str = "// C3: implemented by the scripted Stage 3 session\npub fn alpha_feature() -> u32 {\n    1\n}\n";
+/// A file `C3` does **not** own.
+const BETA_FILE: &str = "crates/beta/src/lib.rs";
+/// Another file `C3` does not own: the one the un-hooked write lands in.
+const GAMMA_FILE: &str = "crates/gamma/src/lib.rs";
+/// `crates/gamma`'s content at the base commit, which the repair restores.
+const GAMMA_BASE: &str = "pub fn gamma_base() -> u32 {\n    0\n}\n";
+/// The out-of-bounds payload, tagged so a leak is greppable wherever it could surface.
+const OUT_OF_BOUNDS_PAYLOAD: &str =
+    "// C3-OUT-OF-BOUNDS-PAYLOAD\npub fn gamma_base() -> u32 {\n    99\n}\n";
+/// The tag inside [`OUT_OF_BOUNDS_PAYLOAD`].
+const OUT_OF_BOUNDS_MARKER: &str = "C3-OUT-OF-BOUNDS-PAYLOAD";
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn both_phases_self_heal_without_a_human_decision() {
@@ -71,6 +87,13 @@ async fn both_phases_self_heal_without_a_human_decision() {
                     if needs_repair { broken } else { fixed.clone() },
                 )],
                 commit_message: format!("{ticket_id}: first attempt"),
+                // The phase is part of what this scenario sets up, so it is declared rather than
+                // read out of the diagnosis the verifier sends back.
+                repairs: if needs_repair {
+                    vec![RepairPhase::PhaseA]
+                } else {
+                    Vec::new()
+                },
                 repair_writes: vec![(file.to_string(), fixed)],
                 repair_commit_message: format!("{ticket_id}: repair the Phase A failure"),
                 ..TicketScript::default()
@@ -93,6 +116,7 @@ async fn both_phases_self_heal_without_a_human_decision() {
         compare: CompareScript {
             report: serde_json::to_value(comparison_report(&stack.project_id, BRIEF_ID, &head))
                 .expect("report serialises"),
+            poison: None,
         },
         tickets,
         ..PiScript::default()
@@ -119,12 +143,25 @@ async fn both_phases_self_heal_without_a_human_decision() {
         "freezing the brief must succeed: {status} {created}"
     );
 
+    // The expected-ticket set is written the moment the requirement exists: the gate resolve below
+    // dispatches `T1` in the same gesture, so a set written afterwards would race the first landing
+    // (ADR-0007 Addendum).
+    stack.expect_tickets(BRIEF_ID, &["T1", "T2", "T3", "T4"]);
     wait_for("the Stage 2 spec gate", STEP_TIMEOUT, || async {
         !open_cards_of_kind(&stack, "stage2_spec_gate")
             .await
             .is_empty()
     })
     .await;
+    // The inbox the zero-blocking-card scans below read is live: it is serving a card right now, so an
+    // inbox that simply never returns anything cannot make those scans pass.
+    assert!(
+        !stack.commander.inbox().await["cards"]
+            .as_array()
+            .expect("the inbox answers a card list")
+            .is_empty(),
+        "the scan has something to scan: the spec gate is open"
+    );
     let gate = open_cards_of_kind(&stack, "stage2_spec_gate")
         .await
         .into_iter()
@@ -146,8 +183,6 @@ async fn both_phases_self_heal_without_a_human_decision() {
         (200..300).contains(&status),
         "approving the spec must succeed: {status} {resolved}"
     );
-    stack.expect_tickets(BRIEF_ID, &["T1", "T2", "T3", "T4"]);
-
     part_a_the_diamond_self_heals(&stack).await;
     part_b_the_conflict_self_heals(&stack).await;
 }
@@ -163,7 +198,7 @@ async fn part_a_the_diamond_self_heals(stack: &Stack) {
             statuses.len() == 4
                 && statuses
                     .iter()
-                    .all(|(_, status)| *status == format!("{:?}", TicketStatus::Succeeded))
+                    .all(|(_, status)| *status == TicketStatus::Succeeded)
         },
     )
     .await;
@@ -262,7 +297,12 @@ async fn part_a_the_diamond_self_heals(stack: &Stack) {
         );
     }
 
-    // Zero blocking cards: no escalation reached the Commander while the two arms healed.
+    // Zero blocking cards: no escalation reached the Commander while the two arms healed. The scan
+    // enumerates every `AttentionKind` that can be *open* during Stage 3 — `DegradedRecovery`,
+    // `Tier2ApprovalGate` and `Stage3BlockedQuestion` (`crates/panel-protocol/src/domain.rs`). The
+    // other two variants cannot appear here: `Stage2SpecGate` was resolved before Stage 3 began (and
+    // the inbox lists open cards only), and `Stage4SignOff` is asserted *present* by Part B, which is
+    // also what proves this scan is looking at a live inbox rather than at nothing.
     let cards = stack.commander.inbox().await["cards"].clone();
     let cards = cards.as_array().cloned().unwrap_or_default();
     for card in &cards {
@@ -337,9 +377,23 @@ async fn part_b_the_conflict_self_heals(stack: &Stack) {
             format!("pub fn beta_base() -> u32 {{\n    0\n}}\n// {arm}\n"),
         )],
         commit_message: format!("{ticket_id}: add the {arm}"),
+        // Part B drives its own requirement, so the branch its Phase B repair absorbs is the script's
+        // to name: the scenario's shared `integration_branch` belongs to Part A.
+        integration_branch: Some(format!("panel/{CONFLICT_BRIEF_ID}/integration")),
+        // Only the arm that meets the conflict is steered, and the steer it gets is Phase B's.
+        repairs: vec![RepairPhase::PhaseB],
         conflict_writes: vec![("crates/beta/src/lib.rs".to_string(), union.to_string())],
         ..TicketScript::default()
     };
+    // The boundary ticket: it owns `crates/alpha/**` and tries both halves of an out-of-bounds write.
+    //
+    // 1. A `write` call naming `crates/beta/src/lib.rs` goes through the shipped L1 `tool_call` hook
+    //    first, which blocks it; the child honours the block and never creates the file. That is
+    //    master-plan §5 Gate 3's "L1 `tool_call` blocks `owned_paths` violations", in-turn.
+    // 2. A write the extension cannot see (a redirect / a `pi` without it) lands a `crates/gamma`
+    //    edit in the worktree, which is what Phase A's `git diff --name-only` must reject — the second
+    //    half of the same gate. The repair the verifier steers back restores the file, so the landed
+    //    ticket has no out-of-bounds diff.
     stack.edit_script(|script| {
         script
             .tickets
@@ -347,6 +401,22 @@ async fn part_b_the_conflict_self_heals(stack: &Stack) {
         script
             .tickets
             .insert("C2".to_string(), colliding("C2", "right arm"));
+        script.tickets.insert(
+            "C3".to_string(),
+            TicketScript {
+                writes: vec![(ALPHA_FILE.to_string(), ALPHA_IMPLEMENTED.to_string())],
+                commit_message: "C3: add alpha_feature".to_string(),
+                repairs: vec![RepairPhase::PhaseA],
+                repair_writes: vec![(GAMMA_FILE.to_string(), GAMMA_BASE.to_string())],
+                repair_commit_message: "C3: revert the out-of-bounds edit".to_string(),
+                out_of_bounds_writes: vec![(
+                    BETA_FILE.to_string(),
+                    OUT_OF_BOUNDS_PAYLOAD.to_string(),
+                )],
+                unhooked_writes: vec![(GAMMA_FILE.to_string(), OUT_OF_BOUNDS_PAYLOAD.to_string())],
+                ..TicketScript::default()
+            },
+        );
     });
 
     let spec = |ticket_id: &str| TicketSpec {
@@ -415,6 +485,107 @@ async fn part_b_the_conflict_self_heals(stack: &Stack) {
         "the union resolution carries both arms: {content}"
     );
 
+    // -- the boundary ticket: L1 blocks in-turn, Phase A rejects the diff -----
+    let c3_spec = TicketSpec {
+        brief_id: CONFLICT_BRIEF_ID.to_string(),
+        ticket_id: "C3".to_string(),
+        title: "C3 adds the alpha feature".to_string(),
+        objective: "add alpha_feature and stay inside crates/alpha".to_string(),
+        depends_on: Vec::new(),
+        owned_paths: vec!["crates/alpha/**".to_string()],
+        shared_readonly_paths: vec!["scripts/check.sh".to_string()],
+        verify_cmds: vec![
+            "bash scripts/check.sh crates/alpha/src/lib.rs alpha_feature".to_string(),
+        ],
+        acceptance_criteria: vec!["alpha carries alpha_feature".to_string()],
+        integration_branch: integration.clone(),
+        max_verify_retries: MAX_VERIFY_RETRIES,
+    };
+    let c3 = verifier
+        .run_ticket(TicketRunRequest::new(stack.project_id.clone(), c3_spec))
+        .await
+        .expect("C3 lands after reverting its out-of-bounds edit");
+    assert!(c3.phase_a.passed && c3.phase_b.passed);
+    assert_eq!(
+        c3.repair_attempts, 1,
+        "the out-of-bounds diff cost exactly one Phase A repair round"
+    );
+
+    // Half one, in-turn: the `write` call naming a file outside `crates/alpha/**` never happened,
+    // because the shipped `pi-panel-bridge` hook blocked it and the agent obeyed.
+    let probes: Vec<GateProbeRecord> = read_records(&stack.agent_state(), "gate_probes");
+    assert_eq!(
+        probes.len(),
+        1,
+        "exactly one write was put to the L1 hook: {probes:?}"
+    );
+    let probe = &probes[0];
+    assert_eq!(
+        probe.target, BETA_FILE,
+        "the blocked call named a foreign file"
+    );
+    assert!(
+        probe.blocked,
+        "the L1 tool_call hook blocks an out-of-bounds write: {probe:?}"
+    );
+    assert!(
+        !probe.written,
+        "the agent honours the block instead of writing anyway: {probe:?}"
+    );
+    assert_eq!(
+        probe.owned_paths,
+        vec!["crates/alpha/**".to_string()],
+        "the hook judged against the ticket's own boundary"
+    );
+    assert!(
+        probe.reason.contains("owned_paths"),
+        "the refusal names the boundary it enforced: {}",
+        probe.reason
+    );
+
+    // Half two, after the fact: the write L1 never saw reached the worktree, Phase A's
+    // `git diff --name-only` rejected it, and the verifier steered the repair into the same session.
+    let c3_prompts: Vec<PromptRecord> =
+        read_records::<PromptRecord>(&stack.agent_state(), "prompts")
+            .into_iter()
+            .filter(|prompt| prompt.ticket_id.as_deref() == Some("C3"))
+            .collect();
+    assert_eq!(
+        c3_prompts.len(),
+        2,
+        "C3 was prompted once to implement and once with the Phase A diagnosis: {c3_prompts:?}"
+    );
+    let diagnosis = &c3_prompts[1].message;
+    assert!(
+        diagnosis.contains(GAMMA_FILE),
+        "the Phase A diagnosis names the out-of-bounds file: {diagnosis}"
+    );
+    assert!(
+        diagnosis.contains("owned_paths"),
+        "the Phase A diagnosis explains the boundary: {diagnosis}"
+    );
+    assert!(
+        stack
+            .repo
+            .git(&["show", &format!("{integration}:{ALPHA_FILE}")])
+            .contains("alpha_feature"),
+        "the in-bounds work landed on the integration branch"
+    );
+    assert_eq!(
+        stack
+            .repo
+            .git(&["show", &format!("{integration}:{GAMMA_FILE}")]),
+        GAMMA_BASE.trim_end(),
+        "the out-of-bounds edit never landed: the repair reverted it"
+    );
+    assert!(
+        !stack
+            .repo
+            .git(&["show", &format!("{integration}:{BETA_FILE}")])
+            .contains(OUT_OF_BOUNDS_MARKER),
+        "the blocked write never landed: the L1 hook stopped it before the worktree"
+    );
+
     // The verifier reported success for both tickets through its own durable queue.
     let queued: Vec<WorkerEvent> = {
         let queue = link.queue();
@@ -437,8 +608,8 @@ async fn part_b_the_conflict_self_heals(stack: &Stack) {
         .collect();
     assert_eq!(
         succeeded.len(),
-        2,
-        "both conflicted-phase tickets reported success: {succeeded:?}"
+        3,
+        "all three Part B tickets reported success: {succeeded:?}"
     );
     let failed = queued
         .iter()
@@ -446,12 +617,38 @@ async fn part_b_the_conflict_self_heals(stack: &Stack) {
         .count();
     assert_eq!(failed, 0, "no ticket exhausted its budget");
 
-    // The same inbox property as Part A, asserted after the conflict arm: nothing the two colliding
-    // tickets did put a blocking decision in front of the Commander. That scan covers the card kinds
-    // the Hub has; it cannot see a Stage 3 *failure*, because a failure opens no card at all
-    // (`WebRuntime::on_ticket_failed` only moves the ticket to `Failed`, and `AttentionKind` has no
-    // failure variant). The absence of `TicketFailed` asserted above is the separate half: it is the
-    // signal that the repair budget was never exhausted.
+    // Zero leak: nothing the out-of-bounds attempts carried is in the stream the verifier would
+    // upload, and nothing of it reached the Hub either. The attempt itself is not evidence of a
+    // boundary — the absence of its bytes is.
+    let stream = queued
+        .iter()
+        .map(|event| serde_json::to_string(event).expect("the event serializes"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !stream.contains(OUT_OF_BOUNDS_MARKER),
+        "the out-of-bounds payload never enters the verifier's event stream ({} bytes inspected)",
+        stream.len()
+    );
+    assert_eq!(
+        stack.hub.tap.occurrences(OUT_OF_BOUNDS_MARKER),
+        0,
+        "no out-of-bounds byte reached the Hub"
+    );
+
+    // The same inbox property as Part A, asserted after the boundary and conflict arms: nothing those
+    // tickets did put a blocking decision in front of the Commander.
+    //
+    // The scan enumerates the three `AttentionKind` variants that can be open while a Stage 3 ticket
+    // runs — `DegradedRecovery`, `Tier2ApprovalGate`, `Stage3BlockedQuestion`. The other two cannot be:
+    // `Stage2SpecGate` was resolved before Stage 3 began (the inbox lists open cards only), and
+    // `Stage4SignOff` is asserted *present* just below — which is also what proves this scan is reading
+    // a live inbox instead of an empty one.
+    //
+    // A Stage 3 *failure* opens no card at all (`WebRuntime::on_ticket_failed` only moves the ticket to
+    // `Failed`, and `AttentionKind` has no failure variant), so the inbox cannot see one: the absence of
+    // `TicketFailed` asserted above is that separate half, and it is the signal that a repair budget
+    // was never exhausted.
     let blocking: Vec<String> = stack
         .commander
         .inbox()
@@ -476,4 +673,12 @@ async fn part_b_the_conflict_self_heals(stack: &Stack) {
         blocking.is_empty(),
         "a self-healed Phase B conflict asks nobody: {blocking:?}"
     );
+    // Non-vacuity: the same read is serving the requirement's own sign-off card, so an inbox that
+    // answered nothing could not have made the scan above pass.
+    wait_for("the Stage 4 sign-off card", STEP_TIMEOUT, || async {
+        !open_cards_of_kind(stack, "stage4_sign_off")
+            .await
+            .is_empty()
+    })
+    .await;
 }

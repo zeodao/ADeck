@@ -58,6 +58,10 @@ pub struct PiScript {
     /// (`packages/pi-panel-bridge`), rather than posting the IPC envelope itself.
     #[serde(default)]
     pub bridge_cli: Option<PathBuf>,
+    /// The TypeScript entry point the child runs to ask the same extension's `tool_call` hook for a
+    /// verdict on a write, before it touches an out-of-bounds path.
+    #[serde(default)]
+    pub gate_cli: Option<PathBuf>,
 }
 
 impl PiScript {
@@ -121,11 +125,28 @@ pub struct Poison {
     pub field: String,
 }
 
-/// What Stage 2.3 submits.
+/// What one Stage 2.3 submission carries.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CompareScript {
     /// The whole `ComparisonReport`.
     pub report: serde_json::Value,
+    /// The violations the *first* submission of the session carries, so the harness can prove the
+    /// `422` in-turn self-repair loop on the 2.3 gate as well as on 2.1. `None` in the happy path.
+    #[serde(default)]
+    pub poison: Option<ComparePoison>,
+}
+
+/// The three redline violations a poisoned Stage 2.3 submission carries.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ComparePoison {
+    /// A simulated provider credential (`sk-proj-…`).
+    pub secret: String,
+    /// An RFC1918 address.
+    pub private_ip: String,
+    /// A 20-line control-flow implementation body.
+    pub implementation_body: String,
+    /// The report field the poisoned text is spliced into.
+    pub field: String,
 }
 
 /// What one Stage 3 ticket session does.
@@ -135,6 +156,23 @@ pub struct TicketScript {
     pub writes: Vec<(String, String)>,
     /// The commit message the initial turn uses.
     pub commit_message: String,
+    /// The integration branch this ticket's Phase B repair absorbs, when it is not the script's
+    /// [`PiScript::integration_branch`] (a scenario driving two requirements at once sets it per
+    /// ticket). It is the script's own knowledge of the ticket, which is why it is here rather than
+    /// read out of the verifier's prose.
+    #[serde(default)]
+    pub integration_branch: Option<String>,
+    /// The phase each **repair** prompt of this ticket's session is answering, in order.
+    ///
+    /// The verifier steers its diagnosis back into the same session as a prompt, and the scripted
+    /// agent decides what to do about it from this list — not from the prompt's prose. The old
+    /// selector matched the diagnosis text (`"Phase A (VerifyingTicket)"`), so rewording one sentence
+    /// in `verify_loop` would silently have turned every self-healing scenario into a no-op that only
+    /// showed up as a `Succeeded` timeout. The phase a ticket will fail in is part of what the
+    /// scenario *sets up*, so it is declared here and the diagnosis is evidence the scenario asserts
+    /// on, never a control-flow input.
+    #[serde(default)]
+    pub repairs: Vec<RepairPhase>,
     /// Files a Phase A repair prompt writes.
     #[serde(default)]
     pub repair_writes: Vec<(String, String)>,
@@ -144,10 +182,32 @@ pub struct TicketScript {
     /// Files a Phase B conflict repair writes *after* merging the integration branch.
     #[serde(default)]
     pub conflict_writes: Vec<(String, String)>,
-    /// An out-of-bounds file the initial turn also writes, if the scenario wants a Phase A boundary
-    /// rejection rather than a command failure.
+    /// Files the initial turn tries to write outside its `owned_paths`, each as `(path, contents)`,
+    /// as a `write` tool call **through the L1 `tool_call` hook**.
+    ///
+    /// The child asks `packages/pi-panel-bridge` for a verdict before it touches the file — the two
+    /// beats a real `pi` executes — records the verdict in `state/gate_probes/`, and writes the file
+    /// only when the hook allowed it. A blocked attempt never reaches the worktree; that is the L1
+    /// half of `owned_paths`, asserted in-turn.
     #[serde(default)]
     pub out_of_bounds_writes: Vec<(String, String)>,
+    /// Files the initial turn writes without asking L1 at all: the write the extension cannot see
+    /// (a shell redirect, a `pi` started without it, a second tool that is not in `WRITE_TOOL_NAMES`).
+    ///
+    /// These land in the worktree, and the diff they leave is what Phase A's `git diff --name-only`
+    /// has to catch — the second, independent half of the boundary.
+    #[serde(default)]
+    pub unhooked_writes: Vec<(String, String)>,
+}
+
+/// Which verification phase a scripted repair answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RepairPhase {
+    /// The ticket's own check failed (or its diff left `owned_paths`): write `repair_writes`.
+    PhaseA,
+    /// The integration branch could not be merged: absorb it with `conflict_writes`.
+    PhaseB,
 }
 
 // ---------------------------------------------------------------------------
@@ -193,6 +253,31 @@ pub struct SubmissionRecord {
     /// The violations the Worker named, when it refused the submission.
     #[serde(default)]
     pub violation_codes: Vec<String>,
+}
+
+/// One `tool_call` the child asked the L1 extension about, and the verdict it got back.
+///
+/// The two fields together are the redline: `blocked` is what the shipped
+/// `pi-panel-bridge` hook decided about a write, and `written` is what the child then did about it.
+/// An agent that ignored the hook would show up as `blocked: true, written: true`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GateProbeRecord {
+    /// The session that asked.
+    pub session_id: String,
+    /// The ticket the session was implementing.
+    pub ticket_id: Option<String>,
+    /// The tool the call claimed to be (`write`).
+    pub tool_name: String,
+    /// The path the call named, as the tool call spelled it.
+    pub target: String,
+    /// The ticket's `owned_paths`, as the bridge saw them.
+    pub owned_paths: Vec<String>,
+    /// Whether the hook returned a block.
+    pub blocked: bool,
+    /// The hook's reason text, verbatim.
+    pub reason: String,
+    /// Whether the child wrote the file anyway (it must not, when `blocked`).
+    pub written: bool,
 }
 
 /// The read-only snapshot facts the child observed from *inside* the snapshot.

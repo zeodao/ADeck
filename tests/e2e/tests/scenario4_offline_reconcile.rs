@@ -11,7 +11,16 @@
 //! proves the two properties the ticket names — the buffered events arrive exactly once by
 //! `(worker_id, seq_id)`, and no state transition is lost or duplicated — by replaying the captured
 //! batch a second time and requiring the Hub to ignore every event in it.
+//!
+//! "No duplicate command" is asserted from **both ends**, because the harness absorbs duplicates: the
+//! Hub hands the same `DispatchExplore` out on every poll until its ack leaves, and this suite's drive
+//! loop does not execute a `cmd_id` it has already run (deviation 1 of `tests/e2e/README.md`). So the
+//! scenario counts the Hub's own poll answers — the tap buffers them — to show the directive really
+//! was delivered more than once, and then asserts the *effects* are singular (one explore session, one
+//! submission, one completed event, one round). Removing the absorption fails the effect assertions;
+//! removing the Hub's re-delivery fails the delivery assertion. Neither half is self-reported.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use panel_e2e::support::fixtures::{
@@ -20,7 +29,8 @@ use panel_e2e::support::fixtures::{
 };
 use panel_e2e::support::hub::WorkerClient;
 use panel_e2e::support::pi_script::{
-    read_records, CompareScript, ExploreScript, PiScript, SnapshotObservation,
+    read_records, CompareScript, ExploreScript, PiScript, SessionStart, SnapshotObservation,
+    SubmissionRecord,
 };
 use panel_e2e::support::stack::{wait_for, Stack, STEP_TIMEOUT};
 use serde_json::json;
@@ -50,6 +60,7 @@ async fn a_severed_link_buffers_events_and_replays_them_exactly_once() {
         compare: CompareScript {
             report: serde_json::to_value(comparison_report(&stack.project_id, BRIEF_ID, &head))
                 .expect("report serialises"),
+            poison: None,
         },
         tickets: diamond_ticket_scripts(),
         ..PiScript::default()
@@ -237,17 +248,62 @@ async fn a_severed_link_buffers_events_and_replays_them_exactly_once() {
         .sum();
     assert_eq!(
         explored, 1,
-        "the round was reported exactly once: no duplicate dispatch, no lost transition"
+        "the round was reported exactly once: no lost transition, no second runner"
     );
     let failed: usize = uploads
         .iter()
         .map(|body| body.matches("stage2_failed").count())
         .sum();
     assert_eq!(failed, 0, "the outage must not look like a failed round");
+    let round = stack.commander.brief(BRIEF_ID).await;
     assert_eq!(
-        stage2_round_count(&db_path, BRIEF_ID),
+        round["round"]["round"],
+        json!(1),
+        "the brief is still on its first Stage 2 round: {round}"
+    );
+
+    // -- the Hub delivered the directive more than once, and it ran once ----
+    //
+    // The first half is the Hub's own behaviour, read off the wire: an unacknowledged directive is
+    // handed out on every poll (an ack only leaves on a batch that carries an event, and nothing was
+    // uploaded while the round was held). If this count were 1, "no duplicate command" would be
+    // vacuously true and the absorption below would be untested.
+    let deliveries = directive_deliveries(&stack);
+    let explore: Vec<&usize> = deliveries
+        .iter()
+        .filter(|((kind, _), _)| kind == "dispatch_explore")
+        .map(|(_, count)| count)
+        .collect();
+    assert_eq!(
+        explore.len(),
         1,
-        "the brief is still on its first Stage 2 round"
+        "one explore directive existed for the round: {deliveries:?}"
+    );
+    assert!(
+        *explore[0] > 1,
+        "the Hub re-delivers an unacknowledged directive, so the duplicate the harness absorbs really \
+         exists: {deliveries:?}. If the Hub ever stops re-delivering, this probe is obsolete rather \
+         than broken — retire it together with deviation 1 of tests/e2e/README.md."
+    );
+    // The second half is the consequences, and none of it is the harness's executed set: a duplicate
+    // execution would spawn a second explore session (on the same deterministic snapshot path, which
+    // is why the product's own re-delivery is a defect) and submit a second time.
+    let sessions: Vec<SessionStart> = read_records(&stack.agent_state(), "sessions");
+    let explore_sessions = sessions
+        .iter()
+        .filter(|session| session.profile == "stage2_explore")
+        .count();
+    assert_eq!(
+        explore_sessions, 1,
+        "the re-delivered directive executed once: a second execution spawns a second explore session"
+    );
+    let explore_submissions = read_records::<SubmissionRecord>(&stack.agent_state(), "submissions")
+        .iter()
+        .filter(|record| record.endpoint == "/ipc/v1/stage2/submit-explore")
+        .count();
+    assert_eq!(
+        explore_submissions, 1,
+        "the re-delivered directive submitted once"
     );
 
     // -- replaying the captured batch is a no-op --------------------------
@@ -306,14 +362,25 @@ fn hub_event_log(db_path: &std::path::Path) -> Vec<u64> {
         .collect()
 }
 
-/// How many Stage 2 rounds the Hub has recorded for `brief_id`.
-fn stage2_round_count(db_path: &std::path::Path, brief_id: &str) -> i64 {
-    let connection = rusqlite::Connection::open(db_path).expect("open the Hub database");
-    connection
-        .query_row(
-            "SELECT COUNT(*) FROM stage2_rounds WHERE brief_id = ?1",
-            rusqlite::params![brief_id],
-            |row| row.get::<_, i64>(0),
-        )
-        .expect("count the rounds")
+/// How many times the Hub handed out each directive, as `(wire kind, cmd_id) -> count`.
+///
+/// Read from the tap's copy of the long poll's *answers*: this is the Hub's behaviour, not the
+/// Worker's bookkeeping, which is the only way "the directive was re-delivered" can be asserted
+/// rather than assumed. A `204 No Content` answer carries no body and contributes nothing.
+fn directive_deliveries(stack: &Stack) -> BTreeMap<(String, String), usize> {
+    let mut counts: BTreeMap<(String, String), usize> = BTreeMap::new();
+    for response in stack.hub.tap.responses_for("/api/v1/worker/poll") {
+        let Ok(envelopes) = serde_json::from_str::<Vec<serde_json::Value>>(&response.body) else {
+            continue;
+        };
+        for envelope in envelopes {
+            let kind = envelope["command"]["type"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            let cmd_id = envelope["cmd_id"].as_str().unwrap_or_default().to_string();
+            *counts.entry((kind, cmd_id)).or_insert(0) += 1;
+        }
+    }
+    counts
 }

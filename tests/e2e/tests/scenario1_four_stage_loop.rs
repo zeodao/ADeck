@@ -25,8 +25,8 @@ use panel_e2e::support::fixtures::{
     sanitized_repo_facts, worker_proposal, DIAMOND_TICKETS, WORKER_PROPOSAL_MARKER,
 };
 use panel_e2e::support::pi_script::{
-    read_records, CompareScript, ExploreScript, PiScript, SnapshotObservation, SubmissionRecord,
-    TicketRecord,
+    read_records, CompareScript, ExploreScript, PiScript, PromptRecord, SessionStart,
+    SnapshotObservation, SubmissionRecord, TicketRecord,
 };
 use panel_e2e::support::stack::{
     open_cards_of_kind, ticket_statuses, wait_for, Stack, STEP_TIMEOUT,
@@ -89,6 +89,7 @@ fn script_for(stack: &Stack, head: &str) -> PiScript {
         compare: CompareScript {
             report: serde_json::to_value(comparison_report(&stack.project_id, BRIEF_ID, head))
                 .expect("report serialises"),
+            poison: None,
         },
         tickets: diamond_ticket_scripts(),
         ..PiScript::default()
@@ -150,6 +151,11 @@ async fn freeze_the_brief(stack: &Stack, head: &str) {
         json!(false),
         "Scenario 1 is the standard dual-proposal path"
     );
+    // The expected-ticket set is written the moment the requirement exists, not after the spec gate
+    // resolves. The gate resolve dispatches `T1` in the same gesture, and `Stage4` is offered as soon
+    // as every ticket the Worker has been *told* to expect has landed — so a set written afterwards
+    // would race the first landing and could arm the offer on a partial set (ADR-0007 Addendum).
+    stack.expect_tickets(BRIEF_ID, &["T1", "T2", "T3", "T4"]);
 }
 
 /// Step 3: the snapshot Stage 2.1 ran in — detached, read-only, outside the repository, and isolated
@@ -278,12 +284,50 @@ async fn approve_the_spec_gate(stack: &Stack) {
     let rejected = round["comparison_report"]["rejected_from_mcp"]
         .as_array()
         .expect("the report records rejections");
+    // AC1.5 asks for an *evidence-backed* rejection, and `ComparisonReport::validate` permits none at
+    // all (`validation.rs`: only the entries that exist have to cite the repository). `all()` alone is
+    // therefore satisfied by an empty list, which would let "recorded a rejection" and "recorded
+    // nothing" both pass; the count is what makes the claim falsifiable.
+    assert_eq!(
+        rejected.len(),
+        1,
+        "the round records exactly one evidence-backed rejection: {rejected:?}"
+    );
     assert!(
         rejected.iter().all(|item| item["code_reference"]
             .as_str()
-            .is_some_and(|reference| reference.starts_with("<REPO_ROOT>/"))),
-        "every rejection carries <REPO_ROOT>/ evidence: {rejected:?}"
+            .is_some_and(|reference| reference.starts_with("<REPO_ROOT>/"))
+            && item["reason"]
+                .as_str()
+                .is_some_and(|reason| !reason.trim().is_empty())),
+        "every rejection carries <REPO_ROOT>/ evidence and a reason: {rejected:?}"
     );
+    // AC1.5's "verifies assumptions": the reality checks are the record of that, and nothing else in
+    // the suite reads them (the product's `validate()` only requires the list to be non-empty).
+    let checks = round["comparison_report"]["reality_checks"]
+        .as_array()
+        .expect("the round records its reality checks");
+    assert_eq!(
+        checks.len(),
+        2,
+        "one reality check per external assumption: {checks:?}"
+    );
+    let verdicts: Vec<&str> = checks
+        .iter()
+        .filter_map(|check| check["verdict"].as_str())
+        .collect();
+    assert!(
+        verdicts.contains(&"conflict") && verdicts.contains(&"verified"),
+        "the checks reach a verdict on both assumptions: {verdicts:?}"
+    );
+    for check in checks {
+        assert!(
+            check["code_reference"]
+                .as_str()
+                .is_some_and(|reference| reference.starts_with("<REPO_ROOT>/")),
+            "every reality check cites repository code: {check:?}"
+        );
+    }
     assert_eq!(
         round["comparison_report"]["execution_plan"]["tickets"]
             .as_array()
@@ -344,7 +388,6 @@ async fn approve_the_spec_gate(stack: &Stack) {
 /// Step 7: every ticket landed through Phase A and Phase B, in the graph's own order. Returns the
 /// integration head the sign-off must name.
 async fn assert_diamond_landed(stack: &Stack) -> String {
-    stack.expect_tickets(BRIEF_ID, &["T1", "T2", "T3", "T4"]);
     wait_for(
         "the diamond's last ticket to land",
         Duration::from_secs(240),
@@ -353,7 +396,7 @@ async fn assert_diamond_landed(stack: &Stack) -> String {
             statuses.len() == 4
                 && statuses
                     .iter()
-                    .all(|(_, status)| *status == format!("{:?}", TicketStatus::Succeeded))
+                    .all(|(_, status)| *status == TicketStatus::Succeeded)
         },
     )
     .await;
@@ -398,6 +441,36 @@ async fn assert_diamond_landed(stack: &Stack) -> String {
             record.ticket_id
         );
     }
+
+    // "concurrently … in separate worktrees": the overlap above is the concurrent half, and the
+    // worktrees are the other half. `TicketRecord` is keyed by ticket id and merges across sessions,
+    // so the child's own `PromptRecord`s (which carry the session id) and `SessionStart`s (which carry
+    // the working directory) are what can show that the two arms were cut apart. Without this, an
+    // engine that ran both arms in one worktree would still pass this scenario.
+    let prompts: Vec<PromptRecord> = read_records(&stack.agent_state(), "prompts");
+    let sessions: Vec<SessionStart> = read_records(&stack.agent_state(), "sessions");
+    let mut arm_worktrees: Vec<String> = Vec::new();
+    for ticket_id in ["T2", "T3"] {
+        let session_id = prompts
+            .iter()
+            .find(|prompt| prompt.ticket_id.as_deref() == Some(ticket_id))
+            .map(|prompt| prompt.session_id.clone())
+            .unwrap_or_else(|| panic!("{ticket_id} was prompted"));
+        let cwd = sessions
+            .iter()
+            .find(|session| session.session_id == session_id)
+            .map(|session| session.cwd.clone())
+            .unwrap_or_else(|| panic!("{ticket_id}'s session was spawned"));
+        assert!(
+            cwd.contains(ticket_id),
+            "{ticket_id} ran in its own ticket worktree: {cwd}"
+        );
+        arm_worktrees.push(cwd);
+    }
+    assert_ne!(
+        arm_worktrees[0], arm_worktrees[1],
+        "the two concurrent arms ran in separate worktrees: {arm_worktrees:?}"
+    );
 
     let integration = integration_branch();
     let integration_head = stack

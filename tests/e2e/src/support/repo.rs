@@ -111,21 +111,48 @@ impl TempRepo {
     }
 }
 
-/// Run `git` with the identity the fixture commits with, so a host without a global Git identity
-/// still gets real commits.
+/// The commit identity the fixture repository and the harness commit with.
+pub const REPO_IDENTITY: (&str, &str) = ("panel e2e", "panel-e2e@example.test");
+
+/// The commit identity the scripted agent (`scripted-pi`) commits with.
+///
+/// A different name from [`REPO_IDENTITY`] so the two histories stay tellable apart in `git log`, and
+/// the *same* wrapper: the harness's commits and the agent's commits land in one repository, so a
+/// flag added on one side only would silently diverge them.
+pub const AGENT_IDENTITY: (&str, &str) = ("scripted pi", "pi@example.test");
+
+/// Run `git` in the repository, panicking on failure, returning trimmed stdout.
 pub fn git_command(cwd: &Path, args: &[&str]) -> std::process::Output {
+    git_command_as(cwd, REPO_IDENTITY, args)
+}
+
+/// Run `git` with `identity`, the pinned flags every commit in this suite is made with, and `args`.
+///
+/// The identity and `commit.gpgsign=false` are pinned so a host without a global Git identity (or
+/// with signing on) still gets real commits; `GIT_TERMINAL_PROMPT=0` keeps a credential prompt from
+/// hanging the suite. Both call sites — the fixture repository and the scripted agent — go through
+/// here, so those flags cannot drift apart.
+pub fn git_command_as(cwd: &Path, identity: (&str, &str), args: &[&str]) -> std::process::Output {
+    let (name, email) = identity;
     Command::new("git")
         .arg("-C")
         .arg(cwd)
-        .args([
-            "-c",
-            "user.name=panel e2e",
-            "-c",
-            "user.email=panel-e2e@example.test",
-        ])
+        .args(["-c", &format!("user.name={name}")])
+        .args(["-c", &format!("user.email={email}")])
         .args(["-c", "commit.gpgsign=false"])
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
         .output()
         .expect("run git")
+}
+
+/// Run `git` as the scripted agent does and return stdout **and** stderr, untrimmed.
+///
+/// A committed repair reads Git's own words — `CONFLICT (content): Merge conflict in <path>` — so the
+/// combined stream is what its call sites want.
+pub fn agent_git_output(cwd: &Path, args: &[&str]) -> String {
+    let output = git_command_as(cwd, AGENT_IDENTITY, args);
+    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+    text.push_str(&String::from_utf8_lossy(&output.stderr));
+    text
 }

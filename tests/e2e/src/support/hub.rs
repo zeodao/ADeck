@@ -35,9 +35,12 @@ pub const ADMIN_PASSWORD: &str = "e2e-commander-password";
 /// A running Hub: its router served over TLS, its database, and the Worker credential it issued.
 pub struct HubServer {
     /// The Hub's durable state, for assertions that read what was persisted.
+    ///
+    /// The suite's pinned Hub seam is the HTTP/SSE surface, so every *behavioural* assertion goes
+    /// through `base_url` (or the tap). This handle is for the two facts the routes do not expose —
+    /// registering the second Worker identity the verifier's `HubLink` needs
+    /// (`scenario3_self_healing.rs`) and reading the persisted ticket rows — and for nothing else.
     pub db: Db,
-    /// The shared state the router serves, for the few assertions that need a service call.
-    pub state: AppState,
     /// The Worker row this Hub knows.
     pub worker_id: String,
     /// The Worker `Node Token` in plaintext (the Hub itself stores only its digest).
@@ -107,7 +110,6 @@ impl HubServer {
 
         Self {
             db,
-            state,
             worker_id,
             node_token: node_token.to_string(),
             base_url: format!("https://localhost:{port}"),

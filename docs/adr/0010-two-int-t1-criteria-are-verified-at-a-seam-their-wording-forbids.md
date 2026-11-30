@@ -46,9 +46,21 @@ criterion's *intent* — a self-healed verification that never escalates:
   holds **no blocking card**. They are separate because a Stage 3 failure does not open a card at all:
   `WebRuntime::on_ticket_failed` (`crates/panel-hub/src/web_api.rs`) only moves the ticket to `Failed`
   and publishes `ticket_status_changed`, and `AttentionKind` (`crates/panel-protocol/src/domain.rs`)
-  has no failure variant. The inbox scan therefore proves that none of the kinds that *do* exist —
-  `tier2_approval_gate`, `stage3_blocked_question`, `degraded_recovery`, the two stage gates — appeared;
-  the absence of `TicketFailed` is what proves the self-repair actually happened.
+  has no failure variant. The inbox scan therefore proves that none of the three kinds that can be
+  **open while a Stage 3 ticket runs** appeared — `tier2_approval_gate`, `stage3_blocked_question`,
+  `degraded_recovery` — and it names the other two rather than implying them: `stage2_spec_gate` was
+  resolved before Stage 3 began (the inbox lists open cards only), and `stage4_sign_off` is asserted
+  *present* by the same scan, which is what shows the scan is reading a live inbox instead of an empty
+  one. The absence of `TicketFailed` is what proves the self-repair actually happened.
+
+The same seam covers master-plan §5 Gate 3's other clause, "L1 `tool_call` **and** Phase A both block
+`owned_paths` violations". Part B's third ticket (`C3`) attempts an out-of-bounds `write` that the
+shipped `pi-panel-bridge` `tool_call` hook refuses before the file exists — the agent honours the
+verdict, which the child's own record shows — and then makes a write the extension cannot see, which
+Phase A rejects through `git diff --name-only` and steers a repair for; the repair reverts the file, the
+ticket lands, and neither attempt's bytes reach the Hub or the verifier's event stream. Both layers are
+the production code; only the dispatch is the harness's, and a Hub-frozen graph is why (`owned_paths`
+orthogonality again — the file C3 must not touch is one another ticket owns).
 
 The seam is `VerifyLoop::run_ticket` rather than the Hub because `VerifyLoop` is the component that owns
 Phase B: the conflict, the lock, the repair loop and the budget all live there, and the Hub's only role
@@ -80,8 +92,11 @@ leg's toolchain as its own prerequisite rather than pretending the gate is singl
 - The zero-blocking-card assertion is made from both sides: the Hub's Attention Inbox in Part A, and the
   same inbox after the verifier seam in Part B. Neither scan can see a Stage 3 *failure*, because the
   Hub opens no card for one — so the absence of `TicketFailed` is asserted separately, and the two
-  together are the criterion's evidence. A future card kind for exhaustion would have to be added to
-  both the scan and this ADR.
+  together are the criterion's evidence. Each scan covers exactly the three `AttentionKind` variants a
+  Stage 3 run can leave open (`tier2_approval_gate`, `stage3_blocked_question`, `degraded_recovery`);
+  the two stage gates are accounted for by name, `stage2_spec_gate` resolved earlier and
+  `stage4_sign_off` asserted open. A future card kind for exhaustion, or a sixth variant, would have
+  to be added to both the scan and this ADR.
 - The console leg's sandbox boundary is a test-architecture choice with a real cost: the shared
   sandbox's Hub and the console's Hub are two processes, so a Hub-side regression that only appears
   under Worker traffic is caught by the Rust scenarios, not by the console leg. The console leg's value

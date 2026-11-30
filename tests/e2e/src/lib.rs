@@ -8,6 +8,7 @@
 //! support::certs   a throwaway CA + localhost leaf, so the Worker↔Hub hop is real TLS
 //! support::gate    a severable TCP forwarder: the offline-buffering scenario's network switch
 //! support::hub     panel_hub::router served over TLS, with a tap on the Worker island
+//! support::tap     the wire taps: every request, and the Hub's answers on the two directive routes
 //! support::mcp     solution_mcp::McpServer over HTTP with a controlled runner and a tap
 //! support::worker  panel_worker::Daemon (the crate's composition root) running for real
 //! support::pi_script   the script the `scripted-pi` child executes, and what it records
