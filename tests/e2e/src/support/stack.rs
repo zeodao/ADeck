@@ -1,0 +1,284 @@
+//! The booted platform: one temporary repository, one Hub over TLS, one `solution-mcp`, one Worker.
+//!
+//! [`Stack::boot`] assembles the real components in the order a deployment would — the external MCP
+//! server first (the Hub needs its URL), then the Hub, then a Commander session that binds the
+//! repository to the Worker — and leaves the Worker to the scenario, because a scenario decides what
+//! the agent is going to do before the first Stage 2 session starts.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use panel_protocol::ProposalBody;
+use panel_worker::DaemonConfig;
+
+use crate::support::fixtures;
+use crate::support::gate::TcpGate;
+use crate::support::hub::{CommanderClient, HubServer};
+use crate::support::mcp::McpStand;
+use crate::support::pi_script::{PiScript, SCRIPT_FILE_NAME, STATE_DIR_ENV, STATE_DIR_NAME};
+use crate::support::repo::TempRepo;
+use crate::support::worker::Worker;
+
+/// The Worker identity the Hub knows.
+pub const WORKER_NAME: &str = "work-e2e-01";
+/// The deterministic project id the harness adopts; see [`Stack::boot`].
+pub const PROJECT_ID: &str = "project-e2e-01";
+/// The Worker `Node Token` the Hub issues and the Worker is configured with.
+pub const NODE_TOKEN: &str = "node_e2e_01_8f2b6c41";
+
+/// Everything a scenario drives.
+pub struct Stack {
+    /// The temporary multi-module repository.
+    pub repo: TempRepo,
+    /// The controlled `solution-mcp` endpoint.
+    pub mcp: McpStand,
+    /// The Hub, served over TLS.
+    pub hub: HubServer,
+    /// The severable network path between the Worker and the Hub.
+    pub gate: TcpGate,
+    /// A logged-in Commander session (the console's REST identity).
+    pub commander: CommanderClient,
+    /// The project the repository is bound to.
+    pub project_id: String,
+    /// `<temp>/.panel-e2e`, where the agent script and its records live.
+    pub state_root: PathBuf,
+    /// The Worker daemon, once a scenario starts it.
+    pub worker: Option<Worker>,
+}
+
+impl Stack {
+    /// Boot the platform up to (but not including) the Worker.
+    pub async fn boot(mcp_proposal: ProposalBody) -> Self {
+        let repo = TempRepo::init();
+        let state_root = repo.temp_dir().join(STATE_DIR_NAME);
+        std::fs::create_dir_all(&state_root).expect("state dir");
+        // The agent child inherits the harness's environment, and this is the fallback that keeps a
+        // reclaimed working directory from looking like an agent that never spoke.
+        std::env::set_var(panel_e2e_state_dir_env(), &state_root);
+
+        let mcp = McpStand::start(mcp_proposal).await;
+        let db_path = repo.temp_dir().join("panel-hub.sqlite3");
+        let hub = HubServer::boot(
+            repo.temp_dir(),
+            db_path.clone(),
+            WORKER_NAME,
+            NODE_TOKEN,
+            &mcp.url,
+            &mcp.token,
+        )
+        .await;
+        let gate = TcpGate::start(([127, 0, 0, 1], hub.port()).into()).await;
+        let commander = hub.commander().await;
+
+        let (status, project) = commander
+            .post(
+                "/api/v1/projects",
+                serde_json::json!({ "name": "panel-e2e", "worker_id": hub.worker_id }),
+            )
+            .await;
+        assert!(
+            (200..300).contains(&status),
+            "the project must bind to the Worker: {status} {project}"
+        );
+        let created_id = project["project_id"]
+            .as_str()
+            .expect("the project route answers an id")
+            .to_string();
+        // The Hub mints `project_<16 hex>`, and the Worker's L1 `high_entropy_token` rule classifies
+        // that shape as a credential, so a real baseline upload of a real project id is refused (see
+        // the suite's report: a genuine M2/M4 contract gap). The harness adopts a deterministic,
+        // non-hex id so the rest of the suite exercises the workflow instead of this identifier
+        // shape. No dependent row exists yet, so the rename is safe.
+        let project_id = adopt_project_id(&db_path, &created_id, PROJECT_ID);
+
+        Self {
+            repo,
+            mcp,
+            hub,
+            gate,
+            commander,
+            project_id,
+            state_root,
+            worker: None,
+        }
+    }
+
+    /// The script file the agent child reads.
+    pub fn script_path(&self) -> PathBuf {
+        self.state_root.join(SCRIPT_FILE_NAME)
+    }
+
+    /// Write (or replace) the script the next managed session will execute.
+    pub fn write_script(&self, script: &PiScript) {
+        std::fs::write(
+            self.script_path(),
+            serde_json::to_string_pretty(script).expect("the script serialises"),
+        )
+        .expect("write the agent script");
+    }
+
+    /// The directory the agent child records what it did in.
+    pub fn agent_state(&self) -> PathBuf {
+        self.state_root.join("state")
+    }
+
+    /// The `pi` binary the Worker spawns: this crate's `scripted-pi`.
+    pub fn pi_binary() -> PathBuf {
+        if let Ok(path) = std::env::var("CARGO_BIN_EXE_scripted-pi") {
+            return PathBuf::from(path);
+        }
+        // A direct `cargo run --test` invocation does not export it; fall back to the profile dir
+        // beside the running test binary.
+        let exe = std::env::current_exe().expect("the test binary path");
+        exe.parent()
+            .and_then(Path::parent)
+            .map(|profile| profile.join("scripted-pi"))
+            .expect("a cargo target profile directory")
+    }
+
+    /// The Worker configuration for this stack.
+    pub fn worker_config(&self, brief_id: &str) -> DaemonConfig {
+        let _ = brief_id;
+        DaemonConfig {
+            hub_base_url: self.gate.base_url(),
+            worker_id: self.hub.worker_id.clone(),
+            node_token: self.hub.node_token.clone(),
+            repo_root: self.repo.root().to_path_buf(),
+            project_id: self.project_id.clone(),
+            pi_binary_path: Self::pi_binary(),
+            panel_dir: self.repo.temp_dir().join("panel-home"),
+            custom_ca_cert_path: Some(self.hub.ca_cert_path.clone()),
+            ipc_port: 0,
+            target_branch: "main".to_string(),
+            global_acceptance_cmds: vec![
+                "bash scripts/check.sh crates/delta/src/lib.rs delta_feature".to_string(),
+            ],
+        }
+    }
+
+    /// Start the Worker daemon; its startup baseline scan lands as the first Hub event.
+    pub async fn start_worker(&mut self) {
+        if self.worker.is_some() {
+            return;
+        }
+        let worker = Worker::start(self.worker_config("")).await;
+        self.worker = Some(worker);
+    }
+
+    /// Record every ticket of the frozen graph as one the requirement must land.
+    ///
+    /// The daemon writes one `<worktrees>/<project>/<brief>/expected/<ticket_id>` file per dispatched
+    /// ticket and offers the Stage 4 sign-off as soon as all of them have landed. A diamond is
+    /// dispatched one edge at a time, so on its own the daemon would consider the requirement
+    /// complete after its *root* ticket — offering a bundle for a requirement that still owes three
+    /// tickets. (The Hub refuses that bundle, but the refused event stays in its applied-event ledger
+    /// and is replayed — with its stale head and stale `ticket_reports` — the moment the last ticket
+    /// lands, so the sign-off would review the wrong commit. Reported as a Worker-side defect.)
+    ///
+    /// The suite therefore makes the expectation explicit up front, which is the same durable record
+    /// the dispatch stream writes, and the real `stage4_accept` then runs once, on a complete
+    /// requirement.
+    pub fn expect_tickets(&self, brief_id: &str, ticket_ids: &[&str]) -> PathBuf {
+        let dir = self
+            .worker()
+            .worktrees_dir()
+            .join(&self.project_id)
+            .join(brief_id)
+            .join("expected");
+        std::fs::create_dir_all(&dir).expect("expected-ticket directory");
+        for ticket_id in ticket_ids {
+            std::fs::write(dir.join(ticket_id), ticket_id).expect("expected-ticket record");
+        }
+        dir
+    }
+
+    /// The running Worker, panicking when the scenario forgot to start it.
+    pub fn worker(&self) -> &Worker {
+        self.worker
+            .as_ref()
+            .expect("the scenario must start the Worker first")
+    }
+}
+
+/// The environment variable the child reads its script directory from.
+fn panel_e2e_state_dir_env() -> &'static str {
+    STATE_DIR_ENV
+}
+
+/// Rename the freshly created project row to `wanted`, returning the id in use.
+fn adopt_project_id(db_path: &Path, created: &str, wanted: &str) -> String {
+    let connection = rusqlite::Connection::open(db_path).expect("open the Hub database");
+    connection
+        .busy_timeout(Duration::from_secs(10))
+        .expect("set a busy timeout");
+    connection
+        .execute(
+            "UPDATE projects SET project_id = ?1 WHERE project_id = ?2",
+            rusqlite::params![wanted, created],
+        )
+        .expect("adopt the deterministic project id");
+    wanted.to_string()
+}
+
+/// Poll `check` until it is true, or panic with `what` after `timeout`.
+///
+/// Every transition in this platform is asynchronous (a long poll waking, a Stage 2 round finishing,
+/// a ticket landing), so the scenarios wait on observable state rather than sleeping for a fixed
+/// budget: the assertion is the condition, and the timeout only bounds the failure.
+pub async fn wait_for<F, Fut>(what: &str, timeout: Duration, mut check: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if check().await {
+            return;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            panic!("timed out after {timeout:?} waiting for {what}");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// The card ids in the inbox, by kind, for the kind a scenario is waiting on.
+pub async fn open_cards_of_kind(stack: &Stack, kind: &str) -> Vec<String> {
+    stack
+        .commander
+        .inbox()
+        .await
+        .get("cards")
+        .and_then(serde_json::Value::as_array)
+        .map(|cards| {
+            cards
+                .iter()
+                .filter(|card| card.get("kind").and_then(|value| value.as_str()) == Some(kind))
+                .filter_map(|card| card.get("card_id").and_then(|value| value.as_str()))
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The default budget for one asynchronous transition (a long poll wake-up, a Stage 2 round, a
+/// ticket landing). Generous enough for a loaded CI host, small enough to fail a hung suite.
+pub const STEP_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// Read the hub's persisted ticket rows for `brief_id` as `(ticket_id, status)` pairs.
+pub async fn ticket_statuses(stack: &Stack, brief_id: &str) -> Vec<(String, String)> {
+    stack
+        .hub
+        .db
+        .tickets(brief_id)
+        .await
+        .expect("read the ticket rows")
+        .into_iter()
+        .map(|row| (row.ticket_id, format!("{:?}", row.status)))
+        .collect()
+}
+
+/// The Stage 2.1 facts for `brief_id` at `head_commit_sha`.
+pub fn facts(brief_id: &str, head_commit_sha: &str) -> panel_protocol::SanitizedRepoFacts {
+    fixtures::sanitized_repo_facts(brief_id, head_commit_sha)
+}

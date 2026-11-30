@@ -1,0 +1,400 @@
+//! Scenario 3 — self-healing without a human, for both verification phases.
+//!
+//! **Part A (through the whole platform).** In Stage 3 the two concurrent arms of the diamond each
+//! fail Phase A once — the module they own does not yet carry the marker their `verify_cmds` look
+//! for — and each repairs itself from the diagnosis the `verify_loop` steers into the *same* `pi`
+//! session. Every ticket still lands, and the Attention Inbox never holds a blocking card: no
+//! `TicketFailed`, so no `degraded_recovery`, no escalation.
+//!
+//! **Part B (the Worker's own seam).** Two tickets that own the same path genuinely collide on
+//! `panel/<brief_id>/integration` in Phase B. `VerifyLoop::run_ticket` is driven directly for this
+//! part — two concurrent tickets whose `owned_paths` overlap is exactly what
+//! `TicketDAGDraft::validate()` forbids the Hub from freezing, so this interleaving is unreachable
+//! through a Hub-frozen graph; the merge lock, the conflict diagnosis, the steering prompt, the
+//! union commit and the retry budget are all the production ones, driving the same real `pi` child
+//! and the same real Git repository.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use panel_e2e::support::fixtures::{
+    comparison_report, mcp_proposal, requirement_brief, sanitized_repo_facts, worker_proposal,
+};
+use panel_e2e::support::pi_script::{
+    read_records, CompareScript, ExploreScript, PiScript, TicketRecord, TicketScript,
+};
+use panel_e2e::support::stack::{
+    open_cards_of_kind, ticket_statuses, wait_for, Stack, STEP_TIMEOUT,
+};
+use panel_hub::db::sha256_hex;
+use panel_protocol::{TicketSpec, TicketStatus, WorkerEvent};
+use panel_worker::drivers::PiDriver;
+use panel_worker::hub_link::OutboundEventSink;
+use panel_worker::{
+    AgentSpawnDefaults, HubLink, HubLinkConfig, Sanitizer, SanitizerConfig, Stage3Request,
+    TicketRunRequest, VerifyLoop, WorktreeManager, MAX_VERIFY_RETRIES,
+};
+use serde_json::json;
+
+/// The requirement Part A drives through the platform.
+const BRIEF_ID: &str = "brief-e2e-03";
+/// The requirement Part B drives straight through the Worker's verifier.
+const CONFLICT_BRIEF_ID: &str = "brief-e2e-03-conflict";
+
+/// The marker each diamond ticket must leave behind.
+fn marker_files() -> [(&'static str, &'static str, &'static str); 4] {
+    [
+        ("T1", "crates/alpha/src/lib.rs", "alpha_feature"),
+        ("T2", "crates/beta/src/lib.rs", "beta_feature"),
+        ("T3", "crates/gamma/src/lib.rs", "gamma_feature"),
+        ("T4", "crates/delta/src/lib.rs", "delta_feature"),
+    ]
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn both_phases_self_heal_without_a_human_decision() {
+    let mut stack = Stack::boot(mcp_proposal()).await;
+    let head = stack.repo.head_sha();
+    let brief = requirement_brief(&stack.project_id, BRIEF_ID);
+
+    // Two concurrent arms first commit an implementation that fails their own `verify_cmds`, then
+    // repair it from the Phase A diagnosis. `T1` and `T4` are correct first time, so the suite can
+    // tell a repair from a lucky pass.
+    let mut tickets: BTreeMap<String, TicketScript> = BTreeMap::new();
+    for (ticket_id, file, marker) in marker_files() {
+        let needs_repair = ticket_id == "T2" || ticket_id == "T3";
+        let broken = format!("// {ticket_id}: still missing the marker\npub fn stub_{ticket_id}() -> u32 {{\n    0\n}}\n");
+        let fixed = format!(
+            "// {ticket_id}: implemented by the scripted Stage 3 session\n\
+             pub fn {marker}() -> u32 {{\n    1\n}}\n"
+        );
+        tickets.insert(
+            ticket_id.to_string(),
+            TicketScript {
+                writes: vec![(
+                    file.to_string(),
+                    if needs_repair { broken } else { fixed.clone() },
+                )],
+                commit_message: format!("{ticket_id}: first attempt"),
+                repair_writes: vec![(file.to_string(), fixed)],
+                repair_commit_message: format!("{ticket_id}: repair the Phase A failure"),
+                ..TicketScript::default()
+            },
+        );
+    }
+
+    stack.write_script(&PiScript {
+        repo_root: stack.repo.root().to_path_buf(),
+        brief_id: BRIEF_ID.to_string(),
+        head_commit_sha: head.clone(),
+        integration_branch: format!("panel/{BRIEF_ID}/integration"),
+        explore: ExploreScript {
+            repo_facts: serde_json::to_value(sanitized_repo_facts(BRIEF_ID, &head))
+                .expect("facts serialise"),
+            worker_proposal: serde_json::to_value(worker_proposal()).expect("proposal serialises"),
+            poison: None,
+            hold_until: None,
+        },
+        compare: CompareScript {
+            report: serde_json::to_value(comparison_report(&stack.project_id, BRIEF_ID, &head))
+                .expect("report serialises"),
+        },
+        tickets,
+    });
+
+    stack.start_worker().await;
+    wait_for("the startup baseline", STEP_TIMEOUT, || async {
+        let (_, detail) = stack
+            .commander
+            .get(&format!("/api/v1/projects/{}", stack.project_id))
+            .await;
+        detail["project"]["baseline_commit_sha"].as_str() == Some(head.as_str())
+    })
+    .await;
+    let (status, created) = stack
+        .commander
+        .post(
+            &format!("/api/v1/projects/{}/briefs", stack.project_id),
+            json!({ "brief": brief, "head_commit_sha": head }),
+        )
+        .await;
+    assert!(
+        (200..300).contains(&status),
+        "freezing the brief must succeed: {status} {created}"
+    );
+
+    wait_for("the Stage 2 spec gate", STEP_TIMEOUT, || async {
+        !open_cards_of_kind(&stack, "stage2_spec_gate")
+            .await
+            .is_empty()
+    })
+    .await;
+    let gate = open_cards_of_kind(&stack, "stage2_spec_gate")
+        .await
+        .into_iter()
+        .next()
+        .expect("the spec gate is open");
+    let (status, resolved) = stack
+        .commander
+        .post(
+            &format!("/api/v1/attention-inbox/{gate}/resolve"),
+            json!({
+                "chosen_option_id": "approve_and_freeze",
+                "open_question_answers": [
+                    { "question_id": "q-delta-module", "answer": "yes, add crates/delta" }
+                ]
+            }),
+        )
+        .await;
+    assert!(
+        (200..300).contains(&status),
+        "approving the spec must succeed: {status} {resolved}"
+    );
+    stack.expect_tickets(BRIEF_ID, &["T1", "T2", "T3", "T4"]);
+
+    // -- Part A: every ticket lands, and no human was ever asked ----------
+    wait_for(
+        "all four tickets to land",
+        Duration::from_secs(240),
+        || async {
+            let statuses = ticket_statuses(&stack, BRIEF_ID).await;
+            statuses.len() == 4
+                && statuses
+                    .iter()
+                    .all(|(_, status)| *status == format!("{:?}", TicketStatus::Succeeded))
+        },
+    )
+    .await;
+    let records: Vec<TicketRecord> = read_records(&stack.agent_state(), "tickets");
+    for (ticket_id, _, _) in marker_files() {
+        let record = records
+            .iter()
+            .find(|record| record.ticket_id == ticket_id)
+            .unwrap_or_else(|| panic!("{ticket_id} ran"));
+        if ticket_id == "T2" || ticket_id == "T3" {
+            assert_eq!(
+                record.actions,
+                vec!["initial".to_string(), "phase_a_repair".to_string()],
+                "{ticket_id} repaired exactly once: {record:?}"
+            );
+            assert_eq!(
+                record.commits.len(),
+                2,
+                "{ticket_id} committed the first attempt and the repair"
+            );
+        } else {
+            assert_eq!(
+                record.actions,
+                vec!["initial".to_string()],
+                "{ticket_id} needed no repair"
+            );
+        }
+    }
+
+    // The Hub recorded one retry per repaired ticket and none for the others.
+    let detail = stack.commander.brief(BRIEF_ID).await;
+    let tickets_json = detail["tickets"]
+        .as_array()
+        .expect("the brief carries its tickets");
+    for ticket in tickets_json {
+        let ticket_id = ticket["ticket_id"].as_str().unwrap_or_default();
+        let retries = ticket["retry_count"].as_u64().unwrap_or(0);
+        if ticket_id == "T2" || ticket_id == "T3" {
+            assert_eq!(
+                retries, 1,
+                "{ticket_id} reports one self-repair: {ticket:?}"
+            );
+        } else {
+            assert_eq!(retries, 0, "{ticket_id} needed none: {ticket:?}");
+        }
+        assert!(
+            retries < u64::from(MAX_VERIFY_RETRIES),
+            "the retry budget was never exhausted"
+        );
+    }
+
+    // Zero blocking cards: no escalation reached the Commander while the two arms healed.
+    let cards = stack.commander.inbox().await["cards"].clone();
+    let cards = cards.as_array().cloned().unwrap_or_default();
+    for card in &cards {
+        let kind = card["kind"].as_str().unwrap_or_default();
+        assert!(
+            !matches!(
+                kind,
+                "degraded_recovery" | "tier2_approval_gate" | "stage3_blocked_question"
+            ),
+            "self-healing must not escalate: {card:?}"
+        );
+    }
+
+    // -- Part B: a real Phase B merge conflict heals in the same session --
+    let base = stack.repo.git(&["rev-parse", "refs/heads/main"]);
+    let worktrees =
+        WorktreeManager::with_worktrees_dir(stack.repo.root(), stack.worker().worktrees_dir());
+    // The verifier's outbound seam is a real `HubLink` (TLS + custom CA + SQLite WAL) for a second
+    // Worker identity that never polls, so the events stay in its queue for the suite to read.
+    let verifier_token = "node_e2e_02_verifier";
+    let verifier_id = stack
+        .hub
+        .db
+        .insert_worker("work-e2e-verifier", &sha256_hex(verifier_token))
+        .await
+        .expect("register the verifier worker");
+    let link = Arc::new(
+        HubLink::new(
+            HubLinkConfig::new(
+                format!("https://localhost:{}", stack.hub.port()),
+                &verifier_id,
+                verifier_token,
+                stack.repo.temp_dir().join("verifier-state.db"),
+            )
+            .with_custom_ca_cert(stack.hub.ca_cert_path.clone())
+            .with_proxy(panel_worker::ProxyConfig::Disabled),
+        )
+        .expect("the verifier's link starts"),
+    );
+    let ipc = stack.worker().daemon().ipc();
+    let verifier = VerifyLoop::new(
+        worktrees.clone(),
+        Arc::new(PiDriver::new()),
+        Arc::clone(&link) as Arc<dyn OutboundEventSink>,
+        Sanitizer::new(SanitizerConfig::new(
+            stack.repo.root(),
+            stack.repo.temp_dir(),
+        )),
+        AgentSpawnDefaults {
+            ipc_url: ipc.base_url(),
+            ipc_token: ipc.token().to_string(),
+            pi_binary_path: Stack::pi_binary(),
+        },
+    );
+    verifier
+        .start_stage3(&Stage3Request {
+            project_id: stack.project_id.clone(),
+            brief_id: CONFLICT_BRIEF_ID.to_string(),
+            base_commit_sha: base.clone(),
+        })
+        .await
+        .expect("the conflict requirement's integration branch opens");
+
+    // Two tickets that own the same file: whichever lands second meets a real Git conflict.
+    let union = "pub fn beta_base() -> u32 {\n    0\n}\n// left arm\n// right arm\n";
+    let colliding = |ticket_id: &str, arm: &str| TicketScript {
+        writes: vec![(
+            "crates/beta/src/lib.rs".to_string(),
+            format!("pub fn beta_base() -> u32 {{\n    0\n}}\n// {arm}\n"),
+        )],
+        commit_message: format!("{ticket_id}: add the {arm}"),
+        conflict_writes: vec![("crates/beta/src/lib.rs".to_string(), union.to_string())],
+        ..TicketScript::default()
+    };
+    let mut script: PiScript = serde_json::from_str(
+        &std::fs::read_to_string(stack.script_path()).expect("the script is on disk"),
+    )
+    .expect("the script parses");
+    script
+        .tickets
+        .insert("C1".to_string(), colliding("C1", "left arm"));
+    script
+        .tickets
+        .insert("C2".to_string(), colliding("C2", "right arm"));
+    stack.write_script(&script);
+
+    let spec = |ticket_id: &str| TicketSpec {
+        brief_id: CONFLICT_BRIEF_ID.to_string(),
+        ticket_id: ticket_id.to_string(),
+        title: format!("{ticket_id} appends its arm"),
+        objective: "append one comment arm to the shared module".to_string(),
+        depends_on: Vec::new(),
+        owned_paths: vec!["crates/beta/**".to_string()],
+        shared_readonly_paths: vec!["scripts/check.sh".to_string()],
+        verify_cmds: vec!["bash scripts/check.sh crates/beta/src/lib.rs beta_base".to_string()],
+        acceptance_criteria: vec!["the module still declares beta_base".to_string()],
+        integration_branch: format!("panel/{CONFLICT_BRIEF_ID}/integration"),
+        max_verify_retries: MAX_VERIFY_RETRIES,
+    };
+    let (left, right) = tokio::join!(
+        verifier.run_ticket(TicketRunRequest::new(stack.project_id.clone(), spec("C1"),)),
+        verifier.run_ticket(TicketRunRequest::new(stack.project_id.clone(), spec("C2"),)),
+    );
+    let left = left.expect("C1 lands after absorbing the integration head");
+    let right = right.expect("C2 lands after absorbing the integration head");
+    assert!(left.phase_a.passed && left.phase_b.passed);
+    assert!(right.phase_a.passed && right.phase_b.passed);
+    let repairs = left.repair_attempts + right.repair_attempts;
+    assert!(
+        repairs >= 1,
+        "exactly one arm must have met the conflict: {left:?} / {right:?}"
+    );
+    assert!(
+        repairs <= MAX_VERIFY_RETRIES,
+        "both arms stay inside the retry budget: {repairs}"
+    );
+
+    let conflict_records: Vec<TicketRecord> =
+        read_records::<TicketRecord>(&stack.agent_state(), "tickets")
+            .into_iter()
+            .filter(|record| record.ticket_id == "C1" || record.ticket_id == "C2")
+            .collect();
+    let conflicted: Vec<&TicketRecord> = conflict_records
+        .iter()
+        .filter(|record| {
+            record
+                .actions
+                .iter()
+                .any(|action| action == "phase_b_conflict")
+        })
+        .collect();
+    assert_eq!(
+        conflicted.len(),
+        1,
+        "the merge lock serialises Phase B, so exactly one arm conflicts: {conflict_records:?}"
+    );
+    assert_eq!(
+        conflicted[0].conflicted_paths,
+        vec!["crates/beta/src/lib.rs".to_string()],
+        "the conflicting path is the shared module"
+    );
+
+    // Both arms are on the integration branch, and the union resolution kept both.
+    let integration = format!("panel/{CONFLICT_BRIEF_ID}/integration");
+    let content = stack
+        .repo
+        .git(&["show", &format!("{integration}:crates/beta/src/lib.rs")]);
+    assert!(
+        content.contains("// left arm") && content.contains("// right arm"),
+        "the union resolution carries both arms: {content}"
+    );
+
+    // The verifier reported success for both tickets through its own durable queue.
+    let queued: Vec<WorkerEvent> = {
+        let queue = link.queue();
+        let waiting = queue
+            .pending_len(&verifier_id)
+            .expect("read the verifier queue");
+        queue
+            .pending(&verifier_id, waiting)
+            .expect("read the verifier queue")
+            .into_iter()
+            .map(|envelope| envelope.event)
+            .collect()
+    };
+    let succeeded: Vec<String> = queued
+        .iter()
+        .filter_map(|event| match event {
+            WorkerEvent::TicketSucceeded(event) => Some(event.ticket_id.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        succeeded.len(),
+        2,
+        "both conflicted-phase tickets reported success: {succeeded:?}"
+    );
+    let failed = queued
+        .iter()
+        .filter(|event| matches!(event, WorkerEvent::TicketFailed(_)))
+        .count();
+    assert_eq!(failed, 0, "no ticket exhausted its budget");
+}

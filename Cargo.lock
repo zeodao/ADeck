@@ -1391,6 +1391,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1a80800c0488c3a21695ea981a54918fbb37abf04f4d0720c453632255e2ff0e"
 
 [[package]]
+name = "panel-e2e"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "axum-server",
+ "http-body-util",
+ "panel-hub",
+ "panel-protocol",
+ "panel-worker",
+ "rcgen",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "solution-mcp",
+ "tempfile",
+ "tokio",
+ "tower",
+]
+
+[[package]]
 name = "panel-hub"
 version = "0.1.0"
 dependencies = [

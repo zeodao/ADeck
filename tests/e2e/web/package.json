@@ -1,0 +1,19 @@
+{
+  "name": "@panel/e2e-web",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "End-to-end console leg: drives panel-web's SSE state store against a real panel-hub process",
+  "scripts": {
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "panel-web": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
+  }
+}

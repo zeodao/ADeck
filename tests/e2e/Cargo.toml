@@ -1,0 +1,52 @@
+[package]
+name = "panel-e2e"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Workspace-wide end-to-end suite: Hub + solution-mcp + Worker + L1/L2 IPC + console store against a real temporary multi-module Git repository"
+publish = false
+
+[lib]
+name = "panel_e2e"
+path = "src/lib.rs"
+
+# The scripted `pi --mode rpc` stand-in the Worker's `PiDriver` spawns. A compiled binary rather
+# than a shell script because it has to speak the real IPC contract (`LocalIpcRequest` over JSON)
+# and perform real Git work in the ticket worktrees.
+[[bin]]
+name = "scripted-pi"
+path = "src/bin/scripted_pi.rs"
+
+[dependencies]
+panel-protocol = { path = "../../crates/panel-protocol" }
+panel-hub = { path = "../../crates/panel-hub" }
+panel-worker = { path = "../../crates/panel-worker" }
+solution-mcp = { path = "../../crates/solution-mcp" }
+
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
+axum-server = { version = "0.9", features = ["tls-rustls"] }
+http-body-util = "0.1"
+rcgen = "0.14"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots"] }
+# Reading the Hub's SQLite file and the Worker's offline queue from the harness. Same version and
+# features `panel-worker` already pulls, so this adds no build of its own.
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+tokio = { version = "1", features = [
+    "rt-multi-thread",
+    "macros",
+    "net",
+    "process",
+    "time",
+    "sync",
+    "io-util",
+    "io-std",
+    "fs",
+    "signal",
+] }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
