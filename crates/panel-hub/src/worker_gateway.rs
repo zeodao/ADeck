@@ -838,6 +838,7 @@ mod tests {
                     worker_id: h.worker_id.clone(),
                     emitted_at_ms: 1_732_000_000_000 + *seq_id as i64,
                     event: WorkerEvent::AgentHeartbeat(AgentHeartbeatEvent {
+                        cwd: None,
                         session_id: "sess-agent".to_string(),
                         managed: true,
                         state: AgentRunState::Running,
@@ -874,6 +875,7 @@ mod tests {
 
     fn dispatch_ticket(brief_id: &str, ticket_id: &str) -> HubCommand {
         HubCommand::DispatchTicket(DispatchTicketCommand {
+            all_ticket_ids: vec![],
             ticket: TicketSpec {
                 brief_id: brief_id.to_string(),
                 ticket_id: ticket_id.to_string(),

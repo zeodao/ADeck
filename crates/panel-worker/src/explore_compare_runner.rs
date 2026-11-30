@@ -743,6 +743,7 @@ mod tests {
 
     fn sample_report(brief_id: &str, round: u32, head: &str) -> ComparisonReport {
         ComparisonReport {
+            degraded_single_proposal: false,
             schema_version: STAGE2_SCHEMA_VERSION.to_string(),
             project_id: PROJECT_ID.to_string(),
             brief_id: brief_id.to_string(),
@@ -751,7 +752,11 @@ mod tests {
             head_commit_sha: head.to_string(),
             fast_track: false,
             worker_proposal: sample_proposal(),
-            mcp_proposal: None,
+            // This fixture is a genuine, non-degraded 2.3 compare round — the Commander asked for a
+            // comparison and `solution-mcp` answered — so it is held to the standard-mode report
+            // rules and must carry the blind external half; `degraded_single_proposal: false` stays
+            // because the external proposal never failed (`report.missing_mcp_proposal`).
+            mcp_proposal: Some(sample_proposal()),
             reality_checks: vec![RealityCheckItem {
                 assumption: "the snapshot is read-only".to_string(),
                 verdict: RealityVerdict::Verified,

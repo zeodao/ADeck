@@ -1354,6 +1354,7 @@ impl VerifyLoop {
                 ticket.ticket_id, landed.integration_commit_sha
             );
             self.emit(WorkerEvent::TicketSucceeded(TicketSucceededEvent {
+                brief_id: None,
                 ticket_id: ticket.ticket_id.clone(),
                 integration_commit_sha: landed.integration_commit_sha.clone(),
                 verify_report: landed.phase_b.clone(),
@@ -1700,6 +1701,7 @@ impl VerifyLoop {
             None => None,
         };
         self.emit(WorkerEvent::TicketSucceeded(TicketSucceededEvent {
+            brief_id: None,
             ticket_id: ticket.ticket_id.clone(),
             integration_commit_sha: verified_head.clone(),
             verify_report: report.clone(),
@@ -2550,6 +2552,7 @@ impl VerifyLoop {
             return error;
         }
         if let Err(error) = self.emit(WorkerEvent::TicketFailed(TicketFailedEvent {
+            brief_id: None,
             ticket_id: ticket_id.to_string(),
             reason: reason.clone(),
         })) {
@@ -2622,6 +2625,7 @@ impl VerifyLoop {
                 detail: error.to_string(),
             })?;
         self.emit(WorkerEvent::TicketStatusChanged(TicketStatusChangedEvent {
+            brief_id: None,
             ticket_id: ticket_id.to_string(),
             from,
             to,
@@ -3208,6 +3212,7 @@ mod tests {
         let spec = ticket("T1", &["README.md"], &["grep -q usage README.md"]);
         let mut answer = escalation_answer();
         answer.tier2_approval = Some(Tier2ApprovalTarget {
+            brief_id: None,
             ticket_id: "T1".to_string(),
             tool_name: "bash".to_string(),
             target: "git push origin main".to_string(),

@@ -2681,6 +2681,7 @@ mod tests {
                 1,
                 Stage2SubState::WorkerComparing,
                 &panel_protocol::domain::ComparisonReport {
+                    degraded_single_proposal: false,
                     schema_version: panel_protocol::domain::STAGE2_SCHEMA_VERSION.to_string(),
                     project_id: brief.project_id.clone(),
                     brief_id: brief.brief_id.clone(),

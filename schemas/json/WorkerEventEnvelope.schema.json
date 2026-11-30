@@ -76,6 +76,34 @@
       ],
       "type": "object"
     },
+    "AcceptanceFinalizeFailedEvent": {
+      "description": "Stage 4 could not land the accepted requirement, so nothing was changed.\n\nThe Worker fails closed when landing the integration commit would conflict with the target\nbranch: an already-signed-off branch is never rewritten or silently overwritten\n(`docs/adr/0011-…`). The Hub opens a recovery card from this diagnostic and lets the Commander\nchoose `accept_and_tag` or resolve locally and retry.",
+      "properties": {
+        "brief_id": {
+          "description": "The requirement that could not be finished.",
+          "type": "string"
+        },
+        "head_commit_sha": {
+          "description": "The integration commit that could not be landed, unchanged.",
+          "type": "string"
+        },
+        "reason": {
+          "description": "Sanitized conflict diagnostic, naming the paths that conflicted.",
+          "type": "string"
+        },
+        "target_branch": {
+          "description": "The branch the integration commit was to land on.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "brief_id",
+        "target_branch",
+        "head_commit_sha",
+        "reason"
+      ],
+      "type": "object"
+    },
     "AdoptedIdea": {
       "description": "A high-value `McpProposal` design point the Worker adopted into the synthesis.",
       "properties": {
@@ -99,6 +127,13 @@
       "properties": {
         "active_tool": {
           "description": "The tool the agent is currently executing, when it is inside one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "cwd": {
+          "description": "The `<REPO_ROOT>`-normalized directory the session runs in, when the Worker knows it.\n\nThis is what lets the Fleet Monitor spell `Unmanaged · Terminal <cwd>` (`docs/adr/0008`\n§5). Absent for a managed session, whose worktree is already implied by its ticket, and for\na Worker built before the field existed.",
           "type": [
             "string",
             "null"
@@ -206,6 +241,11 @@
         "brief_id": {
           "description": "The requirement this round belongs to.",
           "type": "string"
+        },
+        "degraded_single_proposal": {
+          "default": false,
+          "description": "Set when Stage 2 fell back to the Worker's proposal alone because the external proposal\nnever arrived.\n\nThis is **not** fast-track mode: the Commander asked for a comparison and the external half\nfailed, so the round is degraded rather than exempt by design. It is what lets\n[`ComparisonReport::validate`](crate::validation::ComparisonReport::validate) accept a\nreport with no `mcp_proposal` and therefore no external evidence lists (P0-8).",
+          "type": "boolean"
         },
         "execution_plan": {
           "$ref": "#/$defs/TicketDAGDraft",
@@ -458,6 +498,13 @@
           "description": "The Worker's local ask id for that session's `/ipc/v1/human/ask`, echoed back in the\n`AttentionResolution` so the answer reaches the ask that is waiting.\n\n`#[serde(default)]` for the deploy order: a Worker built before this field existed omits it,\nand one missing correlation key must not make the whole `WorkerEventBatch` undeserialisable\n(its WAL queue would retry a poison batch forever). An absent id deserialises as `\"\"`, which\nthe Hub reads as \"no ask id\" — the same session-only identity a `Tier2ApprovalGate` carries\n(`docs/adr/0006-decisions-are-delivered-by-the-ask-identity.md`).",
           "type": "string"
         },
+        "brief_id": {
+          "description": "The requirement that owns this ticket, so the answer is addressed to the right brief\n(`docs/adr/0011-…`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "context": {
           "description": "Repository context the Commander needs to decide.",
           "type": "string"
@@ -557,6 +604,22 @@
         "question",
         "options",
         "mandatory"
+      ],
+      "type": "object"
+    },
+    "ProjectSyncEvent": {
+      "description": "The projects a Worker runs, reported on startup and whenever its configuration changes.\n\nThis is the auto-registration half of multi-project support: a Worker started against a\n`worker.toml` declares every project in it, so the Hub needs no manual binding step and no\nknowledge of the Worker's disk layout.",
+      "properties": {
+        "projects": {
+          "description": "Every project the Worker currently runs, in configuration order.",
+          "items": {
+            "$ref": "#/$defs/WorkerProjectDescriptor"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "projects"
       ],
       "type": "object"
     },
@@ -1079,6 +1142,13 @@
     "TicketFailedEvent": {
       "description": "A ticket cannot proceed: the retry budget is exhausted or the work was rejected.",
       "properties": {
+        "brief_id": {
+          "description": "The requirement that owns this ticket (`docs/adr/0011-…`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "reason": {
           "description": "Sanitized failure summary.",
           "type": "string"
@@ -1142,6 +1212,13 @@
     "TicketStatusChangedEvent": {
       "description": "A ticket changed lifecycle state.",
       "properties": {
+        "brief_id": {
+          "description": "The requirement that owns this ticket, so two concurrent briefs declaring the same\n`ticket_id` never share a row (`docs/adr/0011-…`). Absent from a Worker built before the\nfield existed.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "from": {
           "$ref": "#/$defs/TicketStatus",
           "description": "The state it left."
@@ -1186,6 +1263,13 @@
     "TicketSucceededEvent": {
       "description": "Phase B is green: the integration branch advanced past this ticket.",
       "properties": {
+        "brief_id": {
+          "description": "The requirement that owns this ticket (`docs/adr/0011-…`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "integration_commit_sha": {
           "description": "The integration commit the ticket landed as.",
           "type": "string"
@@ -1209,6 +1293,20 @@
     "Tier2ApprovalRequestedEvent": {
       "description": "A Tier 2 gate check needs the Commander before the operation may run.",
       "properties": {
+        "brief_id": {
+          "description": "The requirement that owns this ticket, which scopes the one-shot grant\n(`docs/adr/0011-…`, `docs/adr/0009-…`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "gate_id": {
+          "description": "The waiting `POST /ipc/v1/tier2/gate-check` this approval answers, when the gate is\nblocking in place.\n\n`panel-hub` addresses the `HubCommand::DecisionReply` back to this id, which wakes exactly\nthat request and lets the live `tool_call` proceed (`docs/adr/0013-…`). `None` on the\nnon-blocking path, where the decision travels as an Escalation Resume instead.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "reason": {
           "description": "Why the local policy classified it as Tier 2.",
           "type": "string"
@@ -1535,8 +1633,131 @@
             "data"
           ],
           "type": "object"
+        },
+        {
+          "description": "The Worker declared the projects it runs from its own configuration.",
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/ProjectSyncEvent"
+            },
+            "type": {
+              "const": "project_sync",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Stage 4 could not finish: landing the integration commit would have rewritten or clobbered\nthe target branch, so nothing was changed and the Commander must choose a recovery.",
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/AcceptanceFinalizeFailedEvent"
+            },
+            "type": {
+              "const": "acceptance_finalize_failed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The Worker's repository lives on a WSL `/mnt/<drive>` 9p mount, which cannot lock files.",
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/WslMountWarningEvent"
+            },
+            "type": {
+              "const": "wsl_mount_warning",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
         }
       ]
+    },
+    "WorkerProjectDescriptor": {
+      "description": "One project a multi-project Worker runs, as it declares itself to the Hub.\n\nThe descriptor is sanitized **by construction**: it carries the Hub's own `project_id`, a\ndisplay name and the branch acceptance lands on. There is deliberately no field able to\ntransport the Worker's local `repo_root` or any other filesystem path — the Hub learns which\nprojects exist without ever learning where they live.",
+      "properties": {
+        "default_target_branch": {
+          "description": "The local branch Stage 4 lands on unless the Commander says otherwise.",
+          "type": "string"
+        },
+        "name": {
+          "description": "Human-facing project name, as the Commander configured it.",
+          "type": "string"
+        },
+        "project_id": {
+          "description": "The Hub's project identifier the Worker is bound to.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "project_id",
+        "name",
+        "default_target_branch"
+      ],
+      "type": "object"
+    },
+    "WslMountWarningEvent": {
+      "description": "The Worker's repository sits on a WSL `/mnt/<drive>` 9p mount, where Git cannot lock reliably.\n\nThe fields are the ones `panel-worker`'s local detector already produces, plus the detection\ntimestamp the Hub and the console need; the console renders this as its banner\n(`docs/adr/0008` §3).",
+      "properties": {
+        "code": {
+          "description": "Stable warning code, e.g. `wsl_mnt_9p_path`.",
+          "type": "string"
+        },
+        "detected_at_ms": {
+          "description": "When the Worker detected the mount, in Unix milliseconds.",
+          "format": "int64",
+          "type": "integer"
+        },
+        "drive_letter": {
+          "description": "The single-letter Windows drive the mount root names.",
+          "type": "string"
+        },
+        "message": {
+          "description": "Human-readable description of the performance and locking risk.",
+          "type": "string"
+        },
+        "mount_root": {
+          "description": "The mount root the path lives under, e.g. `/mnt/c`.",
+          "type": "string"
+        },
+        "remediation": {
+          "description": "What the Commander should do about it.",
+          "type": "string"
+        },
+        "repo_path": {
+          "description": "The `<REPO_ROOT>`-normalized path that triggered the warning.",
+          "type": "string"
+        },
+        "wsl_kernel": {
+          "description": "True when `/proc/version` identifies a WSL kernel, i.e. this really is the 9p path.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "code",
+        "repo_path",
+        "mount_root",
+        "drive_letter",
+        "wsl_kernel",
+        "message",
+        "remediation",
+        "detected_at_ms"
+      ],
+      "type": "object"
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",

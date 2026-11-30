@@ -1409,6 +1409,8 @@ async fn handle_gate_check(state: IpcState, request: Tier2GateCheckRequest) -> R
 
     if verdict.needs_approval() {
         let event = WorkerEvent::Tier2ApprovalRequested(Tier2ApprovalRequestedEvent {
+            brief_id: None,
+            gate_id: None,
             session_id: scrubbed.session_id.clone(),
             ticket_id: scrubbed
                 .ticket_id
@@ -1535,6 +1537,7 @@ async fn handle_human_ask(state: IpcState, request: HumanAskRequest) -> Response
 
     let (ask_id, receiver) = state.decisions.register(&scrubbed.session_id);
     let event = WorkerEvent::HumanDecisionRequested(HumanDecisionRequestedEvent {
+        brief_id: None,
         session_id: scrubbed.session_id.clone(),
         ask_id: ask_id.clone(),
         ticket_id: scrubbed
@@ -1600,22 +1603,25 @@ fn unanswered_resolution(
 // ---------------------------------------------------------------------------
 
 async fn handle_heartbeat(state: IpcState, request: UnmanagedHeartbeatRequest) -> Response {
-    let mut violations = require_text(&[
-        RequiredText::new(
-            "session_id",
-            &request.session_id,
-            "heartbeat.empty_session_id",
-            "the heartbeat carries no session id",
-            "report the session id pi-panel-bridge derived for this terminal session",
-        ),
-        RequiredText::new(
+    let mut violations = require_text(&[RequiredText::new(
+        "session_id",
+        &request.session_id,
+        "heartbeat.empty_session_id",
+        "the heartbeat carries no session id",
+        "report the session id pi-panel-bridge derived for this terminal session",
+    )]);
+    // `None` means the bridge could not resolve its directory, which is a legitimate state rather
+    // than a violation (`docs/adr/0008` §5). A field that is *present* must carry something: an
+    // unmanaged session that names a directory has to name a real one.
+    if let Some(cwd) = request.cwd.as_deref() {
+        violations.extend(require_text(&[RequiredText::new(
             "cwd",
-            &request.cwd,
+            cwd,
             "heartbeat.empty_cwd",
-            "the heartbeat carries no working directory",
-            "report the <REPO_ROOT>-normalised directory the unmanaged session runs in",
-        ),
-    ]);
+            "the heartbeat carries an empty working directory",
+            "report the <REPO_ROOT>-normalised directory the unmanaged session runs in, or omit cwd when it is unknown",
+        )]));
+    }
     if request.reported_at_ms <= 0 {
         violations.push(schema_violation(
             "reported_at_ms",
@@ -1658,6 +1664,11 @@ async fn handle_heartbeat(state: IpcState, request: UnmanagedHeartbeatRequest) -
     }
 
     let event = WorkerEvent::AgentHeartbeat(AgentHeartbeatEvent {
+        // `AgentHeartbeatEvent.cwd` exists on the wire (`docs/adr/0008` §5) but this Worker does not
+        // fill it: the sanitizer only rewrites paths under this repository, so forwarding an
+        // arbitrary terminal directory would send the Hub a raw host path. Populating it is the
+        // fleet work in ticket 26.
+        cwd: None,
         session_id: scrubbed.session_id.clone(),
         managed: false,
         state: scrubbed.state,
@@ -1742,6 +1753,7 @@ mod tests {
 
     fn sample_report() -> ComparisonReport {
         ComparisonReport {
+            degraded_single_proposal: false,
             schema_version: STAGE2_SCHEMA_VERSION.to_string(),
             project_id: "project-7".to_string(),
             brief_id: "brief-42".to_string(),
@@ -1796,6 +1808,7 @@ mod tests {
 
     fn gate_check(tool_name: &str, target: &str, owned_paths: Vec<&str>) -> LocalIpcRequest {
         LocalIpcRequest::Tier2GateCheck(Tier2GateCheckRequest {
+            brief_id: None,
             session_id: SESSION_ID.to_string(),
             ticket_id: Some("T1".to_string()),
             tool_name: tool_name.to_string(),
@@ -1807,6 +1820,7 @@ mod tests {
     /// The gate check a resumed session sends: the same command, for the same ticket.
     fn gate_check_for(ticket_id: &str, tool_name: &str, target: &str) -> LocalIpcRequest {
         LocalIpcRequest::Tier2GateCheck(Tier2GateCheckRequest {
+            brief_id: None,
             session_id: SESSION_ID.to_string(),
             ticket_id: Some(ticket_id.to_string()),
             tool_name: tool_name.to_string(),
@@ -1818,6 +1832,7 @@ mod tests {
     /// The operation a Tier 2 card's approval names, as the Hub sends it back on the resolution.
     fn approved(ticket_id: &str, tool_name: &str, target: &str) -> Tier2ApprovalTarget {
         Tier2ApprovalTarget {
+            brief_id: None,
             ticket_id: ticket_id.to_string(),
             tool_name: tool_name.to_string(),
             target: target.to_string(),
@@ -1836,9 +1851,13 @@ mod tests {
     }
 
     fn heartbeat(seq_id: u64, cwd: &str) -> LocalIpcRequest {
+        heartbeat_with_cwd(seq_id, Some(cwd))
+    }
+
+    fn heartbeat_with_cwd(seq_id: u64, cwd: Option<&str>) -> LocalIpcRequest {
         LocalIpcRequest::UnmanagedHeartbeat(UnmanagedHeartbeatRequest {
             session_id: "sess-terminal".to_string(),
-            cwd: cwd.to_string(),
+            cwd: cwd.map(ToString::to_string),
             state: AgentRunState::Running,
             active_tool: Some("edit".to_string()),
             seq_id,
@@ -2950,6 +2969,44 @@ mod tests {
         assert_eq!(ipc.sink.events().len(), 2);
     }
 
+    /// `cwd` is optional: an unknown directory is a silent `None`, an explicitly blank one is still
+    /// malformed (`docs/adr/0008` §5).
+    #[tokio::test]
+    async fn a_heartbeat_without_a_known_cwd_is_accepted_and_an_empty_one_is_rejected() {
+        let ipc = TestIpc::start().await;
+
+        let (status, body) = ipc.post(&heartbeat_with_cwd(1, None)).await;
+        assert_eq!(
+            status, 200,
+            "a bridge that cannot resolve its directory still reports the session: {body}"
+        );
+        let events = ipc.sink.events();
+        let WorkerEvent::AgentHeartbeat(heartbeat) = &events[0] else {
+            panic!("expected an AgentHeartbeat, got {:?}", events[0]);
+        };
+        assert_eq!(
+            heartbeat.session_id, "sess-terminal",
+            "the missing directory does not cost the session its heartbeat"
+        );
+
+        for blank in ["", "   "] {
+            let (status, body) = ipc
+                .post(&heartbeat_with_cwd(2 + blank.len() as u64, Some(blank)))
+                .await;
+            assert_eq!(
+                status, 422,
+                "a heartbeat that names a blank directory is malformed: {body}"
+            );
+            assert_eq!(codes(&body), vec!["heartbeat.empty_cwd"]);
+            assert_eq!(field_paths(&body), vec!["cwd"]);
+        }
+        assert_eq!(
+            ipc.sink.events().len(),
+            1,
+            "only the accepted heartbeat is buffered"
+        );
+    }
+
     #[tokio::test]
     async fn the_heartbeat_ledger_stays_bounded_and_evicts_the_oldest_session() {
         let ipc = TestIpc::start().await;
@@ -3005,9 +3062,10 @@ mod tests {
     async fn unmanaged_heartbeat_sanitizes_the_submitted_payload() {
         let ipc = TestIpc::start().await;
 
-        // `AgentHeartbeatEvent` carries no cwd, so the path can only be observed on the request:
-        // an absolute in-repo directory is normalized (and therefore accepted), while a
-        // private-network fingerprint is rejected before anything reaches the Hub.
+        // `AgentHeartbeatEvent.cwd` is still unpopulated by this Worker (ticket 26 wires it), so the
+        // path can only be observed on the request: an absolute in-repo directory is normalized (and
+        // therefore accepted), while a private-network fingerprint is rejected before anything
+        // reaches the Hub.
         let cwd = format!("{}/services/api", ipc.repo_root.display());
         let (status, body) = ipc.post(&heartbeat(1, &cwd)).await;
         assert_eq!(status, 200, "a plain in-repo cwd is accepted: {body}");
@@ -3149,6 +3207,7 @@ mod tests {
         let check = |target: &str, owned_paths: Vec<String>| {
             policy.evaluate(
                 &Tier2GateCheckRequest {
+                    brief_id: None,
                     session_id: SESSION_ID.to_string(),
                     ticket_id: None,
                     tool_name: "edit".to_string(),
@@ -3189,6 +3248,7 @@ mod tests {
         let check = |tool: &str, target: &str| {
             policy.evaluate(
                 &Tier2GateCheckRequest {
+                    brief_id: None,
                     session_id: SESSION_ID.to_string(),
                     ticket_id: None,
                     tool_name: tool.to_string(),
@@ -3238,6 +3298,7 @@ mod tests {
             permissive
                 .evaluate(
                     &Tier2GateCheckRequest {
+                        brief_id: None,
                         session_id: SESSION_ID.to_string(),
                         ticket_id: None,
                         tool_name: "bash".to_string(),

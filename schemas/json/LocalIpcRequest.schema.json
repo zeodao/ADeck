@@ -82,6 +82,11 @@
           "description": "The requirement this round belongs to.",
           "type": "string"
         },
+        "degraded_single_proposal": {
+          "default": false,
+          "description": "Set when Stage 2 fell back to the Worker's proposal alone because the external proposal\nnever arrived.\n\nThis is **not** fast-track mode: the Commander asked for a comparison and the external half\nfailed, so the round is degraded rather than exempt by design. It is what lets\n[`ComparisonReport::validate`](crate::validation::ComparisonReport::validate) accept a\nreport with no `mcp_proposal` and therefore no external evidence lists (P0-8).",
+          "type": "boolean"
+        },
         "execution_plan": {
           "$ref": "#/$defs/TicketDAGDraft",
           "description": "The executable ticket graph proposed alongside the synthesis."
@@ -725,6 +730,13 @@
     "Tier2GateCheckRequest": {
       "description": "A `tool_call` hook's pre-execution policy question.",
       "properties": {
+        "brief_id": {
+          "description": "The requirement that owns the ticket being implemented, when the session is ticket-scoped.\n\nThe gate scopes its blocking waiter and the one-shot grant by `(brief_id, ticket_id)`, so\ntwo concurrent briefs declaring the same `ticket_id` never share an approval\n(`docs/adr/0011-…`, `docs/adr/0013-…`). Absent from a bridge built before the field existed.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "owned_paths": {
           "description": "The globs this ticket may modify, from `PANEL_OWNED_PATHS`.",
           "items": {
@@ -771,8 +783,11 @@
           ]
         },
         "cwd": {
-          "description": "The `<REPO_ROOT>`-normalized working directory it runs in.",
-          "type": "string"
+          "description": "The `<REPO_ROOT>`-normalized working directory it runs in, when the bridge knows it.\n\n`None` means *unknown*, not *invalid*: a bridge that cannot resolve its directory still\nreports the session, and the Fleet Monitor renders it without the `cwd` suffix. A bridge that\ndoes send the field must send something in it — an explicitly empty or blank `cwd` is still\nrejected by the Worker (`heartbeat.empty_cwd`), because an unmanaged session that claims a\ndirectory has to name one. The `panel-hub`-side counterpart is\n[`AgentHeartbeatEvent::cwd`](crate::wire::AgentHeartbeatEvent::cwd), which carries the same\nvalue onward to the Fleet Monitor (`docs/adr/0008` §5).",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "reported_at_ms": {
           "description": "Observation timestamp in Unix milliseconds.",
@@ -796,7 +811,6 @@
       },
       "required": [
         "session_id",
-        "cwd",
         "state",
         "seq_id",
         "reported_at_ms"

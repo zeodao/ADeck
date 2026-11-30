@@ -57,6 +57,13 @@
     "Tier2ApprovalTarget": {
       "description": "The Tier 2 operation an [`AttentionCard`] gates, so an approval can be replayed.\n\nA Tier 2 gate blocks a `tool_call` rather than a registered ask, and\n`POST /ipc/v1/tier2/gate-check` answers synchronously: nothing on the Worker side remembers the\ncommand by the time the Commander decides. Carrying the operation on the card — and, only when\nthe Commander allowed it, on the [`AttentionResolution`] — is what lets the Worker turn the\ndecision into a one-shot approval for the resuming session instead of grading the identical\ncommand a second time and opening a second card\n(`docs/adr/0009-a-tier2-approval-is-a-one-shot-grant.md`).",
       "properties": {
+        "brief_id": {
+          "description": "The requirement whose ticket asked, so two concurrent briefs declaring the same\n`ticket_id` never share a one-shot grant (`docs/adr/0011-…`).\n\n`#[serde(default, skip_serializing_if = \"Option::is_none\")]` for the deploy order: a\nresolution persisted before this field existed still deserialises, and its grant is then\nscoped by `ticket_id` alone, exactly as before.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "target": {
           "description": "The command line or path the tool wants to act on, as the gate check reported it.",
           "type": "string"

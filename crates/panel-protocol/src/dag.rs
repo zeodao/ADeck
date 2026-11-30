@@ -23,6 +23,16 @@ pub enum DagValidationError {
     /// The draft declares no tickets at all.
     #[error("ticket DAG has no tickets")]
     EmptyTickets,
+    /// A ticket declares an empty or whitespace-only `ticket_id`.
+    ///
+    /// The id is the ticket's identity everywhere downstream — the dispatch directive, the
+    /// landed-ticket ledger, `depends_on` edges and the Hub's `tickets` row — so a blank one
+    /// cannot be addressed and would collide with every other blank one.
+    #[error("ticket at position {index} has a blank ticket_id")]
+    EmptyTicketId {
+        /// Position of the offending ticket in `tickets`.
+        index: usize,
+    },
     /// Two tickets share a `ticket_id`.
     #[error("duplicate ticket id: {ticket_id}")]
     DuplicateTicketId {
@@ -108,7 +118,8 @@ impl TicketDAGDraft {
     /// # Errors
     ///
     /// Returns the first defect found, in check order: [`DagValidationError::EmptyTickets`],
-    /// [`DagValidationError::DuplicateTicketId`], [`DagValidationError::UnknownDependency`],
+    /// [`DagValidationError::EmptyTicketId`], [`DagValidationError::DuplicateTicketId`],
+    /// [`DagValidationError::UnknownDependency`],
     /// [`DagValidationError::CycleDetected`], [`DagValidationError::EmptyVerifyCommands`],
     /// [`DagValidationError::EmptyOwnedPaths`], then
     /// [`DagValidationError::ParallelOwnedPathOverlap`].
@@ -186,6 +197,10 @@ impl TicketDAGDraft {
 
         let mut index: HashMap<&str, usize> = HashMap::with_capacity(self.tickets.len());
         for (i, ticket) in self.tickets.iter().enumerate() {
+            if ticket.ticket_id.trim().is_empty() {
+                return Err(DagValidationError::EmptyTicketId { index: i });
+            }
+
             if index.insert(ticket.ticket_id.as_str(), i).is_some() {
                 return Err(DagValidationError::DuplicateTicketId {
                     ticket_id: ticket.ticket_id.clone(),
@@ -606,6 +621,23 @@ mod tests {
                 ticket_id: "T1".to_string(),
             })
         );
+    }
+
+    /// A blank `ticket_id` names nothing, so no dispatch, ledger row or `depends_on` edge can
+    /// address the ticket; the draft is rejected before it is frozen.
+    #[test]
+    fn blank_ticket_id_is_rejected() {
+        for blank in ["", " ", "\t\n"] {
+            let mut unnamed = ticket("T2", &[], &["crates/b/src/**"]);
+            unnamed.ticket_id = blank.to_string();
+            let graph = draft(vec![ticket("T1", &[], &["crates/a/src/**"]), unnamed]);
+
+            assert_eq!(
+                graph.validate(),
+                Err(DagValidationError::EmptyTicketId { index: 1 }),
+                "ticket_id {blank:?} names nothing"
+            );
+        }
     }
 
     #[test]
