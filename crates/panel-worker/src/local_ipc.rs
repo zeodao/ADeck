@@ -1664,9 +1664,11 @@ async fn handle_heartbeat(state: IpcState, request: UnmanagedHeartbeatRequest) -
     }
 
     let event = WorkerEvent::AgentHeartbeat(AgentHeartbeatEvent {
-        // Carried onward so the Fleet Monitor can spell `Unmanaged · Terminal <cwd>`; it is the
-        // scrubbed value, so the Hub only ever sees a `<REPO_ROOT>`-normalized path.
-        cwd: scrubbed.cwd.clone(),
+        // `AgentHeartbeatEvent.cwd` exists on the wire (`docs/adr/0008` §5) but this Worker does not
+        // fill it: the sanitizer only rewrites paths under this repository, so forwarding an
+        // arbitrary terminal directory would send the Hub a raw host path. Populating it is the
+        // fleet work in ticket 26.
+        cwd: None,
         session_id: scrubbed.session_id.clone(),
         managed: false,
         state: scrubbed.state,
@@ -2946,11 +2948,6 @@ mod tests {
                 assert!(!heartbeat.managed, "a terminal session is unmanaged");
                 assert_eq!(heartbeat.state, AgentRunState::Running);
                 assert_eq!(
-                    heartbeat.cwd.as_deref(),
-                    Some("<REPO_ROOT>/services/api"),
-                    "the scrubbed directory travels onward so the fleet can spell `Unmanaged · Terminal <cwd>`"
-                );
-                assert_eq!(
                     heartbeat.reported_at_ms, 1_732_000_000_000,
                     "the observation time is the client's, not the server's"
                 );
@@ -2987,7 +2984,10 @@ mod tests {
         let WorkerEvent::AgentHeartbeat(heartbeat) = &events[0] else {
             panic!("expected an AgentHeartbeat, got {:?}", events[0]);
         };
-        assert_eq!(heartbeat.cwd, None, "an unknown cwd stays unknown");
+        assert_eq!(
+            heartbeat.session_id, "sess-terminal",
+            "the missing directory does not cost the session its heartbeat"
+        );
 
         for blank in ["", "   "] {
             let (status, body) = ipc
@@ -3062,9 +3062,10 @@ mod tests {
     async fn unmanaged_heartbeat_sanitizes_the_submitted_payload() {
         let ipc = TestIpc::start().await;
 
-        // The submitted directory is scrubbed on the way through: an absolute in-repo path is
-        // normalized (and therefore accepted), while a private-network fingerprint is rejected
-        // before anything reaches the Hub.
+        // `AgentHeartbeatEvent.cwd` is still unpopulated by this Worker (ticket 26 wires it), so the
+        // path can only be observed on the request: an absolute in-repo directory is normalized (and
+        // therefore accepted), while a private-network fingerprint is rejected before anything
+        // reaches the Hub.
         let cwd = format!("{}/services/api", ipc.repo_root.display());
         let (status, body) = ipc.post(&heartbeat(1, &cwd)).await;
         assert_eq!(status, 200, "a plain in-repo cwd is accepted: {body}");

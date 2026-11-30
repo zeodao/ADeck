@@ -246,10 +246,11 @@ fn typescript_file(roots: &[(&'static str, Value)]) -> Result<String, String> {
 /// Renders the canonical wire-value constants, in the order the crate declares them.
 ///
 /// These are values, not shapes, so they cannot be derived from a JSON Schema: the source of truth
-/// is [`panel_protocol::CARD_OPTION_CONSTANTS`]. The consumers named by `docs/adr/0008` §7 have not
-/// switched over yet — `panel-hub` and `panel-web` still hold their own copies until tickets 23/24
-/// and 29 land — so this is the transitional state: the vocabulary is generated here, and the
-/// hand-written duplicates are expected to be deleted rather than extended.
+/// is [`panel_protocol::CARD_OPTION_CONSTANTS`]. The consumers `docs/adr/0008` §7 named have not
+/// switched over yet: `crates/panel-hub/src/workflow_engine.rs` keeps its own copies until ticket
+/// 24 lands, and `packages/panel-web/src/views/**` (`SpecStudio.tsx`, `PipelineDagBoard.tsx`) keeps
+/// its own until ticket 30 does. So this is the transitional state: the vocabulary is generated
+/// here, and the hand-written duplicates are expected to be deleted rather than extended.
 fn typescript_constants() -> String {
     let mut out = String::from(TYPESCRIPT_CONSTANTS_HEADER);
     for option in panel_protocol::CARD_OPTION_CONSTANTS {

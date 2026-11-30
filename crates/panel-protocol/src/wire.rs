@@ -164,13 +164,17 @@ pub struct DispatchTicketCommand {
     /// ignores the duplicate directive itself (`docs/adr/0006-…`).
     #[serde(default)]
     pub resume: Option<AttentionResolution>,
-    /// Every ticket id the frozen brief declares, so the Worker records the complete expected set
+    /// Every ticket id the frozen brief declares, so a Worker can record the complete expected set
     /// on the first dispatch instead of inferring it from the directives it happens to receive
     /// (`docs/adr/0007-…`, addendum).
     ///
-    /// `#[serde(default, skip_serializing_if = "Vec::is_empty")]` for the deploy order: a Hub
-    /// built before this field existed dispatches an empty set, which the Worker reads as "this
-    /// brief declares only the ticket in `ticket`".
+    /// Nothing reads this field yet: the directive is declared here, the Hub sends an empty list,
+    /// and no Worker consumes it — the daemon's destructuring skips it. Writing `expected/` from it
+    /// is ticket 28's work; until then the field carries no behaviour, only the wire slot.
+    ///
+    /// `#[serde(default, skip_serializing_if = "Vec::is_empty")]` keeps the deploy order: a Hub
+    /// built before this field existed dispatches an empty list, which is meant to read as "this
+    /// brief declares only the ticket in `ticket`" once the Worker side lands.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub all_ticket_ids: Vec<String>,
 }

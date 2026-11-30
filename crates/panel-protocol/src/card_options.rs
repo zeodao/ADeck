@@ -3,11 +3,13 @@
 //! A card's option ids are wire vocabulary, not labels: `panel-hub` decides what a resolution
 //! *means* by matching `AttentionResolution::chosen_option_id`, and `panel-web` sends an id back
 //! when the Commander picks an option. Both sides currently carry **their own copies** of this
-//! vocabulary — `panel-hub::workflow_engine` and `panel-web`'s `SpecStudio` — and this module is
-//! where it is meant to come from (`docs/adr/0008` §7 asked M1 to generate it, which
-//! `export_schemas` now does). Until the consumers switch over (tickets 23/24 and 29), the values
-//! are the transitional single source of truth: the Rust constants here generate the TypeScript
-//! ones, and the copies that still exist are expected to be deleted, not extended.
+//! vocabulary — `crates/panel-hub/src/workflow_engine.rs` (ticket 24's path) and
+//! `packages/panel-web/src/views/**`, i.e. `SpecStudio.tsx` and `PipelineDagBoard.tsx` (ticket 30's
+//! path) — and this module is where it is meant to come from (`docs/adr/0008` §7 asked M1 to
+//! generate it, which `export_schemas` now does). Until those two tickets switch their views and
+//! the Hub engine over, the values here are the transitional single source of truth: the Rust
+//! constants generate the TypeScript ones, and the copies that still exist are expected to be
+//! deleted, not extended.
 //!
 //! [`CARD_OPTION_CONSTANTS`] is the export list: the generated
 //! `schemas/typescript/panel-protocol.d.ts` declares one `export const` per entry, in this order.

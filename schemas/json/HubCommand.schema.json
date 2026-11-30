@@ -207,7 +207,7 @@
       "description": "Stage 3: implement one frozen ticket in its own worktree.",
       "properties": {
         "all_ticket_ids": {
-          "description": "Every ticket id the frozen brief declares, so the Worker records the complete expected set\non the first dispatch instead of inferring it from the directives it happens to receive\n(`docs/adr/0007-…`, addendum).\n\n`#[serde(default, skip_serializing_if = \"Vec::is_empty\")]` for the deploy order: a Hub\nbuilt before this field existed dispatches an empty set, which the Worker reads as \"this\nbrief declares only the ticket in `ticket`\".",
+          "description": "Every ticket id the frozen brief declares, so a Worker can record the complete expected set\non the first dispatch instead of inferring it from the directives it happens to receive\n(`docs/adr/0007-…`, addendum).\n\nNothing reads this field yet: the directive is declared here, the Hub sends an empty list,\nand no Worker consumes it — the daemon's destructuring skips it. Writing `expected/` from it\nis ticket 28's work; until then the field carries no behaviour, only the wire slot.\n\n`#[serde(default, skip_serializing_if = \"Vec::is_empty\")]` keeps the deploy order: a Hub\nbuilt before this field existed dispatches an empty list, which is meant to read as \"this\nbrief declares only the ticket in `ticket`\" once the Worker side lands.",
           "items": {
             "type": "string"
           },
