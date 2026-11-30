@@ -66,9 +66,10 @@
 //! # Where the SQL lives
 //!
 //! Not here. Every statement is a typed method on [`crate::db::Db`] (`enqueue_outbox_command`,
-//! `unacked_outbox_commands`, `mark_outbox_dispatched`, `requeue_outbox_command`,
-//! `ingest_event_batch`), so this module owns transport, ordering and policy while `db` keeps its
-//! role as the only module that speaks SQL.
+//! `claim_deliverable_outbox_commands` for the poll, `unacked_outbox_commands` for reconcile,
+//! `requeue_outbox_command`, `ingest_event_batch`, `pending_worker_events`,
+//! `mark_worker_events_applied`), so this module owns transport, ordering and policy while `db`
+//! keeps its role as the only module that speaks SQL.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};

@@ -17,7 +17,7 @@
 //! an `Authorization` header and [`require_worker_node`] never reads a cookie, so a credential
 //! issued by one domain can never satisfy a route in the other.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::{Mutex, OnceLock};
 
@@ -120,6 +120,18 @@ impl Default for AuthConfig {
     }
 }
 
+/// One key's attempt timestamps inside the window.
+#[derive(Debug)]
+struct Attempts {
+    /// The sequence number the key was created with, which is its place in the eviction order.
+    ///
+    /// Carrying it on the entry is what keeps the order index in step with the entries: the two maps
+    /// are mutated in the same statements, and [`FailureWindow::debug_assert_in_step`] checks it.
+    first_seen_seq: u64,
+    /// Attempt timestamps still inside the sliding window, oldest first.
+    stamps: VecDeque<i64>,
+}
+
 /// The sliding-window login-failure counter shared by all requests.
 ///
 /// Two properties make it safe under concurrency, because the check and the record used to be two
@@ -129,17 +141,26 @@ impl Default for AuthConfig {
 /// * [`FailureWindow::reserve`] performs the check **and** the record in one call, so an attempt
 ///   occupies its slot before the expensive verification runs and the (threshold + 1)-th attempt can
 ///   never reach it;
-/// * the map is bounded by `capacity`, evicting the oldest keys first. Every key is derived from
-///   client-supplied data, so without a cap an attacker grows the limiter's memory without limit.
+/// * both structures are bounded by `capacity`. Every key is derived from client-supplied data, so
+///   without a cap an attacker grows the limiter's memory without limit — and a bound that held for
+///   the counters but not for the eviction order would not bound it at all, which is why `order` is
+///   inserted into and removed from in exactly the same statements as `entries`.
 #[derive(Debug)]
 struct FailureWindow {
     window_ms: i64,
     threshold: u32,
     capacity: usize,
-    entries: HashMap<String, VecDeque<i64>>,
-    /// Keys in the order they were first seen, so eviction has an oldest-first answer even after
-    /// [`FailureWindow::prune`] dropped entries. Names may be stale; eviction skips the absent ones.
-    order: VecDeque<String>,
+    /// The live keys and their attempt timestamps.
+    entries: HashMap<String, Attempts>,
+    /// The eviction index: `first_seen_seq → key`, oldest first.
+    ///
+    /// Its key set is always exactly `entries`' key set. A key is inserted into both in
+    /// [`FailureWindow::reserve`] and removed from both in [`FailureWindow::prune`],
+    /// [`FailureWindow::clear`] and [`FailureWindow::evict_to_capacity`], so a successful login can
+    /// leave no name behind and repeated pruning cannot accumulate stale ones.
+    order: BTreeMap<u64, String>,
+    /// The sequence number the next new key gets; monotonic, so `order`'s keys stay unique.
+    next_seq: u64,
 }
 
 impl FailureWindow {
@@ -149,44 +170,56 @@ impl FailureWindow {
             threshold,
             capacity: capacity.max(1),
             entries: HashMap::new(),
-            order: VecDeque::new(),
+            order: BTreeMap::new(),
+            next_seq: 0,
         }
     }
 
-    /// Drop timestamps that fell out of the window, then forget empty keys.
+    /// Drop timestamps that fell out of the window, then forget empty keys — in both structures.
     fn prune(&mut self, now_ms: i64) {
         let window_ms = self.window_ms;
-        self.entries.retain(|_, stamps| {
-            while stamps
+        let mut expired = Vec::new();
+        self.entries.retain(|_, attempts| {
+            while attempts
+                .stamps
                 .front()
                 .is_some_and(|stamp| now_ms - *stamp >= window_ms)
             {
-                stamps.pop_front();
+                attempts.stamps.pop_front();
             }
-            !stamps.is_empty()
+            if attempts.stamps.is_empty() {
+                expired.push(attempts.first_seen_seq);
+                false
+            } else {
+                true
+            }
         });
+        for seq in expired {
+            self.order.remove(&seq);
+        }
+        self.debug_assert_in_step();
     }
 
     /// Drop the oldest keys until the window fits inside its capacity.
     fn evict_to_capacity(&mut self) {
         while self.entries.len() > self.capacity {
-            let Some(oldest) = self.order.pop_front() else {
-                // Nothing left to inspect: the remaining keys are the ones just inserted, and there
-                // are `capacity` of them at most, so the loop is already satisfied.
+            let Some((_, oldest)) = self.order.pop_first() else {
                 break;
             };
             self.entries.remove(&oldest);
         }
+        self.debug_assert_in_step();
     }
 
-    /// Milliseconds until `key` may try again, when it is currently locked out.
-    fn retry_after_ms(&mut self, key: &str, now_ms: i64) -> Option<i64> {
-        self.prune(now_ms);
-        let stamps = self.entries.get(key)?;
-        if stamps.len() < self.threshold as usize {
+    /// Milliseconds until `key` may try again, valid only right after a
+    /// [`FailureWindow::prune`] (it does not prune itself, so a caller checking several keys of one
+    /// attempt prunes once instead of once per key).
+    fn retry_after(&self, key: &str, now_ms: i64) -> Option<i64> {
+        let attempts = self.entries.get(key)?;
+        if attempts.stamps.len() < self.threshold as usize {
             return None;
         }
-        let oldest = *stamps.front()?;
+        let oldest = *attempts.stamps.front()?;
         Some((oldest + self.window_ms - now_ms).max(1))
     }
 
@@ -199,29 +232,56 @@ impl FailureWindow {
     /// record happen under one lock acquisition, `threshold` is a real ceiling on concurrent in-flight
     /// attempts, not a ceiling on attempts that merely reached the check first.
     fn reserve(&mut self, keys: &[String], now_ms: i64) -> std::result::Result<(), i64> {
+        self.prune(now_ms);
         if let Some(retry_after_ms) = keys
             .iter()
-            .filter_map(|key| self.retry_after_ms(key, now_ms))
+            .filter_map(|key| self.retry_after(key, now_ms))
             .max()
         {
             return Err(retry_after_ms);
         }
-        self.prune(now_ms);
         for key in keys {
-            if !self.entries.contains_key(key) {
-                self.order.push_back(key.clone());
+            if let Some(attempts) = self.entries.get_mut(key) {
+                attempts.stamps.push_back(now_ms);
+                continue;
             }
-            self.entries
-                .entry(key.clone())
-                .or_default()
-                .push_back(now_ms);
+            let seq = self.next_seq;
+            self.next_seq += 1;
+            self.order.insert(seq, key.clone());
+            self.entries.insert(
+                key.clone(),
+                Attempts {
+                    first_seen_seq: seq,
+                    stamps: VecDeque::from([now_ms]),
+                },
+            );
         }
         self.evict_to_capacity();
         Ok(())
     }
 
+    /// Forget everything recorded against `key`, in both structures.
     fn clear(&mut self, key: &str) {
-        self.entries.remove(key);
+        if let Some(attempts) = self.entries.remove(key) {
+            self.order.remove(&attempts.first_seen_seq);
+        }
+        self.debug_assert_in_step();
+    }
+
+    /// The two maps must describe the same key set; a drift between them is precisely the leak this
+    /// bookkeeping exists to prevent, so it is asserted in debug builds on every mutation.
+    fn debug_assert_in_step(&self) {
+        debug_assert_eq!(
+            self.entries.len(),
+            self.order.len(),
+            "the eviction index drifted from the entries"
+        );
+        debug_assert!(
+            self.order
+                .values()
+                .all(|key| self.entries.contains_key(key)),
+            "the eviction index names a key the entries do not hold"
+        );
     }
 }
 
@@ -264,6 +324,19 @@ impl AuthService {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         window.reserve(keys, now_ms)
+    }
+
+    /// The failure window's two sizes, `(keys, eviction-index entries)`.
+    ///
+    /// A test seam only: the window is private and no route reports its size, but "the limiter's
+    /// memory is bounded" is a claim about *both* structures, and only a test can observe it.
+    #[cfg(test)]
+    fn window_sizes(&self) -> (usize, usize) {
+        let window = self
+            .failures
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (window.entries.len(), window.order.len())
     }
 
     fn clear_failures(&self, keys: &[String]) {
@@ -425,7 +498,11 @@ pub struct WorkerNode {
     pub name: String,
     /// Highest `seq_id` this worker acknowledged.
     pub last_ack_seq_id: i64,
-    /// Liveness timestamp recorded by this very request.
+    /// The liveness the `workers` row holds after this request.
+    ///
+    /// Usually the timestamp this request recorded. [`require_worker_node`] throttles that write to
+    /// one per [`WORKER_LIVENESS_THROTTLE_MS`], so within that window it is the value an earlier
+    /// request recorded — up to ten seconds old — rather than a fresh one.
     pub last_seen_at_ms: Option<i64>,
 }
 
@@ -1233,18 +1310,26 @@ mod tests {
         login_from(h, USERNAME, password, None).await
     }
 
-    /// Log in as `username` behind a proxy that set `X-Forwarded-For: <forwarded_for>`.
+    /// Log in as `username` from the reverse proxy at `peer`, which set
+    /// `X-Forwarded-For: <forwarded_for>`.
+    ///
+    /// The peer is the proxy's own address — real traffic always has one — so the limiter is
+    /// exercised with the address axis present, not only with the forwarded header.
     async fn login_forwarded(
         h: &Harness,
         username: &str,
         password: &str,
         forwarded_for: &str,
+        peer: &str,
     ) -> (StatusCode, HeaderMap, Value) {
         let mut request = json_request(
             "POST",
             "/api/v1/auth/login",
             &json!({ "username": username, "password": password }),
         );
+        request.extensions_mut().insert(ConnectInfo(
+            peer.parse::<SocketAddr>().expect("socket address"),
+        ));
         request.headers_mut().insert(
             "x-forwarded-for",
             header::HeaderValue::from_str(forwarded_for).expect("forwarded header"),
@@ -1365,10 +1450,21 @@ mod tests {
 
     /// Argon2id is deliberately expensive (tens of milliseconds of pure CPU). Run inline on a Tokio
     /// worker it stalls everything else on that thread — the 25 s long polls, the SSE fan-out, the
-    /// next login — so verification is moved to the blocking pool. The assertion is *relative* to the
-    /// measured cost of one verification, so it holds on a fast machine and a slow one alike.
+    /// next login — so verification is moved to the blocking pool.
+    ///
+    /// The probe measures runtime *progress* rather than one wall-clock sample: on a
+    /// `current_thread` runtime it counts how many 1 ms timer ticks a login leaves room for, and
+    /// requires the best of several attempts to cover a quarter of one verification. That shape is
+    /// what makes it robust in both directions. A descheduled or loaded machine can only *lower* an
+    /// attempt's tick count, so the maximum over several attempts absorbs the noise; and an inline
+    /// verification cannot produce a high count at all, however lucky the scheduling, because the
+    /// single runtime thread is inside the hash for the whole run — while an attempt that has not
+    /// reached the verification yet leaves the tick count to its own awaits, far short of a quarter
+    /// of an Argon2id run.
     #[tokio::test(flavor = "current_thread")]
     async fn login_verifies_the_password_off_the_async_thread() {
+        const PROBES: usize = 5;
+
         let h = harness().await;
 
         let hash = hash_password(PASSWORD).expect("hash");
@@ -1387,32 +1483,40 @@ mod tests {
              free runtime from a blocked one"
         );
 
-        let app = h.app.clone();
-        let pending = tokio::spawn(async move {
-            send(
-                &app,
-                json_request(
-                    "POST",
-                    "/api/v1/auth/login",
-                    &json!({ "username": USERNAME, "password": PASSWORD }),
-                ),
-            )
-            .await
-        });
+        let mut best_ticks = 0u32;
+        for _ in 0..PROBES {
+            let app = h.app.clone();
+            let mut pending = tokio::spawn(async move {
+                send(
+                    &app,
+                    json_request(
+                        "POST",
+                        "/api/v1/auth/login",
+                        &json!({ "username": USERNAME, "password": PASSWORD }),
+                    ),
+                )
+                .await
+            });
+            // Let the login task start before the probe begins counting.
+            tokio::task::yield_now().await;
 
-        // Let the login task run up to its verification, then require the single runtime thread to
-        // keep serving timers. Inline Argon2 would hold it for the whole hashing cost.
-        tokio::task::yield_now().await;
-        let ticked = Instant::now();
-        tokio::time::sleep(Duration::from_millis(1)).await;
-        let drift = ticked.elapsed();
+            let mut ticks = 0u32;
+            let (status, _headers, body) = loop {
+                tokio::select! {
+                    done = &mut pending => break done.expect("the login task finishes"),
+                    _ = tokio::time::sleep(Duration::from_millis(1)) => ticks += 1,
+                }
+            };
+            assert_eq!(status, StatusCode::OK, "{body}");
+            best_ticks = best_ticks.max(ticks);
+        }
 
-        let (status, _headers, body) = pending.await.expect("the login task finishes");
-        assert_eq!(status, StatusCode::OK, "{body}");
+        let needed = (argon.as_millis() / 4) as u32;
         assert!(
-            drift * 2 < argon,
-            "the runtime was unavailable for {drift:?} while one Argon2id verification costs \
-             {argon:?}: the password was verified on the async thread"
+            best_ticks >= needed,
+            "the runtime served {best_ticks} timer tick(s) while a login was in flight, but one \
+             Argon2id verification of {argon:?} leaves room for at least {needed}: the password was \
+             verified on the async thread"
         );
     }
 
@@ -1506,39 +1610,127 @@ mod tests {
         );
     }
 
-    /// The failure window is a `HashMap` keyed by `(username, client address)`, and both axes are
-    /// attacker-controlled, so it is bounded: the oldest key is evicted rather than letting a spray of
-    /// usernames grow the limiter without limit.
+    /// Both of the window's structures are bounded, and a *successful* login leaves no trace in
+    /// either of them.
+    ///
+    /// This is the regression the eviction index had: `reserve` added a key name to the order every
+    /// time a key was absent from the counters, and `clear_failures` removed the counters only — so
+    /// every successful login left two names behind for ever, and the documented memory cap held for
+    /// one of the two maps only.
     #[tokio::test]
-    async fn the_failure_window_is_bounded_and_evicts_the_oldest_key() {
+    async fn the_failure_window_holds_its_cap_across_successes_and_failures() {
+        const CAPACITY: usize = 4;
         let h = harness_with(AuthConfig {
-            login_failure_threshold: 2,
-            login_failure_capacity: 2,
+            login_failure_capacity: CAPACITY,
             ..AuthConfig::default()
         })
         .await;
 
-        for _ in 0..2 {
-            let (status, _headers, body) = login_from(&h, "ghost-a", "bad-password", None).await;
+        // Ten logins are enough to expose the leak: the old bookkeeping left two names behind per
+        // success, so the eviction index would already be five times its capacity here.
+        for attempt in 0..10 {
+            let (status, _headers, body) = login(&h, PASSWORD).await;
+            assert_eq!(status, StatusCode::OK, "login {attempt}: {body}");
+        }
+        assert_eq!(
+            h.state.auth.window_sizes(),
+            (0, 0),
+            "a successful login must leave neither a counter nor an eviction-index entry"
+        );
+
+        // Failures from distinct clients fill both structures — a real attempt holds two keys, its
+        // username and its address — so the cap has to be enforced on the indexed side as well.
+        for attempt in 0..12u16 {
+            let peer = format!("203.0.113.{}:5000", attempt + 1);
+            let (status, _headers, body) =
+                login_from(&h, &format!("ghost-{attempt}"), "bad-password", Some(&peer)).await;
+            assert_eq!(
+                status,
+                StatusCode::UNAUTHORIZED,
+                "attempt {attempt}: {body}"
+            );
+        }
+        let (keys, index) = h.state.auth.window_sizes();
+        assert_eq!(
+            keys, index,
+            "the counters and the eviction index must describe the same key set"
+        );
+        assert!(
+            keys <= CAPACITY,
+            "the window holds at most {CAPACITY} keys, not {keys}"
+        );
+        assert!(
+            index <= CAPACITY,
+            "and its eviction index is bounded by the same cap, not {index}"
+        );
+    }
+
+    /// The failure window is keyed by `(username, client address)` and both axes are
+    /// attacker-controlled, so it is bounded: the oldest key is evicted rather than letting a spray of
+    /// usernames grow the limiter without limit.
+    ///
+    /// Every attempt here carries a real peer address, because that is the configuration a Hub runs:
+    /// [`login_keys`] then records *two* keys per attempt, the username and the shared `ip:` bucket,
+    /// and the capacity has to bound both. Without a peer there is only one key per attempt, which
+    /// would let the eviction claim pass without ever exercising the shared bucket.
+    #[tokio::test]
+    async fn the_failure_window_is_bounded_and_evicts_the_oldest_key() {
+        const THRESHOLD: u32 = 2;
+        const CAPACITY: usize = 4;
+        let h = harness_with(AuthConfig {
+            login_failure_threshold: THRESHOLD,
+            login_failure_capacity: CAPACITY,
+            ..AuthConfig::default()
+        })
+        .await;
+        let (client_a, client_b, client_c) = (
+            "203.0.113.10:5000",
+            "203.0.113.11:5000",
+            "203.0.113.12:5000",
+        );
+
+        for _ in 0..THRESHOLD {
+            let (status, _headers, body) =
+                login_from(&h, "ghost-a", "bad-password", Some(client_a)).await;
             assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
         }
-        let (status, _headers, body) = login_from(&h, "ghost-a", "bad-password", None).await;
+        let (status, _headers, body) =
+            login_from(&h, "ghost-a", "bad-password", Some(client_a)).await;
         assert_eq!(
             status,
             StatusCode::TOO_MANY_REQUESTS,
-            "the key is saturated: {body}"
+            "both of that client's keys are saturated: {body}"
+        );
+        // The address bucket is a key of its own: a *fresh* username from the same client is refused
+        // without ever being recorded, which is the axis a no-peer harness cannot exercise.
+        let (status, _headers, body) =
+            login_from(&h, "ghost-z", "bad-password", Some(client_a)).await;
+        assert_eq!(
+            status,
+            StatusCode::TOO_MANY_REQUESTS,
+            "one saturated address cannot be used to spray usernames: {body}"
         );
 
-        // Two more keys fill the window past its capacity, which evicts `ghost-a` — the oldest entry.
-        for ghost in ["ghost-b", "ghost-c"] {
-            let (status, _headers, body) = login_from(&h, ghost, "bad-password", None).await;
+        // Two more clients fill the window past its capacity (each contributes two keys), which
+        // evicts the oldest pair — `ghost-a` and its address.
+        for (ghost, client) in [("ghost-b", client_b), ("ghost-c", client_c)] {
+            let (status, _headers, body) =
+                login_from(&h, ghost, "bad-password", Some(client)).await;
             assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
         }
-        let (status, _headers, body) = login_from(&h, "ghost-a", "bad-password", None).await;
+        let (keys, index) = h.state.auth.window_sizes();
+        assert_eq!(keys, index, "the counters and the index stay in step");
+        assert!(
+            keys <= CAPACITY,
+            "the window holds {keys} keys of {CAPACITY}"
+        );
+
+        let (status, _headers, body) =
+            login_from(&h, "ghost-a", "bad-password", Some(client_a)).await;
         assert_eq!(
             status,
             StatusCode::UNAUTHORIZED,
-            "the evicted key starts over instead of being locked out for the window's lifetime: \
+            "the evicted pair starts over instead of being locked out for the window's lifetime: \
              {body}"
         );
     }
@@ -1683,16 +1875,18 @@ mod tests {
         })
         .await;
 
-        // The proxy appends the real peer; the client-supplied prefix is a decoy.
+        // The proxy appends the real peer; the client-supplied prefix is a decoy. `proxy` is the
+        // proxy's own address, which real traffic always carries.
+        let proxy = "10.0.0.1:443";
         let (status, _headers, body) =
-            login_forwarded(&h, "ghost-a", "bad-password", "1.2.3.4, 203.0.113.7").await;
+            login_forwarded(&h, "ghost-a", "bad-password", "1.2.3.4, 203.0.113.7", proxy).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
         let (status, _headers, body) =
-            login_forwarded(&h, "ghost-b", "bad-password", "203.0.113.7").await;
+            login_forwarded(&h, "ghost-b", "bad-password", "203.0.113.7", proxy).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
 
         let (status, _headers, body) =
-            login_forwarded(&h, USERNAME, PASSWORD, "9.9.9.9, 203.0.113.7").await;
+            login_forwarded(&h, USERNAME, PASSWORD, "9.9.9.9, 203.0.113.7", proxy).await;
         assert_eq!(
             status,
             StatusCode::TOO_MANY_REQUESTS,
@@ -1702,7 +1896,7 @@ mod tests {
 
         // A genuinely different client address is still served.
         let (status, _headers, body) =
-            login_forwarded(&h, USERNAME, PASSWORD, "198.51.100.9").await;
+            login_forwarded(&h, USERNAME, PASSWORD, "198.51.100.9", proxy).await;
         assert_eq!(status, StatusCode::OK, "{body}");
     }
 

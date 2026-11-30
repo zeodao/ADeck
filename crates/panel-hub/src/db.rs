@@ -50,7 +50,13 @@ pub enum DbError {
     /// A revoked Worker was offered new work.
     ///
     /// A revoked `Node Token` can no longer authenticate, so binding a project to it would create a
-    /// row no Worker can ever serve. The caller answers with a `4xx`, not a storage fault.
+    /// row no Worker can ever serve.
+    ///
+    /// The refusal is a storage error like any other here: the Web API maps every
+    /// [`crate::HubError::Db`] to a `500` today, so `POST /api/v1/projects` naming a revoked Worker
+    /// answers `500`, not the `4xx` the condition deserves. Publishing a distinct variant is what
+    /// lets the project routes map it (`DbError::is_worker_name_conflict` is the shape to follow), and
+    /// that mapping belongs to the Web API rather than to this module.
     #[error("worker `{worker_id}` is revoked")]
     WorkerRevoked {
         /// The Worker the write named.
@@ -773,18 +779,35 @@ impl Db {
     ///
     /// Safe to call on every boot: the schema is `IF NOT EXISTS` and each entry of [`MIGRATIONS`] is
     /// applied only when the column is absent.
+    ///
+    /// The migrations run **before** [`SCHEMA_SQL`], not after: on an existing file the tables are
+    /// already there, so the columns are added first and anything the schema goes on to create — an
+    /// index over a migrated column, for instance — finds the column it names. On a fresh file no
+    /// table exists yet, so every migration is a no-op and `SCHEMA_SQL` creates each table complete.
     pub async fn init(&self) -> Result<()> {
-        let mut tx = self.pool.begin().await?;
-        sqlx::raw_sql(SCHEMA_SQL).execute(&mut *tx).await?;
-        tx.commit().await?;
         for (table, column, ddl) in MIGRATIONS {
             self.ensure_column(table, column, ddl).await?;
         }
+        let mut tx = self.pool.begin().await?;
+        sqlx::raw_sql(SCHEMA_SQL).execute(&mut *tx).await?;
+        tx.commit().await?;
         Ok(())
     }
 
     /// Apply `ddl` unless `table` already carries `column`.
+    ///
+    /// A table that does not exist yet is skipped: [`SCHEMA_SQL`] is about to create it with every
+    /// column already in place, and `ALTER TABLE` on a missing table would fail.
     async fn ensure_column(&self, table: &str, column: &str, ddl: &str) -> Result<()> {
+        let exists: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?",
+        )
+        .bind(table)
+        .fetch_one(&self.pool)
+        .await?;
+        if exists == 0 {
+            return Ok(());
+        }
         let present: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = ?")
                 .bind(table)
@@ -1131,12 +1154,21 @@ impl Db {
     /// every round trip and the real daemon started the same read-only snapshot twice.
     ///
     /// The read and the `dispatched_at_ms` stamp are one transaction that first takes the write
-    /// lock, so two concurrent polls of the same Worker cannot both claim the same row.
+    /// lock, so two concurrent polls of the same Worker cannot both claim the same row. That
+    /// transaction is only opened when there is something to claim: an idle long poll — the common
+    /// case, once per Worker per 25 s — is answered by a read-only probe, because taking SQLite's
+    /// single write lock to report "nothing to do" is the contention this module avoids elsewhere
+    /// (`auth::WORKER_LIVENESS_THROTTLE_MS` is the same trade for the same reason). The probe is a
+    /// hint, never the decision: the claiming transaction re-checks the predicate under the write
+    /// lock, which is what keeps the claim exactly-once.
     pub async fn claim_deliverable_outbox_commands(
         &self,
         worker_id: &str,
         now_ms: i64,
     ) -> Result<Vec<OutboxCommandRow>> {
+        if !self.has_deliverable_outbox_command(worker_id).await? {
+            return Ok(Vec::new());
+        }
         let mut tx = self.pool.begin().await?;
         begin_write(&mut tx, worker_id).await?;
         let rows = sqlx::query(
@@ -1165,6 +1197,21 @@ impl Db {
         }
         tx.commit().await?;
         Ok(claimed)
+    }
+
+    /// Whether `worker_id` has at least one pending directive.
+    ///
+    /// Read-only by construction: it never opens a write transaction, so the idle long poll costs a
+    /// WAL read instead of the database's single write lock.
+    async fn has_deliverable_outbox_command(&self, worker_id: &str) -> Result<bool> {
+        let pending: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM outbox_commands \
+             WHERE worker_id = ? AND dispatched_at_ms IS NULL AND acked_at_ms IS NULL LIMIT 1",
+        )
+        .bind(worker_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(pending.is_some())
     }
 
     /// Hand a command back to the poll queue: it is still unacknowledged, but no longer in flight.
@@ -2962,6 +3009,7 @@ mod tests {
     use panel_protocol::wire::{
         AgentHeartbeatEvent, SessionEndedEvent, WorkerEvent, WorkerEventEnvelope,
     };
+    use std::time::{Duration, Instant};
 
     fn heartbeat(worker_id: &str, seq_id: u64, emitted_at_ms: i64) -> WorkerEventEnvelope {
         WorkerEventEnvelope {
@@ -4239,6 +4287,77 @@ mod tests {
         assert!(
             matches!(err, DbError::Sql(_)),
             "expected a constraint violation, got {err:?}"
+        );
+    }
+
+    /// The idle long poll must not take SQLite's single write lock: it is issued once per Worker per
+    /// 25 s and almost always finds nothing, so a write transaction per poll is pure contention.
+    ///
+    /// The probe holds the write lock from a second connection and requires the claim on an empty
+    /// outbox to answer anyway. A claim that opened a write transaction first would block on
+    /// `busy_timeout` (5 s) and then fail.
+    #[tokio::test]
+    async fn an_idle_claim_answers_without_taking_the_write_lock() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("panel-hub.sqlite3");
+        let db = Db::open(&path).await.expect("open database");
+        db.init().await.expect("init schema");
+        let worker_id = db
+            .insert_worker("work-wsl-01", "digest")
+            .await
+            .expect("register worker");
+
+        let writer = Db::open(&path).await.expect("open a second handle");
+        let mut held = writer.pool.begin().await.expect("hold a transaction");
+        sqlx::query("UPDATE workers SET status = status WHERE worker_id = ?")
+            .bind(&worker_id)
+            .execute(&mut *held)
+            .await
+            .expect("the write lock is held");
+
+        let started = Instant::now();
+        let claimed = db
+            .claim_deliverable_outbox_commands(&worker_id, 7)
+            .await
+            .expect("an empty outbox is answered from the WAL, not from the write lock");
+        let elapsed = started.elapsed();
+        assert!(claimed.is_empty());
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "the idle claim waited {elapsed:?}, i.e. it queued behind the writer"
+        );
+
+        held.rollback().await.expect("release the write lock");
+    }
+
+    /// The read-only probe is only a hint: with work available, two simultaneous polls must still
+    /// hand the directive out exactly once, because the claim re-checks the predicate under the write
+    /// lock it escalates to.
+    #[tokio::test]
+    async fn two_concurrent_claims_hand_a_directive_out_once() {
+        let (_dir, db, worker_id) = stage2_db().await;
+        let cmd_id = "cmd_contended";
+        db.enqueue_outbox_command(cmd_id, &worker_id, None, "{}", 1)
+            .await
+            .expect("enqueue a directive");
+
+        let (first, second) = tokio::join!(
+            db.claim_deliverable_outbox_commands(&worker_id, 10),
+            db.claim_deliverable_outbox_commands(&worker_id, 11),
+        );
+        let first = first.expect("the first claim answers");
+        let second = second.expect("the second claim answers");
+        assert_eq!(
+            first.len() + second.len(),
+            1,
+            "exactly one poll may claim the directive"
+        );
+        let winner = first.first().or_else(|| second.first()).expect("one claim");
+        assert_eq!(winner.cmd_id, cmd_id);
+        assert_eq!(
+            winner.dispatched_at_ms,
+            Some(if first.is_empty() { 11 } else { 10 }),
+            "the claim stamps the dispatch time it was called with"
         );
     }
 
