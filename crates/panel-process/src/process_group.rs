@@ -31,9 +31,9 @@ pub fn terminate_process_group(_process_group_id: u32) -> bool {
     false
 }
 
-/// The liveness probe and the group assertions below read `/proc`, which only Linux has. Gating the
-/// tests on `unix` instead would compile them on macOS and fail every assertion there, so the gate
-/// is the platform the probe actually works on.
+/// The group assertions below assert death through [`crate::is_process_alive`], whose `/proc` state
+/// probe only Linux has. Gating the tests on `unix` instead would compile them on macOS and fail
+/// every assertion there, so the gate is the platform the probe actually works on.
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use std::os::unix::process::CommandExt;
@@ -41,21 +41,11 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
+    use crate::{is_process_alive, wait_until_process_dead};
 
-    fn alive(pid: u32) -> bool {
-        std::path::Path::new(&format!("/proc/{pid}")).exists()
-    }
-
-    fn wait_until_dead(pid: u32) -> bool {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while alive(pid) {
-            if Instant::now() > deadline {
-                return false;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        true
-    }
+    /// Long enough for the group to die, short enough that a regression fails the suite instead of
+    /// hanging it.
+    const TIMEOUT: Duration = Duration::from_secs(5);
 
     #[test]
     fn terminates_a_whole_group_including_descendants() {
@@ -74,7 +64,7 @@ mod tests {
             .expect("spawn group leader");
         let leader_pid = leader.id();
 
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + TIMEOUT;
         while !descendant_file.exists() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -83,16 +73,21 @@ mod tests {
             .trim()
             .parse()
             .expect("descendant pid");
-        assert!(alive(leader_pid) && alive(descendant_pid));
+        assert!(is_process_alive(leader_pid) && is_process_alive(descendant_pid));
 
         assert!(
             terminate_process_group(leader_pid),
             "the group leader's pid is the group id"
         );
         let _ = leader.wait();
-        assert!(wait_until_dead(leader_pid), "group leader is gone");
         assert!(
-            wait_until_dead(descendant_pid),
+            wait_until_process_dead(leader_pid, TIMEOUT),
+            "group leader is gone"
+        );
+        // Under a container's PID 1 the descendant is killed but never reaped, so it stays a zombie:
+        // it is dead, even though its `/proc` entry outlives it.
+        assert!(
+            wait_until_process_dead(descendant_pid, TIMEOUT),
             "the leader's descendants die with the group"
         );
     }
