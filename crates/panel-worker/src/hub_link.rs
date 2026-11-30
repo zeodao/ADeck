@@ -20,6 +20,13 @@
 //!
 //! Vocabulary follows `GLOSSARY.md` §5: the Worker keeps a **Reconcile Snapshot** of the sessions
 //! it is actually running, and replays its **WAL event buffer** in order after a reconnect.
+//!
+//! Two further obligations ride on the same connection. [`HubLink::flush`] uploads the `cmd_id`s the
+//! Worker owes an acknowledgement for, and those are independent of the queue: an **ack-only** batch
+//! is a real upload, because a command that produced no event is only retired once the Hub is told it
+//! completed. And the [`ReconcileDirective`] the Hub answers with is what the driver acts on — abort
+//! these sessions, keep waiting on those commands, re-queue this one — so [`HubLink::run`] publishes
+//! it (see [`HubLink::subscribe_reconcile`]) instead of discarding it.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
@@ -702,6 +709,8 @@ pub struct HubLink {
     sessions: Mutex<Vec<ActiveSessionReport>>,
     pending_acks: Mutex<Vec<String>>,
     state: Mutex<HubLinkState>,
+    /// Directives handed to the lifecycle driver by [`HubLink::run`].
+    reconcile_taps: Mutex<Vec<mpsc::UnboundedSender<ReconcileDirective>>>,
 }
 
 impl std::fmt::Debug for HubLink {
@@ -727,6 +736,7 @@ impl HubLink {
             sessions: Mutex::new(Vec::new()),
             pending_acks: Mutex::new(Vec::new()),
             state: Mutex::new(HubLinkState::Connecting),
+            reconcile_taps: Mutex::new(Vec::new()),
         })
     }
 
@@ -785,11 +795,16 @@ impl HubLink {
             Some(url) => {
                 // `Proxy::https` (not `::all`): the Hub is HTTPS-only by contract, so plain-HTTP
                 // requests must never be silently rerouted through the corporate proxy.
-                let proxy =
-                    reqwest::Proxy::https(&url).map_err(|error| HubLinkError::InvalidProxy {
+                // `.no_proxy(reqwest::NoProxy::from_env())`: an operator's corporate
+                // `NO_PROXY`/`no_proxy` rules (`.corp.example`, `10.0.0.0/8`, …) are consulted
+                // before the proxy, so an on-premise Hub reachable only from the intranet is never
+                // routed through the proxy that gates the internet.
+                let proxy = reqwest::Proxy::https(&url)
+                    .map_err(|error| HubLinkError::InvalidProxy {
                         url: url.clone(),
                         reason: error.to_string(),
-                    })?;
+                    })?
+                    .no_proxy(reqwest::NoProxy::from_env());
                 builder.proxy(proxy)
             }
             // Explicitly opt out: an inherited `HTTPS_PROXY` must not silently reroute a link an
@@ -837,6 +852,24 @@ impl HubLink {
     /// The sessions this Worker is actually running.
     pub fn active_sessions(&self) -> Vec<ActiveSessionReport> {
         self.lock(&self.sessions).clone()
+    }
+
+    /// Subscribes to the [`ReconcileDirective`] every successful reconnect produces.
+    ///
+    /// `POST /api/v1/worker/reconcile` answers with what the Hub wants aborted and re-queued, and
+    /// that answer only means something if the lifecycle driver sees it: discarding it left the
+    /// Worker running sessions the Hub had already abandoned and never replaying a command the Hub
+    /// had re-queued. [`HubLink::run`] publishes here before the link starts polling.
+    pub fn subscribe_reconcile(&self) -> mpsc::UnboundedReceiver<ReconcileDirective> {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        self.lock(&self.reconcile_taps).push(sender);
+        receiver
+    }
+
+    fn publish_reconcile(&self, directive: &ReconcileDirective) {
+        let mut taps = self.lock(&self.reconcile_taps);
+        // A tap whose receiver was dropped is stale; drop it rather than grow forever.
+        taps.retain(|tap| tap.send(directive.clone()).is_ok());
     }
 
     /// Queues a `cmd_id` to acknowledge on the next event batch.
@@ -970,13 +1003,18 @@ impl HubLink {
 
     /// `POST /api/v1/worker/events`: upload one batch and retire everything the Hub applied.
     ///
-    /// Returns `Ok(None)` when the queue is empty, so a quiet Worker does not spam empty batches
-    /// (and an overlapping retry cannot re-send an already-acknowledged event).
+    /// Returns `Ok(None)` only when there is nothing to say — no buffered event **and** no owed
+    /// `cmd_id` acknowledgement — so a quiet Worker does not spam empty batches (and an overlapping
+    /// retry cannot re-send an already-acknowledged event).
+    ///
+    /// An **ack-only** batch is a real upload: a command that produced no event (an aborted session,
+    /// a directive whose work was already reflected on the Hub) is only retired when the Hub is told
+    /// its `cmd_id` completed. Treating "no events" as "nothing to send" left those acknowledgements
+    /// queued forever, so the Hub re-sent the directive on every poll.
     pub async fn flush(&self) -> Result<Option<FlushedBatch>, HubLinkError> {
         let endpoint = WorkerGatewayEndpoints::EVENTS;
         let batch = self.pending_batch()?;
-        if batch.events.is_empty() {
-            self.restore_acks(batch.ack_cmd_ids);
+        if batch.events.is_empty() && batch.ack_cmd_ids.is_empty() {
             return Ok(None);
         }
 
@@ -997,12 +1035,22 @@ impl HubLink {
             return Err(error);
         }
 
-        let body = response
-            .text()
-            .await
-            .map_err(|source| HubLinkError::transport(endpoint, source))?;
-        let ack: EventsAccepted =
-            serde_json::from_str(&body).map_err(|source| HubLinkError::json(endpoint, source))?;
+        // A body that cannot be read or parsed says nothing about whether the Hub applied the
+        // batch, so the acknowledgement is still owed and goes back in the queue.
+        let body = match response.text().await {
+            Ok(body) => body,
+            Err(source) => {
+                self.restore_acks(batch.ack_cmd_ids);
+                return Err(HubLinkError::transport(endpoint, source));
+            }
+        };
+        let ack: EventsAccepted = match serde_json::from_str(&body) {
+            Ok(ack) => ack,
+            Err(source) => {
+                self.restore_acks(batch.ack_cmd_ids);
+                return Err(HubLinkError::json(endpoint, source));
+            }
+        };
 
         let worker_id = self.config.worker_id.clone();
         self.lock_queue()
@@ -1108,8 +1156,13 @@ impl HubLink {
             };
 
             let failure = match connected {
-                Ok(_) => {
+                Ok(outcome) => {
                     attempt = 0;
+                    // The Hub's directive is the driver's first instruction of every connection:
+                    // abort what it abandoned, keep waiting on what it still owns, and replay only
+                    // what it re-queued. Publishing it before the poll loop starts is what keeps the
+                    // two directions ordered.
+                    self.publish_reconcile(&outcome.directive);
                     tokio::select! {
                         _ = &mut shutdown => return,
                         failure = self.serve_until_failure(&commands) => failure,
@@ -1262,6 +1315,9 @@ mod tests {
     const NODE_TOKEN: &str = "node-token-7";
     const WORKER_ID: &str = "worker-7";
 
+    /// Serializes the two tests that depend on the process-global proxy environment.
+    static PROXY_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     // -- fixtures ---------------------------------------------------------
 
     fn sample_status_event(ticket_id: &str) -> WorkerEvent {
@@ -1349,6 +1405,8 @@ mod tests {
         requests: Mutex<Vec<RecordedRequest>>,
         accepted_seq_ids: Mutex<Vec<u64>>,
         events_status: AtomicU16,
+        /// When set, a `200` whose body is not an `EventsAccepted` (a Hub behind a broken proxy).
+        events_garbage: std::sync::atomic::AtomicBool,
         reconcile_status: AtomicU16,
         poll_status: AtomicU16,
         /// When non-zero, the stub acknowledges at most this `seq_id` (a Hub that lags behind).
@@ -1365,6 +1423,7 @@ mod tests {
                 requests: Mutex::default(),
                 accepted_seq_ids: Mutex::default(),
                 events_status: AtomicU16::new(0),
+                events_garbage: std::sync::atomic::AtomicBool::new(false),
                 reconcile_status: AtomicU16::new(0),
                 poll_status: AtomicU16::new(0),
                 events_ack_ceiling: AtomicU64::new(0),
@@ -1438,6 +1497,9 @@ mod tests {
             }
             ("POST", WorkerGatewayEndpoints::EVENTS) => {
                 let status = stub.status_or(&stub.events_status, 200);
+                if stub.events_garbage.load(Ordering::SeqCst) {
+                    return (HttpStatus::OK, "<html>proxy interstitial</html>").into_response();
+                }
                 let batch = batch_of(&recorded_body.unwrap_or_else(|| json!({"events": []})));
                 if status != 200 {
                     return (
@@ -1792,6 +1854,139 @@ mod tests {
         queue.ack_through("worker-7", 1).expect("ack");
         assert_eq!(queue.pending_len("worker-7").expect("count"), 0);
         assert_eq!(queue.pending_len("worker-9").expect("count"), 1);
+    }
+
+    // -- ack-only batches, owed acknowledgements and the reconcile directive --
+
+    /// A command that produced no event still has to be acknowledged, or the Hub re-sends it
+    /// forever: `flush` must upload the `ack_cmd_ids` even with an empty WAL queue (P0-5).
+    #[tokio::test]
+    async fn an_ack_only_flush_uploads_the_owed_cmd_ids_with_no_events() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let hub = StubHub::spawn().await;
+        let link = hub.link(dir.path(), NODE_TOKEN);
+
+        link.ack_command("cmd-42");
+        assert_eq!(link.pending_acks(), vec!["cmd-42".to_string()]);
+        assert_eq!(link.pending_len().expect("count"), 0, "nothing is buffered");
+
+        let batch = link
+            .flush()
+            .await
+            .expect("an ack-only batch reaches the Hub")
+            .expect("a batch is sent");
+        assert!(batch.events.is_empty(), "no event travelled");
+        assert_eq!(batch.last_accepted_seq_id, 0);
+
+        let upload = hub
+            .requests()
+            .into_iter()
+            .find(|request| request.is("POST", WorkerGatewayEndpoints::EVENTS))
+            .expect("the Hub received the upload");
+        let body = upload.body.expect("body");
+        assert_eq!(body["ack_cmd_ids"], json!(["cmd-42"]));
+        assert_eq!(body["events"], json!([]));
+        assert!(
+            link.pending_acks().is_empty(),
+            "a delivered acknowledgement is retired, not re-sent"
+        );
+
+        // Nothing left to say: a quiet Worker posts nothing at all.
+        assert!(link.flush().await.expect("flush").is_none());
+    }
+
+    /// An acknowledgement is a promise about completed work, so an upload the Worker could not
+    /// confirm must put it back — including the answers that only fail *after* the request was
+    /// accepted (`200` + unreadable body, unparseable JSON, unreachable Hub).
+    #[tokio::test]
+    async fn a_failed_ack_upload_restores_the_owed_cmd_ids() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let hub = StubHub::spawn().await;
+        let link = hub.link(dir.path(), NODE_TOKEN);
+
+        link.ack_command("cmd-1");
+        hub.stub.events_garbage.store(true, Ordering::SeqCst);
+        let error = link
+            .flush()
+            .await
+            .expect_err("a garbled answer is an error");
+        assert!(
+            matches!(error, HubLinkError::Json { .. }),
+            "unexpected error: {error:?}"
+        );
+        assert_eq!(
+            link.pending_acks(),
+            vec!["cmd-1".to_string()],
+            "an unparseable answer proves nothing, so the acknowledgement is still owed"
+        );
+
+        // An unreachable Hub (transport error) restores it too.
+        let offline = HubLink::new(
+            HubLinkConfig::new(
+                unused_base_url(),
+                WORKER_ID,
+                NODE_TOKEN,
+                dir.path().join("offline.db"),
+            )
+            .with_proxy(ProxyConfig::Disabled),
+        )
+        .expect("offline link");
+        offline.ack_command("cmd-2");
+        assert!(offline.flush().await.is_err());
+        assert_eq!(offline.pending_acks(), vec!["cmd-2".to_string()]);
+
+        // A status failure restores it as well, and the Hub's answer is not trusted.
+        hub.stub.events_garbage.store(false, Ordering::SeqCst);
+        hub.stub.events_status.store(500, Ordering::SeqCst);
+        assert!(link.flush().await.is_err());
+        assert_eq!(link.pending_acks(), vec!["cmd-1".to_string()]);
+    }
+
+    /// `run` must hand the reconcile answer to the driver: a directive the Worker discards means it
+    /// keeps sessions the Hub abandoned and never replays what the Hub re-queued (P0-9).
+    #[tokio::test]
+    async fn the_lifecycle_driver_publishes_the_reconcile_directive() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let hub = StubHub::spawn().await;
+        let link = Arc::new(
+            HubLink::new(
+                hub.config(dir.path(), NODE_TOKEN)
+                    .with_flush_interval(Duration::from_millis(10)),
+            )
+            .expect("hub link"),
+        );
+        let mut directives = link.subscribe_reconcile();
+
+        let (commands_tx, _commands_rx) = tokio::sync::mpsc::channel(8);
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let driver = {
+            let link = Arc::clone(&link);
+            tokio::spawn(async move {
+                link.run(commands_tx, async move {
+                    let _ = shutdown_rx.await;
+                })
+                .await;
+            })
+        };
+
+        let directive = tokio::time::timeout(Duration::from_secs(5), directives.recv())
+            .await
+            .expect("the driver publishes its reconcile directive")
+            .expect("the directive channel is open");
+        assert_eq!(directive.worker_id, WORKER_ID);
+        assert_eq!(directive.last_ack_seq_id, Some(0));
+        assert!(
+            hub.requests()
+                .iter()
+                .any(|request| request.is("POST", WorkerGatewayEndpoints::RECONCILE)),
+            "the published directive is the answer to a real reconcile"
+        );
+
+        let _ = shutdown_tx.send(());
+        tokio::time::timeout(Duration::from_secs(5), driver)
+            .await
+            .expect("the driver stops")
+            .expect("the driver task joined");
     }
 
     // -- reconnect: reconcile first, then ordered flush --------------------
@@ -2165,6 +2360,7 @@ mod tests {
 
     #[tokio::test]
     async fn routes_outbound_requests_through_the_configured_https_proxy() {
+        let _guard = PROXY_ENV_LOCK.lock().await;
         let dir = tempfile::tempdir().expect("temp dir");
         let hub = StubHub::spawn().await;
         let proxy = ConnectProxy::spawn().await;
@@ -2195,6 +2391,46 @@ mod tests {
         assert!(
             broken.reconcile().await.is_err(),
             "a request routed to a dead proxy must fail"
+        );
+    }
+
+    /// `.no_proxy(reqwest::NoProxy::from_env())`: a corporate `NO_PROXY` rule wins over the proxy, so
+    /// an on-premise Hub is reachable even when everything else is proxied.
+    ///
+    /// The environment is process-global, so this test and the proxy-routing test above take the same
+    /// lock: `localhost` is the stub Hub's host, and letting the routing test run while `NO_PROXY`
+    /// names it would make that test's CONNECT assertion flaky.
+    #[tokio::test]
+    async fn a_corporate_no_proxy_rule_bypasses_the_configured_proxy() {
+        let _guard = PROXY_ENV_LOCK.lock().await;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let hub = StubHub::spawn().await;
+        let proxy = ConnectProxy::spawn().await;
+
+        // SAFETY: serialized by `PROXY_ENV_LOCK` against the only other test that reads a proxy from
+        // the environment, and restored before the guard is released.
+        std::env::set_var("NO_PROXY", "localhost");
+        let outcome = async {
+            let link = HubLink::new(
+                hub.config(dir.path(), NODE_TOKEN)
+                    .with_proxy(ProxyConfig::Explicit(proxy.url())),
+            )
+            .expect("proxied link");
+            link.reconcile().await
+        }
+        .await;
+        std::env::remove_var("NO_PROXY");
+
+        outcome.expect("the NO_PROXY host is reached directly");
+        assert!(
+            proxy.connects().is_empty(),
+            "NO_PROXY names the Hub's host, so no CONNECT is made: {:?}",
+            proxy.connects()
+        );
+        assert_eq!(
+            hub.requests().len(),
+            1,
+            "the request went straight to the Hub"
         );
     }
 
