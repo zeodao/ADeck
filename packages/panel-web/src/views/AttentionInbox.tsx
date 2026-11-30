@@ -7,8 +7,8 @@
  * * **Order is the Hub's, not the view's.** `selectOpenCards` (`api/sse_store.ts`) is the console's
  *   one ranking rule — descending `priority_score`, then the longest wait, then the card id — and it
  *   mirrors `attention_ranker::AttentionRanker::rank`. Re-sorting here would be a second opinion
- *   about ROI, so the view only filters the projection down to `Open` cards (a card reaches this
- *   state map only while the Hub calls it open, but a stale snapshot can hold anything).
+ *   about ROI, so the view renders that selector's answer as it is; even "open" is the selector's
+ *   rule rather than a second filter here.
  * * **Quick Batch membership is the Hub's answer too.** `GET /api/v1/attention-inbox` returns the
  *   groups, because eligibility is a router fact (`web_api::is_batchable`) rather than something the
  *   browser may re-derive from `tier` and `batch_group_id`; the view joins each group to the open
@@ -125,11 +125,6 @@ export function recommendedOption(card: AttentionCard): AttentionOption | null {
   return match ?? fallback;
 }
 
-/** The open cards, in the Hub's ranking order. */
-function openCards(state: PanelState): AttentionCard[] {
-  return selectOpenCards(state).filter((card) => card.status === "open");
-}
-
 /**
  * The Hub's Quick Batches, joined to the open cards each one names.
  *
@@ -137,7 +132,7 @@ function openCards(state: PanelState): AttentionCard[] {
  * is dropped rather than rendered empty, and no group the Hub did not send is invented.
  */
 export function quickBatchGroups(state: PanelState): QuickBatchGroup[] {
-  const byCardId = new Map(openCards(state).map((card) => [card.card_id, card]));
+  const byCardId = new Map(selectOpenCards(state).map((card) => [card.card_id, card]));
   const groups: QuickBatchGroup[] = [];
   for (const batch of state.quickBatches) {
     const cards: AttentionCard[] = [];
@@ -167,7 +162,7 @@ export function AttentionInbox({
   const [outcome, setOutcome] = useState<string | null>(null);
 
   const nowMs = now();
-  const cards = openCards(state);
+  const cards = selectOpenCards(state);
   const groups = quickBatchGroups(state);
   const batchedCardIds = new Set(groups.flatMap((group) => group.cards.map((card) => card.card_id)));
 

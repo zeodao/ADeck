@@ -1176,6 +1176,7 @@ fn stage2_spec_gate_card(brief: &BriefRow, round: u32, report: &ComparisonReport
     AttentionCard {
         card_id: format!("card_{}", random_hex(8)),
         answer_to: None,
+        tier2_approval: None,
         project_id: brief.project_id.clone(),
         brief_id: brief.brief_id.clone(),
         proposal_round: Some(round),
@@ -1240,6 +1241,7 @@ fn stage2_session_failure_card(
     AttentionCard {
         card_id: format!("card_{}", random_hex(8)),
         answer_to: None,
+        tier2_approval: None,
         project_id: brief.project_id.clone(),
         brief_id: brief.brief_id.clone(),
         proposal_round: Some(round),
@@ -1292,6 +1294,7 @@ fn degraded_recovery_card(brief: &BriefRow, round: u32, detail: &str) -> Attenti
     AttentionCard {
         card_id: format!("card_{}", random_hex(8)),
         answer_to: None,
+        tier2_approval: None,
         project_id: brief.project_id.clone(),
         brief_id: brief.brief_id.clone(),
         proposal_round: Some(round),
@@ -1564,6 +1567,7 @@ mod tests {
             AttentionResolution {
                 card_id: card.card_id.clone(),
                 answer_to: None,
+                tier2_approval: None,
                 resolution_kind: AttentionResolutionKind::Resolved,
                 chosen_option_id: Some(option_id.to_string()),
                 open_question_answers: Vec::new(),

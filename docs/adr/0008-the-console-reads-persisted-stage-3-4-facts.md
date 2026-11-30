@@ -108,6 +108,33 @@ The four facts the board and the monitor need, and where each one actually comes
    Recording it here is deliberate — otherwise this ADR's definition of done has no owner, and the
    next contract change finds a third copy of the vocabulary by accident.
 
+8. **The round-5 triage, kept current.** The whole-branch review's minor list was re-read against
+   the code in round 5 and is now split three ways, so the next reader knows which items are open and
+   which are decisions:
+   - **Fixed in place, not deferred:** the Tier 2 approval card's comment no longer claims a bridge
+     would hold the gated call open; the Tier-2 `DecisionReply` contradiction is resolved (that card
+     gets no reply at all, see decision 9); the resume pipeline is one helper for both resolve routes
+     (`TicketScheduler::record_resolutions`); and `selectOpenCards` now applies the `status == "open"`
+     filter its name promised, instead of every view re-deciding it.
+   - **Delivered instead of deferred:** the Tier 2 approval half of m6 US8, which round 5 called the
+     one item that must not ship ownerless — `docs/adr/0009-a-tier2-approval-is-a-one-shot-grant.md`
+     is its record and its owner.
+   - **Still deferred, with the reason unchanged:** the fleet-snapshot heal (decision 4), the disabled
+     `Inject Feedback`/`Abort Session` controls (decision 4), the WSL banner and `Unmanaged ·
+     Terminal <cwd>` (decisions 3 and 5), the non-expandable `log_tail` (decision 6), the hand-copied
+     `CARD_OPTION_*`/`hub_rest` vocabulary (decision 7, M1's `export_schemas`), and the test-only,
+     style-only and perf-only items. Ticket identity being `ticket_id` alone is now deferred **with a
+     named shape** (a `brief_id` on the Stage 3 status events) in ADR-0009's "Recorded, not fixed
+     here", together with the note that these repair commits reach outside tickets 15-19's
+     `owned_paths`.
+
+9. **A Tier 2 card is not replied to.** `TicketScheduler::reply_to_worker` returns early for
+   `AttentionKind::Tier2ApprovalGate`: the card registered no ask waiter, so a `DecisionReply` naming
+   its session would be delivered to that session's oldest open `/ipc/v1/human/ask` and the real
+   answer to that question would then be dropped as misaddressed. The Escalation Resume carries the
+   decision, and the approved operation on it is the Worker's one-shot grant
+   (`docs/adr/0009-a-tier2-approval-is-a-one-shot-grant.md`).
+
 ## Consequences
 
 - Ticket 19's AC2 (`AcceptanceBundle` rendered, `Sign-off & Merge` enabled) is reachable in the

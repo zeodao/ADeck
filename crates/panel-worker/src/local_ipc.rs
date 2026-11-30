@@ -42,9 +42,9 @@ use panel_protocol::{
     HumanAskAnswer, HumanAskIdentity, HumanAskRequest, HumanDecisionRequestedEvent,
     IpcValidationErrorResponse, LocalIpcProtocol, LocalIpcRequest, LocalIpcResponse,
     SanitizedRepoFacts, Stage2CompareAccepted, Stage2CompareSubmitRequest, Stage2ExploreAccepted,
-    Stage2ExploreSubmitRequest, Tier2ApprovalRequestedEvent, Tier2GateCheckRequest,
-    Tier2GateDecision, UnmanagedHeartbeatRequest, ViolationEntry, ViolationSource, WorkerEvent,
-    WorkerEventEnvelope,
+    Stage2ExploreSubmitRequest, Tier2ApprovalRequestedEvent, Tier2ApprovalTarget,
+    Tier2GateCheckRequest, Tier2GateDecision, UnmanagedHeartbeatRequest, ViolationEntry,
+    ViolationSource, WorkerEvent, WorkerEventEnvelope,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use tokio::net::TcpListener;
@@ -235,7 +235,9 @@ pub fn read_token_file(path: &Path) -> Result<String, LocalIpcError> {
 /// The deterministic Tier 2 policy consulted from the bridge's `tool_call` hook.
 ///
 /// Every rule is a fixed pattern list, never a model call: the gate has to answer inside the
-/// agent's turn, and a replayed request has to produce exactly the same decision.
+/// agent's turn. The one input beyond the request and these lists is the Commander's one-shot
+/// approvals ([`Tier2Approvals`]), and it can only ever turn an `await_human_approval` into an
+/// `allow` once, for the operation that was approved.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Tier2Policy {
     /// Command substrings that may only run with an explicit Commander approval.
@@ -284,16 +286,37 @@ impl Tier2Policy {
         }
     }
 
-    /// The verdict for one pre-execution gate check.
-    pub fn evaluate(&self, request: &Tier2GateCheckRequest) -> Tier2Verdict {
+    /// The verdict for one pre-execution gate check, with the Commander's one-shot approvals applied.
+    ///
+    /// The pattern lists are fixed, so the same request produces the same verdict — except when the
+    /// Commander has already allowed **that exact operation for that ticket**, in which case the grant
+    /// is spent here and the verdict is `allow`. That is what makes an approval executable: a Tier 2
+    /// gate registers no waiter, so the Commander's decision reaches the Worker on the resolution that
+    /// resumes the ticket, and the resumed session re-issues the identical command
+    /// (`docs/adr/0009-a-tier2-approval-is-a-one-shot-grant.md`). Every other command, and the same
+    /// command a second time, still gates.
+    ///
+    /// The forbidden list is consulted first: a grant can only ever be issued for a command that
+    /// needed approval, so a pattern that is never allowed stays blocked even if it appears in the
+    /// same command line as an approved one.
+    pub fn evaluate(
+        &self,
+        request: &Tier2GateCheckRequest,
+        approvals: &Tier2Approvals,
+    ) -> Tier2Verdict {
         let tool = request.tool_name.trim().to_ascii_lowercase();
         let target = request.target.trim();
 
         if SHELL_TOOLS.contains(&tool.as_str()) {
+            // One normal form for the pattern match, the reason and the grant key: a resumed agent
+            // re-types its command rather than reproducing it byte for byte, and `git  push` (two
+            // spaces) must be the same operation as `git push` for *both* halves — otherwise a
+            // re-typed command sidesteps the approval patterns as well as the approval they granted.
+            let command = normalize_command(target);
             if let Some(pattern) = self
                 .forbidden_commands
                 .iter()
-                .find(|pattern| target.contains(pattern.as_str()))
+                .find(|pattern| command.contains(pattern.as_str()))
             {
                 return Tier2Verdict::blocked(format!(
                     "the command matches the forbidden Tier 2 pattern {pattern:?}; it is never allowed"
@@ -302,8 +325,14 @@ impl Tier2Policy {
             if let Some(pattern) = self
                 .approval_commands
                 .iter()
-                .find(|pattern| target.contains(pattern.as_str()))
+                .find(|pattern| command.contains(pattern.as_str()))
             {
+                let ticket_id = request.ticket_id.as_deref().unwrap_or(UNBOUND_TICKET);
+                if approvals.consume(ticket_id, &tool, &command) {
+                    return Tier2Verdict::allowed(format!(
+                        "the Commander allowed `{command}` once for ticket `{ticket_id}` (Tier 2 pattern {pattern:?}); this gate check spends that approval"
+                    ));
+                }
                 return Tier2Verdict::await_human(format!(
                     "the command matches the Tier 2 pattern {pattern:?} and needs Commander approval"
                 ));
@@ -365,6 +394,76 @@ impl Tier2Verdict {
     pub fn needs_approval(&self) -> bool {
         self.decision == Tier2Decision::AwaitHumanApproval
     }
+}
+
+/// The Commander's one-shot Tier 2 approvals, keyed by `(ticket_id, command signature)`.
+///
+/// A gate check is answered synchronously and registers no waiter, so the Commander's approval always
+/// arrives *after* the gesture that asked for it — on the resolution the Hub resumes the ticket with
+/// ([`panel_protocol::domain::AttentionResolution::tier2_approval`],
+/// `docs/adr/0009-a-tier2-approval-is-a-one-shot-grant.md`). Holding the grants beside the loopback
+/// surface the gate is consulted through is what makes that approval executable: the resumed session
+/// re-issues the identical command, this ledger answers it `allow` once, and any other command — or
+/// the same command a second time — still gates. It is a `Mutex` over a `BTreeMap` because a directive
+/// and a gate check are two tasks racing for one ticket, and a grant must never be spendable twice.
+#[derive(Debug, Default)]
+pub struct Tier2Approvals {
+    grants: Mutex<std::collections::BTreeMap<(String, String), ()>>,
+}
+
+impl Tier2Approvals {
+    /// Records `target` as approved once, replacing an unspent grant of the same operation.
+    ///
+    /// Returns `true` when this is a new grant, so a caller can tell a first approval from a duplicate
+    /// directive without reading the ledger's size.
+    pub fn grant(&self, target: &Tier2ApprovalTarget) -> bool {
+        self.lock()
+            .insert(
+                tier2_grant_key(&target.ticket_id, &target.tool_name, &target.target),
+                (),
+            )
+            .is_none()
+    }
+
+    /// Spends the grant for one gate check, if the Commander issued one for exactly this operation.
+    fn consume(&self, ticket_id: &str, tool_name: &str, target: &str) -> bool {
+        self.lock()
+            .remove(&tier2_grant_key(ticket_id, tool_name, target))
+            .is_some()
+    }
+
+    /// How many approvals are outstanding; the daemon's diagnostics and the gate's tests read it.
+    pub fn pending(&self) -> usize {
+        self.lock().len()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, std::collections::BTreeMap<(String, String), ()>> {
+        self.grants
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+/// The identity a Tier 2 approval is spent against: its ticket plus the operation's signature.
+///
+/// The signature is the tool name, lower-cased, and the command in [`normalize_command`]'s form — the
+/// same normal form the policy matches patterns against, so an approval cannot be granted for one
+/// spelling of a command and spent on another.
+fn tier2_grant_key(ticket_id: &str, tool_name: &str, target: &str) -> (String, String) {
+    let signature = format!(
+        "{} {}",
+        tool_name.trim().to_ascii_lowercase(),
+        normalize_command(target)
+    );
+    (ticket_id.to_string(), signature)
+}
+
+/// A command line in the form the Tier 2 gate compares and keys it by: trailing space removed and
+/// every internal whitespace run collapsed to one space. A command line is re-typed by an agent, so
+/// the gate must not treat `git push` and `git   push` as two different operations — one gated, the
+/// other not.
+fn normalize_command(target: &str) -> String {
+    target.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 // ---------------------------------------------------------------------------
@@ -651,6 +750,7 @@ struct IpcState {
     token: Arc<String>,
     sanitizer: Sanitizer,
     policy: Tier2Policy,
+    approvals: Arc<Tier2Approvals>,
     outbound: Arc<dyn OutboundEventSink>,
     decisions: Arc<DecisionInbox>,
     accepted: broadcast::Sender<AcceptedStage2Artifact>,
@@ -664,6 +764,7 @@ pub struct RunningLocalIpc {
     token: String,
     token_path: PathBuf,
     decisions: Arc<DecisionInbox>,
+    approvals: Arc<Tier2Approvals>,
     heartbeats: Arc<Mutex<HeartbeatLedger>>,
     accepted: broadcast::Sender<AcceptedStage2Artifact>,
     shutdown: Option<oneshot::Sender<()>>,
@@ -712,6 +813,21 @@ impl RunningLocalIpc {
     pub fn resolve_human_ask(&self, resolution: AttentionResolution) -> bool {
         let identity = resolution.answer_to.clone();
         self.decisions.resolve(identity.as_ref(), resolution)
+    }
+
+    /// Records the Commander's approval of one Tier 2 operation, so the **next** identical gate check
+    /// for that ticket is allowed and any other command keeps gating.
+    ///
+    /// The resolution that carries it names the operation only when the Commander allowed it, so a
+    /// refusal grants nothing (`docs/adr/0009-a-tier2-approval-is-a-one-shot-grant.md`). Returns
+    /// whether an unspent approval of the same operation already existed.
+    pub fn approve_tier2_command(&self, target: &Tier2ApprovalTarget) -> bool {
+        self.approvals.grant(target)
+    }
+
+    /// How many Tier 2 approvals the Commander has given and the gate has not spent yet.
+    pub fn pending_tier2_approvals(&self) -> usize {
+        self.approvals.pending()
     }
 
     /// How many `/ipc/v1/human/ask` requests are currently waiting for a Commander.
@@ -786,11 +902,13 @@ impl LocalIpcServer {
 
         let (accepted_tx, _) = broadcast::channel(ACCEPTED_ARTIFACT_CHANNEL_CAPACITY);
         let decisions = Arc::new(DecisionInbox::default());
+        let approvals = Arc::new(Tier2Approvals::default());
         let heartbeats = Arc::new(Mutex::new(HeartbeatLedger::default()));
         let state = IpcState {
             token: Arc::new(token.clone()),
             sanitizer: config.sanitizer,
             policy: config.tier2_policy,
+            approvals: Arc::clone(&approvals),
             outbound,
             decisions: Arc::clone(&decisions),
             accepted: accepted_tx.clone(),
@@ -813,6 +931,7 @@ impl LocalIpcServer {
             token,
             token_path: config.token_path,
             decisions,
+            approvals,
             heartbeats,
             accepted: accepted_tx,
             shutdown: Some(shutdown_tx),
@@ -1261,7 +1380,7 @@ async fn handle_gate_check(state: IpcState, request: Tier2GateCheckRequest) -> R
         }));
     }
 
-    let verdict = state.policy.evaluate(&scrubbed);
+    let verdict = state.policy.evaluate(&scrubbed, &state.approvals);
 
     if verdict.needs_approval() {
         let event = WorkerEvent::Tier2ApprovalRequested(Tier2ApprovalRequestedEvent {
@@ -1437,6 +1556,8 @@ fn unanswered_resolution(
             session_id: session_id.to_string(),
             ask_id: ask_id.map(str::to_string),
         }),
+        // A superseded ask approves nothing: the agent must not run a Tier 2 command from it.
+        tier2_approval: None,
         resolution_kind: AttentionResolutionKind::Superseded,
         chosen_option_id: None,
         open_question_answers: Vec::new(),
@@ -1656,6 +1777,26 @@ mod tests {
             target: target.to_string(),
             owned_paths: owned_paths.into_iter().map(str::to_string).collect(),
         })
+    }
+
+    /// The gate check a resumed session sends: the same command, for the same ticket.
+    fn gate_check_for(ticket_id: &str, tool_name: &str, target: &str) -> LocalIpcRequest {
+        LocalIpcRequest::Tier2GateCheck(Tier2GateCheckRequest {
+            session_id: SESSION_ID.to_string(),
+            ticket_id: Some(ticket_id.to_string()),
+            tool_name: tool_name.to_string(),
+            target: target.to_string(),
+            owned_paths: Vec::new(),
+        })
+    }
+
+    /// The operation a Tier 2 card's approval names, as the Hub sends it back on the resolution.
+    fn approved(ticket_id: &str, tool_name: &str, target: &str) -> Tier2ApprovalTarget {
+        Tier2ApprovalTarget {
+            ticket_id: ticket_id.to_string(),
+            tool_name: tool_name.to_string(),
+            target: target.to_string(),
+        }
     }
 
     fn human_ask(question: &str, context: &str) -> LocalIpcRequest {
@@ -2290,6 +2431,119 @@ mod tests {
         );
     }
 
+    /// The Commander's approval is executable exactly once, for exactly the operation that was
+    /// approved. Without the grant the resumed session's identical command was graded
+    /// `await_human_approval` again and opened a second card, so a Tier 2 approval ran on no path
+    /// (`docs/adr/0009-a-tier2-approval-is-a-one-shot-grant.md`, m6 US8).
+    #[tokio::test]
+    async fn an_approved_tier2_command_runs_once_and_every_other_still_gates() {
+        let ipc = TestIpc::start().await;
+
+        // The turn that asked: gated, and one card is on its way to the Hub.
+        let (status, body) = ipc
+            .post(&gate_check("bash", "git push origin main", vec![]))
+            .await;
+        assert_eq!(status, 200);
+        assert_eq!(body["data"]["decision"], "await_human_approval");
+        assert_eq!(ipc.sink.events().len(), 1, "the first gate opens a card");
+
+        // The Commander allows it, and the approval arrives with the resolution that resumes the
+        // ticket (`panel_worker::daemon::Daemon::grant_tier2_approval`).
+        assert!(
+            ipc.server
+                .approve_tier2_command(&approved("T1", "bash", "git push origin main")),
+            "a first approval of that operation is a new grant"
+        );
+        assert_eq!(ipc.server.pending_tier2_approvals(), 1);
+
+        // The resumed session re-issues the same command, typed with different whitespace: the
+        // grant is spent on it and no second card is opened.
+        let (status, body) = ipc
+            .post(&gate_check_for("T1", "bash", "git  push   origin main"))
+            .await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            body["data"]["decision"], "allow",
+            "the approved command runs in the resumed session: {body}"
+        );
+        assert!(
+            body["data"]["reason"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("Commander allowed"),
+            "the reason says which approval was spent: {body}"
+        );
+        assert_eq!(
+            ipc.sink.events().len(),
+            1,
+            "an approved command opens no second card"
+        );
+        assert_eq!(
+            ipc.server.pending_tier2_approvals(),
+            0,
+            "the approval is one-shot"
+        );
+
+        // The same command a second time is a second operation: it gates again.
+        let (status, body) = ipc
+            .post(&gate_check("bash", "git push origin main", vec![]))
+            .await;
+        assert_eq!(status, 200);
+        assert_eq!(body["data"]["decision"], "await_human_approval");
+        assert_eq!(
+            ipc.sink.events().len(),
+            2,
+            "a second attempt needs its own approval"
+        );
+
+        // A different command was never approved, and neither was the same command on another
+        // ticket: the grant is keyed by `(ticket_id, command signature)`.
+        ipc.server
+            .approve_tier2_command(&approved("T1", "bash", "git push origin main"));
+        let (status, body) = ipc
+            .post(&gate_check_for("T1", "bash", "git checkout main"))
+            .await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            body["data"]["decision"], "await_human_approval",
+            "only the approved command runs: {body}"
+        );
+        let (status, body) = ipc
+            .post(&gate_check_for("T2", "bash", "git push origin main"))
+            .await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            body["data"]["decision"], "await_human_approval",
+            "an approval belongs to its ticket: {body}"
+        );
+        assert_eq!(
+            ipc.server.pending_tier2_approvals(),
+            1,
+            "neither near miss spent the grant"
+        );
+    }
+
+    /// A refused command is not an approved one: with no grant the identical command keeps gating and
+    /// keeps opening cards, which is the fail-closed half of the same rule.
+    #[tokio::test]
+    async fn a_refused_tier2_command_keeps_gating() {
+        let ipc = TestIpc::start().await;
+
+        for _ in 0..2 {
+            let (status, body) = ipc
+                .post(&gate_check("bash", "git push origin main", vec![]))
+                .await;
+            assert_eq!(status, 200);
+            assert_eq!(body["data"]["decision"], "await_human_approval");
+        }
+        assert_eq!(
+            ipc.sink.events().len(),
+            2,
+            "a refusal grants nothing, so each attempt still asks"
+        );
+        assert_eq!(ipc.server.pending_tier2_approvals(), 0);
+    }
+
     #[tokio::test]
     async fn tier2_gate_check_scrubs_the_command_before_it_can_leak() {
         let ipc = TestIpc::start().await;
@@ -2370,6 +2624,7 @@ mod tests {
         AttentionResolution {
             card_id: "card_9f3a1c2b".to_string(),
             answer_to,
+            tier2_approval: None,
             resolution_kind: AttentionResolutionKind::Resolved,
             chosen_option_id: Some(option.to_string()),
             open_question_answers: Vec::new(),
@@ -2800,14 +3055,18 @@ mod tests {
     #[test]
     fn the_tier2_gate_enforces_the_shared_owned_paths_boundary() {
         let policy = Tier2Policy::default();
+        let approvals = Tier2Approvals::default();
         let check = |target: &str, owned_paths: Vec<String>| {
-            policy.evaluate(&Tier2GateCheckRequest {
-                session_id: SESSION_ID.to_string(),
-                ticket_id: None,
-                tool_name: "edit".to_string(),
-                target: target.to_string(),
-                owned_paths,
-            })
+            policy.evaluate(
+                &Tier2GateCheckRequest {
+                    session_id: SESSION_ID.to_string(),
+                    ticket_id: None,
+                    tool_name: "edit".to_string(),
+                    target: target.to_string(),
+                    owned_paths,
+                },
+                &approvals,
+            )
         };
         let boundary = vec!["crates/panel-worker/src/**".to_string()];
 
@@ -2836,14 +3095,18 @@ mod tests {
     #[test]
     fn the_default_tier2_policy_classifies_commands() {
         let policy = Tier2Policy::default();
+        let approvals = Tier2Approvals::default();
         let check = |tool: &str, target: &str| {
-            policy.evaluate(&Tier2GateCheckRequest {
-                session_id: SESSION_ID.to_string(),
-                ticket_id: None,
-                tool_name: tool.to_string(),
-                target: target.to_string(),
-                owned_paths: vec!["crates/panel-worker/src/**".to_string()],
-            })
+            policy.evaluate(
+                &Tier2GateCheckRequest {
+                    session_id: SESSION_ID.to_string(),
+                    ticket_id: None,
+                    tool_name: tool.to_string(),
+                    target: target.to_string(),
+                    owned_paths: vec!["crates/panel-worker/src/**".to_string()],
+                },
+                &approvals,
+            )
         };
 
         assert_eq!(
@@ -2883,13 +3146,16 @@ mod tests {
         let permissive = Tier2Policy::permissive();
         assert_eq!(
             permissive
-                .evaluate(&Tier2GateCheckRequest {
-                    session_id: SESSION_ID.to_string(),
-                    ticket_id: None,
-                    tool_name: "bash".to_string(),
-                    target: "git push origin main".to_string(),
-                    owned_paths: Vec::new(),
-                })
+                .evaluate(
+                    &Tier2GateCheckRequest {
+                        session_id: SESSION_ID.to_string(),
+                        ticket_id: None,
+                        tool_name: "bash".to_string(),
+                        target: "git push origin main".to_string(),
+                        owned_paths: Vec::new(),
+                    },
+                    &approvals,
+                )
                 .decision,
             Tier2Decision::Allow,
             "a permissive policy keeps only the owned_paths boundary"

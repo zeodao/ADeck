@@ -634,6 +634,18 @@ pub fn stage3_resume_prompt(ticket: &TicketSpec, answer: &AttentionResolution) -
     if !answer.note.trim().is_empty() {
         prompt.push_str(&format!("- Note: {}\n", answer.note.trim()));
     }
+    // A Tier 2 approval is the one answer whose effect is a *command*, not a choice: the gate
+    // refused it in the turn that asked, so the replacement session is where it can actually run.
+    // The Worker holds a one-shot grant for exactly this operation
+    // (`docs/adr/0009-a-tier2-approval-is-a-one-shot-grant.md`), and the prompt is what tells the
+    // agent to spend it instead of working around the command.
+    if let Some(approved) = &answer.tier2_approval {
+        prompt.push_str(&format!(
+            "- Approved operation: `{}` on `{}` — issue exactly that command once and the Tier 2 \
+             gate will let it through.\n",
+            approved.tool_name, approved.target
+        ));
+    }
     prompt.push_str(
         "\nAct on that answer. If you need a different decision later, ask it as a new question \
          with the new context; do not answer the question again or restate it to the Commander.\n\n",
@@ -2680,7 +2692,7 @@ mod tests {
     use async_trait::async_trait;
     use panel_protocol::{
         AttentionResolution, AttentionResolutionKind, FinalizeAcceptanceCommand,
-        FinalizeAcceptanceMode, HumanAskIdentity, TicketSucceededEvent,
+        FinalizeAcceptanceMode, HumanAskIdentity, TicketSucceededEvent, Tier2ApprovalTarget,
     };
     use tokio::sync::Notify;
 
@@ -3188,6 +3200,34 @@ mod tests {
     /// The option a Stage 3 agent offers when it asks whether to reuse the existing glob helper.
     const AGENT_OPTION_REUSE: &str = "reuse";
 
+    /// A Tier 2 approval is the answer whose effect is a *command*, not a choice: the prompt names
+    /// the approved operation, so the replacement session spends the Worker's one-shot grant instead
+    /// of working around a command the Commander explicitly allowed (`docs/adr/0009-…`).
+    #[test]
+    fn a_resume_prompt_names_the_tier2_operation_the_commander_allowed() {
+        let spec = ticket("T1", &["README.md"], &["grep -q usage README.md"]);
+        let mut answer = escalation_answer();
+        answer.tier2_approval = Some(Tier2ApprovalTarget {
+            ticket_id: "T1".to_string(),
+            tool_name: "bash".to_string(),
+            target: "git push origin main".to_string(),
+        });
+
+        let prompt = stage3_resume_prompt(&spec, &answer);
+        assert!(
+            prompt.contains("Approved operation: `bash` on `git push origin main`"),
+            "the approved command is named: {prompt}"
+        );
+        assert!(
+            prompt.contains("issue exactly that command once"),
+            "the agent is told to spend the one-shot approval: {prompt}"
+        );
+        assert!(
+            !stage3_resume_prompt(&spec, &escalation_answer()).contains("Approved operation"),
+            "an answer that approved no command says nothing about one"
+        );
+    }
+
     /// The Commander's answer to that question, as the Hub re-dispatches it.
     fn escalation_answer() -> AttentionResolution {
         AttentionResolution {
@@ -3196,6 +3236,7 @@ mod tests {
                 session_id: "stage3-b1-T1".to_string(),
                 ask_id: Some("ask-000001".to_string()),
             }),
+            tier2_approval: None,
             resolution_kind: AttentionResolutionKind::Resolved,
             chosen_option_id: Some(AGENT_OPTION_REUSE.to_string()),
             open_question_answers: Vec::new(),

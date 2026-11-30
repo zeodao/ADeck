@@ -75,6 +75,7 @@ export interface AttentionCard {
   status: AttentionStatus;
   ticket_id?: string | null;
   tier: AttentionTier;
+  tier2_approval?: Tier2ApprovalTarget | null;
   title: string;
 }
 
@@ -108,6 +109,7 @@ export interface AttentionResolution {
   resolution_kind: AttentionResolutionKind;
   resolved_at_ms: number;
   resolved_by: string;
+  tier2_approval?: Tier2ApprovalTarget | null;
 }
 
 export type AttentionResolutionKind =
@@ -579,6 +581,12 @@ export interface TicketSucceededEvent {
 export interface Tier2ApprovalRequestedEvent {
   reason: string;
   session_id: string;
+  target: string;
+  ticket_id: string;
+  tool_name: string;
+}
+
+export interface Tier2ApprovalTarget {
   target: string;
   ticket_id: string;
   tool_name: string;

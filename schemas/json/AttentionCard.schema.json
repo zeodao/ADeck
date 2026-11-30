@@ -148,6 +148,29 @@
         "session_id"
       ],
       "type": "object"
+    },
+    "Tier2ApprovalTarget": {
+      "description": "The Tier 2 operation an [`AttentionCard`] gates, so an approval can be replayed.\n\nA Tier 2 gate blocks a `tool_call` rather than a registered ask, and\n`POST /ipc/v1/tier2/gate-check` answers synchronously: nothing on the Worker side remembers the\ncommand by the time the Commander decides. Carrying the operation on the card — and, only when\nthe Commander allowed it, on the [`AttentionResolution`] — is what lets the Worker turn the\ndecision into a one-shot approval for the resuming session instead of grading the identical\ncommand a second time and opening a second card\n(`docs/adr/0009-a-tier2-approval-is-a-one-shot-grant.md`).",
+      "properties": {
+        "target": {
+          "description": "The command line or path the tool wants to act on, as the gate check reported it.",
+          "type": "string"
+        },
+        "ticket_id": {
+          "description": "The ticket whose gate asked.",
+          "type": "string"
+        },
+        "tool_name": {
+          "description": "The tool the operation belongs to, e.g. `bash` or `edit`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "ticket_id",
+        "tool_name",
+        "target"
+      ],
+      "type": "object"
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -244,6 +267,18 @@
     "tier": {
       "$ref": "#/$defs/AttentionTier",
       "description": "The card's urgency tier."
+    },
+    "tier2_approval": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Tier2ApprovalTarget"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "The Tier 2 operation this card gates, when it gates one ([`AttentionKind::Tier2ApprovalGate`]).\n\n`None` for every other kind, and for cards stored before this field existed."
     },
     "title": {
       "description": "Short human-facing title.",

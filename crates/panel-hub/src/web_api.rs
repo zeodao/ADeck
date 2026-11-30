@@ -50,9 +50,12 @@
 //! blocks a *tool call* and returns without registering a waiter, and `/ipc/v1/human/ask` gives up
 //! as `superseded` after its own timeout — in both the agent's run can be over before the Commander
 //! clicks. So [`TicketScheduler::dispatch_resumes`] re-sends `DispatchTicket` for every ticket the
-//! resolution actually resumed: a live session is left alone (the `DecisionReply` reaches it through
-//! its ask identity) and an ended one is replaced, which is the same directive the unlock path
-//! already relies on being duplicate-safe.
+//! resolution actually resumed. That directive is the Tier 2 gate's only delivery path — the card has
+//! no ask to reply to, and the approved operation on it is what the Worker turns into a one-shot
+//! approval (`docs/adr/0009-a-tier2-approval-is-a-one-shot-grant.md`) — while a `Stage3BlockedQuestion`
+//! whose session is still alive gets its `DecisionReply` through its ask identity and absorbs the
+//! duplicate directive. An ended session is replaced either way, which is the same directive the
+//! unlock path already relies on being duplicate-safe.
 //!
 //! The ordering has one more consequence, and [`TicketScheduler::on_ticket_succeeded`] owns it: the
 //! abandoned session may have finished both phases and reported `TicketSucceeded` while the row was
@@ -77,8 +80,10 @@
 //!   `degrade_to_single_proposal`, `retry_stage2_session`) → [`WorkflowEngine::decide`];
 //! * the Stage 4 options (`accept_and_merge`, `accept_and_tag`) →
 //!   [`TicketScheduler::finalize_acceptance`];
-//! * everything else (Tier 2 approvals, Stage 3 blocked questions) → the Hub records the answer, hands
-//!   it to the Worker as `HubCommand::DecisionReply` and re-dispatches the ticket it resumed.
+//! * everything else (Tier 2 approvals, Stage 3 blocked questions) → the Hub records the answer,
+//!   hands it to the Worker as `HubCommand::DecisionReply` and re-dispatches the ticket it resumed.
+//!   A Tier 2 approval is handed over on that re-dispatch alone (see [`Self::reply_to_worker`] for
+//!   why the reply would be misaddressed).
 //!
 //! [`WebRuntime::resolve_card`] is that router. It never half-applies a decision: the owning
 //! service performs it, and the runtime publishes the resulting [`HubEvent`]s.
@@ -126,7 +131,7 @@ use panel_protocol::domain::{
     AcceptanceBundle, AttentionCard, AttentionKind, AttentionOption, AttentionPriorityFactors,
     AttentionResolution, AttentionResolutionKind, AttentionStatus, AttentionTier, ComparisonReport,
     HumanAskIdentity, QuestionAnswer, RepoBaselineFacts, RequirementBrief, TicketDAGDraft,
-    TicketSpec,
+    TicketSpec, Tier2ApprovalTarget,
 };
 use panel_protocol::state::{Stage2SubState, TicketStatus, WorkflowStage};
 use panel_protocol::wire::{
@@ -504,6 +509,14 @@ struct AnsweredEscalation {
     row: TicketRow,
     /// The Commander's answer, as recorded on the card.
     answer: AttentionResolution,
+}
+
+/// What [`TicketScheduler::record_resolutions`] did with one Commander gesture.
+struct RecordedResolutions {
+    /// How many of the gesture's cards were still open and are now resolved.
+    resolved: u64,
+    /// The frames the tickets the gesture re-dispatched produced.
+    frames: Vec<HubEvent>,
 }
 
 /// The Stage 3 ticket DAG scheduler and the Stage 4 acceptance pipeline.
@@ -1263,32 +1276,56 @@ impl TicketScheduler {
     /// Record `resolution` on `card` and resume the ticket it un-blocked, or report that the card
     /// was no longer open.
     ///
-    /// `Blocked → Running` is the Hub's own edge and no Worker report will ever bring it: the asking
-    /// session either continues in place once the answer arrives, or has already ended. So resolving
-    /// a card bound to a `Blocked` ticket resumes the row here, in the same transaction as the
-    /// resolution ([`TicketTransition::resume`]), re-dispatches it ([`Self::dispatch_resumes`]) and
-    /// publishes the frame the board and the inbox see. Without the resume an answered escalation
-    /// would leave the ticket `Blocked` for good — every later report of it would be dropped against
-    /// a status the Worker had already left — which is the second half of the escalation path's
-    /// `Ready → Running → Blocked → Running` lifecycle.
-    ///
-    /// The directive goes out **before** that transaction, and it carries the answer: a resumed
-    /// session that starts without it re-asks the question the Commander just decided, and a
-    /// directive whose compare-and-set then lost is a duplicate the Worker absorbs, while the reverse
-    /// order would leave a `Running` row with no directive behind it (see the body).
-    ///
-    /// A card that is not bound to a `Blocked` ticket (a Stage 2 gate, a sign-off, a question about a
-    /// ticket already past it) resolves exactly as before and returns no frames.
+    /// The single-card half of [`Self::record_resolutions`], which does the work for both resolve
+    /// routes: only the "this card was no longer open" answer is this route's own.
     async fn record_resolution(
         &self,
         card: &AttentionCard,
         resolution: &AttentionResolution,
     ) -> Result<Vec<HubEvent>, HubError> {
-        let answered: Vec<AnsweredEscalation> = self
-            .answered_escalation(card, resolution)
-            .await?
-            .into_iter()
-            .collect();
+        let recorded = self
+            .record_resolutions(&[(card, resolution)], resolution.resolved_at_ms)
+            .await?;
+        if recorded.resolved == 0 {
+            return Err(HubError::CardNotOpen {
+                card_id: card.card_id.clone(),
+                status: status_name(card.status),
+            });
+        }
+        Ok(recorded.frames)
+    }
+
+    /// Record one Commander gesture's resolutions and resume every ticket they answered.
+    ///
+    /// One implementation for the single-card route and for a Quick Batch, because a batch must
+    /// resume exactly as a single card does: the answered escalations are collected the same way, the
+    /// same `Blocked → Running` edges are derived from them, and the two cannot drift into ordering
+    /// the directive differently.
+    ///
+    /// `Blocked → Running` is the Hub's own edge and no Worker report will ever bring it: the asking
+    /// session either continues in place once the answer arrives, or has already ended. So a card
+    /// bound to a `Blocked` ticket resumes the row here, in the same transaction as the resolution
+    /// ([`TicketTransition::resume`]), re-dispatches it ([`Self::dispatch_resumes`]) and returns the
+    /// frame the board and the inbox see. Without the resume an answered escalation would leave the
+    /// ticket `Blocked` for good — every later report of it would be dropped against a status the
+    /// Worker had already left — which is the second half of the escalation path's
+    /// `Ready → Running → Blocked → Running` lifecycle.
+    ///
+    /// A card that is not bound to a `Blocked` ticket (a Stage 2 gate, a sign-off, a question about a
+    /// ticket already past it) resolves exactly as before and contributes no frames.
+    async fn record_resolutions(
+        &self,
+        gesture: &[(&AttentionCard, &AttentionResolution)],
+        resolved_at_ms: i64,
+    ) -> Result<RecordedResolutions, HubError> {
+        let mut answered: Vec<AnsweredEscalation> = Vec::new();
+        for (card, resolution) in gesture {
+            if let Some(escalation) = self.answered_escalation(card, resolution).await? {
+                answered.push(escalation);
+            }
+        }
+        // Derived from the vector `answered` owns, so the edges and the directives that carry them
+        // are built from the same rows.
         let resumes: Vec<TicketTransition<'_>> = answered
             .iter()
             .map(|escalation| TicketTransition::resume(&escalation.row))
@@ -1300,21 +1337,18 @@ impl TicketScheduler {
         // the card open and the row untouched — the Commander retries — instead of stalling a row
         // the console can only answer `CardNotOpen` for.
         self.dispatch_resumes(&answered).await?;
+        let resolutions: Vec<AttentionResolution> = gesture
+            .iter()
+            .map(|(_, resolution)| (*resolution).clone())
+            .collect();
         let (resolved, resumed) = self
             .db
-            .resolve_attention_cards_resuming_tickets(
-                std::slice::from_ref(resolution),
-                resolution.resolved_at_ms,
-                &resumes,
-            )
+            .resolve_attention_cards_resuming_tickets(&resolutions, resolved_at_ms, &resumes)
             .await?;
-        if resolved == 0 {
-            return Err(HubError::CardNotOpen {
-                card_id: card.card_id.clone(),
-                status: status_name(card.status),
-            });
-        }
-        Ok(resumed_frames(&resumed))
+        Ok(RecordedResolutions {
+            resolved,
+            frames: resumed_frames(&resumed),
+        })
     }
 
     /// The `DispatchTicket` directive for one ticket of `tickets`.
@@ -1495,6 +1529,8 @@ fn stage3_question_card(
             session_id: event.session_id.clone(),
             ask_id: (!event.ask_id.is_empty()).then(|| event.ask_id.clone()),
         }),
+        // A question is not a Tier 2 gate: the answer travels as a `DecisionReply` to the ask above.
+        tier2_approval: None,
         project_id: project_id.to_string(),
         brief_id: row.brief_id.clone(),
         proposal_round: None,
@@ -1531,14 +1567,22 @@ fn tier2_approval_card(
 ) -> AttentionCard {
     AttentionCard {
         card_id: format!("card_{}", random_hex(8)),
-        // A Tier 2 gate blocks a tool call rather than a registered `/ipc/v1/human/ask`, so the card
-        // names the session only (`docs/adr/0006-…`: the session-only rule is the Tier 2 rule). The
-        // gate itself is answered synchronously by `/ipc/v1/tier2/gate-check`, so this card is the
-        // Commander's record of the decision; the L1 bridge (m6 US8, ticket 15) is the consumer that
-        // will hold the gated tool call open.
+        // A Tier 2 gate blocks a tool call rather than a registered `/ipc/v1/human/ask`, so there is
+        // no waiter to answer: the gate check answered the turn synchronously
+        // (`/ipc/v1/tier2/gate-check`) and no component holds the gated call open. The session is
+        // named for the Commander's benefit only — this card gets no `DecisionReply` — because its
+        // delivery path is the Escalation Resume, which re-dispatches the ticket with the approved
+        // operation on the directive (`docs/adr/0009-a-tier2-approval-is-a-one-shot-grant.md`).
         answer_to: Some(HumanAskIdentity {
             session_id: event.session_id.clone(),
             ask_id: None,
+        }),
+        // The operation itself, so an approval can be replayed to the resumed session: the Commander's
+        // allow is echoed onto the resolution and the Worker turns it into a one-shot grant.
+        tier2_approval: Some(Tier2ApprovalTarget {
+            ticket_id: row.ticket_id.clone(),
+            tool_name: event.tool_name.clone(),
+            target: event.target.clone(),
         }),
         project_id: project_id.to_string(),
         brief_id: row.brief_id.clone(),
@@ -1584,6 +1628,7 @@ fn stage4_sign_off_card(bundle: &AcceptanceBundle) -> AttentionCard {
     AttentionCard {
         card_id: format!("card_{}", random_hex(8)),
         answer_to: None,
+        tier2_approval: None,
         project_id: bundle.project_id.clone(),
         brief_id: bundle.brief_id.clone(),
         proposal_round: None,
@@ -2224,29 +2269,15 @@ impl WebRuntime {
         // Pass two: one Commander gesture, one write — including the resumes. A batch member is a
         // `Tier 1` card with plain options, and a Stage 3 agent's question is exactly that when it
         // offers two answers, so the batch path owes every blocked ticket its `Blocked -> Running`
-        // edge just as the single-card path does.
+        // edge just as the single-card path does — through the same helper, in the same order.
         if !resolved.is_empty() {
-            let resolutions: Vec<AttentionResolution> = resolved
+            let gesture: Vec<(&AttentionCard, &AttentionResolution)> = resolved
                 .iter()
-                .map(|(_, resolution)| resolution.clone())
+                .map(|(card, resolution)| (card, resolution))
                 .collect();
-            let mut answered: Vec<AnsweredEscalation> = Vec::new();
-            for (card, resolution) in &resolved {
-                if let Some(escalation) =
-                    self.scheduler.answered_escalation(card, resolution).await?
-                {
-                    answered.push(escalation);
-                }
-            }
-            let resumes: Vec<TicketTransition<'_>> = answered
-                .iter()
-                .map(|escalation| TicketTransition::resume(&escalation.row))
-                .collect();
-            // Same ordering as the single-card route: directive first, compare-and-set second.
-            self.scheduler.dispatch_resumes(&answered).await?;
-            let (_, resumed) = self
-                .db
-                .resolve_attention_cards_resuming_tickets(&resolutions, now_ms(), &resumes)
+            let recorded = self
+                .scheduler
+                .record_resolutions(&gesture, now_ms())
                 .await?;
 
             let mut events = Vec::new();
@@ -2258,7 +2289,7 @@ impl WebRuntime {
                     resolution: resolution.clone(),
                 });
             }
-            events.extend(resumed_frames(&resumed));
+            events.extend(recorded.frames);
             self.publish(events);
         }
 
@@ -2319,11 +2350,22 @@ impl WebRuntime {
     }
 
     /// Enqueue one `HubCommand::DecisionReply` for `resolution` on `card`'s project Worker.
+    ///
+    /// A `Tier2ApprovalGate` card is deliberately **not** replied to. It registered no ask waiter
+    /// (the gate check answered synchronously), so a `DecisionReply` naming its session would be
+    /// delivered to that session's oldest open `/ipc/v1/human/ask` — an unrelated question — and the
+    /// real answer to it would then be dropped as misaddressed. The Escalation Resume **is** that
+    /// card's delivery path: the directive re-dispatches the ticket carrying the resolution, and the
+    /// approved operation on it is what the Worker turns into its one-shot approval
+    /// (`docs/adr/0009-a-tier2-approval-is-a-one-shot-grant.md`).
     async fn reply_to_worker(
         &self,
         card: &AttentionCard,
         resolution: &AttentionResolution,
     ) -> Result<(), HubError> {
+        if card.kind == AttentionKind::Tier2ApprovalGate {
+            return Ok(());
+        }
         let project = self
             .db
             .project(&card.project_id)
@@ -2374,6 +2416,14 @@ impl WebRuntime {
             card_id: card.card_id.clone(),
             // Echoed verbatim: this is the identity the Worker resolves its waiting ask by.
             answer_to: card.answer_to.clone(),
+            // The card records the operation a Tier 2 gate asked about; the resolution carries it
+            // **only when the Commander allowed it**, because that is the whole of what the Worker
+            // needs to make the operation executable once in the resumed session. A refusal carries
+            // `None`, so the command gates again rather than granted by a decision that said no.
+            tier2_approval: card
+                .tier2_approval
+                .clone()
+                .filter(|_| option_id == CARD_OPTION_TIER2_APPROVE),
             resolution_kind: AttentionResolutionKind::Resolved,
             chosen_option_id: Some(option_id),
             open_question_answers: request.open_question_answers.clone(),
@@ -4592,6 +4642,101 @@ mod tests {
         );
     }
 
+    /// The Commander's Tier 2 approval is executable. The card carries the operation it gates, the
+    /// resolution echoes it **only** because the Commander allowed it, and that resolution reaches the
+    /// Worker on the Escalation Resume — the card's only delivery path, because it has no ask to reply
+    /// to (`docs/adr/0009-a-tier2-approval-is-a-one-shot-grant.md`).
+    #[tokio::test]
+    async fn a_tier2_approval_resumes_the_ticket_with_the_operation_it_allowed() {
+        let h = harness().await;
+        h.approve_diamond(&h.brief).await;
+        let _ = h.poll().await;
+        h.publish(vec![
+            ticket_moved("T1", TicketStatus::Ready, TicketStatus::Running),
+            tier2_ask("T1"),
+        ])
+        .await;
+        let card_id = h.open_card(&h.brief.brief_id, "tier2_approval_gate").await;
+
+        let inbox = h.inbox().await;
+        let card = inbox["cards"]
+            .as_array()
+            .expect("cards")
+            .iter()
+            .find(|card| card["card_id"] == json!(card_id))
+            .expect("the Tier 2 card")
+            .clone();
+        assert_eq!(
+            card["tier2_approval"],
+            json!({
+                "ticket_id": "T1",
+                "tool_name": "bash",
+                "target": "git push origin main",
+            }),
+            "the card records the operation it gates: {card}"
+        );
+
+        h.resolve_option(&card_id, CARD_OPTION_TIER2_APPROVE).await;
+        let commands = h.poll().await;
+        assert!(
+            !commands
+                .iter()
+                .any(|command| matches!(command, HubCommand::DecisionReply(_))),
+            "a Tier 2 card has no ask waiter, so a `DecisionReply` naming its session would be \
+             delivered to an unrelated open ask: {commands:?}"
+        );
+        let resumed = Harness::resumed(&commands);
+        assert_eq!(resumed.len(), 1, "{resumed:?}");
+        let answer = resumed[0]
+            .1
+            .as_ref()
+            .expect("the resume carries the Commander's answer");
+        assert_eq!(
+            answer.tier2_approval,
+            Some(Tier2ApprovalTarget {
+                ticket_id: "T1".to_string(),
+                tool_name: "bash".to_string(),
+                target: "git push origin main".to_string(),
+            }),
+            "the allowed operation travels with the answer, so the resumed session can run it"
+        );
+    }
+
+    /// A refusal grants nothing: the ticket still resumes (the agent works around the command), but
+    /// the answer carries no approved operation, so the Worker keeps gating that command.
+    #[tokio::test]
+    async fn a_tier2_refusal_resumes_the_ticket_carrying_no_approved_operation() {
+        let h = harness().await;
+        h.approve_diamond(&h.brief).await;
+        let _ = h.poll().await;
+        h.publish(vec![
+            ticket_moved("T1", TicketStatus::Ready, TicketStatus::Running),
+            tier2_ask("T1"),
+        ])
+        .await;
+        let card_id = h.open_card(&h.brief.brief_id, "tier2_approval_gate").await;
+
+        h.resolve_option(&card_id, CARD_OPTION_TIER2_DENY).await;
+        let resumed = h.polled_resumes().await;
+        assert_eq!(
+            resumed.len(),
+            1,
+            "the refusal still un-blocks the ticket: {resumed:?}"
+        );
+        let answer = resumed[0]
+            .1
+            .as_ref()
+            .expect("the resume carries the Commander's answer");
+        assert_eq!(
+            answer.chosen_option_id.as_deref(),
+            Some(CARD_OPTION_TIER2_DENY)
+        );
+        assert_eq!(
+            answer.tier2_approval, None,
+            "a decision that said no must not make the operation executable"
+        );
+    }
+
     // -- criterion 5: Quick Batch resolution -------------------------------
 
     #[tokio::test]
@@ -4801,6 +4946,7 @@ mod tests {
         AttentionCard {
             card_id: card_id.to_string(),
             answer_to: None,
+            tier2_approval: None,
             project_id: "project-1".to_string(),
             brief_id: "brief-1".to_string(),
             proposal_round: Some(round),

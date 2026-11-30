@@ -467,6 +467,7 @@ mod tests {
         AttentionCard {
             card_id: card_id.to_string(),
             answer_to: None,
+            tier2_approval: None,
             project_id: "project-1".to_string(),
             brief_id: brief_id.to_string(),
             proposal_round: None,
@@ -817,6 +818,7 @@ mod tests {
                 AttentionCard {
                     card_id: "gate-2".to_string(),
                     answer_to: None,
+                    tier2_approval: None,
                     ..tier_two
                 },
                 // One binary card on its own: no group even though the shape is common.

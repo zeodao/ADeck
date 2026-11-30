@@ -361,16 +361,23 @@ export class SseStore {
 // ---------------------------------------------------------------------------
 
 /**
- * The open cards in the Hub's inbox order: descending `priority_score`, then the card that has
- * waited longest, then the identifier (`attention_ranker::AttentionRanker::rank`).
+ * The **open** cards only, in the Hub's inbox order: descending `priority_score`, then the card that
+ * has waited longest, then the identifier (`attention_ranker::AttentionRanker::rank`).
+ *
+ * The status filter is part of the selector and not of each view: `attention_card_resolved` and
+ * `attention_card_superseded` delete the entry, but a snapshot read can hold any status, and a rule
+ * two files have to keep in step is a rule that drifts. A view that wants one brief's cards filters
+ * by `brief_id` on top of this; it never re-decides what "open" means.
  */
 export function selectOpenCards(state: PanelState): AttentionCard[] {
-  return Object.values(state.attentionCardsById).sort(
-    (a, b) =>
-      b.priority_score - a.priority_score ||
-      a.created_at_ms - b.created_at_ms ||
-      a.card_id.localeCompare(b.card_id),
-  );
+  return Object.values(state.attentionCardsById)
+    .filter((card) => card.status === "open")
+    .sort(
+      (a, b) =>
+        b.priority_score - a.priority_score ||
+        a.created_at_ms - b.created_at_ms ||
+        a.card_id.localeCompare(b.card_id),
+    );
 }
 
 /** The live agent sessions — managed worktree sessions and unmanaged terminals — newest first. */

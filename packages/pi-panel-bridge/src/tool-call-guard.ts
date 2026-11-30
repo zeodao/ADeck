@@ -218,12 +218,14 @@ async function shellCallVerdict(
       }
       if (verdict.decision === "await_human_approval") {
         // No waiter exists on this side: the Tier 2 gate answers synchronously and the card is what
-        // the Commander decides. The refusal is per **turn**, and the answer does not come back as a
-        // `DecisionReply` either: it resumes the ticket in a fresh Hub-dispatched session
-        // (`panel_hub::web_api::TicketScheduler::dispatch_resumes`), whose prompt starts from the
-        // Commander's decision. That is `docs/adr/0006-decisions-are-delivered-by-the-ask-identity.md`
-        // "What this ADR does not deliver" — holding this gated call open has no owner — so the
-        // model must stop rather than retry or rephrase.
+        // the Commander decides. The refusal is per **turn**. The approval does not come back as a
+        // held-open call either — that seam has no owner (`docs/adr/0006-decisions-are-delivered-
+        // by-the-ask-identity.md`) — it reaches the ticket on the Escalation Resume: the Hub
+        // re-dispatches the ticket with the approved operation, and `panel-worker` holds it as a
+        // one-shot Tier 2 approval for that ticket
+        // (`docs/adr/0009-a-tier2-approval-is-a-one-shot-grant.md`). So the model must stop here
+        // rather than retry or rephrase: the identical command in the *resumed* session is the one
+        // the gate lets through, once.
         return {
           block: true,
           reason: `'${command}' needs Commander approval (${verdict.reason}). A Tier 2 approval card was queued in panel-web for the Commander, and the call is refused for this turn: this bridge does not hold it open. Do not retry or rephrase the command in this turn.`,

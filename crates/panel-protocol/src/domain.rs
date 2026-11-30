@@ -551,6 +551,25 @@ pub struct HumanAskIdentity {
     pub ask_id: Option<String>,
 }
 
+/// The Tier 2 operation an [`AttentionCard`] gates, so an approval can be replayed.
+///
+/// A Tier 2 gate blocks a `tool_call` rather than a registered ask, and
+/// `POST /ipc/v1/tier2/gate-check` answers synchronously: nothing on the Worker side remembers the
+/// command by the time the Commander decides. Carrying the operation on the card — and, only when
+/// the Commander allowed it, on the [`AttentionResolution`] — is what lets the Worker turn the
+/// decision into a one-shot approval for the resuming session instead of grading the identical
+/// command a second time and opening a second card
+/// (`docs/adr/0009-a-tier2-approval-is-a-one-shot-grant.md`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Tier2ApprovalTarget {
+    /// The ticket whose gate asked.
+    pub ticket_id: String,
+    /// The tool the operation belongs to, e.g. `bash` or `edit`.
+    pub tool_name: String,
+    /// The command line or path the tool wants to act on, as the gate check reported it.
+    pub target: String,
+}
+
 /// A structured human decision request shown in the Attention Inbox.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct AttentionCard {
@@ -570,6 +589,11 @@ pub struct AttentionCard {
     /// cards stored before this field existed.
     #[serde(default)]
     pub answer_to: Option<HumanAskIdentity>,
+    /// The Tier 2 operation this card gates, when it gates one ([`AttentionKind::Tier2ApprovalGate`]).
+    ///
+    /// `None` for every other kind, and for cards stored before this field existed.
+    #[serde(default)]
+    pub tier2_approval: Option<Tier2ApprovalTarget>,
     /// What kind of decision is requested.
     pub kind: AttentionKind,
     /// The card's urgency tier.
@@ -625,6 +649,16 @@ pub struct AttentionResolution {
     /// exactly that ask ([`AttentionCard::answer_to`]).
     #[serde(default)]
     pub answer_to: Option<HumanAskIdentity>,
+    /// The Tier 2 operation the Commander **allowed**, when this resolution approves one.
+    ///
+    /// `Some` only on an approval of a [`AttentionKind::Tier2ApprovalGate`] card: the operation is
+    /// replayed verbatim from the card's [`AttentionCard::tier2_approval`], and the Worker turns it
+    /// into a one-shot approval for that ticket
+    /// (`docs/adr/0009-a-tier2-approval-is-a-one-shot-grant.md`). `None` on a refusal, on a
+    /// superseded card, and on every other card — a refusal grants nothing, so the command gates
+    /// again.
+    #[serde(default)]
+    pub tier2_approval: Option<Tier2ApprovalTarget>,
     /// How the card left the inbox.
     pub resolution_kind: AttentionResolutionKind,
     /// The option the Commander chose, when the card offered options.
@@ -798,6 +832,7 @@ mod tests {
         AttentionCard {
             card_id: "card-9".to_string(),
             answer_to: None,
+            tier2_approval: None,
             project_id: "project-7".to_string(),
             brief_id: "brief-42".to_string(),
             proposal_round: Some(2),
@@ -1053,6 +1088,38 @@ mod tests {
         assert_eq!(json["resolved_at_ms"], serde_json::Value::Null);
     }
 
+    /// The Tier 2 operation a gate card carries survives the wire, and a card stored before the
+    /// field existed still deserialises: one missing key must never make a stored inbox unreadable.
+    #[test]
+    fn a_tier2_gate_card_carries_the_operation_it_gates() {
+        let card = AttentionCard {
+            card_id: "card-t2".to_string(),
+            kind: AttentionKind::Tier2ApprovalGate,
+            tier: AttentionTier::TierTwo,
+            answer_to: Some(HumanAskIdentity {
+                session_id: "sess-T1".to_string(),
+                ask_id: None,
+            }),
+            tier2_approval: Some(Tier2ApprovalTarget {
+                ticket_id: "T1".to_string(),
+                tool_name: "bash".to_string(),
+                target: "git push origin main".to_string(),
+            }),
+            ..sample_attention_card()
+        };
+
+        let json = round_trip(&card);
+        assert_eq!(json["tier2_approval"]["ticket_id"], "T1");
+        assert_eq!(json["tier2_approval"]["tool_name"], "bash");
+        assert_eq!(json["tier2_approval"]["target"], "git push origin main");
+
+        // A card (and a resolution) written before `tier2_approval` existed.
+        let mut stored = serde_json::to_value(sample_attention_card()).unwrap();
+        stored.as_object_mut().unwrap().remove("tier2_approval");
+        let back: AttentionCard = serde_json::from_value(stored).expect("pre-upgrade card reads");
+        assert_eq!(back.tier2_approval, None);
+    }
+
     #[test]
     fn attention_kind_and_tier_cover_every_wire_variant() {
         for (kind, tier, wire_kind, wire_tier) in [
@@ -1091,6 +1158,7 @@ mod tests {
         let resolution = AttentionResolution {
             card_id: "card-9".to_string(),
             answer_to: None,
+            tier2_approval: None,
             resolution_kind: AttentionResolutionKind::Resolved,
             chosen_option_id: Some("approve".to_string()),
             open_question_answers: vec![QuestionAnswer {

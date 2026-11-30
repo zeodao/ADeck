@@ -572,19 +572,24 @@ impl Daemon {
                     brief_id: ticket.brief_id.clone(),
                     base_commit_sha: integration_head_sha,
                 };
+                // The Escalation Resume is a Tier 2 gate's only delivery path, and it is recorded
+                // before the session question below: an approval is for that ticket's operation, so
+                // the session it reaches does not depend on whether the asking one is still here.
+                self.grant_tier2_approval(resume.as_ref());
                 // The Hub re-sends a ticket it resumed after an answered escalation, because it
                 // cannot know whether the session that asked is still here (a Tier 2 gate registers
-                // no waiter; `/ipc/v1/human/ask` can time out). When that session is alive, its
-                // answer travels as `DecisionReply` and this directive is a duplicate — replacing
-                // the session would kill an agent mid-ticket, which `SessionRegistry::track` would
-                // happily do.
+                // no waiter; `/ipc/v1/human/ask` can time out). When that session is alive, a Stage 3
+                // question's answer travels as `DecisionReply` and this directive is a duplicate —
+                // replacing the session would kill an agent mid-ticket, which
+                // `SessionRegistry::track` would happily do.
                 let session_id =
                     crate::verify_loop::stage3_session_id(&request.brief_id, &ticket.ticket_id);
                 if self.sessions.is_running(&session_id) {
                     eprintln!(
                         "panel-worker: ticket {} is already running here (session `{session_id}`); \
-                         the resumed dispatch is ignored and the Commander's answer reaches that \
-                         session as a `DecisionReply`",
+                         the resumed dispatch is ignored, and the Commander's answer reaches that \
+                         session as a `DecisionReply` (or, for a Tier 2 approval, as the one-shot \
+                         approval just recorded)",
                         ticket.ticket_id
                     );
                     return;
@@ -605,6 +610,15 @@ impl Daemon {
             }
             HubCommand::DecisionReply(command) => {
                 for resolution in command.resolutions {
+                    // A resolution that allows a Tier 2 operation has no ask to be delivered to: the
+                    // gate answered synchronously and registered nothing. It is the approval itself,
+                    // so it goes to the gate's ledger and never to the ask inbox — delivering it
+                    // there would answer whichever `/ipc/v1/human/ask` that session happens to have
+                    // open (`docs/adr/0009-a-tier2-approval-is-a-one-shot-grant.md`).
+                    if resolution.tier2_approval.is_some() {
+                        self.grant_tier2_approval(Some(&resolution));
+                        continue;
+                    }
                     // The resolution carries the identity the card was opened with — the asking
                     // session and its local ask id — which is the only thing the waiting
                     // `/ipc/v1/human/ask` can be matched by. `card_id` is Hub-generated and this
@@ -639,6 +653,26 @@ impl Daemon {
                     eprintln!("panel-worker: finalizing the acceptance failed: {error}");
                 }
             }
+        }
+    }
+
+    /// Record the Commander's Tier 2 approval a resolution carries, if it carries one.
+    ///
+    /// `AttentionResolution::tier2_approval` is `Some` **only** when the Commander allowed the
+    /// operation, so a refusal grants nothing and that command keeps gating. The grant is one-shot and
+    /// keyed by `(ticket_id, command signature)`: the resumed session re-issues the identical command
+    /// once, and any other command still needs its own approval
+    /// (`docs/adr/0009-a-tier2-approval-is-a-one-shot-grant.md`).
+    fn grant_tier2_approval(&self, resolution: Option<&panel_protocol::AttentionResolution>) {
+        let Some(target) = resolution.and_then(|resolution| resolution.tier2_approval.as_ref())
+        else {
+            return;
+        };
+        if self.ipc.approve_tier2_command(target) {
+            println!(
+                "panel-worker: the Commander allowed `{}` on ticket {} once",
+                target.target, target.ticket_id
+            );
         }
     }
 
@@ -1464,6 +1498,7 @@ mod tests {
                         session_id: session_id.clone(),
                         ask_id: None,
                     }),
+                    tier2_approval: None,
                     resolution_kind: panel_protocol::AttentionResolutionKind::Resolved,
                     chosen_option_id: Some("approve".to_string()),
                     open_question_answers: Vec::new(),
@@ -1540,6 +1575,7 @@ mod tests {
         let answer = panel_protocol::AttentionResolution {
             card_id: "card_tier2".to_string(),
             answer_to: None,
+            tier2_approval: None,
             resolution_kind: panel_protocol::AttentionResolutionKind::Resolved,
             chosen_option_id: Some("tier2_approve".to_string()),
             open_question_answers: Vec::new(),
@@ -1558,6 +1594,124 @@ mod tests {
             resumed.resume,
             Some(answer),
             "an Escalation Resume starts from the Commander's answer"
+        );
+    }
+
+    /// A Tier 2 approval reaches the gate on the Escalation Resume, which is that card's only
+    /// delivery path: an approval is for that ticket's operation, so it is recorded before the
+    /// live-session question — a session that is still up gets it too.
+    ///
+    /// This is the daemon half of `docs/adr/0009-a-tier2-approval-is-a-one-shot-grant.md`: what the
+    /// Hub sends is turned into the Worker's one-shot grant, and the gate check the resumed session
+    /// then makes is answered from it.
+    #[tokio::test]
+    async fn a_tier2_approval_on_the_resume_arms_the_gate_and_a_refusal_does_not() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (daemon, _link) = queued_daemon(dir.path()).await;
+        let repo = daemon.config().repo_root.clone();
+        let head_sha = git_stdout(&repo, &["rev-parse", "HEAD"]);
+        // Deliberately unrunnable (no `owned_paths`), so the session a resume starts fails at once
+        // instead of spawning an agent; what this test reads happened before it.
+        let ticket = panel_protocol::TicketSpec {
+            brief_id: "brief-7".to_string(),
+            ticket_id: "T1".to_string(),
+            title: "T1".to_string(),
+            objective: "T1".to_string(),
+            depends_on: vec![],
+            owned_paths: vec![],
+            shared_readonly_paths: vec![],
+            verify_cmds: vec!["true".to_string()],
+            acceptance_criteria: vec!["T1 is done".to_string()],
+            integration_branch: "panel/brief-7/integration".to_string(),
+            max_verify_retries: 1,
+        };
+        let resolution = |approved: Option<panel_protocol::Tier2ApprovalTarget>| {
+            panel_protocol::AttentionResolution {
+                card_id: "card_tier2".to_string(),
+                answer_to: Some(panel_protocol::HumanAskIdentity {
+                    session_id: "stage3-brief-7-T1".to_string(),
+                    ask_id: None,
+                }),
+                tier2_approval: approved,
+                resolution_kind: panel_protocol::AttentionResolutionKind::Resolved,
+                chosen_option_id: Some("tier2_deny".to_string()),
+                open_question_answers: Vec::new(),
+                note: "decided".to_string(),
+                resolved_by: "commander".to_string(),
+                resolved_at_ms: 1_732_000_000_000,
+            }
+        };
+        let resume = |resume: Option<panel_protocol::AttentionResolution>| {
+            HubCommand::DispatchTicket(panel_protocol::DispatchTicketCommand {
+                ticket: ticket.clone(),
+                integration_head_sha: head_sha.clone(),
+                resume,
+            })
+        };
+
+        // A refusal carries no approved operation: nothing is armed and the gate keeps gating.
+        daemon.execute(resume(Some(resolution(None)))).await;
+        assert_eq!(
+            daemon.ipc().pending_tier2_approvals(),
+            0,
+            "a decision that said no never makes a command executable"
+        );
+
+        // The approval does, keyed by ticket and command.
+        daemon
+            .execute(resume(Some(resolution(Some(
+                panel_protocol::Tier2ApprovalTarget {
+                    ticket_id: "T1".to_string(),
+                    tool_name: "bash".to_string(),
+                    target: "git push origin main".to_string(),
+                },
+            )))))
+            .await;
+        assert_eq!(
+            daemon.ipc().pending_tier2_approvals(),
+            1,
+            "the resumed directive's approval is the Worker's one-shot grant"
+        );
+    }
+
+    /// A `DecisionReply` that carries an approval is the grant, not an answer: a Tier 2 card has no
+    /// ask waiter, so delivering it to the session's oldest open `/ipc/v1/human/ask` would answer
+    /// somebody else's question (`docs/adr/0009-a-tier2-approval-is-a-one-shot-grant.md`).
+    #[tokio::test]
+    async fn a_tier2_approval_on_a_reply_arms_the_gate_and_answers_no_ask() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (daemon, _link) = queued_daemon(dir.path()).await;
+
+        daemon
+            .execute(HubCommand::DecisionReply(
+                panel_protocol::DecisionReplyCommand {
+                    resolutions: vec![panel_protocol::AttentionResolution {
+                        card_id: "card_tier2".to_string(),
+                        answer_to: Some(panel_protocol::HumanAskIdentity {
+                            session_id: "stage3-brief-7-T1".to_string(),
+                            ask_id: None,
+                        }),
+                        tier2_approval: Some(panel_protocol::Tier2ApprovalTarget {
+                            ticket_id: "T1".to_string(),
+                            tool_name: "bash".to_string(),
+                            target: "git push origin main".to_string(),
+                        }),
+                        resolution_kind: panel_protocol::AttentionResolutionKind::Resolved,
+                        chosen_option_id: Some("tier2_approve".to_string()),
+                        open_question_answers: Vec::new(),
+                        note: "allowed once".to_string(),
+                        resolved_by: "commander".to_string(),
+                        resolved_at_ms: 1_732_000_000_000,
+                    }],
+                },
+            ))
+            .await;
+
+        assert_eq!(daemon.ipc().pending_tier2_approvals(), 1);
+        assert_eq!(
+            daemon.ipc().pending_human_asks(),
+            0,
+            "the approval neither waits on nor answers an ask"
         );
     }
 

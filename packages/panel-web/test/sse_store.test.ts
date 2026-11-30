@@ -501,4 +501,18 @@ describe("SseStore", () => {
       "card-2",
     ]);
   });
+
+  // The status filter belongs to the selector, not to every view that reads it: a snapshot read can
+  // hand the store a card the Hub no longer calls open, and "open only" must mean one thing.
+  test("the open-card selector drops a card the store still holds as resolved", async () => {
+    const { streams, state } = await live();
+
+    stream(streams).emit("attention_card_created", {
+      type: "attention_card_created",
+      data: { card: attentionCard({ card_id: "card-9", status: "resolved", priority_score: 99 }) },
+    });
+
+    expect(Object.keys(state().attentionCardsById)).toContain("card-9");
+    expect(selectOpenCards(state()).map((card) => card.card_id)).not.toContain("card-9");
+  });
 });
