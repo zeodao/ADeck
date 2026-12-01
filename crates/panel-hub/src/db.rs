@@ -18,8 +18,11 @@
 //!
 //! # Schema evolution
 //!
-//! [`Db::init`] is `CREATE … IF NOT EXISTS`, with no migration ledger yet: while the control plane
-//! is pre-release, a schema change means deleting the database file and booting again.
+//! [`Db::init`] is `CREATE … IF NOT EXISTS` plus an idempotent additive migration list
+//! ([`MIGRATIONS`]): a column added after an existing SQLite file was created is applied with
+//! `ALTER TABLE … ADD COLUMN` exactly once, and running [`Db::init`] again changes nothing. There is
+//! still no migration ledger — the control plane is pre-release, so a *destructive* change (dropping
+//! or retyping a column) still means deleting the database file and booting again.
 
 use std::path::Path;
 use std::time::Duration;
@@ -33,7 +36,7 @@ use panel_protocol::domain::{
     ProposalBody, RepoBaselineFacts, RequirementBrief, SanitizedRepoFacts, TicketDAGDraft,
     TicketSpec, VerifyReport,
 };
-use panel_protocol::state::{Stage2SubState, TicketStatus, WorkflowStage};
+use panel_protocol::state::{AgentRunState, Stage2SubState, TicketStatus, WorkflowStage};
 use panel_protocol::wire::{WorkerEvent, WorkerEventEnvelope};
 
 use crate::random_hex;
@@ -44,6 +47,21 @@ pub enum DbError {
     /// The SQLite driver or a table constraint rejected the statement.
     #[error("sqlite error: {0}")]
     Sql(#[from] sqlx::Error),
+    /// A revoked Worker was offered new work.
+    ///
+    /// A revoked `Node Token` can no longer authenticate, so binding a project to it would create a
+    /// row no Worker can ever serve.
+    ///
+    /// The refusal is a storage error like any other here: the Web API maps every
+    /// [`crate::HubError::Db`] to a `500` today, so `POST /api/v1/projects` naming a revoked Worker
+    /// answers `500`, not the `4xx` the condition deserves. Publishing a distinct variant is what
+    /// lets the project routes map it (`DbError::is_worker_name_conflict` is the shape to follow), and
+    /// that mapping belongs to the Web API rather than to this module.
+    #[error("worker `{worker_id}` is revoked")]
+    WorkerRevoked {
+        /// The Worker the write named.
+        worker_id: String,
+    },
     /// The database file could not be opened.
     #[error("database io error: {0}")]
     Io(#[from] std::io::Error),
@@ -76,7 +94,10 @@ impl DbError {
             Self::Sql(err) => err
                 .as_database_error()
                 .is_some_and(|db_err| db_err.message().contains("workers.name")),
-            Self::Io(_) | Self::Json { .. } | Self::CorruptState { .. } => false,
+            Self::Io(_)
+            | Self::Json { .. }
+            | Self::CorruptState { .. }
+            | Self::WorkerRevoked { .. } => false,
         }
     }
 }
@@ -84,8 +105,8 @@ impl DbError {
 /// Result alias for [`Db`] operations.
 pub type Result<T> = std::result::Result<T, DbError>;
 
-/// The nine core tables the Hub schema guarantees after [`Db::init`].
-pub const CORE_TABLES: [&str; 9] = [
+/// The eleven core tables the Hub schema guarantees after [`Db::init`].
+pub const CORE_TABLES: [&str; 11] = [
     "users",
     "web_sessions",
     "workers",
@@ -95,7 +116,47 @@ pub const CORE_TABLES: [&str; 9] = [
     "tickets",
     "outbox_commands",
     "attention_cards",
+    "worker_event_log",
+    "agent_sessions",
 ];
+
+/// Columns added after the first release, with the `ALTER TABLE` an existing file still needs.
+///
+/// `CREATE TABLE IF NOT EXISTS` cannot add a column to a table that already exists, so every
+/// additive schema change is listed here as `(table, column, ddl)` and [`Db::init`] applies the ones
+/// the file is still missing. A fresh file already has the column from [`SCHEMA_SQL`] and the entry
+/// becomes a no-op, which is what makes the migration idempotent.
+const MIGRATIONS: [(&str, &str, &str); 4] = [
+    (
+        "briefs",
+        "stage",
+        // A `briefs` row only exists once Stage 1 is frozen, so an existing row is already inside
+        // its own Stage 2 lifecycle (`docs/adr/0011-…`).
+        "ALTER TABLE briefs ADD COLUMN stage TEXT NOT NULL DEFAULT 'specify'",
+    ),
+    (
+        "tickets",
+        "landed_at_ms",
+        "ALTER TABLE tickets ADD COLUMN landed_at_ms INTEGER",
+    ),
+    (
+        "worker_event_log",
+        "dead_lettered_at_ms",
+        "ALTER TABLE worker_event_log ADD COLUMN dead_lettered_at_ms INTEGER",
+    ),
+    (
+        "worker_event_log",
+        "last_error",
+        "ALTER TABLE worker_event_log ADD COLUMN last_error TEXT",
+    ),
+];
+
+/// How long an applied `AgentHeartbeat` ledger row is kept, in milliseconds.
+///
+/// Heartbeats are pure telemetry and the only event kind whose ledger row has no state-machine
+/// effect to replay, so a bounded retention window is all the ledger needs; without it a long-lived
+/// Worker grows `worker_event_log` without limit (`P1-3`).
+pub const HEARTBEAT_LEDGER_RETENTION_MS: i64 = 60 * 60 * 1_000;
 
 /// Lower-case hex SHA-256 of `value`.
 ///
@@ -144,6 +205,10 @@ CREATE TABLE IF NOT EXISTS web_sessions (
     created_at_ms     INTEGER NOT NULL
 );
 
+-- The opportunistic sweep of expired sessions scans by expiry.
+CREATE INDEX IF NOT EXISTS idx_web_sessions_expiry
+    ON web_sessions (expires_at_ms);
+
 CREATE TABLE IF NOT EXISTS workers (
     worker_id       TEXT PRIMARY KEY,
     name            TEXT NOT NULL,
@@ -175,7 +240,8 @@ CREATE TABLE IF NOT EXISTS briefs (
     stage2_substate        TEXT NOT NULL,
     active_round           INTEGER NOT NULL,
     frozen_spec_json       TEXT,
-    acceptance_bundle_json TEXT
+    acceptance_bundle_json TEXT,
+    stage                  TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS stage2_rounds (
@@ -199,6 +265,7 @@ CREATE TABLE IF NOT EXISTS tickets (
     retry_count            INTEGER NOT NULL DEFAULT 0,
     verify_report_json     TEXT,
     integration_commit_sha TEXT,
+    landed_at_ms           INTEGER,
     PRIMARY KEY (brief_id, ticket_id)
 );
 
@@ -228,11 +295,33 @@ CREATE TABLE IF NOT EXISTS worker_event_log (
     payload_json   TEXT NOT NULL,
     ingested_at_ms INTEGER NOT NULL,
     applied_at_ms  INTEGER,
+    dead_lettered_at_ms INTEGER,
+    last_error     TEXT,
     PRIMARY KEY (worker_id, seq_id)
 );
 
 CREATE INDEX IF NOT EXISTS idx_worker_event_log_unapplied
     ON worker_event_log (applied_at_ms, worker_id, seq_id);
+
+CREATE INDEX IF NOT EXISTS idx_worker_event_log_heartbeats
+    ON worker_event_log (event_kind, applied_at_ms);
+
+-- Live agent sessions, persisted so `panel-web`'s Fleet Monitor can heal after a reconnect that
+-- missed the `session_ended` frame (`docs/adr/0008` §4). A row is live while `ended_at_ms` is NULL;
+-- `AgentHeartbeat` upserts it and `SessionEnded` stamps the end.
+CREATE TABLE IF NOT EXISTS agent_sessions (
+    session_id     TEXT PRIMARY KEY,
+    worker_id      TEXT NOT NULL REFERENCES workers(worker_id) ON DELETE CASCADE,
+    managed        INTEGER NOT NULL,
+    state          TEXT NOT NULL,
+    active_tool    TEXT,
+    cwd            TEXT,
+    reported_at_ms INTEGER NOT NULL,
+    ended_at_ms    INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_agent_sessions_live
+    ON agent_sessions (worker_id, ended_at_ms);
 
 CREATE TABLE IF NOT EXISTS attention_cards (
     card_id                  TEXT PRIMARY KEY,
@@ -329,7 +418,11 @@ pub struct OutboxCommandRow {
     /// The project the directive belongs to, when it is project-scoped.
     pub project_id: Option<String>,
     /// Per-Worker dispatch sequence, assigned by the insert.
-    pub seq_id: i64,
+    ///
+    /// Optional because the column is nullable: an outbox row written by hand or by an older Hub
+    /// carries no sequence, and reading one must not panic. The envelope's `seq_id` falls back to
+    /// `0` for such a row (`panel_protocol::wire::HubCommandEnvelope::seq_id`).
+    pub seq_id: Option<i64>,
     /// The directive itself, serialized as a `panel_protocol::wire::HubCommand`.
     pub payload_json: String,
     /// Enqueue timestamp in Unix milliseconds; the envelope's `issued_at_ms`.
@@ -370,6 +463,50 @@ pub struct ProjectRow {
     pub baseline_commit_sha: Option<String>,
 }
 
+/// One live-or-ended agent session (`agent_sessions`), as the Fleet Monitor reads it.
+///
+/// The Hub persists what `panel-worker` heartbeats rather than keeping it in memory, so a console
+/// that reconnects after missing a `session_ended` frame still sees the truth
+/// (`docs/adr/0008` §4). A row is live while [`AgentSessionRow::ended_at_ms`] is `None`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentSessionRow {
+    /// The session identifier the Worker stamped on the process (`PANEL_SESSION_ID`).
+    pub session_id: String,
+    /// The Worker that reported it.
+    pub worker_id: String,
+    /// True for a session `panel-worker` spawned, false for a manual terminal run.
+    pub managed: bool,
+    /// The run state the last heartbeat reported.
+    pub state: AgentRunState,
+    /// The tool the agent was inside, when it was inside one.
+    pub active_tool: Option<String>,
+    /// The `<REPO_ROOT>`-normalized working directory, when the Worker knows it.
+    pub cwd: Option<String>,
+    /// When the last heartbeat was observed, in Unix milliseconds.
+    pub reported_at_ms: i64,
+    /// When the session ended, in Unix milliseconds; `None` while it is live.
+    pub ended_at_ms: Option<i64>,
+}
+
+/// One heartbeat to record; [`Db::upsert_agent_session`] takes this shape.
+#[derive(Debug, Clone, Copy)]
+pub struct AgentSessionUpsert<'a> {
+    /// The session that reported.
+    pub session_id: &'a str,
+    /// The Worker that reported it.
+    pub worker_id: &'a str,
+    /// True for a managed session.
+    pub managed: bool,
+    /// The run state it reported.
+    pub state: AgentRunState,
+    /// The tool it is inside, when it is inside one.
+    pub active_tool: Option<&'a str>,
+    /// Its `<REPO_ROOT>`-normalized working directory, when the Worker knows it.
+    pub cwd: Option<&'a str>,
+    /// Observation timestamp in Unix milliseconds.
+    pub reported_at_ms: i64,
+}
+
 /// One frozen `RequirementBrief` plus where its Stage 2 round stands.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BriefRow {
@@ -385,6 +522,8 @@ pub struct BriefRow {
     pub stage2_substate: Stage2SubState,
     /// The 1-based Stage 2 round in flight.
     pub active_round: u32,
+    /// The macro `WorkflowStage` this brief owns (`briefs.stage`, `docs/adr/0011-…`).
+    pub stage: WorkflowStage,
 }
 
 /// One `(brief_id, round)` Stage 2 round and the artifacts it has produced so far.
@@ -439,6 +578,12 @@ pub struct TicketRow {
     pub verify_report: Option<VerifyReport>,
     /// Commit the ticket landed as on `panel/<brief_id>/integration`.
     pub integration_commit_sha: Option<String>,
+    /// When this ticket landed (`Succeeded`), in Unix milliseconds.
+    ///
+    /// Stamped by [`Db::transition_ticket`] on the `-> Succeeded` edge and never overwritten, so
+    /// "the integration head" is the ticket that landed *latest* in time rather than the last one the
+    /// DAG happened to declare — a diamond lands in whatever order its tickets finish.
+    pub landed_at_ms: Option<i64>,
 }
 
 /// One Stage 2 approval to apply as a single transaction by [`Db::freeze_stage2_spec`].
@@ -630,11 +775,48 @@ impl Db {
         Ok(Self { pool })
     }
 
-    /// Create every core table if it does not exist. Safe to call on every boot.
+    /// Create every core table if it does not exist, and add any column an older file is missing.
+    ///
+    /// Safe to call on every boot: the schema is `IF NOT EXISTS` and each entry of [`MIGRATIONS`] is
+    /// applied only when the column is absent.
+    ///
+    /// The migrations run **before** [`SCHEMA_SQL`], not after: on an existing file the tables are
+    /// already there, so the columns are added first and anything the schema goes on to create — an
+    /// index over a migrated column, for instance — finds the column it names. On a fresh file no
+    /// table exists yet, so every migration is a no-op and `SCHEMA_SQL` creates each table complete.
     pub async fn init(&self) -> Result<()> {
+        for (table, column, ddl) in MIGRATIONS {
+            self.ensure_column(table, column, ddl).await?;
+        }
         let mut tx = self.pool.begin().await?;
         sqlx::raw_sql(SCHEMA_SQL).execute(&mut *tx).await?;
         tx.commit().await?;
+        Ok(())
+    }
+
+    /// Apply `ddl` unless `table` already carries `column`.
+    ///
+    /// A table that does not exist yet is skipped: [`SCHEMA_SQL`] is about to create it with every
+    /// column already in place, and `ALTER TABLE` on a missing table would fail.
+    async fn ensure_column(&self, table: &str, column: &str, ddl: &str) -> Result<()> {
+        let exists: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?",
+        )
+        .bind(table)
+        .fetch_one(&self.pool)
+        .await?;
+        if exists == 0 {
+            return Ok(());
+        }
+        let present: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = ?")
+                .bind(table)
+                .bind(column)
+                .fetch_one(&self.pool)
+                .await?;
+        if present == 0 {
+            sqlx::raw_sql(ddl).execute(&self.pool).await?;
+        }
         Ok(())
     }
 
@@ -763,6 +945,26 @@ impl Db {
             expires_at_ms: row.get("expires_at_ms"),
             created_at_ms: row.get("created_at_ms"),
         }))
+    }
+
+    /// Delete every session that expired before `now_ms`; returns how many rows went.
+    ///
+    /// `web_sessions` is keyed by the SHA-256 of a cookie token the browser discards, so nothing else
+    /// would ever remove an expired row: the table would grow for the lifetime of the deployment.
+    /// Login calls this opportunistically, which is the one moment sessions are created.
+    pub async fn prune_expired_sessions(&self, now_ms: i64) -> Result<u64> {
+        let result = sqlx::query("DELETE FROM web_sessions WHERE expires_at_ms <= ?")
+            .bind(now_ms)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected())
+    }
+
+    /// How many session rows the table holds, expired ones included (liveness check, diagnostics).
+    pub async fn session_count(&self) -> Result<i64> {
+        Ok(sqlx::query_scalar("SELECT COUNT(*) FROM web_sessions")
+            .fetch_one(&self.pool)
+            .await?)
     }
 
     /// Delete a session; returns whether a row was removed (logout is idempotent).
@@ -917,7 +1119,7 @@ impl Db {
             cmd_id: cmd_id.to_string(),
             worker_id: worker_id.to_string(),
             project_id: project_id.map(str::to_string),
-            seq_id,
+            seq_id: Some(seq_id),
             payload_json: payload_json.to_string(),
             created_at_ms,
             dispatched_at_ms: None,
@@ -927,8 +1129,9 @@ impl Db {
 
     /// Every directive `worker_id` has not acknowledged yet, in dispatch order.
     ///
-    /// Re-delivery is the design: a command stays in this result until the Worker retires it
-    /// through `ack_cmd_ids`, which is what makes a crashed Worker recover without Hub state.
+    /// This is the *outbox* answer, not the *delivery* answer: it deliberately includes commands
+    /// already in flight, because reconcile has to resolve them (keep waiting, or requeue). The
+    /// long poll calls [`Self::claim_deliverable_outbox_commands`] instead.
     pub async fn unacked_outbox_commands(&self, worker_id: &str) -> Result<Vec<OutboxCommandRow>> {
         let rows = sqlx::query(
             "SELECT cmd_id, worker_id, project_id, seq_id, payload_json, created_at_ms, \
@@ -942,22 +1145,73 @@ impl Db {
         Ok(rows.iter().map(outbox_from_row).collect())
     }
 
-    /// Stamp `dispatched_at_ms` on `cmd_ids`, keeping the first dispatch time. Returns how many
-    /// rows this call stamped.
-    pub async fn mark_outbox_dispatched(&self, cmd_ids: &[String], now_ms: i64) -> Result<u64> {
-        let mut stamped = 0;
-        for cmd_id in cmd_ids {
-            let result = sqlx::query(
+    /// Claim every directive `worker_id` may be handed out now, and make them in flight.
+    ///
+    /// The predicate is the whole P0-5 fix: only `dispatched_at_ms IS NULL AND acked_at_ms IS NULL`
+    /// is *pending*. A command the poll already returned is in flight and stays out of this result
+    /// until either the Worker acks it or reconcile hands it back through
+    /// [`Self::requeue_outbox_command`]. Without that, a long poll re-delivered a Stage 2 dispatch on
+    /// every round trip and the real daemon started the same read-only snapshot twice.
+    ///
+    /// The read and the `dispatched_at_ms` stamp are one transaction that first takes the write
+    /// lock, so two concurrent polls of the same Worker cannot both claim the same row. That
+    /// transaction is only opened when there is something to claim: an idle long poll — the common
+    /// case, once per Worker per 25 s — is answered by a read-only probe, because taking SQLite's
+    /// single write lock to report "nothing to do" is the contention this module avoids elsewhere
+    /// (`auth::WORKER_LIVENESS_THROTTLE_MS` is the same trade for the same reason). The probe is a
+    /// hint, never the decision: the claiming transaction re-checks the predicate under the write
+    /// lock, which is what keeps the claim exactly-once.
+    pub async fn claim_deliverable_outbox_commands(
+        &self,
+        worker_id: &str,
+        now_ms: i64,
+    ) -> Result<Vec<OutboxCommandRow>> {
+        if !self.has_deliverable_outbox_command(worker_id).await? {
+            return Ok(Vec::new());
+        }
+        let mut tx = self.pool.begin().await?;
+        begin_write(&mut tx, worker_id).await?;
+        let rows = sqlx::query(
+            "SELECT cmd_id, worker_id, project_id, seq_id, payload_json, created_at_ms, \
+                    dispatched_at_ms, acked_at_ms \
+             FROM outbox_commands \
+             WHERE worker_id = ? AND dispatched_at_ms IS NULL AND acked_at_ms IS NULL \
+             ORDER BY COALESCE(seq_id, 0) ASC, created_at_ms ASC",
+        )
+        .bind(worker_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut claimed: Vec<OutboxCommandRow> = rows.iter().map(outbox_from_row).collect();
+        if !claimed.is_empty() {
+            sqlx::query(
                 "UPDATE outbox_commands SET dispatched_at_ms = ? \
-                 WHERE cmd_id = ? AND dispatched_at_ms IS NULL",
+                 WHERE worker_id = ? AND dispatched_at_ms IS NULL AND acked_at_ms IS NULL",
             )
             .bind(now_ms)
-            .bind(cmd_id)
-            .execute(&self.pool)
+            .bind(worker_id)
+            .execute(&mut *tx)
             .await?;
-            stamped += result.rows_affected();
+            for row in &mut claimed {
+                row.dispatched_at_ms = Some(now_ms);
+            }
         }
-        Ok(stamped)
+        tx.commit().await?;
+        Ok(claimed)
+    }
+
+    /// Whether `worker_id` has at least one pending directive.
+    ///
+    /// Read-only by construction: it never opens a write transaction, so the idle long poll costs a
+    /// WAL read instead of the database's single write lock.
+    async fn has_deliverable_outbox_command(&self, worker_id: &str) -> Result<bool> {
+        let pending: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM outbox_commands \
+             WHERE worker_id = ? AND dispatched_at_ms IS NULL AND acked_at_ms IS NULL LIMIT 1",
+        )
+        .bind(worker_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(pending.is_some())
     }
 
     /// Hand a command back to the poll queue: it is still unacknowledged, but no longer in flight.
@@ -1037,6 +1291,9 @@ impl Db {
                 .execute(&mut *tx)
                 .await?;
         }
+        // Telemetry housekeeping rides along with the batch it belongs to, so the ledger stays
+        // bounded without a timer of its own.
+        prune_applied_heartbeats_tx(&mut tx, now_ms).await?;
         tx.commit().await?;
 
         Ok(EventIngest {
@@ -1051,8 +1308,10 @@ impl Db {
     ///
     /// `worker_id` filters to one Worker; `None` answers for the whole Hub, which is what a boot
     /// replay needs. Rows only disappear from this result through
-    /// [`Self::mark_worker_events_applied`], so a Hub that dies between ingestion and application
-    /// replays exactly the events it owed.
+    /// [`Self::mark_worker_events_applied`] or [`Self::dead_letter_worker_event`], so a Hub that dies
+    /// between ingestion and application replays exactly the events it owed — and a permanently
+    /// unappliable one leaves the replay set the moment it is dead-lettered instead of blocking it
+    /// for ever.
     pub async fn pending_worker_events(
         &self,
         worker_id: Option<&str>,
@@ -1062,7 +1321,7 @@ impl Db {
                 sqlx::query(
                     "SELECT worker_id, seq_id, emitted_at_ms, payload_json \
                      FROM worker_event_log \
-                     WHERE applied_at_ms IS NULL AND worker_id = ? \
+                     WHERE applied_at_ms IS NULL AND dead_lettered_at_ms IS NULL AND worker_id = ? \
                      ORDER BY worker_id ASC, seq_id ASC",
                 )
                 .bind(worker_id)
@@ -1073,7 +1332,8 @@ impl Db {
                 sqlx::query(
                     "SELECT worker_id, seq_id, emitted_at_ms, payload_json \
                      FROM worker_event_log \
-                     WHERE applied_at_ms IS NULL ORDER BY worker_id ASC, seq_id ASC",
+                     WHERE applied_at_ms IS NULL AND dead_lettered_at_ms IS NULL \
+                     ORDER BY worker_id ASC, seq_id ASC",
                 )
                 .fetch_all(&self.pool)
                 .await?
@@ -1111,11 +1371,56 @@ impl Db {
         Ok(applied)
     }
 
+    /// Give up on one ingested event: record why, and never replay it again.
+    ///
+    /// Dead-lettering is for *permanent* failures — a `Stage 4` bundle that does not cover the
+    /// brief's tickets, an event naming a brief or project the Hub does not have, an edge the ticket
+    /// has already left. Retrying those forever kept the ledger row in every replay, so every later
+    /// event of that Worker was applied behind a poison entry and Stage 4 never opened.
+    ///
+    /// Returns whether this call dead-lettered the row: a second attempt is a no-op, and the first
+    /// diagnostic is the one kept.
+    pub async fn dead_letter_worker_event(
+        &self,
+        worker_id: &str,
+        seq_id: u64,
+        error: &str,
+    ) -> Result<bool> {
+        let result = sqlx::query(
+            "UPDATE worker_event_log \
+             SET dead_lettered_at_ms = COALESCE(dead_lettered_at_ms, ?), last_error = ? \
+             WHERE worker_id = ? AND seq_id = ? \
+               AND applied_at_ms IS NULL AND dead_lettered_at_ms IS NULL",
+        )
+        .bind(crate::now_ms())
+        .bind(error)
+        .bind(worker_id)
+        .bind(seq_id as i64)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Drop the applied `AgentHeartbeat` ledger rows that fell out of the retention window.
+    ///
+    /// A heartbeat carries no state-machine effect to replay, so once it is applied its ledger row is
+    /// only history — and a Worker heartbeating every few seconds would grow `worker_event_log` for
+    /// ever. [`Self::ingest_event_batch`] runs this on every batch, so the bound holds without a
+    /// background job. Returns how many rows were pruned.
+    pub async fn prune_applied_heartbeats(&self, now_ms: i64) -> Result<u64> {
+        let mut tx = self.pool.begin().await?;
+        let pruned = prune_applied_heartbeats_tx(&mut tx, now_ms).await?;
+        tx.commit().await?;
+        Ok(pruned)
+    }
+
     /// How many ingested events of `worker_id` are still waiting for their state-machine effect.
+    ///
+    /// A dead-lettered row is not waiting: it was applied as far as it ever will be.
     pub async fn unapplied_worker_event_count(&self, worker_id: &str) -> Result<i64> {
         let count: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM worker_event_log \
-             WHERE worker_id = ? AND applied_at_ms IS NULL",
+             WHERE worker_id = ? AND applied_at_ms IS NULL AND dead_lettered_at_ms IS NULL",
         )
         .bind(worker_id)
         .fetch_one(&self.pool)
@@ -1133,6 +1438,114 @@ impl Db {
         Ok(last.map(|value| value.max(0) as u64))
     }
 
+    // -- Live agent sessions (the Fleet Monitor's persisted view) -------------
+
+    /// Record one heartbeat as the current state of a session, or refresh the row.
+    ///
+    /// The upsert is a heartbeat's whole job: a session is registered by its first report and every
+    /// later one moves the state, the active tool and the timestamp without a second row. Two details
+    /// are deliberate:
+    ///
+    /// * `cwd` is `COALESCE`d, so a Worker that stops reporting the directory does not erase the one
+    ///   it already sent (`AgentHeartbeatEvent::cwd` is optional for pre-upgrade Workers);
+    /// * an **ended** row is never revived. The `ended_at_ms IS NULL` predicate makes a late or
+    ///   re-delivered heartbeat a no-op, because a "live" row for a session that already ended is
+    ///   exactly the phantom `docs/adr/0008` §4 is about.
+    pub async fn upsert_agent_session(&self, session: AgentSessionUpsert<'_>) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO agent_sessions \
+             (session_id, worker_id, managed, state, active_tool, cwd, reported_at_ms, ended_at_ms) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, NULL) \
+             ON CONFLICT (session_id) DO UPDATE SET \
+                 worker_id = excluded.worker_id, \
+                 managed = excluded.managed, \
+                 state = excluded.state, \
+                 active_tool = excluded.active_tool, \
+                 cwd = COALESCE(excluded.cwd, agent_sessions.cwd), \
+                 reported_at_ms = excluded.reported_at_ms \
+             WHERE agent_sessions.ended_at_ms IS NULL",
+        )
+        .bind(session.session_id)
+        .bind(session.worker_id)
+        .bind(i64::from(session.managed))
+        .bind(wire(&session.state, "agent_sessions.state")?)
+        .bind(session.active_tool)
+        .bind(session.cwd)
+        .bind(session.reported_at_ms)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Stamp one session as ended; returns whether this call ended a live row.
+    ///
+    /// Scoped by `worker_id` so one Worker's `SessionEnded` cannot retire another Worker's session,
+    /// and idempotent: an already-ended row keeps its first timestamp.
+    pub async fn end_agent_session(
+        &self,
+        worker_id: &str,
+        session_id: &str,
+        ended_at_ms: i64,
+    ) -> Result<bool> {
+        let result = sqlx::query(
+            "UPDATE agent_sessions SET ended_at_ms = ? \
+             WHERE worker_id = ? AND session_id = ? AND ended_at_ms IS NULL",
+        )
+        .bind(ended_at_ms)
+        .bind(worker_id)
+        .bind(session_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Every session that has not ended, newest heartbeat first.
+    ///
+    /// `worker_id` narrows to one Worker (a reconnect's own fleet); `None` is the whole Hub, which is
+    /// what `GET /api/v1/sessions` renders.
+    pub async fn active_agent_sessions(
+        &self,
+        worker_id: Option<&str>,
+    ) -> Result<Vec<AgentSessionRow>> {
+        let rows = match worker_id {
+            Some(worker_id) => {
+                sqlx::query(
+                    "SELECT session_id, worker_id, managed, state, active_tool, cwd, \
+                            reported_at_ms, ended_at_ms \
+                     FROM agent_sessions WHERE ended_at_ms IS NULL AND worker_id = ? \
+                     ORDER BY reported_at_ms DESC, session_id ASC",
+                )
+                .bind(worker_id)
+                .fetch_all(&self.pool)
+                .await?
+            }
+            None => {
+                sqlx::query(
+                    "SELECT session_id, worker_id, managed, state, active_tool, cwd, \
+                            reported_at_ms, ended_at_ms \
+                     FROM agent_sessions WHERE ended_at_ms IS NULL \
+                     ORDER BY reported_at_ms DESC, session_id ASC",
+                )
+                .fetch_all(&self.pool)
+                .await?
+            }
+        };
+        rows.iter().map(agent_session_from_row).collect()
+    }
+
+    /// One stored session, ended or not.
+    pub async fn agent_session(&self, session_id: &str) -> Result<Option<AgentSessionRow>> {
+        let row = sqlx::query(
+            "SELECT session_id, worker_id, managed, state, active_tool, cwd, \
+                    reported_at_ms, ended_at_ms \
+             FROM agent_sessions WHERE session_id = ?",
+        )
+        .bind(session_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.as_ref().map(agent_session_from_row).transpose()
+    }
+
     // -- Stage 1 -> Stage 2: projects, briefs, rounds and attention cards --
     //
     // Written for `workflow_engine` (M2-T3), which owns the Stage 2 state machine but no SQL: the
@@ -1140,8 +1553,14 @@ impl Db {
     // gateway does for the outbox.
 
     /// Persist a bound repository as a `projects` row and return its `project_id`.
+    ///
+    /// A *revoked* Worker is refused ([`DbError::WorkerRevoked`]): its `Node Token` no longer
+    /// authenticates, so a project bound to it could never be scanned or dispatched and the console
+    /// would list a repository that can never move.
     pub async fn insert_project(&self, name: &str, worker_id: &str) -> Result<String> {
         let project_id = format!("project_{}", random_hex(8));
+        let mut tx = self.pool.begin().await?;
+        ensure_worker_live_tx(&mut tx, worker_id).await?;
         sqlx::query(
             "INSERT INTO projects \
              (project_id, name, worker_id, current_stage, baseline_facts_json, baseline_commit_sha) \
@@ -1151,9 +1570,72 @@ impl Db {
         .bind(name)
         .bind(worker_id)
         .bind(wire(&WorkflowStage::Discuss, "projects.current_stage")?)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(project_id)
+    }
+
+    /// Rebind an existing project to `worker_id` (`PATCH /api/v1/projects/{project_id}`).
+    ///
+    /// Returns whether the project existed. A revoked Worker is refused for the same reason
+    /// [`Self::insert_project`] refuses it.
+    pub async fn update_project_worker(&self, project_id: &str, worker_id: &str) -> Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        ensure_worker_live_tx(&mut tx, worker_id).await?;
+        let moved = sqlx::query("UPDATE projects SET worker_id = ? WHERE project_id = ?")
+            .bind(worker_id)
+            .bind(project_id)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+            > 0;
+        tx.commit().await?;
+        Ok(moved)
+    }
+
+    /// Register or re-sync one project a multi-project Worker declares
+    /// (`WorkerEvent::ProjectSync`), returning whether this call created the row.
+    ///
+    /// Two properties matter and neither is optional:
+    ///
+    /// * the key is the *Hub's* `project_id` — the Worker's own descriptor carries no filesystem
+    ///   path — so a re-sync must land on the existing row rather than create a duplicate;
+    /// * `baseline_facts_json`/`baseline_commit_sha` are never touched here. The declared name and
+    ///   binding are cheap to correct, whereas the sanitized baseline is a scan the Worker paid for,
+    ///   and overwriting it with `NULL` on every reconnect would empty the Stage 1 cache.
+    pub async fn upsert_worker_project(
+        &self,
+        worker_id: &str,
+        project_id: &str,
+        name: &str,
+    ) -> Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        ensure_worker_live_tx(&mut tx, worker_id).await?;
+        let created = sqlx::query(
+            "INSERT INTO projects \
+             (project_id, name, worker_id, current_stage, baseline_facts_json, baseline_commit_sha) \
+             VALUES (?, ?, ?, ?, NULL, NULL) \
+             ON CONFLICT (project_id) DO NOTHING",
+        )
+        .bind(project_id)
+        .bind(name)
+        .bind(worker_id)
+        .bind(wire(&WorkflowStage::Discuss, "projects.current_stage")?)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            > 0;
+        if !created {
+            sqlx::query("UPDATE projects SET name = ?, worker_id = ? WHERE project_id = ?")
+                .bind(name)
+                .bind(worker_id)
+                .bind(project_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(created)
     }
 
     /// Persist a repository that no Worker owns yet, returning its `project_id`.
@@ -1240,6 +1722,12 @@ impl Db {
     /// The `briefs` row and the `stage2_rounds` row are written in one transaction: a brief that
     /// exists without its round would have nowhere to record the artifacts every later step reads
     /// (`head_commit_sha`, the sanitized facts, the Worker's proposal).
+    ///
+    /// The brief's own `stage` starts at [`WorkflowStage::Specify`]: a `briefs` row only exists once
+    /// Stage 1 is frozen, and freeze is what starts Stage 2 (`docs/adr/0011-…`). From here the stage
+    /// moves per brief through [`Self::transition_brief_stage`], deliberately independent of
+    /// `projects.current_stage` — the project's column is a display field now, so a second
+    /// requirement on the same repository is never blocked by the first one's macro stage.
     pub async fn insert_brief(
         &self,
         brief: &RequirementBrief,
@@ -1256,8 +1744,8 @@ impl Db {
         sqlx::query(
             "INSERT INTO briefs \
              (brief_id, project_id, requirement_json, fast_track, stage2_substate, active_round, \
-              frozen_spec_json, acceptance_bundle_json) \
-             VALUES (?, ?, ?, ?, ?, ?, NULL, NULL)",
+              frozen_spec_json, acceptance_bundle_json, stage) \
+             VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, ?)",
         )
         .bind(&brief.brief_id)
         .bind(&brief.project_id)
@@ -1265,6 +1753,7 @@ impl Db {
         .bind(i64::from(brief.fast_track))
         .bind(wire(stage2_substate, "briefs.stage2_substate")?)
         .bind(i64::from(first_round))
+        .bind(wire(&WorkflowStage::Specify, "briefs.stage")?)
         .execute(&mut *tx)
         .await?;
         sqlx::query(
@@ -1283,7 +1772,7 @@ impl Db {
     pub async fn brief(&self, brief_id: &str) -> Result<Option<BriefRow>> {
         let row = sqlx::query(
             "SELECT brief_id, project_id, requirement_json, fast_track, stage2_substate, \
-                    active_round \
+                    active_round, stage \
              FROM briefs WHERE brief_id = ?",
         )
         .bind(brief_id)
@@ -1296,13 +1785,60 @@ impl Db {
     pub async fn briefs(&self, project_id: &str) -> Result<Vec<BriefRow>> {
         let rows = sqlx::query(
             "SELECT brief_id, project_id, requirement_json, fast_track, stage2_substate, \
-                    active_round \
+                    active_round, stage \
              FROM briefs WHERE project_id = ? ORDER BY rowid ASC",
         )
         .bind(project_id)
         .fetch_all(&self.pool)
         .await?;
         rows.iter().map(brief_from_row).collect()
+    }
+
+    /// The `WorkflowStage` `brief_id` owns, or `None` when the identifier is unknown.
+    ///
+    /// `briefs.stage` is the per-requirement macro stage (`docs/adr/0011-…`), not
+    /// `projects.current_stage`: one repository can host several briefs, each at its own stage.
+    pub async fn brief_stage(&self, brief_id: &str) -> Result<Option<WorkflowStage>> {
+        let stage: Option<String> =
+            sqlx::query_scalar("SELECT stage FROM briefs WHERE brief_id = ?")
+                .bind(brief_id)
+                .fetch_optional(&self.pool)
+                .await?;
+        stage
+            .map(|stage| from_wire("briefs.stage", &stage))
+            .transpose()
+    }
+
+    /// Move `brief_id` to `stage`; the caller has already run the `WorkflowStage` guard.
+    ///
+    /// Returns whether a row moved, so a caller that raced a deleted brief learns it.
+    pub async fn set_brief_stage(&self, brief_id: &str, stage: WorkflowStage) -> Result<bool> {
+        let result = sqlx::query("UPDATE briefs SET stage = ? WHERE brief_id = ?")
+            .bind(wire(&stage, "briefs.stage")?)
+            .bind(brief_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Move `brief_id` from `expected` to `next` as a compare-and-set.
+    ///
+    /// `false` means the brief was not where the caller read it — another driver (or a replay of the
+    /// same event) already moved it — so the caller records nothing else. This is the storage half of
+    /// [`WorkflowStage::can_transition_to`]; the guard itself belongs to the caller.
+    pub async fn transition_brief_stage(
+        &self,
+        brief_id: &str,
+        expected: WorkflowStage,
+        next: WorkflowStage,
+    ) -> Result<bool> {
+        let result = sqlx::query("UPDATE briefs SET stage = ? WHERE brief_id = ? AND stage = ?")
+            .bind(wire(&next, "briefs.stage")?)
+            .bind(brief_id)
+            .bind(wire(&expected, "briefs.stage")?)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() > 0)
     }
 
     /// Claim one `(brief_id, round)` for the uploader of the Stage 2.1 artifacts.
@@ -1890,8 +2426,8 @@ impl Db {
             sqlx::query(
                 "INSERT INTO tickets \
                  (ticket_id, brief_id, depends_on_json, spec_json, status, retry_count, \
-                  verify_report_json, integration_commit_sha) \
-                 VALUES (?, ?, ?, ?, ?, 0, NULL, NULL)",
+                  verify_report_json, integration_commit_sha, landed_at_ms) \
+                 VALUES (?, ?, ?, ?, ?, 0, NULL, NULL, NULL)",
             )
             .bind(&spec.ticket_id)
             .bind(freeze.brief_id)
@@ -1914,7 +2450,7 @@ impl Db {
     pub async fn tickets(&self, brief_id: &str) -> Result<Vec<TicketRow>> {
         let rows = sqlx::query(
             "SELECT ticket_id, brief_id, depends_on_json, spec_json, status, retry_count, \
-                    verify_report_json, integration_commit_sha \
+                    verify_report_json, integration_commit_sha, landed_at_ms \
              FROM tickets WHERE brief_id = ? ORDER BY rowid ASC",
         )
         .bind(brief_id)
@@ -1927,7 +2463,7 @@ impl Db {
     pub async fn ticket(&self, brief_id: &str, ticket_id: &str) -> Result<Option<TicketRow>> {
         let row = sqlx::query(
             "SELECT ticket_id, brief_id, depends_on_json, spec_json, status, retry_count, \
-                    verify_report_json, integration_commit_sha \
+                    verify_report_json, integration_commit_sha, landed_at_ms \
              FROM tickets WHERE brief_id = ? AND ticket_id = ?",
         )
         .bind(brief_id)
@@ -1946,7 +2482,7 @@ impl Db {
     pub async fn tickets_by_id(&self, ticket_id: &str) -> Result<Vec<TicketRow>> {
         let rows = sqlx::query(
             "SELECT ticket_id, brief_id, depends_on_json, spec_json, status, retry_count, \
-                    verify_report_json, integration_commit_sha \
+                    verify_report_json, integration_commit_sha, landed_at_ms \
              FROM tickets WHERE ticket_id = ? ORDER BY brief_id ASC",
         )
         .bind(ticket_id)
@@ -2139,17 +2675,24 @@ async fn transition_ticket_tx(
         ),
         None => None,
     };
+    // Landing is the one edge whose *instant* later reads depend on: the integration head is the
+    // ticket that landed last, not the last one the DAG declared. The timestamp is stamped here
+    // rather than threaded through `TicketTransition` so the shape every caller constructs stays as
+    // it was, and `COALESCE` keeps the first landing time if the same edge is ever replayed.
+    let landed_at_ms = matches!(transition.next, TicketStatus::Succeeded).then(crate::now_ms);
     let affected = sqlx::query(
         "UPDATE tickets SET status = ?, \
                 verify_report_json = COALESCE(?, verify_report_json), \
                 integration_commit_sha = COALESCE(?, integration_commit_sha), \
-                retry_count = COALESCE(?, retry_count) \
+                retry_count = COALESCE(?, retry_count), \
+                landed_at_ms = COALESCE(landed_at_ms, ?) \
          WHERE brief_id = ? AND ticket_id = ? AND status = ?",
     )
     .bind(wire(&transition.next, "tickets.status")?)
     .bind(verify_report_json)
     .bind(transition.integration_commit_sha)
     .bind(transition.retry_count.map(i64::from))
+    .bind(landed_at_ms)
     .bind(transition.brief_id)
     .bind(transition.ticket_id)
     .bind(wire(&transition.expected, "tickets.status")?)
@@ -2225,6 +2768,19 @@ fn optional_json_column<T: serde::de::DeserializeOwned>(
     }
 }
 
+fn agent_session_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<AgentSessionRow> {
+    Ok(AgentSessionRow {
+        session_id: row.get("session_id"),
+        worker_id: row.get("worker_id"),
+        managed: row.get::<i64, _>("managed") != 0,
+        state: from_wire("agent_sessions.state", &row.get::<String, _>("state"))?,
+        active_tool: row.get("active_tool"),
+        cwd: row.get("cwd"),
+        reported_at_ms: row.get("reported_at_ms"),
+        ended_at_ms: row.get("ended_at_ms"),
+    })
+}
+
 fn project_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<ProjectRow> {
     Ok(ProjectRow {
         project_id: row.get("project_id"),
@@ -2254,6 +2810,7 @@ fn brief_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<BriefRow> {
             &row.get::<String, _>("stage2_substate"),
         )?,
         active_round: row.get::<i64, _>("active_round").max(0) as u32,
+        stage: from_wire("briefs.stage", &row.get::<String, _>("stage"))?,
     })
 }
 
@@ -2306,6 +2863,7 @@ fn ticket_row_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<TicketRow> {
             row.get("verify_report_json"),
         )?,
         integration_commit_sha: row.get("integration_commit_sha"),
+        landed_at_ms: row.get("landed_at_ms"),
     })
 }
 
@@ -2334,6 +2892,29 @@ fn outbox_from_row(row: &sqlx::sqlite::SqliteRow) -> OutboxCommandRow {
     }
 }
 
+/// Refuse a statement that would bind work to a revoked Worker, inside `tx`.
+///
+/// An absent `workers` row is deliberately *not* an error here: the foreign key on the write is the
+/// authority for "no such Worker", and this guard only answers the question the FK cannot — is this
+/// Worker still live? Checking inside the caller's transaction means a concurrent revoke cannot slip
+/// between the check and the write.
+async fn ensure_worker_live_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    worker_id: &str,
+) -> Result<()> {
+    let revoked: Option<Option<i64>> =
+        sqlx::query_scalar("SELECT revoked_at_ms FROM workers WHERE worker_id = ?")
+            .bind(worker_id)
+            .fetch_optional(&mut **tx)
+            .await?;
+    match revoked {
+        Some(Some(_)) => Err(DbError::WorkerRevoked {
+            worker_id: worker_id.to_string(),
+        }),
+        Some(None) | None => Ok(()),
+    }
+}
+
 /// Upgrade a deferred SQLite transaction to a write transaction before reading.
 ///
 /// SQLite's `DEFERRED` transactions take the write lock on the first *write*, so a read followed by
@@ -2353,6 +2934,23 @@ fn sorted_events(events: &[WorkerEventEnvelope]) -> Vec<&WorkerEventEnvelope> {
     let mut sorted: Vec<&WorkerEventEnvelope> = events.iter().collect();
     sorted.sort_by_key(|envelope| envelope.seq_id);
     sorted
+}
+
+/// Drop the applied heartbeats older than [`HEARTBEAT_LEDGER_RETENTION_MS`] inside `tx`.
+async fn prune_applied_heartbeats_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    now_ms: i64,
+) -> Result<u64> {
+    let cutoff = now_ms.saturating_sub(HEARTBEAT_LEDGER_RETENTION_MS);
+    let result = sqlx::query(
+        "DELETE FROM worker_event_log \
+         WHERE event_kind = 'agent_heartbeat' AND applied_at_ms IS NOT NULL \
+           AND applied_at_ms <= ?",
+    )
+    .bind(cutoff)
+    .execute(&mut **tx)
+    .await?;
+    Ok(result.rows_affected())
 }
 
 /// One ledger row, inside the caller's transaction.
@@ -2407,6 +3005,51 @@ fn worker_event_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<WorkerEventEnv
 #[cfg(test)]
 mod tests {
     use super::*;
+    use panel_protocol::state::AgentRunState;
+    use panel_protocol::wire::{
+        AgentHeartbeatEvent, SessionEndedEvent, WorkerEvent, WorkerEventEnvelope,
+    };
+    use std::time::{Duration, Instant};
+
+    fn heartbeat(worker_id: &str, seq_id: u64, emitted_at_ms: i64) -> WorkerEventEnvelope {
+        WorkerEventEnvelope {
+            seq_id,
+            worker_id: worker_id.to_string(),
+            emitted_at_ms,
+            event: WorkerEvent::AgentHeartbeat(AgentHeartbeatEvent {
+                session_id: "sess-agent".to_string(),
+                managed: true,
+                state: AgentRunState::Running,
+                active_tool: Some("edit".to_string()),
+                cwd: None,
+                reported_at_ms: emitted_at_ms,
+            }),
+        }
+    }
+
+    fn session_ended(worker_id: &str, seq_id: u64, emitted_at_ms: i64) -> WorkerEventEnvelope {
+        WorkerEventEnvelope {
+            seq_id,
+            worker_id: worker_id.to_string(),
+            emitted_at_ms,
+            event: WorkerEvent::SessionEnded(SessionEndedEvent {
+                session_id: "sess-agent".to_string(),
+                managed: true,
+                final_state: AgentRunState::Completed,
+            }),
+        }
+    }
+
+    async fn heartbeat_rows(db: &Db, worker_id: &str) -> i64 {
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM worker_event_log \
+             WHERE worker_id = ? AND event_kind = 'agent_heartbeat'",
+        )
+        .bind(worker_id)
+        .fetch_one(&db.pool)
+        .await
+        .expect("count the heartbeat rows")
+    }
 
     async fn temp_db() -> (tempfile::TempDir, Db) {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -2883,6 +3526,712 @@ mod tests {
         assert_eq!(card.resolved_at_ms, Some(42));
     }
 
+    /// `docs/adr/0008` §4: the fleet is persisted, so a console that missed a `session_ended` frame
+    /// heals on reconnect instead of keeping a phantom row.
+    #[tokio::test]
+    async fn a_heartbeat_registers_a_live_session_and_the_end_stamps_it() {
+        let (_dir, db, worker_id) = stage2_db().await;
+        let other_worker = db
+            .insert_worker("work-wsl-02", "digest-2")
+            .await
+            .expect("register the second worker");
+
+        db.upsert_agent_session(AgentSessionUpsert {
+            session_id: "sess-1",
+            worker_id: &worker_id,
+            managed: true,
+            state: AgentRunState::Running,
+            active_tool: Some("edit"),
+            cwd: None,
+            reported_at_ms: 10,
+        })
+        .await
+        .expect("first heartbeat");
+        db.upsert_agent_session(AgentSessionUpsert {
+            session_id: "sess-1",
+            worker_id: &worker_id,
+            managed: true,
+            state: AgentRunState::AwaitingHuman,
+            active_tool: None,
+            cwd: Some("<REPO_ROOT>/crates/panel-hub"),
+            reported_at_ms: 20,
+        })
+        .await
+        .expect("second heartbeat moves the row");
+
+        let live = db.active_agent_sessions(None).await.expect("live fleet");
+        assert_eq!(live.len(), 1, "a heartbeat refreshes, it does not add");
+        assert_eq!(live[0].state, AgentRunState::AwaitingHuman);
+        assert_eq!(live[0].active_tool, None);
+        assert_eq!(live[0].cwd.as_deref(), Some("<REPO_ROOT>/crates/panel-hub"));
+        assert_eq!(live[0].reported_at_ms, 20);
+        assert_eq!(live[0].ended_at_ms, None);
+        assert_eq!(
+            db.active_agent_sessions(Some(&other_worker))
+                .await
+                .expect("another worker's fleet"),
+            Vec::new(),
+            "a Worker reads only its own sessions"
+        );
+
+        assert!(db
+            .end_agent_session(&worker_id, "sess-1", 30)
+            .await
+            .expect("end"));
+        assert_eq!(
+            db.active_agent_sessions(None).await.expect("live fleet"),
+            Vec::new(),
+            "an ended session leaves the live fleet"
+        );
+        assert!(
+            !db.end_agent_session(&worker_id, "sess-1", 31)
+                .await
+                .expect("ending twice is not an error"),
+            "the first end timestamp is the one kept"
+        );
+
+        // A late (or re-delivered) heartbeat must not turn the ended row live again.
+        db.upsert_agent_session(AgentSessionUpsert {
+            session_id: "sess-1",
+            worker_id: &worker_id,
+            managed: true,
+            state: AgentRunState::Running,
+            active_tool: None,
+            cwd: None,
+            reported_at_ms: 40,
+        })
+        .await
+        .expect("a late heartbeat is absorbed");
+        assert_eq!(
+            db.active_agent_sessions(None).await.expect("live fleet"),
+            Vec::new(),
+            "an ended session is never revived"
+        );
+        let stored = db
+            .agent_session("sess-1")
+            .await
+            .expect("load")
+            .expect("the row is kept");
+        assert_eq!(stored.ended_at_ms, Some(30));
+        assert_eq!(stored.state, AgentRunState::AwaitingHuman);
+        assert_eq!(stored.reported_at_ms, 20);
+
+        // One Worker cannot retire another Worker's session.
+        db.upsert_agent_session(AgentSessionUpsert {
+            session_id: "sess-2",
+            worker_id: &worker_id,
+            managed: false,
+            state: AgentRunState::Running,
+            active_tool: None,
+            cwd: Some("<REPO_ROOT>"),
+            reported_at_ms: 50,
+        })
+        .await
+        .expect("an unmanaged terminal session");
+        assert!(!db
+            .end_agent_session(&other_worker, "sess-2", 60)
+            .await
+            .expect("a foreign end is absorbed"));
+        assert_eq!(db.active_agent_sessions(None).await.expect("live").len(), 1);
+    }
+
+    /// A revoked `Node Token` can no longer authenticate, so a project bound to it could never be
+    /// served: the write is refused instead of creating an orphan row.
+    #[tokio::test]
+    async fn a_project_cannot_be_bound_to_a_revoked_worker() {
+        let (_dir, db, worker_id) = stage2_db().await;
+        assert!(db
+            .insert_project("panel", &worker_id)
+            .await
+            .is_ok_and(|project_id| !project_id.is_empty()));
+
+        assert!(db.revoke_worker(&worker_id, 5).await.expect("revoke"));
+        let err = db
+            .insert_project("other", &worker_id)
+            .await
+            .expect_err("a revoked worker must not gain a project");
+        assert!(matches!(err, DbError::WorkerRevoked { .. }), "{err:?}");
+        assert!(!err.is_worker_name_conflict());
+    }
+
+    /// `PATCH /api/v1/projects/{id}` rebinds a repository to a live Worker; a revoked one is refused
+    /// for the same reason a new project is.
+    #[tokio::test]
+    async fn a_project_can_be_rebound_to_another_live_worker() {
+        let (_dir, db, first) = stage2_db().await;
+        let second = db
+            .insert_worker("work-wsl-02", "digest-2")
+            .await
+            .expect("register the second worker");
+        let project_id = db.insert_project("panel", &first).await.expect("project");
+
+        assert!(db
+            .update_project_worker(&project_id, &second)
+            .await
+            .expect("rebind"));
+        assert_eq!(
+            db.project(&project_id)
+                .await
+                .expect("load")
+                .expect("the project exists")
+                .worker_id,
+            Some(second.clone())
+        );
+        assert!(!db
+            .update_project_worker("project_missing", &second)
+            .await
+            .expect("an unknown project simply does not move"));
+
+        assert!(db.revoke_worker(&second, 9).await.expect("revoke"));
+        assert!(matches!(
+            db.update_project_worker(&project_id, &second)
+                .await
+                .expect_err("a revoked worker cannot take a project over"),
+            DbError::WorkerRevoked { .. }
+        ));
+    }
+
+    /// `WorkerEvent::ProjectSync` declares the projects a multi-project Worker runs. Registration is
+    /// idempotent and re-syncing never discards the baseline facts the Worker already uploaded.
+    #[tokio::test]
+    async fn a_worker_sync_registers_its_projects_once_and_keeps_their_baseline() {
+        let (_dir, db, worker_id) = stage2_db().await;
+
+        assert!(
+            db.upsert_worker_project(&worker_id, "project_declared", "panel")
+                .await
+                .expect("register the declared project"),
+            "a project the Hub has never seen is created"
+        );
+        let facts = RepoBaselineFacts {
+            project_id: "project_declared".to_string(),
+            head_commit_sha: "c41031e".to_string(),
+            tech_stack: vec!["rust".to_string()],
+            module_topology: vec![],
+            build_and_test_cmds: vec!["cargo test".to_string()],
+            scanned_at_ms: 3,
+        };
+        assert!(db
+            .record_project_baseline("project_declared", &facts)
+            .await
+            .expect("baseline"));
+
+        assert!(
+            !db.upsert_worker_project(&worker_id, "project_declared", "panel-renamed")
+                .await
+                .expect("re-sync"),
+            "a second sync updates the row instead of creating another"
+        );
+        let row = db
+            .project("project_declared")
+            .await
+            .expect("load")
+            .expect("the project exists");
+        assert_eq!(row.name, "panel-renamed");
+        assert_eq!(row.worker_id, Some(worker_id.clone()));
+        assert_eq!(
+            row.baseline_facts,
+            Some(facts),
+            "auto-registration must not overwrite what the Worker already reported"
+        );
+        assert_eq!(row.baseline_commit_sha.as_deref(), Some("c41031e"));
+
+        assert!(db.revoke_worker(&worker_id, 9).await.expect("revoke"));
+        assert!(matches!(
+            db.upsert_worker_project(&worker_id, "project_other", "other")
+                .await
+                .expect_err("a revoked worker declares nothing"),
+            DbError::WorkerRevoked { .. }
+        ));
+    }
+
+    /// A permanent failure (an incomplete `AcceptanceBundle`, an unknown brief, an illegal edge) is
+    /// dead-lettered instead of retried on every heartbeat: the row keeps the diagnostic and never
+    /// re-enters the replay set.
+    #[tokio::test]
+    async fn a_dead_lettered_event_is_never_replayed() {
+        let (_dir, db, worker_id) = stage2_db().await;
+        db.ingest_event_batch(
+            &worker_id,
+            &[],
+            &[
+                session_ended(&worker_id, 1, 10),
+                session_ended(&worker_id, 2, 11),
+            ],
+            20,
+        )
+        .await
+        .expect("ingest");
+
+        assert!(db
+            .dead_letter_worker_event(&worker_id, 1, "the bundle does not cover T2")
+            .await
+            .expect("dead-letter the poison event"));
+        assert_eq!(
+            db.pending_worker_events(Some(&worker_id))
+                .await
+                .expect("pending")
+                .iter()
+                .map(|envelope| envelope.seq_id)
+                .collect::<Vec<_>>(),
+            vec![2],
+            "a dead-lettered event leaves the replay set"
+        );
+        assert_eq!(
+            db.pending_worker_events(None).await.expect("pending").len(),
+            1,
+            "the boot replay skips it too"
+        );
+
+        assert!(
+            !db.dead_letter_worker_event(&worker_id, 1, "again")
+                .await
+                .expect("dead-lettering twice is not an error"),
+            "the row was already dead-lettered"
+        );
+        assert!(
+            !db.dead_letter_worker_event(&worker_id, 9, "no such event")
+                .await
+                .expect("an unknown seq_id is not an error"),
+            "only a live ledger row can be dead-lettered"
+        );
+
+        // Closing the rest of the batch leaves nothing owed: a dead-lettered event counts as dealt
+        // with, so Stage 3/4 does not look permanently stuck behind it.
+        db.mark_worker_events_applied(&worker_id, &[2], 30)
+            .await
+            .expect("apply");
+        assert_eq!(
+            db.unapplied_worker_event_count(&worker_id)
+                .await
+                .expect("unapplied"),
+            0
+        );
+    }
+
+    /// Heartbeats are pure telemetry: once applied, their ledger rows are pruned after the retention
+    /// window instead of growing `worker_event_log` without bound. Anything still owed — and every
+    /// non-telemetry event — is kept.
+    #[tokio::test]
+    async fn applied_heartbeats_are_pruned_but_pending_events_are_kept() {
+        let (_dir, db, worker_id) = stage2_db().await;
+        let start = 1_000_000;
+        db.ingest_event_batch(
+            &worker_id,
+            &[],
+            &[
+                heartbeat(&worker_id, 1, start),
+                heartbeat(&worker_id, 2, start + 1),
+                heartbeat(&worker_id, 3, start + 2),
+                session_ended(&worker_id, 4, start + 3),
+            ],
+            start,
+        )
+        .await
+        .expect("ingest");
+        db.mark_worker_events_applied(&worker_id, &[1, 2, 4], start)
+            .await
+            .expect("apply the heartbeats and the session end");
+        assert_eq!(heartbeat_rows(&db, &worker_id).await, 3);
+
+        // Inside the window nothing is dropped, so a replay that is still in flight keeps its source.
+        assert_eq!(
+            db.prune_applied_heartbeats(start + HEARTBEAT_LEDGER_RETENTION_MS - 1)
+                .await
+                .expect("prune"),
+            0
+        );
+        assert_eq!(heartbeat_rows(&db, &worker_id).await, 3);
+
+        assert_eq!(
+            db.prune_applied_heartbeats(start + HEARTBEAT_LEDGER_RETENTION_MS)
+                .await
+                .expect("prune"),
+            2,
+            "only the two *applied* heartbeats expire; seq 3 is still owed"
+        );
+        assert_eq!(heartbeat_rows(&db, &worker_id).await, 1);
+        assert_eq!(
+            db.pending_worker_events(Some(&worker_id))
+                .await
+                .expect("pending")
+                .iter()
+                .map(|envelope| envelope.seq_id)
+                .collect::<Vec<_>>(),
+            vec![3]
+        );
+    }
+
+    /// The retention pass runs with every ingest, so a Worker that never restarts still has its
+    /// heartbeat history bounded by the Hub itself.
+    #[tokio::test]
+    async fn ingesting_a_batch_prunes_expired_heartbeats() {
+        let (_dir, db, worker_id) = stage2_db().await;
+        let start = 1_000_000;
+        db.ingest_event_batch(&worker_id, &[], &[heartbeat(&worker_id, 1, start)], start)
+            .await
+            .expect("ingest");
+        db.mark_worker_events_applied(&worker_id, &[1], start)
+            .await
+            .expect("apply");
+        assert_eq!(heartbeat_rows(&db, &worker_id).await, 1);
+
+        db.ingest_event_batch(
+            &worker_id,
+            &[],
+            &[heartbeat(
+                &worker_id,
+                2,
+                start + HEARTBEAT_LEDGER_RETENTION_MS,
+            )],
+            start + HEARTBEAT_LEDGER_RETENTION_MS,
+        )
+        .await
+        .expect("ingest a later batch");
+
+        assert_eq!(
+            heartbeat_rows(&db, &worker_id).await,
+            1,
+            "the expired heartbeat went, the fresh one stayed"
+        );
+    }
+
+    fn ticket_spec_fixture(brief_id: &str, ticket_id: &str) -> TicketSpec {
+        TicketSpec {
+            brief_id: brief_id.to_string(),
+            ticket_id: ticket_id.to_string(),
+            title: format!("land {ticket_id}"),
+            objective: "prove the landing ledger".to_string(),
+            depends_on: vec![],
+            owned_paths: vec!["crates/panel-hub/src/db.rs".to_string()],
+            shared_readonly_paths: vec![],
+            verify_cmds: vec!["cargo test -p panel-hub db::".to_string()],
+            acceptance_criteria: vec!["it lands".to_string()],
+            integration_branch: format!("panel/{brief_id}/integration"),
+            max_verify_retries: 2,
+        }
+    }
+
+    /// Freeze a two-ticket graph for `brief_id`, so the Stage 3 helpers have real rows to move.
+    async fn frozen_two_ticket_brief(db: &Db, project_id: &str) -> RequirementBrief {
+        let brief = brief_fixture(project_id);
+        db.insert_brief(&brief, &Stage2SubState::WaitDecision, "c41031e")
+            .await
+            .expect("freeze the requirement");
+        db.insert_attention_card(&card_fixture(&brief.brief_id, 1, "card_gate"))
+            .await
+            .expect("the gate card");
+        let tickets = vec![
+            ticket_spec_fixture(&brief.brief_id, "T1"),
+            ticket_spec_fixture(&brief.brief_id, "T2"),
+        ];
+        let draft = TicketDAGDraft {
+            brief_id: brief.brief_id.clone(),
+            tickets: tickets
+                .iter()
+                .map(|spec| panel_protocol::domain::TicketDraftItem {
+                    ticket_id: spec.ticket_id.clone(),
+                    title: spec.title.clone(),
+                    objective: spec.objective.clone(),
+                    depends_on: spec.depends_on.clone(),
+                    owned_paths: spec.owned_paths.clone(),
+                    shared_readonly_paths: spec.shared_readonly_paths.clone(),
+                    verify_cmds: spec.verify_cmds.clone(),
+                    acceptance_criteria: spec.acceptance_criteria.clone(),
+                })
+                .collect(),
+        };
+        let resolution = AttentionResolution {
+            card_id: "card_gate".to_string(),
+            answer_to: None,
+            tier2_approval: None,
+            resolution_kind: panel_protocol::domain::AttentionResolutionKind::Resolved,
+            chosen_option_id: Some("approve_and_freeze".to_string()),
+            open_question_answers: vec![],
+            note: String::new(),
+            resolved_by: "commander".to_string(),
+            resolved_at_ms: 42,
+        };
+        assert!(db
+            .freeze_stage2_spec(Stage2Freeze {
+                brief_id: &brief.brief_id,
+                project_id,
+                round: 1,
+                draft: &draft,
+                tickets: &tickets,
+                resolution: &resolution,
+                resolved_at_ms: 42,
+            })
+            .await
+            .expect("freeze the graph"));
+        brief
+    }
+
+    fn landed_edge<'a>(
+        brief_id: &'a str,
+        ticket_id: &'a str,
+        expected: TicketStatus,
+        next: TicketStatus,
+        commit: Option<&'a str>,
+    ) -> TicketTransition<'a> {
+        TicketTransition {
+            brief_id,
+            ticket_id,
+            expected,
+            next,
+            verify_report: None,
+            integration_commit_sha: commit,
+            retry_count: None,
+        }
+    }
+
+    /// The integration head is the ticket that landed *latest in time*, so the row records when it
+    /// landed rather than leaving the order to the DAG's declaration order.
+    #[tokio::test]
+    async fn landing_a_ticket_records_when_it_landed() {
+        let (_dir, db, worker_id) = stage2_db().await;
+        let project_id = db
+            .insert_project("panel", &worker_id)
+            .await
+            .expect("project");
+        let brief = frozen_two_ticket_brief(&db, &project_id).await;
+        let ready = db
+            .mark_tickets_ready(&brief.brief_id, &["T1".to_string(), "T2".to_string()])
+            .await
+            .expect("ready the graph");
+        assert_eq!(ready.len(), 2);
+        for ticket_id in ["T1", "T2"] {
+            assert!(
+                db.transition_ticket(landed_edge(
+                    &brief.brief_id,
+                    ticket_id,
+                    TicketStatus::Ready,
+                    TicketStatus::Running,
+                    None,
+                ))
+                .await
+                .expect("start the ticket"),
+                "{ticket_id} must be running"
+            );
+            assert!(
+                db.ticket(&brief.brief_id, ticket_id)
+                    .await
+                    .expect("load")
+                    .expect("the ticket exists")
+                    .landed_at_ms
+                    .is_none(),
+                "a running ticket has not landed: {ticket_id}"
+            );
+        }
+
+        let first = crate::now_ms();
+        assert!(db
+            .transition_ticket(landed_edge(
+                &brief.brief_id,
+                "T1",
+                TicketStatus::Running,
+                TicketStatus::Succeeded,
+                Some("commit-t1"),
+            ))
+            .await
+            .expect("T1 lands"));
+        let t1 = db
+            .ticket(&brief.brief_id, "T1")
+            .await
+            .expect("load")
+            .expect("the ticket exists");
+        let t1_landed = t1.landed_at_ms.expect("landing records its instant");
+        assert!(t1_landed >= first, "{t1_landed} < {first}");
+        assert_eq!(t1.integration_commit_sha.as_deref(), Some("commit-t1"));
+
+        assert!(db
+            .transition_ticket(landed_edge(
+                &brief.brief_id,
+                "T2",
+                TicketStatus::Running,
+                TicketStatus::Succeeded,
+                Some("commit-t2"),
+            ))
+            .await
+            .expect("T2 lands second"));
+        let t2 = db
+            .ticket(&brief.brief_id, "T2")
+            .await
+            .expect("load")
+            .expect("the ticket exists");
+        let t2_landed = t2.landed_at_ms.expect("T2 landed too");
+        assert!(
+            t2_landed >= t1_landed,
+            "the later landing is not earlier: {t2_landed} < {t1_landed}"
+        );
+
+        // Selecting the head by landing time is what a diamond needs; the declaration order (`T1`
+        // first) is not the answer.
+        let mut landed: Vec<(i64, String)> = db
+            .tickets(&brief.brief_id)
+            .await
+            .expect("tickets")
+            .into_iter()
+            .filter_map(|row| row.landed_at_ms.map(|at| (at, row.ticket_id)))
+            .collect();
+        landed.sort_by_key(|(at, _)| *at);
+        assert_eq!(landed.len(), 2);
+        assert_eq!(landed.last().expect("a head exists").1, "T2");
+    }
+
+    /// `docs/adr/0011-…`: `WorkflowStage` belongs to the `RequirementBrief`, so a second requirement
+    /// on the same `Project` is never blocked by the first one's macro stage.
+    #[tokio::test]
+    async fn each_brief_owns_its_own_stage() {
+        let (_dir, db, worker_id) = stage2_db().await;
+        let project_id = db
+            .insert_project("panel", &worker_id)
+            .await
+            .expect("project");
+        let first = brief_fixture(&project_id);
+        db.insert_brief(&first, &Stage2SubState::WorkerExploring, "c41031e")
+            .await
+            .expect("freeze the first");
+        let mut second = brief_fixture(&project_id);
+        second.brief_id = "brief-2".to_string();
+        db.insert_brief(&second, &Stage2SubState::WorkerExploring, "c41031e")
+            .await
+            .expect("freeze the second");
+
+        // A `briefs` row only exists once Stage 1 is frozen, so both briefs start in `Specify`.
+        assert_eq!(
+            db.brief_stage(&first.brief_id).await.expect("stage"),
+            Some(WorkflowStage::Specify)
+        );
+        assert_eq!(
+            db.brief_stage(&second.brief_id).await.expect("stage"),
+            Some(WorkflowStage::Specify)
+        );
+        assert_eq!(
+            db.brief_stage("brief-unknown").await.expect("stage"),
+            None,
+            "an unknown brief has no stage"
+        );
+
+        // The first brief advances on its own: the second brief and the project's *display* stage
+        // are untouched, so both requirements keep running concurrently.
+        assert!(db
+            .transition_brief_stage(
+                &first.brief_id,
+                WorkflowStage::Specify,
+                WorkflowStage::Implement
+            )
+            .await
+            .expect("advance the first"));
+        assert_eq!(
+            db.brief_stage(&first.brief_id).await.expect("stage"),
+            Some(WorkflowStage::Implement)
+        );
+        assert_eq!(
+            db.brief_stage(&second.brief_id).await.expect("stage"),
+            Some(WorkflowStage::Specify)
+        );
+        assert_eq!(
+            db.project(&project_id)
+                .await
+                .expect("project")
+                .expect("the project exists")
+                .current_stage,
+            WorkflowStage::Discuss,
+            "`projects.current_stage` is a display field, not the brief's stage machine"
+        );
+
+        // A stale expectation loses the compare-and-set instead of rewinding the brief.
+        assert!(!db
+            .transition_brief_stage(
+                &first.brief_id,
+                WorkflowStage::Specify,
+                WorkflowStage::Accept
+            )
+            .await
+            .expect("a lost race is not an error"));
+        assert_eq!(
+            db.brief_stage(&first.brief_id).await.expect("stage"),
+            Some(WorkflowStage::Implement)
+        );
+
+        // An unconditional move is available for the caller that already holds the guard.
+        assert!(db
+            .set_brief_stage(&first.brief_id, WorkflowStage::Accept)
+            .await
+            .expect("set the stage"));
+        assert_eq!(
+            db.brief(&first.brief_id)
+                .await
+                .expect("load")
+                .expect("the brief exists")
+                .stage,
+            WorkflowStage::Accept,
+            "the typed row reads the stage back"
+        );
+        assert!(!db
+            .set_brief_stage("brief-unknown", WorkflowStage::Accept)
+            .await
+            .expect("an unknown brief simply does not move"));
+    }
+
+    /// Boot-time migration: an existing SQLite file gains the columns a newer Hub expects, and a
+    /// second boot is a no-op rather than a duplicate-column error.
+    #[tokio::test]
+    async fn init_adds_the_columns_an_older_database_is_missing() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db = Db::open(dir.path().join("legacy.sqlite3"))
+            .await
+            .expect("open database");
+        // The shape a Hub released before the hardening wrote: no `briefs.stage`, no
+        // `tickets.landed_at_ms`, no dead-letter columns.
+        sqlx::raw_sql(
+            "CREATE TABLE briefs (\
+                 brief_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, \
+                 requirement_json TEXT NOT NULL, fast_track INTEGER NOT NULL, \
+                 stage2_substate TEXT NOT NULL, active_round INTEGER NOT NULL, \
+                 frozen_spec_json TEXT, acceptance_bundle_json TEXT);\
+             CREATE TABLE tickets (\
+                 ticket_id TEXT NOT NULL, brief_id TEXT NOT NULL, \
+                 depends_on_json TEXT NOT NULL, spec_json TEXT NOT NULL, status TEXT NOT NULL, \
+                 retry_count INTEGER NOT NULL DEFAULT 0, verify_report_json TEXT, \
+                 integration_commit_sha TEXT, PRIMARY KEY (brief_id, ticket_id));\
+             CREATE TABLE worker_event_log (\
+                 worker_id TEXT NOT NULL, seq_id INTEGER NOT NULL, event_kind TEXT NOT NULL, \
+                 emitted_at_ms INTEGER NOT NULL, payload_json TEXT NOT NULL, \
+                 ingested_at_ms INTEGER NOT NULL, applied_at_ms INTEGER, \
+                 PRIMARY KEY (worker_id, seq_id));",
+        )
+        .execute(&db.pool)
+        .await
+        .expect("the legacy schema");
+
+        db.init().await.expect("migrate the legacy file");
+        db.init().await.expect("a second boot changes nothing");
+
+        for (table, column) in [
+            ("briefs", "stage"),
+            ("tickets", "landed_at_ms"),
+            ("worker_event_log", "dead_lettered_at_ms"),
+            ("worker_event_log", "last_error"),
+            ("agent_sessions", "ended_at_ms"),
+        ] {
+            let present: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = ?")
+                    .bind(table)
+                    .bind(column)
+                    .fetch_one(&db.pool)
+                    .await
+                    .expect("pragma_table_info");
+            assert_eq!(present, 1, "`{table}.{column}` must be added by init");
+        }
+        let tables = db.table_names().await.expect("table names");
+        assert!(
+            tables.iter().any(|table| table == "agent_sessions"),
+            "{tables:?}"
+        );
+    }
+
     #[tokio::test]
     async fn a_stage2_round_accumulates_its_artifacts() {
         let (_dir, db, worker_id) = stage2_db().await;
@@ -2939,5 +4288,115 @@ mod tests {
             matches!(err, DbError::Sql(_)),
             "expected a constraint violation, got {err:?}"
         );
+    }
+
+    /// The idle long poll must not take SQLite's single write lock: it is issued once per Worker per
+    /// 25 s and almost always finds nothing, so a write transaction per poll is pure contention.
+    ///
+    /// The probe holds the write lock from a second connection and requires the claim on an empty
+    /// outbox to answer anyway. A claim that opened a write transaction first would block on
+    /// `busy_timeout` (5 s) and then fail.
+    #[tokio::test]
+    async fn an_idle_claim_answers_without_taking_the_write_lock() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("panel-hub.sqlite3");
+        let db = Db::open(&path).await.expect("open database");
+        db.init().await.expect("init schema");
+        let worker_id = db
+            .insert_worker("work-wsl-01", "digest")
+            .await
+            .expect("register worker");
+
+        let writer = Db::open(&path).await.expect("open a second handle");
+        let mut held = writer.pool.begin().await.expect("hold a transaction");
+        sqlx::query("UPDATE workers SET status = status WHERE worker_id = ?")
+            .bind(&worker_id)
+            .execute(&mut *held)
+            .await
+            .expect("the write lock is held");
+
+        let started = Instant::now();
+        let claimed = db
+            .claim_deliverable_outbox_commands(&worker_id, 7)
+            .await
+            .expect("an empty outbox is answered from the WAL, not from the write lock");
+        let elapsed = started.elapsed();
+        assert!(claimed.is_empty());
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "the idle claim waited {elapsed:?}, i.e. it queued behind the writer"
+        );
+
+        held.rollback().await.expect("release the write lock");
+    }
+
+    /// The read-only probe is only a hint: with work available, two simultaneous polls must still
+    /// hand the directive out exactly once, because the claim re-checks the predicate under the write
+    /// lock it escalates to.
+    #[tokio::test]
+    async fn two_concurrent_claims_hand_a_directive_out_once() {
+        let (_dir, db, worker_id) = stage2_db().await;
+        let cmd_id = "cmd_contended";
+        db.enqueue_outbox_command(cmd_id, &worker_id, None, "{}", 1)
+            .await
+            .expect("enqueue a directive");
+
+        let (first, second) = tokio::join!(
+            db.claim_deliverable_outbox_commands(&worker_id, 10),
+            db.claim_deliverable_outbox_commands(&worker_id, 11),
+        );
+        let first = first.expect("the first claim answers");
+        let second = second.expect("the second claim answers");
+        assert_eq!(
+            first.len() + second.len(),
+            1,
+            "exactly one poll may claim the directive"
+        );
+        let winner = first.first().or_else(|| second.first()).expect("one claim");
+        assert_eq!(winner.cmd_id, cmd_id);
+        assert_eq!(
+            winner.dispatched_at_ms,
+            Some(if first.is_empty() { 11 } else { 10 }),
+            "the claim stamps the dispatch time it was called with"
+        );
+    }
+
+    /// `outbox_commands.seq_id` is nullable (an outbox row written by hand or by an older Hub
+    /// carries no dispatch sequence), so reading one must not panic on the `NULL`.
+    #[tokio::test]
+    async fn a_null_outbox_seq_id_is_read_as_absent() {
+        let (_dir, db, worker_id) = stage2_db().await;
+        sqlx::query(
+            "INSERT INTO outbox_commands \
+             (cmd_id, worker_id, project_id, seq_id, payload_json, created_at_ms, \
+              dispatched_at_ms, acked_at_ms) \
+             VALUES ('cmd_legacy', ?, NULL, NULL, '{}', 7, NULL, NULL)",
+        )
+        .bind(&worker_id)
+        .execute(&db.pool)
+        .await
+        .expect("legacy outbox row");
+
+        let unacked = db
+            .unacked_outbox_commands(&worker_id)
+            .await
+            .expect("the outbox reads a seq_id-less row");
+        assert_eq!(unacked.len(), 1);
+        assert_eq!(
+            unacked[0].seq_id, None,
+            "no dispatch sequence was ever assigned"
+        );
+
+        let claimed = db
+            .claim_deliverable_outbox_commands(&worker_id, 9)
+            .await
+            .expect("the poll claims it");
+        assert_eq!(
+            claimed.len(),
+            1,
+            "it is pending, so it is still deliverable"
+        );
+        assert_eq!(claimed[0].seq_id, None);
+        assert_eq!(claimed[0].dispatched_at_ms, Some(9));
     }
 }

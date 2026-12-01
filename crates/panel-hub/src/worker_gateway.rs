@@ -26,9 +26,13 @@
 //!
 //! Two independent counters, per `GLOSSARY.md` §5 and `panel_protocol::wire`:
 //!
-//! * **Hub → Worker**: `outbox_commands` rows are handed out until the Worker acks their `cmd_id`;
-//!   re-delivery of an unacked command is intentional (the Worker is free to ignore a `cmd_id` it
-//!   already acted on).
+//! * **Hub → Worker**: `outbox_commands` rows are handed out exactly once per dispatch. A row is
+//!   *pending* while `dispatched_at_ms IS NULL AND acked_at_ms IS NULL`, becomes *in flight* when
+//!   [`WorkerGateway::poll_until`] stamps it, and leaves the outbox when the Worker acks its
+//!   `cmd_id`. The poll never repeats an in-flight directive: a command whose session died is
+//!   recovered by [`WorkerGateway::reconcile_directive`], which is the only caller of
+//!   [`crate::db::Db::requeue_outbox_command`] (`SET dispatched_at_ms = NULL`). Re-delivering every
+//!   unacked command instead made a real Worker start the same Stage 2 snapshot twice (`P0-5`).
 //! * **Worker → Hub**: the Worker stamps a monotonic `seq_id` on every event *before* persisting
 //!   it locally, so a retried batch re-sends the same numbers. Ingestion advances
 //!   `workers.last_ack_seq_id` and applies only `seq_id > last_ack_seq_id`, in ascending order,
@@ -62,9 +66,10 @@
 //! # Where the SQL lives
 //!
 //! Not here. Every statement is a typed method on [`crate::db::Db`] (`enqueue_outbox_command`,
-//! `unacked_outbox_commands`, `mark_outbox_dispatched`, `requeue_outbox_command`,
-//! `ingest_event_batch`), so this module owns transport, ordering and policy while `db` keeps its
-//! role as the only module that speaks SQL.
+//! `claim_deliverable_outbox_commands` for the poll, `unacked_outbox_commands` for reconcile,
+//! `requeue_outbox_command`, `ingest_event_batch`, `pending_worker_events`,
+//! `mark_worker_events_applied`), so this module owns transport, ordering and policy while `db`
+//! keeps its role as the only module that speaks SQL.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -162,8 +167,14 @@ struct WakeRegistry {
 
 impl WakeRegistry {
     /// The wake channel for `worker_id`, creating it on first use.
+    ///
+    /// A poisoned lock is recovered rather than propagated: a panic in an unrelated handler must not
+    /// turn every later poll into a `500`.
     fn notifier(&self, worker_id: &str) -> Arc<Notify> {
-        let mut waiting = self.waiting.lock().expect("wake registry poisoned");
+        let mut waiting = self
+            .waiting
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         Arc::clone(waiting.entry(worker_id.to_string()).or_default())
     }
 
@@ -225,10 +236,11 @@ impl WorkerGateway {
         Ok(envelope)
     }
 
-    /// Suspend until `worker_id` has a deliverable command or `timeout` elapses.
+    /// Suspend until `worker_id` has a *pending* command or `timeout` elapses.
     ///
-    /// `Ok(None)` is the `204 No Content` case. Commands are stamped `dispatched_at_ms` before they
-    /// are returned, which is what makes them "in flight" for [`Self::reconcile_directive`].
+    /// `Ok(None)` is the `204 No Content` case. Claimed commands are stamped `dispatched_at_ms`
+    /// before they are returned, which is what makes them "in flight" for
+    /// [`Self::reconcile_directive`] — and what keeps the next poll from repeating them.
     pub async fn poll_until(
         &self,
         worker_id: &str,
@@ -266,17 +278,24 @@ impl WorkerGateway {
         }
     }
 
-    /// Hand out everything unacknowledged, stamping the first dispatch time.
+    /// Hand every *pending* directive to the Worker, stamping each one as in flight.
+    ///
+    /// Pending means `dispatched_at_ms IS NULL AND acked_at_ms IS NULL` (see
+    /// [`Db::claim_deliverable_outbox_commands`]): a command the Worker already received is not
+    /// handed out again, which is what keeps a long-polling daemon from starting the same session
+    /// on every round trip. Recovering a command whose session died is reconcile's job, not the
+    /// poll's.
     async fn deliver_pending(
         &self,
         worker_id: &str,
     ) -> Result<Option<Vec<HubCommandEnvelope>>, GatewayError> {
-        let rows = self.db.unacked_outbox_commands(worker_id).await?;
+        let rows = self
+            .db
+            .claim_deliverable_outbox_commands(worker_id, now_ms())
+            .await?;
         if rows.is_empty() {
             return Ok(None);
         }
-        let cmd_ids: Vec<String> = rows.iter().map(|row| row.cmd_id.clone()).collect();
-        self.db.mark_outbox_dispatched(&cmd_ids, now_ms()).await?;
         let envelopes = rows
             .iter()
             .map(envelope_from_row)
@@ -409,11 +428,15 @@ impl WorkerGateway {
 }
 
 /// Assemble the wire envelope the Worker sees from its stored outbox row.
+///
+/// A row without a dispatch sequence (the column is nullable) answers `seq_id: 0` rather than
+/// panicking: the Worker only echoes the number back as an idempotency hint, and `cmd_id` is the
+/// identity it actually acks.
 fn envelope_from_row(row: &OutboxCommandRow) -> Result<HubCommandEnvelope, GatewayError> {
     Ok(HubCommandEnvelope {
         cmd_id: row.cmd_id.clone(),
         worker_id: row.worker_id.clone(),
-        seq_id: row.seq_id.max(0) as u64,
+        seq_id: row.seq_id.unwrap_or(0).max(0) as u64,
         issued_at_ms: row.created_at_ms,
         command: serde_json::from_str(&row.payload_json)?,
     })
@@ -490,8 +513,8 @@ impl SessionBinding {
 // Handlers
 // ---------------------------------------------------------------------------
 
-/// `GET /api/v1/worker/poll`: hand out every unacknowledged directive, or suspend up to the
-/// clamped `timeout_s` and answer `204 No Content`.
+/// `GET /api/v1/worker/poll`: hand out every pending directive, or suspend up to the clamped
+/// `timeout_s` and answer `204 No Content`.
 pub async fn poll_commands(
     State(state): State<AppState>,
     node: WorkerNode,
@@ -971,6 +994,58 @@ mod tests {
         );
     }
 
+    /// P0-5: a directive the poll already handed out is *in flight*, not pending.
+    ///
+    /// Re-delivering it is what made a real `Daemon::run` start the same read-only snapshot
+    /// worktree twice and crash: the Worker is free to ignore a known `cmd_id`, but it must not be
+    /// asked to decide that on every poll.
+    #[tokio::test]
+    async fn an_in_flight_command_is_not_redelivered_by_a_later_poll() {
+        let h = harness().await;
+        let ticket = h.enqueue(dispatch_ticket("brief-1", "T1")).await;
+
+        let (status, body) = poll(&h, 0).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(commands(body), vec![ticket]);
+
+        let (status, body) = poll(&h, 0).await;
+        assert_eq!(
+            status,
+            StatusCode::NO_CONTENT,
+            "a dispatched, unacked command is not pending: {body:?}"
+        );
+    }
+
+    /// The reconcile pair: `keep_waiting` leaves the command in flight, so the next poll suspends
+    /// instead of replaying it; only an explicit `requeue_outbox_command` makes it pending again.
+    #[tokio::test]
+    async fn reconcile_keep_waiting_does_not_hand_the_command_back_to_the_poll() {
+        let h = harness().await;
+        let explore = h.enqueue(dispatch_explore("brief-1", 1)).await;
+        assert_eq!(poll(&h, 0).await.0, StatusCode::OK);
+
+        let (status, body) = post_reconcile(
+            &h,
+            &snapshot(&h, vec![stage2_session("brief-1", 1, "sess-explore")]),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(directive(body).keep_waiting_cmd_ids, vec![explore.cmd_id]);
+
+        let started = Instant::now();
+        let (status, body) = poll(&h, 1).await;
+        assert_eq!(
+            status,
+            StatusCode::NO_CONTENT,
+            "the live session's command must not be re-dispatched: {body:?}"
+        );
+        assert!(
+            started.elapsed() >= Duration::from_millis(900),
+            "the poll must wait for new work rather than answer at once, took {:?}",
+            started.elapsed()
+        );
+    }
+
     #[tokio::test]
     async fn an_empty_outbox_wakes_the_suspended_poll_within_fifty_milliseconds() {
         let h = harness().await;
@@ -994,6 +1069,29 @@ mod tests {
             "Notify must wake the poll within 50 ms, took {:?}",
             enqueued_at.elapsed()
         );
+        assert_eq!(commands(body), vec![enqueued]);
+    }
+
+    /// A panic while the wake registry's mutex is held poisons it. The long poll must keep working:
+    /// a poisoned registry is a lost `Notify` (one wasted `SELECT`), not a dead endpoint.
+    #[tokio::test]
+    async fn a_poisoned_wake_registry_does_not_break_the_long_poll() {
+        let h = harness().await;
+        let gateway = Arc::clone(&h.state.gateway);
+        let poisoned = std::thread::spawn(move || {
+            let _held = gateway
+                .wakes
+                .waiting
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            panic!("poison the wake registry");
+        })
+        .join();
+        assert!(poisoned.is_err(), "the helper thread must poison the lock");
+
+        let enqueued = h.enqueue(scan_baseline()).await;
+        let (status, body) = poll(&h, 0).await;
+        assert_eq!(status, StatusCode::OK, "the poll still answers: {body:?}");
         assert_eq!(commands(body), vec![enqueued]);
     }
 
@@ -1082,12 +1180,13 @@ mod tests {
         assert_eq!(retired.acked_cmd_ids, vec![first.cmd_id.clone()]);
         assert_eq!(retired.last_accepted_seq_id, 1);
 
+        // `second` is still in flight: retiring `first` does not make it pending again, so the
+        // poll has nothing to hand out and suspends until its (zero-length) ceiling.
         let (status, body) = poll(&h, 0).await;
-        assert_eq!(status, StatusCode::OK);
         assert_eq!(
-            commands(body),
-            vec![second.clone()],
-            "only the unacked command remains"
+            status,
+            StatusCode::NO_CONTENT,
+            "only an undispatched command is deliverable: {body:?}"
         );
 
         let (status, _) =
@@ -1339,6 +1438,25 @@ mod tests {
                 return (name, body);
             }
         }
+    }
+
+    #[test]
+    fn a_legacy_outbox_row_without_a_sequence_answers_the_zero_sequence() {
+        let row = OutboxCommandRow {
+            cmd_id: "cmd_legacy".to_string(),
+            worker_id: "worker_1".to_string(),
+            project_id: None,
+            seq_id: None,
+            payload_json: serde_json::to_string(&scan_baseline()).expect("payload"),
+            created_at_ms: 1_732_000_000_000,
+            dispatched_at_ms: None,
+            acked_at_ms: None,
+        };
+
+        let envelope = envelope_from_row(&row).expect("a legacy row still renders an envelope");
+        assert_eq!(envelope.seq_id, 0, "an absent sequence is reported as 0");
+        assert_eq!(envelope.cmd_id, "cmd_legacy");
+        assert_eq!(envelope.command, scan_baseline());
     }
 
     #[test]
