@@ -45,8 +45,8 @@
    * **L2（`PiDriver` via `pi --mode rpc`）**：托管会话的**唯一生命周期与状态流权威通道**（进程管控、`stdin/stdout` JSONL 事件流）。JSONL 事件流本身**不携带 `seq_id`**：单调递增的 `seq_id` 属于 `panel-protocol` 的 `WorkerEventEnvelope`，由 `hub_link` 在事件持久化进本地 WAL 队列时分配，是 Hub 侧 `(worker_id, seq_id)` 幂等去重的唯一序列（见 `docs/adr/0002-event-sequence-lives-at-the-upload-boundary.md`）。
    * **L1（`pi-panel-bridge` Extension）**：在托管会话中负责**注入控制面结构化工具**（如 Stage 2 产物提交工具、人工求助工具）与 Tier 2 高危工具同步拦截（不重复推送普通生命周期事件，避免双通道竞态）；在非托管手动终端会话中负责完整状态与心跳上报。
 5. **企业代理友好的标准通信**：
-   * 工作电脑默认采用 `HTTPS POST + HTTPS Long-Polling`（服务端轮询超时固定为 **`25s`**，低于企业代理 30~60s 空闲断连阈值），`WSS` 作为可选加速模式。
-   * TLS 客户端默认加载系统根证书库（`rustls-native-certs`）并支持配置 `custom_ca_cert_path` 与 `HTTPS_PROXY`，兼容企业 TLS 解密网关。
+   * 工作电脑采用 `HTTPS POST + HTTPS Long-Polling`（服务端轮询超时固定为 **`25s`**，低于企业代理 30~60s 空闲断连阈值）。（注：`WSS` 可选加速通道为 **Future Work**，当前已交付版本使用 `HTTPS POST + 25s Long-Poll` + `SSE`。）
+   * TLS 客户端默认加载系统根证书库（`rustls-native-certs`）并支持配置 `custom_ca_cert_path` / `PANEL_HUB_CA_CERT` 与 `HTTPS_PROXY`，兼容企业 TLS 解密网关。
 6. **三域鉴权彻底隔离**：Web 账号登录、Worker 节点通信、MCP 服务调用使用完全独立的凭证体系。
 
 ---
@@ -62,9 +62,9 @@ flowchart TB
         DB[("SQLite 状态库 (WAL)")]
         MCP["solution-mcp (M3: Rust MCP Server)"]
         SolBackend["SolutionBackend 抽象层"]
-        AGY["Antigravity Python SDK Runner (首选)"]
-        OtherSol["其他方案后端 (agy CLI / LLM API)"]
-        GitArc[("外部 Git 仓库 (可选脱敏进度归档)")]
+        AGY["AgyCliBackend (纯 Rust: agy --print 子进程)"]
+        OtherSol["其他方案后端 (MockBackend / 扩展接口)"]
+        GitArc[("外部 Git 仓库 (Future Work: 可选脱敏进度归档)")]
 
         Proxy --> Web
         Proxy --> Hub
@@ -74,7 +74,7 @@ flowchart TB
         MCP --> SolBackend
         SolBackend --> AGY
         SolBackend -.-> OtherSol
-        Hub -.->|"可选定时镜像脱敏进度"| GitArc
+        Hub -.->|"Future Work"| GitArc
     end
 
     subgraph WorkPC["工作电脑（Linux / WSL，仅主动出站）"]
@@ -133,9 +133,9 @@ flowchart TB
 * **定位**：全局状态机引擎、认证中心、注意力排序器与 Worker 通信网关。
 * **核心职责**：
   * `auth`：三域凭证管理（Web 用户 Argon2id + Cookie Session；Worker `Node Token`；MCP 调用端配置）。
-  * `workflow_engine`：驱动项目从 `Discuss` → `Specify`（支持标准双盲对比流与 `fast_track` 单方案快车道）→ `Accept` 的 Stage 1/Stage 2 状态迁移与持久化。
+  * `workflow_engine`：驱动每个 `RequirementBrief` 各自独立的 `WorkflowStage`（ADR-0011，支持同一项目下多需求并发推进），从 `Discuss` → `Specify`（支持标准双盲对比流、降级单方案流 `FailedDegraded -> Degrade to Single-Proposal` 与 `fast_track` 快车道）→ `Accept` 的 Stage 1/Stage 2 状态迁移与持久化。
   * `attention_ranker`：计算所有待决 `AttentionCard` 的动态优先级分、提供 `TicketGraph` DAG 代数（传递下游阻塞数 $N_{\text{downstream}}$ 与就绪工票计算）并支持同构 Tier 1 事项的 Quick Batch 批量决策。
-  * `web_api`：面向 `panel-web` 提供 REST API 与 SSE 实时增量事件流；其 `TicketScheduler` 拥有 Stage 3 `Implement` 阶段的 `SpecFrozen` 工票图实例化、拓扑解锁与 `DispatchTicket` 派发，以及 Stage 4 签收。**`Implement` 阶段的解锁与派发不在 `workflow_engine`**（该模块只负责 Stage 2 决策）。
+  * `web_api`：面向 `panel-web` 提供 REST API（含同源静态托管 `PANEL_HUB_WEB_DIST` 与 `POST /api/v1/sessions/{id}/feedback` 实时引导）与 SSE 实时增量事件流；其 `TicketScheduler` 拥有 Stage 3 `Implement` 阶段的 `SpecFrozen` 工票图实例化、拓扑解锁与 `DispatchTicket` 派发，以及 Stage 4 签收（支持 `accept_and_merge` 与冲突恢复 `accept_and_tag`）。**`Implement` 阶段的解锁与派发不在 `workflow_engine`**（该模块只负责 Stage 2 决策）。
   * `worker_gateway`：提供 `25s` HTTPS Long-Polling 指令下发、事件批量接收（按 `(worker_id, seq_id)` 幂等去重）与断线重连 `ReconcileSnapshot` 状态对齐。
   * `mcp_client`：调用 `solution-mcp`，**在编译期签名与运行期载荷层面强制隔离 `WorkerProposal`**。
 * **详细规范**：参见 [m2-panel-hub.md](file:///home/zd/panel/docs/specs/m2-panel-hub.md)。
@@ -146,13 +146,13 @@ flowchart TB
   * `mcp_server`：暴露 `submit_solution`、`get_solution_status`、`refine_solution` 三个 MCP 工具。
   * `token_auth`：独立 Bearer Token 鉴权与配额限流。**逐次调用的持久化审计日志尚未实现**：观测手段是进程级 `stderr` 诊断输出（鉴权失败、配额拒绝、以及每次任务状态迁移，见 `crates/solution-mcp/src/diagnostics.rs`）与 `JobManager` 内的任务记录；`token_auth` 只校验摘要，不持久化 `token_id`（见 `docs/adr/0004-mcp-invocation-audit-is-not-shipped.md`）。
   * `job_manager`：异步任务队列与超时管控，防止强推理长耗时拖垮 HTTP 连接。
-  * `solution_backend`：定义 `SolutionBackend` Trait；首发实现 `AntigravitySdkBackend`（通过受控子进程协议调用 Python Antigravity SDK Runner，仅依据 `RequirementBrief` + `SanitizedRepoFacts` 独立生成显式标注 `inferred` 假设的 `McpProposal`），并支持切换 `LlmApiBackend` 或 `MockBackend`。
+  * `solution_backend`：定义 `SolutionBackend` Trait；首发实现 `AgyCliBackend`（纯 Rust 无 Python 依赖，每次任务在隔离空临时目录与独立进程组中执行 `agy --print --mode plan --disable-slash-commands --output-format text --json-schema ... --project ...`，无历史会话标志，经 `ValidatingBackendWrapper` 校验并支持 1 次 Schema 自修重试；见 `docs/adr/0012-solution-mcp-uses-pure-rust-agy-cli-backend.md`），并内置 `MockSolutionBackend` 用于确定性测试。
 * **详细规范**：参见 [m3-solution-mcp.md](file:///home/zd/panel/docs/specs/m3-solution-mcp.md)。
 
 ### M4：`panel-worker`（Rust 守护进程，工作电脑 Linux / WSL）
 * **定位**：工作电脑上的本地调度器、Worktree 隔离沙盒、两阶段验证执行器与出站脱敏网关。
 * **核心职责**：
-  * `hub_link`：支持系统 CA / 自定义 CA / `HTTPS_PROXY` 的出站客户端，内置本地 SQLite/WAL 离线事件缓冲队列与 `25s` Long-Polling 循环。
+  * `hub_link`：支持系统 CA / 自定义 CA / `HTTPS_PROXY` 的出站客户端，内置本地 SQLite/WAL 离线事件缓冲队列与 `25s` Long-Polling 循环；支持通过 `~/.panel/worker.toml` 管理多项目（启动时发送 `ProjectSync` 并在 `SIGHUP` 时热重载）与全局并发会话上限（`max_concurrent_sessions`，默认 `4`，见 `docs/adr/0011-multi-project-worker-and-concurrent-briefs.md`）。
   * `baseline_scanner`：在项目绑定或 `HEAD` 变更时提取脱敏 `RepoBaselineFacts` 供 Stage 1 与 Stage 2 复用。
   * `explore_compare_runner`：在**独立只读快照 Worktree** 中启动禁用写工具与 `bash` 的 `pi`（`--tools read,grep,find,ls`），配合 L1 提交工具在 Turn 内完成 Schema 校验与脱敏自修，执行 Stage 2.1 探索与 Stage 2.3 证据化对比融合 + `TicketDAGDraft` 拆解。
   * `worktree_mgr` & `verify_loop`：管理需求专属集成分支 `panel/<brief_id>/integration` 与每张工票的独立 Worktree；执行 **Phase A（工票内自检）+ Phase B（持锁合流至集成分支并跑集成自检）**，失败时自动将精简日志或冲突回灌给 `pi` 修复。
@@ -172,10 +172,10 @@ flowchart TB
 ### M6：`agent-plugins`（双层 Agent 接入层：L2 `PiDriver` + L1 `pi-panel-bridge`）
 * **定位**：工作电脑编码 Agent 的标准化控制与探针适配层。
 * **核心职责**：
-  * **L2 `PiDriver`（内置于 `panel-worker`）**：实现通用 `AgentDriver` Trait，通过 `pi --mode rpc` 的 `stdin/stdout` JSONL 协议驱动托管会话，支持角色级工具白名单（如只读探索模式 vs 工票读写模式）、Prompt 注入、优雅中断与僵尸进程回收。
+  * **L2 `PiDriver`（内置于 `panel-worker`）**：实现通用 `AgentDriver` Trait，通过 `pi --mode rpc` 的 `stdin/stdout` JSONL 协议驱动托管会话，支持角色级工具白名单（如只读探索模式 vs 工票读写模式）、实时引导注入（`HubCommand::InjectFeedback` → `streamingBehavior: "steer"`）、优雅中断与僵尸进程回收。
   * **L1 `pi-panel-bridge`（TypeScript Extension）**：
     * 向 `pi` 注册控制面专用工具：`submit_stage2_explore`、`submit_stage2_compare`、`ask_human_decision`、`git_ro_query`；在工具 `execute()` 内部同步调用 Worker `local_ipc` 执行 Schema + Sanitizer 校验，违规时直接将错误返回给 `pi` 在当前 Turn 内原地修正。
-    * 在 `tool_call` Hook 中拦截 Tier 2 高危操作（如修改 `owned_paths` 之外受保护文件、执行高危命令），阻塞等待人工或策略引擎放行。
+    * 在 `tool_call` Hook 中拦截 `owned_paths` 越界写入与 Tier 2 高危命令：对 Tier 2 命令调用 `POST /ipc/v1/tier2/gate-check` **原地挂起等待** Commander 在面板批复后直接放行或拒绝，无需重启会话（见 `docs/adr/0013-blocking-tier2-gate-check-in-place.md`）。
     * 当检测到无 `PANEL_SESSION_ID`（开发者手动在终端运行 `pi`）时，自动开启生命周期与心跳上报，纳入面板统一观测。
 * **详细规范**：参见 [m6-agent-plugins.md](file:///home/zd/panel/docs/specs/m6-agent-plugins.md)。
 

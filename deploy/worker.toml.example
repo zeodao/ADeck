@@ -1,0 +1,33 @@
+# Work PC multi-project configuration for `panel-worker`.
+# Default location: ~/.panel/worker.toml (override via PANEL_WORKER_CONFIG).
+# Reload at runtime without dropping active sessions: kill -HUP <pid>
+
+hub_base_url = "https://panel.example.com"
+worker_id = "work-linux-01"
+node_token = "node_replace_with_hub_issued_token"
+pi_binary_path = "pi"
+max_concurrent_sessions = 4
+
+# Optional corporate TLS CA bundle (PEM) and L1 bridge extension path:
+# custom_ca_cert_path = "/etc/ssl/certs/corp-ca.pem"
+# bridge_extension_path = "/opt/panel/packages/pi-panel-bridge/src/index.ts"
+
+[[projects]]
+project_id = "project_0123456789abcdef"
+name = "core-backend"
+repo_root = "~/src/core-backend"
+target_branch = "main"
+acceptance_cmds = [
+  "cargo test --workspace",
+  "cargo clippy --workspace --all-targets -- -D warnings",
+]
+
+[[projects]]
+project_id = "project_fedcba9876543210"
+name = "web-console"
+repo_root = "~/src/web-console"
+target_branch = "main"
+acceptance_cmds = [
+  "pnpm -r run typecheck",
+  "pnpm -r run test",
+]

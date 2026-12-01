@@ -1,0 +1,32 @@
+# Multi-stage release build for `solution-mcp` (pure Rust, zero Python layer).
+# `AgyCliBackend` invokes `agy --print` as a stateless subprocess. Mount or
+# install the `agy` CLI binary and its auth state into the runtime container
+# (for example via `-v /usr/local/bin/agy:/usr/local/bin/agy:ro` and an auth
+# volume), or set `SOLUTION_MCP_AGY_BINARY` to the mounted executable path.
+#
+# Build from the repository root:
+#   docker build -f deploy/Dockerfile.mcp -t solution-mcp:latest .
+
+FROM rust:1.85-bookworm AS rust-builder
+WORKDIR /app
+COPY Cargo.toml Cargo.lock ./
+COPY crates/ crates/
+COPY schemas/ schemas/
+COPY tests/e2e/Cargo.toml tests/e2e/Cargo.toml
+RUN mkdir -p tests/e2e/src && touch tests/e2e/src/lib.rs && \
+    cargo build --release -p solution-mcp --bin solution-mcp
+
+FROM debian:bookworm-slim AS runtime
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && \
+    rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+COPY --from=rust-builder /app/target/release/solution-mcp /usr/local/bin/solution-mcp
+
+ENV SOLUTION_MCP_ADDR=0.0.0.0:8787
+ENV SOLUTION_MCP_BACKEND=agy_cli
+ENV SOLUTION_MCP_AGY_BINARY=agy
+ENV SOLUTION_MCP_AGY_PROJECT=panel-solution-mcp
+ENV SOLUTION_MCP_JOB_TIMEOUT_SECS=180
+
+EXPOSE 8787
+ENTRYPOINT ["/usr/local/bin/solution-mcp"]

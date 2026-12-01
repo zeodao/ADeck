@@ -1,0 +1,40 @@
+# Multi-stage release build for `panel-hub` bundling the `panel-web` SPA.
+# Build from the repository root:
+#   docker build -f deploy/Dockerfile.hub -t panel-hub:latest .
+
+FROM node:24-bookworm-slim AS web-builder
+RUN corepack enable && corepack prepare pnpm@12 --activate
+WORKDIR /app
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
+COPY packages/panel-web/package.json packages/panel-web/
+COPY packages/pi-panel-bridge/package.json packages/pi-panel-bridge/
+COPY tests/e2e/web/package.json tests/e2e/web/
+COPY schemas/ schemas/
+RUN pnpm install --frozen-lockfile
+COPY packages/panel-web/ packages/panel-web/
+RUN pnpm --filter panel-web build
+
+FROM rust:1.85-bookworm AS rust-builder
+WORKDIR /app
+COPY Cargo.toml Cargo.lock ./
+COPY crates/ crates/
+COPY schemas/ schemas/
+COPY tests/e2e/Cargo.toml tests/e2e/Cargo.toml
+RUN mkdir -p tests/e2e/src && touch tests/e2e/src/lib.rs && \
+    cargo build --release -p panel-hub --bin panel-hub
+
+FROM debian:bookworm-slim AS runtime
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && \
+    rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+COPY --from=rust-builder /app/target/release/panel-hub /usr/local/bin/panel-hub
+COPY --from=web-builder /app/packages/panel-web/dist /app/web-dist
+
+ENV PANEL_HUB_BIND=0.0.0.0:8080
+ENV PANEL_HUB_DB=/var/lib/panel-hub/panel-hub.sqlite3
+ENV PANEL_HUB_WEB_DIST=/app/web-dist
+ENV PANEL_HUB_TARGET_BRANCH=main
+
+EXPOSE 8080
+VOLUME ["/var/lib/panel-hub"]
+ENTRYPOINT ["/usr/local/bin/panel-hub"]

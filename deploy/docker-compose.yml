@@ -1,0 +1,76 @@
+services:
+  solution-mcp:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.mcp
+    init: true
+    restart: unless-stopped
+    environment:
+      SOLUTION_MCP_ADDR: 0.0.0.0:8787
+      SOLUTION_MCP_BACKEND: ${SOLUTION_MCP_BACKEND:-agy_cli}
+      SOLUTION_MCP_AGY_BINARY: ${SOLUTION_MCP_AGY_BINARY:-agy}
+      SOLUTION_MCP_AGY_PROJECT: ${SOLUTION_MCP_AGY_PROJECT:-panel-solution-mcp}
+      SOLUTION_MCP_AGY_MODEL: ${SOLUTION_MCP_AGY_MODEL:-}
+      SOLUTION_MCP_AGY_EFFORT: ${SOLUTION_MCP_AGY_EFFORT:-}
+      SOLUTION_MCP_JOB_TIMEOUT_SECS: ${SOLUTION_MCP_JOB_TIMEOUT_SECS:-180}
+      SOLUTION_MCP_TOKENS: ${SOLUTION_MCP_TOKENS:?set token_id:sha256_hex:max_concurrent_jobs}
+    # Mount the host `agy` binary and auth directory when using `agy_cli`:
+    # volumes:
+    #   - /usr/local/bin/agy:/usr/local/bin/agy:ro
+    #   - ${HOME}/.config/agy:/root/.config/agy:ro
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8787/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  panel-hub:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.hub
+    init: true
+    restart: unless-stopped
+    depends_on:
+      solution-mcp:
+        condition: service_healthy
+    environment:
+      PANEL_HUB_BIND: 0.0.0.0:8080
+      PANEL_HUB_DB: /var/lib/panel-hub/panel-hub.sqlite3
+      PANEL_HUB_WEB_DIST: /app/web-dist
+      PANEL_HUB_ADMIN_USERNAME: ${PANEL_HUB_ADMIN_USERNAME:-commander}
+      PANEL_HUB_ADMIN_PASSWORD: ${PANEL_HUB_ADMIN_PASSWORD:?set initial Commander password}
+      PANEL_HUB_TRUST_FORWARDED_FOR: "1"
+      PANEL_HUB_SOLUTION_MCP_URL: http://solution-mcp:8787/mcp
+      PANEL_HUB_SOLUTION_MCP_TOKEN: ${PANEL_HUB_SOLUTION_MCP_TOKEN:?set plaintext Domain C token matching SOLUTION_MCP_TOKENS}
+      PANEL_HUB_TARGET_BRANCH: ${PANEL_HUB_TARGET_BRANCH:-main}
+    volumes:
+      - panel-hub-data:/var/lib/panel-hub
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  caddy:
+    image: caddy:2-alpine
+    init: true
+    restart: unless-stopped
+    depends_on:
+      panel-hub:
+        condition: service_healthy
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      PANEL_DOMAIN: ${PANEL_DOMAIN:-panel.example.com}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+
+volumes:
+  panel-hub-data:
+  caddy-data:
+  caddy-config:

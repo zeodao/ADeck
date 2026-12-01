@@ -1,0 +1,49 @@
+# TLS-terminating reverse proxy for the Panel external control plane.
+# Replace {$PANEL_DOMAIN:panel.example.com} with your public hostname.
+
+{$PANEL_DOMAIN:panel.example.com} {
+	encode zstd gzip
+
+	# SSE live event stream: disable response buffering (`flush_interval -1`).
+	handle /api/v1/events/stream* {
+		reverse_proxy panel-hub:8080 {
+			flush_interval -1
+			transport http {
+				read_timeout 0
+			}
+		}
+	}
+
+	# Worker 25s HTTPS long-poll: read_timeout >= 35s so the proxy never cuts
+	# the 25s poll prematurely.
+	handle /api/v1/worker/poll* {
+		reverse_proxy panel-hub:8080 {
+			transport http {
+				read_timeout 45s
+			}
+		}
+	}
+
+	# Health check & remaining REST API + same-origin SPA assets served by
+	# `panel-hub` (`PANEL_HUB_WEB_DIST`).
+	handle {
+		reverse_proxy panel-hub:8080 {
+			transport http {
+				read_timeout 45s
+			}
+		}
+	}
+
+	# Internal / protected MCP route (restrict to internal callers / VPN CIDR
+	# when exposing beyond the Docker network; `panel-hub` normally reaches
+	# `http://solution-mcp:8787/mcp` directly over the internal compose network).
+	handle /mcp* {
+		@external not remote_ip private_ranges
+		respond @external 403
+		reverse_proxy solution-mcp:8787 {
+			transport http {
+				read_timeout 240s
+			}
+		}
+	}
+}
