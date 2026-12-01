@@ -23,8 +23,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use panel_e2e::support::pi_script::{
-    append_record, ComparePoison, GateProbeRecord, PiScript, PromptRecord, RepairPhase,
-    SessionStart, SnapshotObservation, SubmissionRecord, TicketRecord,
+    append_record, ComparePoison, CompareScript, ExploreScript, GateProbeRecord, PiScript,
+    PromptRecord, RepairPhase, SessionStart, SnapshotObservation, SteerRecord, SubmissionRecord,
+    TicketRecord, TicketScript,
 };
 use panel_e2e::support::repo::agent_git_output;
 use panel_protocol::{ComparisonReport, ProposalBody, SanitizedRepoFacts};
@@ -45,6 +46,7 @@ async fn main() {
 
     let session_id = std::env::var("PANEL_SESSION_ID").unwrap_or_default();
     let profile = std::env::var("PANEL_PROFILE").unwrap_or_default();
+    let env_brief_id = std::env::var("PANEL_BRIEF_ID").ok();
     let ticket_id = std::env::var("PANEL_TICKET_ID").ok();
 
     append_record(
@@ -60,9 +62,9 @@ async fn main() {
     );
 
     let stdin = std::io::stdin();
+    let mut lines = stdin.lock().lines();
     let mut turn: u32 = 0;
-    for line in stdin.lock().lines() {
-        let Ok(line) = line else { break };
+    while let Some(Ok(line)) = lines.next() {
         let Ok(record) = serde_json::from_str::<serde_json::Value>(&line) else {
             continue;
         };
@@ -90,6 +92,7 @@ async fn main() {
                     state: &state,
                     script: &script,
                     session_id: &session_id,
+                    brief_id: env_brief_id.as_deref(),
                     turn,
                     ticket_id: ticket_id.as_deref(),
                     cwd: &cwd,
@@ -97,7 +100,7 @@ async fn main() {
                 match profile.as_str() {
                     "stage2_explore" => context.explore().await,
                     "stage2_compare" => context.compare().await,
-                    "stage3_ticket" => context.ticket(),
+                    "stage3_ticket" => context.ticket(&mut lines),
                     other => eprintln!("scripted-pi: no behaviour for profile {other:?}"),
                 }
                 emit("turn_end");
@@ -117,14 +120,66 @@ struct SessionContext<'a> {
     state: &'a Path,
     script: &'a PiScript,
     session_id: &'a str,
+    brief_id: Option<&'a str>,
     turn: u32,
     ticket_id: Option<&'a str>,
     cwd: &'a Path,
 }
 
-impl SessionContext<'_> {
+impl<'a> SessionContext<'a> {
+    fn active_brief_id(&self) -> &'a str {
+        self.brief_id
+            .filter(|id| !id.is_empty())
+            .unwrap_or(&self.script.brief_id)
+    }
+
+    fn active_head_commit_sha(&self) -> &'a str {
+        if let Some(brief) = self.brief_id.and_then(|id| self.script.briefs.get(id)) {
+            &brief.head_commit_sha
+        } else {
+            &self.script.head_commit_sha
+        }
+    }
+
+    fn active_integration_branch(&self) -> &'a str {
+        if let Some(brief) = self.brief_id.and_then(|id| self.script.briefs.get(id)) {
+            &brief.integration_branch
+        } else {
+            &self.script.integration_branch
+        }
+    }
+
+    fn active_explore(&self) -> &'a ExploreScript {
+        if let Some(brief) = self.brief_id.and_then(|id| self.script.briefs.get(id)) {
+            &brief.explore
+        } else {
+            &self.script.explore
+        }
+    }
+
+    fn active_compare(&self) -> &'a CompareScript {
+        if let Some(brief) = self.brief_id.and_then(|id| self.script.briefs.get(id)) {
+            &brief.compare
+        } else {
+            &self.script.compare
+        }
+    }
+
+    fn active_ticket(&self, ticket_id: &str) -> Option<&'a TicketScript> {
+        if let Some(brief) = self.brief_id.and_then(|id| self.script.briefs.get(id)) {
+            if let Some(ticket) = brief.tickets.get(ticket_id) {
+                return Some(ticket);
+            }
+        }
+        self.script.tickets.get(ticket_id)
+    }
+
     /// Stage 2.1: observe the snapshot, then submit — twice when the first submission is poisoned.
     async fn explore(&self) {
+        let explore = self.active_explore();
+        let brief_id = self.active_brief_id();
+        let head_commit_sha = self.active_head_commit_sha();
+
         let observation = observe_snapshot(self.cwd, self.script);
         append_record(
             self.state,
@@ -133,24 +188,22 @@ impl SessionContext<'_> {
             &observation,
         );
         emit_tool("read", "<REPO_ROOT>/crates/beta/src/lib.rs");
-        if let Some(hold) = &self.script.explore.hold_until {
+        if let Some(hold) = &explore.hold_until {
             hold_until(Path::new(hold));
         }
 
-        let facts: SanitizedRepoFacts =
-            serde_json::from_value(self.script.explore.repo_facts.clone())
-                .expect("the script carries a well-formed SanitizedRepoFacts");
-        let proposal: ProposalBody =
-            serde_json::from_value(self.script.explore.worker_proposal.clone())
-                .expect("the script carries a well-formed ProposalBody");
+        let facts: SanitizedRepoFacts = serde_json::from_value(explore.repo_facts.clone())
+            .expect("the script carries a well-formed SanitizedRepoFacts");
+        let proposal: ProposalBody = serde_json::from_value(explore.worker_proposal.clone())
+            .expect("the script carries a well-formed ProposalBody");
 
         // The tool's own arguments, exactly as `pi` would pass them to `submit_stage2_explore`: the
         // bridge adds `session_id` from `PANEL_SESSION_ID` and owns the IPC envelope.
         let params = serde_json::json!({
-            "brief_id": self.script.brief_id,
+            "brief_id": brief_id,
             "proposal_round": 1,
-            "head_commit_sha": self.script.head_commit_sha,
-            "repo_facts": match &self.script.explore.poison {
+            "head_commit_sha": head_commit_sha,
+            "repo_facts": match &explore.poison {
                 Some(poison) => serde_json::to_value(poisoned_facts(&facts, poison)),
                 None => serde_json::to_value(&facts),
             }
@@ -160,13 +213,13 @@ impl SessionContext<'_> {
         let refused = self
             .submit_through_bridge(1, "submit_stage2_explore", params)
             .await;
-        if refused && self.script.explore.poison.is_some() {
+        if refused && explore.poison.is_some() {
             // The same turn, the same session: the L1 tool reported `isError`, the agent read the
             // field paths and remediation hints, and repaired all three violations.
             let repaired = serde_json::json!({
-                "brief_id": self.script.brief_id,
+                "brief_id": brief_id,
                 "proposal_round": 1,
-                "head_commit_sha": self.script.head_commit_sha,
+                "head_commit_sha": head_commit_sha,
                 "repo_facts": serde_json::to_value(&facts).expect("facts serialize"),
                 "worker_proposal": serde_json::to_value(&proposal).expect("proposal serializes"),
             });
@@ -177,18 +230,22 @@ impl SessionContext<'_> {
 
     /// Stage 2.3: submit the comparison report the script carries.
     async fn compare(&self) {
-        let report: ComparisonReport = serde_json::from_value(self.script.compare.report.clone())
+        let compare = self.active_compare();
+        let brief_id = self.active_brief_id();
+        let head_commit_sha = self.active_head_commit_sha();
+
+        let report: ComparisonReport = serde_json::from_value(compare.report.clone())
             .expect("the script carries a well-formed ComparisonReport");
         emit_tool("grep", "mcp_proposal.assumptions");
         let params = |report: &ComparisonReport| {
             serde_json::json!({
-                "brief_id": self.script.brief_id,
+                "brief_id": brief_id,
                 "proposal_round": 1,
-                "head_commit_sha": self.script.head_commit_sha,
+                "head_commit_sha": head_commit_sha,
                 "report": serde_json::to_value(report).expect("report serializes"),
             })
         };
-        let poisoned = self.script.compare.poison.as_ref().map(|poison| {
+        let poisoned = compare.poison.as_ref().map(|poison| {
             let mut report = report.clone();
             poison_report(&mut report, poison);
             report
@@ -213,20 +270,26 @@ impl SessionContext<'_> {
     }
 
     /// Stage 3: implement the ticket, then repair whatever the verifier steers back.
-    ///
-    /// Which repair a steering prompt is answering comes from the script's `repairs` list, in order,
-    /// never from the diagnosis text: the diagnosis is *evidence* the scenario asserts on, not a
-    /// control-flow input, so rewording a sentence in `verify_loop` cannot quietly turn the repair
-    /// into a no-op.
-    fn ticket(&self) {
+    fn ticket<I>(&self, lines: &mut I)
+    where
+        I: Iterator<Item = std::io::Result<String>>,
+    {
         let ticket_id = self.ticket_id.unwrap_or("unbound").to_string();
-        let Some(script) = self.script.tickets.get(&ticket_id) else {
+        let Some(script) = self.active_ticket(&ticket_id) else {
             eprintln!("scripted-pi: no script for ticket {ticket_id}");
             return;
         };
         let record_path = self.state.join("tickets");
         std::fs::create_dir_all(&record_path).expect("ticket state dir");
-        let record_file = record_path.join(format!("{ticket_id}.json"));
+        let record_name = if self
+            .brief_id
+            .is_some_and(|id| self.script.briefs.contains_key(id))
+        {
+            format!("{}-{ticket_id}.json", self.active_brief_id())
+        } else {
+            format!("{ticket_id}.json")
+        };
+        let record_file = record_path.join(record_name);
         let mut record: TicketRecord = std::fs::read_to_string(&record_file)
             .ok()
             .and_then(|raw| serde_json::from_str(&raw).ok())
@@ -238,11 +301,72 @@ impl SessionContext<'_> {
 
         if self.turn == 1 {
             emit_tool("write", "<REPO_ROOT>/crates/alpha/src/lib.rs");
+            // Exercise blocking Tier 2 bash gate-checks through the real L1 `tool_call` hook
+            // (ADR-0013), holding the turn open in place until the Commander decides.
+            for command in &script.tier2_commands {
+                let started = std::time::Instant::now();
+                let verdict = self.ask_l1_bash_gate(command);
+                let elapsed_ms = started.elapsed().as_millis() as u64;
+                append_record(
+                    self.state,
+                    "gate_probes",
+                    &format!("{ticket_id}-bash-{}", gate_probe_index(command)),
+                    &GateProbeRecord {
+                        session_id: self.session_id.to_string(),
+                        ticket_id: self.ticket_id.map(str::to_string),
+                        tool_name: "bash".to_string(),
+                        target: command.clone(),
+                        owned_paths: verdict.owned_paths.clone(),
+                        blocked: verdict.blocked,
+                        reason: verdict.reason.clone(),
+                        written: !verdict.blocked,
+                        elapsed_ms,
+                    },
+                );
+            }
+
+            // Exercise live mid-turn steering (`HubCommand::InjectFeedback`, D-H8): wait on stdin
+            // while this turn is still active until a `streamingBehavior: "steer"` command arrives.
+            if script.await_steer_feedback {
+                for line in lines.by_ref() {
+                    let Ok(line) = line else { break };
+                    let Ok(cmd) = serde_json::from_str::<serde_json::Value>(&line) else {
+                        continue;
+                    };
+                    if cmd.get("type").and_then(|v| v.as_str()) == Some("abort") {
+                        std::process::exit(0);
+                    }
+                    if cmd.get("type").and_then(|v| v.as_str()) == Some("prompt")
+                        && cmd.get("streamingBehavior").and_then(|v| v.as_str()) == Some("steer")
+                    {
+                        let message = cmd
+                            .get("message")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default()
+                            .to_string();
+                        append_record(
+                            self.state,
+                            "steers",
+                            &format!("{}-steer", self.session_id),
+                            &SteerRecord {
+                                session_id: self.session_id.to_string(),
+                                ticket_id: self.ticket_id.map(str::to_string),
+                                streaming_behavior: "steer".to_string(),
+                                message,
+                            },
+                        );
+                        break;
+                    }
+                }
+            }
+
             write_files(self.cwd, &script.writes);
             // The boundary, beat by beat: an out-of-bounds write is *asked about* first and only
             // performed when the shipped hook allowed it, exactly as `pi` sequences a tool call.
             for (path, contents) in &script.out_of_bounds_writes {
+                let started = std::time::Instant::now();
                 let verdict = self.ask_l1_gate(path, contents);
+                let elapsed_ms = started.elapsed().as_millis() as u64;
                 let written = !verdict.blocked;
                 if written {
                     write_files(self.cwd, &[(path.clone(), contents.clone())]);
@@ -260,6 +384,7 @@ impl SessionContext<'_> {
                         blocked: verdict.blocked,
                         reason: verdict.reason.clone(),
                         written,
+                        elapsed_ms,
                     },
                 );
             }
@@ -294,7 +419,7 @@ impl SessionContext<'_> {
                     let branch = script
                         .integration_branch
                         .clone()
-                        .unwrap_or_else(|| self.script.integration_branch.clone());
+                        .unwrap_or_else(|| self.active_integration_branch().to_string());
                     emit_tool("bash", &format!("git merge {branch}"));
                     let (conflicted, _) = merge_integration(self.cwd, &branch);
                     write_files(self.cwd, &script.conflict_writes);
@@ -342,19 +467,26 @@ impl SessionContext<'_> {
                 "input": { "path": target, "content": contents }
             }),
         );
-        GateVerdict {
-            blocked: answer["blocked"].as_bool().unwrap_or(false),
-            reason: answer["reason"].as_str().unwrap_or_default().to_string(),
-            owned_paths: answer["ownedPaths"]
-                .as_array()
-                .map(|paths| {
-                    paths
-                        .iter()
-                        .filter_map(|path| path.as_str().map(str::to_string))
-                        .collect()
-                })
-                .unwrap_or_default(),
-        }
+        parse_gate_verdict(&answer)
+    }
+
+    /// Ask the L1 `tool_call` hook about one high-risk `bash` command (Tier 2 blocking gate).
+    fn ask_l1_bash_gate(&self, command: &str) -> GateVerdict {
+        let entry = self
+            .script
+            .gate_cli
+            .clone()
+            .expect("the script names the L1 tool_call hook entry point");
+        let answer = run_node(
+            self.cwd,
+            &entry,
+            "tool_call:bash",
+            serde_json::json!({
+                "toolName": "bash",
+                "input": { "command": command }
+            }),
+        );
+        parse_gate_verdict(&answer)
     }
 
     /// Run one L1 tool from `packages/pi-panel-bridge` and record what it returned.
@@ -428,7 +560,7 @@ fn endpoint_for(tool: &str) -> &'static str {
     }
 }
 
-/// What the L1 `tool_call` hook answered about one write.
+/// What the L1 `tool_call` hook answered about one write or shell call.
 struct GateVerdict {
     /// Whether the hook blocked the call.
     blocked: bool,
@@ -436,6 +568,22 @@ struct GateVerdict {
     reason: String,
     /// The `owned_paths` the hook judged against.
     owned_paths: Vec<String>,
+}
+
+fn parse_gate_verdict(answer: &serde_json::Value) -> GateVerdict {
+    GateVerdict {
+        blocked: answer["blocked"].as_bool().unwrap_or(false),
+        reason: answer["reason"].as_str().unwrap_or_default().to_string(),
+        owned_paths: answer["ownedPaths"]
+            .as_array()
+            .map(|paths| {
+                paths
+                    .iter()
+                    .filter_map(|path| path.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default(),
+    }
 }
 
 /// Run one `packages/pi-panel-bridge` entry point under `node`, handing it `request` on stdin.

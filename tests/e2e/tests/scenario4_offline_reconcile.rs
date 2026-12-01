@@ -12,15 +12,11 @@
 //! `(worker_id, seq_id)`, and no state transition is lost or duplicated — by replaying the captured
 //! batch a second time and requiring the Hub to ignore every event in it.
 //!
-//! "No duplicate command" is asserted from **both ends**: the Hub hands a directive out exactly once
-//! (`worker_gateway::deliver_pending` stamps `dispatched_at_ms`, so only reconcile makes it pending
-//! again), and this suite's drive loop still refuses to execute a `cmd_id` it has already run
-//! (deviation 1 of `tests/e2e/README.md`). So the scenario counts the Hub's own poll answers — the tap
-//! buffers them — to show the directive was delivered exactly once, and then asserts the *effects* are
-//! singular (one explore session, one submission, one completed event, one round), so neither half is
-//! self-reported. Before the P0-5 fix the same wire count was `> 1`, because the Hub re-delivered every
-//! unacked directive on each poll; the harness's executed-set is what absorbed it then, and it stays as
-//! defence in depth.
+//! "No duplicate command" is asserted end-to-end against the real [`panel_worker::Daemon::run`]
+//! loop (zero harness-side dedup `HashSet`): the Hub hands a directive out exactly once
+//! (`worker_gateway::deliver_pending` stamps `dispatched_at_ms`), `HubLink::flush` retires acks
+//! (including ack-only batches), and the scenario counts both the Hub's poll answers on the wire
+//! and the singular effects (one explore session, one submission, one completed event, one round).
 
 use std::collections::BTreeMap;
 use std::time::Duration;

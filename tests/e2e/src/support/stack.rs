@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use panel_protocol::{ProposalBody, TicketStatus};
-use panel_worker::DaemonConfig;
+use panel_worker::{DaemonConfig, ProjectConfig, DEFAULT_MAX_CONCURRENT_SESSIONS};
 
 use crate::support::gate::TcpGate;
 use crate::support::hub::{CommanderClient, HubServer};
@@ -21,8 +21,6 @@ use crate::support::worker::Worker;
 
 /// The Worker identity the Hub knows.
 pub const WORKER_NAME: &str = "work-e2e-01";
-/// The deterministic project id the harness adopts; see [`Stack::boot`].
-pub const PROJECT_ID: &str = "project-e2e-01";
 /// The Worker `Node Token` the Hub issues and the Worker is configured with.
 pub const NODE_TOKEN: &str = "node_e2e_01_8f2b6c41";
 
@@ -96,16 +94,18 @@ impl Stack {
             (200..300).contains(&status),
             "the project must bind to the Worker: {status} {project}"
         );
-        let created_id = project["project_id"]
+        let project_id = project["project_id"]
             .as_str()
             .expect("the project route answers an id")
             .to_string();
-        // The Hub mints `project_<16 hex>`, and the Worker's L1 `high_entropy_token` rule classifies
-        // that shape as a credential, so a real baseline upload of a real project id is refused (see
-        // the suite's report: a genuine M2/M4 contract gap). The harness adopts a deterministic,
-        // non-hex id so the rest of the suite exercises the workflow instead of this identifier
-        // shape. No dependent row exists yet, so the rename is safe.
-        let project_id = adopt_project_id(&db_path, &created_id, PROJECT_ID);
+        assert!(
+            project_id.starts_with("project_")
+                && project_id.len() == "project_".len() + 16
+                && project_id["project_".len()..]
+                    .chars()
+                    .all(|ch| ch.is_ascii_hexdigit()),
+            "the Hub must mint a real `project_<16 hex>` identifier, got `{project_id}`"
+        );
 
         Self {
             repo,
@@ -198,6 +198,15 @@ impl Stack {
 
     /// The Worker configuration for this stack.
     pub fn worker_config(&self) -> DaemonConfig {
+        let acceptance_cmds =
+            vec!["bash scripts/check.sh crates/delta/src/lib.rs delta_feature".to_string()];
+        let project = ProjectConfig {
+            project_id: self.project_id.clone(),
+            name: "panel-e2e".to_string(),
+            repo_root: self.repo.root().to_path_buf(),
+            target_branch: "main".to_string(),
+            acceptance_cmds: acceptance_cmds.clone(),
+        };
         DaemonConfig {
             hub_base_url: self.gate.base_url(),
             worker_id: self.hub.worker_id.clone(),
@@ -209,13 +218,16 @@ impl Stack {
             custom_ca_cert_path: Some(self.hub.ca_cert_path.clone()),
             ipc_port: 0,
             target_branch: "main".to_string(),
-            global_acceptance_cmds: vec![
-                "bash scripts/check.sh crates/delta/src/lib.rs delta_feature".to_string(),
-            ],
+            global_acceptance_cmds: acceptance_cmds,
+            projects: vec![project],
+            max_concurrent_sessions: DEFAULT_MAX_CONCURRENT_SESSIONS,
+            bridge_extension_path: None,
+            worker_config_path: None,
         }
     }
 
-    /// Start the Worker daemon; its startup baseline scan lands as the first Hub event.
+    /// Start the Worker daemon; its startup `ProjectSync` and baseline scan run inside
+    /// [`panel_worker::Daemon::run`].
     pub async fn start_worker(&mut self) {
         if self.worker.is_some() {
             return;
@@ -224,61 +236,12 @@ impl Stack {
         self.worker = Some(worker);
     }
 
-    /// Record every ticket of the frozen graph as one the requirement must land.
-    ///
-    /// The daemon writes one `<worktrees>/<project>/<brief>/expected/<ticket_id>` file per dispatched
-    /// ticket and offers the Stage 4 sign-off as soon as all of them have landed. A diamond is
-    /// dispatched one edge at a time, so on its own the daemon would consider the requirement
-    /// complete after its *root* ticket — offering a bundle for a requirement that still owes three
-    /// tickets. (The Hub refuses that bundle, but the refused event stays in its applied-event ledger
-    /// and is replayed — with its stale head and stale `ticket_reports` — the moment the last ticket
-    /// lands, so the sign-off would review the wrong commit. Reported as a Worker-side defect.)
-    ///
-    /// The suite therefore makes the expectation explicit up front, which is the same durable record
-    /// the dispatch stream writes, and the real `stage4_accept` then runs once, on a complete
-    /// requirement. `GLOSSARY.md` §"Expected Ticket Set" names this as the term's one non-dispatch
-    /// writer, and `docs/adr/0007-…` (Addendum) records why the marker must not be armed by a partial
-    /// set.
-    pub fn expect_tickets(&self, brief_id: &str, ticket_ids: &[&str]) -> PathBuf {
-        let dir = self
-            .worker()
-            .worktrees_dir()
-            .join(&self.project_id)
-            .join(brief_id)
-            .join("expected");
-        std::fs::create_dir_all(&dir).expect("expected-ticket directory");
-        for ticket_id in ticket_ids {
-            std::fs::write(dir.join(ticket_id), ticket_id).expect("expected-ticket record");
-        }
-        dir
-    }
-
     /// The running Worker, panicking when the scenario forgot to start it.
     pub fn worker(&self) -> &Worker {
         self.worker
             .as_ref()
             .expect("the scenario must start the Worker first")
     }
-}
-
-/// Rename the freshly created project row to `wanted`, returning the id in use.
-///
-/// This is the harness's one direct *write* past the Hub's HTTP surface (deviation 7 records the one
-/// direct read), and it is forced: no route renames a project, and the Hub's minted `project_<16 hex>`
-/// shape trips the Worker's L1 `high_entropy_token` rule (Finding 2). Recorded as deviation 2 of
-/// `tests/e2e/README.md`.
-fn adopt_project_id(db_path: &Path, created: &str, wanted: &str) -> String {
-    let connection = rusqlite::Connection::open(db_path).expect("open the Hub database");
-    connection
-        .busy_timeout(Duration::from_secs(10))
-        .expect("set a busy timeout");
-    connection
-        .execute(
-            "UPDATE projects SET project_id = ?1 WHERE project_id = ?2",
-            rusqlite::params![wanted, created],
-        )
-        .expect("adopt the deterministic project id");
-    wanted.to_string()
 }
 
 /// Poll `check` until it is true, or panic with `what` after `timeout`.

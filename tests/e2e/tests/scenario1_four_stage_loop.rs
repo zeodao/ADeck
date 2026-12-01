@@ -151,11 +151,6 @@ async fn freeze_the_brief(stack: &Stack, head: &str) {
         json!(false),
         "Scenario 1 is the standard dual-proposal path"
     );
-    // The expected-ticket set is written the moment the requirement exists, not after the spec gate
-    // resolves. The gate resolve dispatches `T1` in the same gesture, and `Stage4` is offered as soon
-    // as every ticket the Worker has been *told* to expect has landed — so a set written afterwards
-    // would race the first landing and could arm the offer on a partial set (ADR-0007 Addendum).
-    stack.expect_tickets(BRIEF_ID, &["T1", "T2", "T3", "T4"]);
 }
 
 /// Step 3: the snapshot Stage 2.1 ran in — detached, read-only, outside the repository, and isolated
@@ -555,4 +550,36 @@ async fn assert_sanitized_bundle_and_sign_off(stack: &Stack, integration_head: &
         4,
         "the frozen diamond instantiated four tickets"
     );
+
+    // Ack-only retirement proof (Finding 1): `FinalizeAcceptance` produces zero `WorkerEvent`s on
+    // success, so `Daemon::run`'s `HubLink::flush_loop` must flush an ack-only batch (`events: []`,
+    // non-empty `ack_cmd_ids`) and leave zero unacked outbox rows on the Hub.
+    wait_for(
+        "an ack-only batch to retire FinalizeAcceptance cleanly",
+        STEP_TIMEOUT,
+        || async {
+            let unacked = stack
+                .hub
+                .db
+                .unacked_outbox_commands(&stack.hub.worker_id)
+                .await
+                .expect("read unacked outbox commands");
+            if !unacked.is_empty() {
+                return false;
+            }
+            stack
+                .hub
+                .tap
+                .bodies_for("/api/v1/worker/events")
+                .iter()
+                .filter_map(|body| serde_json::from_str::<serde_json::Value>(body).ok())
+                .any(|batch| {
+                    batch["events"].as_array().is_some_and(Vec::is_empty)
+                        && batch["ack_cmd_ids"]
+                            .as_array()
+                            .is_some_and(|acks| !acks.is_empty())
+                })
+        },
+    )
+    .await;
 }

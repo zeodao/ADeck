@@ -37,10 +37,11 @@ use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
 
 use panel_protocol::{
-    AcceptanceFinalizeFailedEvent, ActiveSessionReport, AgentRunState, AttentionResolution,
-    FinalizeAcceptanceCommand, HubCommand, HubCommandEnvelope, ProjectSyncEvent, ProposalBody,
-    ReconcileDirective, RepoBaselineFacts, RequirementBrief, SessionScope, Stage2FailedEvent,
-    Stage2SubState, TicketFailedEvent, WorkerEvent, WorkerProjectDescriptor, WslMountWarningEvent,
+    AcceptanceFinalizeFailedEvent, ActiveSessionReport, AgentHeartbeatEvent, AgentRunState,
+    AttentionResolution, FinalizeAcceptanceCommand, HubCommand, HubCommandEnvelope,
+    ProjectSyncEvent, ProposalBody, ReconcileDirective, RepoBaselineFacts, RequirementBrief,
+    SessionEndedEvent, SessionScope, Stage2FailedEvent, Stage2SubState, TicketFailedEvent,
+    WorkerEvent, WorkerProjectDescriptor, WslMountWarningEvent,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, mpsc, Semaphore};
@@ -1347,17 +1348,55 @@ impl Drop for LiveSessionGuard {
 }
 
 /// RAII guard held by every spawned Stage 2 / Stage 3 daemon task so both `SessionRegistry` and
-/// `HubLink::untrack_session` are cleaned up on normal exit, error, panic, or task abort.
+/// `HubLink::untrack_session` are cleaned up on normal exit, error, panic, or task abort — and so
+/// the Hub receives `WorkerEvent::SessionEnded` matching the start heartbeat.
 struct SessionCleanupGuard {
     session_id: String,
     sessions: Arc<SessionRegistry>,
     link: Arc<HubLink>,
+    heartbeat_emitted: bool,
+    final_state: AgentRunState,
+}
+
+impl SessionCleanupGuard {
+    fn new(session_id: String, sessions: Arc<SessionRegistry>, link: Arc<HubLink>) -> Self {
+        Self {
+            session_id,
+            sessions,
+            link,
+            heartbeat_emitted: false,
+            final_state: AgentRunState::Aborted,
+        }
+    }
+
+    fn emit_running_heartbeat(&mut self) {
+        self.heartbeat_emitted = true;
+        let _ = self
+            .link
+            .enqueue(WorkerEvent::AgentHeartbeat(AgentHeartbeatEvent {
+                session_id: self.session_id.clone(),
+                managed: true,
+                state: AgentRunState::Running,
+                active_tool: None,
+                cwd: None,
+                reported_at_ms: now_unix_millis(),
+            }));
+    }
 }
 
 impl Drop for SessionCleanupGuard {
     fn drop(&mut self) {
         self.sessions.forget(&self.session_id);
         self.link.untrack_session(&self.session_id);
+        if self.heartbeat_emitted {
+            let _ = self
+                .link
+                .enqueue(WorkerEvent::SessionEnded(SessionEndedEvent {
+                    session_id: self.session_id.clone(),
+                    managed: true,
+                    final_state: self.final_state,
+                }));
+        }
     }
 }
 
@@ -2438,16 +2477,14 @@ impl Daemon {
         link.track_session(report);
 
         let handle = tokio::spawn(async move {
-            let _cleanup = SessionCleanupGuard {
-                session_id: tracked.clone(),
-                sessions,
-                link,
-            };
+            let mut cleanup = SessionCleanupGuard::new(tracked.clone(), sessions, link);
             let Ok(_permit) = semaphore.acquire_owned().await else {
                 return;
             };
+            cleanup.emit_running_heartbeat();
             match runner.run(request).await {
                 Ok(outcome) => {
+                    cleanup.final_state = AgentRunState::Completed;
                     if let Some(failure) = outcome.snapshot_teardown_failure {
                         eprintln!(
                             "panel-worker: Stage 2 session {} completed but its snapshot leaked: {failure}",
@@ -2456,7 +2493,10 @@ impl Daemon {
                     }
                 }
                 // The runner has already queued `Stage2Failed`; the error only needs to reach the log.
-                Err(error) => eprintln!("panel-worker: Stage 2 session {tracked} failed: {error}"),
+                Err(error) => {
+                    cleanup.final_state = AgentRunState::Failed;
+                    eprintln!("panel-worker: Stage 2 session {tracked} failed: {error}");
+                }
             }
         });
         if !self.sessions.try_track(session_id.clone(), handle) {
@@ -2502,15 +2542,14 @@ impl Daemon {
         link.track_session(report);
 
         let handle = tokio::spawn(async move {
-            let _cleanup = SessionCleanupGuard {
-                session_id: tracked.clone(),
-                sessions,
-                link: Arc::clone(&link),
-            };
+            let mut cleanup =
+                SessionCleanupGuard::new(tracked.clone(), sessions, Arc::clone(&link));
             let Ok(_permit) = semaphore.acquire_owned().await else {
                 return;
             };
+            cleanup.emit_running_heartbeat();
             if let Err(error) = verify.start_stage3(&stage3).await {
+                cleanup.final_state = AgentRunState::Failed;
                 eprintln!(
                     "panel-worker: could not open the integration branch for {}: {error}",
                     stage3.brief_id
@@ -2530,6 +2569,7 @@ impl Daemon {
                 .await
             {
                 Ok(landed) => {
+                    cleanup.final_state = AgentRunState::Completed;
                     if let Some(failure) = landed.worktree_teardown_failure {
                         eprintln!(
                             "panel-worker: ticket {} landed but its worktree leaked: {failure}",
@@ -2556,7 +2596,10 @@ impl Daemon {
                     }
                 }
                 // `run_ticket` already queued `TicketFailed` for both budget and non-budget errors.
-                Err(error) => eprintln!("panel-worker: ticket session {tracked} failed: {error}"),
+                Err(error) => {
+                    cleanup.final_state = AgentRunState::Failed;
+                    eprintln!("panel-worker: ticket session {tracked} failed: {error}");
+                }
             }
         });
         if !self.sessions.try_track(session_id.clone(), handle) {

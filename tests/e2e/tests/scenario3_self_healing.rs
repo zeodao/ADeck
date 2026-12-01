@@ -143,10 +143,6 @@ async fn both_phases_self_heal_without_a_human_decision() {
         "freezing the brief must succeed: {status} {created}"
     );
 
-    // The expected-ticket set is written the moment the requirement exists: the gate resolve below
-    // dispatches `T1` in the same gesture, so a set written afterwards would race the first landing
-    // (ADR-0007 Addendum).
-    stack.expect_tickets(BRIEF_ID, &["T1", "T2", "T3", "T4"]);
     wait_for("the Stage 2 spec gate", STEP_TIMEOUT, || async {
         !open_cards_of_kind(&stack, "stage2_spec_gate")
             .await
@@ -345,7 +341,7 @@ async fn part_b_the_conflict_self_heals(stack: &Stack) {
         )
         .expect("the verifier's link starts"),
     );
-    let ipc = stack.worker().daemon().ipc();
+    let worker = stack.worker();
     let verifier = VerifyLoop::new(
         worktrees.clone(),
         Arc::new(PiDriver::new()),
@@ -355,8 +351,8 @@ async fn part_b_the_conflict_self_heals(stack: &Stack) {
             stack.repo.temp_dir(),
         )),
         AgentSpawnDefaults {
-            ipc_url: ipc.base_url(),
-            ipc_token: ipc.token().to_string(),
+            ipc_url: worker.ipc_base_url().to_string(),
+            ipc_token: worker.ipc_token().to_string(),
             pi_binary_path: Stack::pi_binary(),
         },
     );

@@ -394,6 +394,8 @@ pub use panel_protocol::wire::EventsAccepted;
 pub struct FlushedBatch {
     /// The events in the batch, ascending by `seq_id`.
     pub events: Vec<WorkerEventEnvelope>,
+    /// The `cmd_id`s retired in the batch.
+    pub acked_cmd_ids: Vec<String>,
     /// The Hub's new `last_ack_seq_id` after applying the batch.
     pub last_accepted_seq_id: u64,
 }
@@ -1058,6 +1060,7 @@ impl HubLink {
 
         Ok(Some(FlushedBatch {
             events: batch.events,
+            acked_cmd_ids: batch.ack_cmd_ids,
             last_accepted_seq_id: ack.last_accepted_seq_id,
         }))
     }
@@ -1090,7 +1093,7 @@ impl HubLink {
     pub async fn reconnect(&self) -> Result<ReconcileOutcome, HubLinkError> {
         self.set_state(HubLinkState::Connecting);
 
-        let directive = match self.reconcile().await {
+        let mut directive = match self.reconcile().await {
             Ok(directive) => directive,
             Err(error) => {
                 self.set_state(HubLinkState::BackoffRetry { attempt: 0 });
@@ -1099,6 +1102,7 @@ impl HubLink {
         };
 
         let mut flushed = Vec::new();
+        let mut acked_during_drain = std::collections::HashSet::new();
         let mut last_accepted_seq_id: Option<u64> = None;
         let mut batches = 0usize;
         loop {
@@ -1106,9 +1110,13 @@ impl HubLink {
                 Ok(Some(batch)) => {
                     batches += 1;
                     let accepted = batch.last_accepted_seq_id;
+                    let has_events = !batch.events.is_empty();
                     // A Hub that answers without retiring any event would make this loop re-post
-                    // the same batch forever, so a non-advancing ack ends the drain instead.
-                    if last_accepted_seq_id.is_some_and(|previous| accepted <= previous)
+                    // the same batch forever, so a non-advancing ack ends the drain instead. An
+                    // ack-only batch intentionally carries zero events, so `last_accepted_seq_id`
+                    // does not advance for it.
+                    if (has_events
+                        && last_accepted_seq_id.is_some_and(|previous| accepted <= previous))
                         || batches >= MAX_RECONNECT_DRAIN_BATCHES
                     {
                         self.set_state(HubLinkState::BackoffRetry { attempt: 0 });
@@ -1116,7 +1124,10 @@ impl HubLink {
                             last_accepted_seq_id: accepted,
                         });
                     }
-                    last_accepted_seq_id = Some(accepted);
+                    if has_events || last_accepted_seq_id.is_none() {
+                        last_accepted_seq_id = Some(accepted);
+                    }
+                    acked_during_drain.extend(batch.acked_cmd_ids);
                     flushed.extend(batch.events);
                 }
                 Ok(None) => break,
@@ -1125,6 +1136,14 @@ impl HubLink {
                     return Err(error);
                 }
             }
+        }
+
+        // Any directive whose acknowledgement was just delivered during the reconnect drain has
+        // already been retired on the Hub and executed locally before the outage; do not re-run it.
+        if !acked_during_drain.is_empty() {
+            directive
+                .reenqueue_commands
+                .retain(|envelope| !acked_during_drain.contains(&envelope.cmd_id));
         }
 
         self.set_state(HubLinkState::Active);

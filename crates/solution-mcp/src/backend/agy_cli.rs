@@ -1009,7 +1009,11 @@ mod tests {
 
         let body: ProposalBody = serde_json::from_str(&raw).expect("valid ProposalBody");
         assert_eq!(body, sample_proposal());
-        assert_eq!(stub.calls(), 1, "accepted on the first attempt without retry");
+        assert_eq!(
+            stub.calls(),
+            1,
+            "accepted on the first attempt without retry"
+        );
     }
 
     #[tokio::test]

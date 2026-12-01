@@ -37,13 +37,9 @@ pub const SCRIPT_FILE_NAME: &str = "pi-script.json";
 /// mis-sequenced round fails on an assertion instead of looking like an agent that said nothing.
 pub const STATE_DIR_ENV: &str = "PANEL_E2E_DIR";
 
-/// Everything one end-to-end run tells the stand-in agent.
+/// Per-brief Stage 2 + Stage 3 behaviour for multi-brief scenarios.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct PiScript {
-    /// The bound repository's absolute path (the developer's main working tree).
-    pub repo_root: PathBuf,
-    /// The requirement every submission names.
-    pub brief_id: String,
+pub struct BriefScript {
     /// The commit the Stage 2 snapshot is detached at.
     pub head_commit_sha: String,
     /// The integration branch a conflicted Phase B must absorb.
@@ -54,12 +50,34 @@ pub struct PiScript {
     pub compare: CompareScript,
     /// Per-ticket Stage 3 behaviour, keyed by ticket id.
     pub tickets: std::collections::BTreeMap<String, TicketScript>,
+}
+
+/// Everything one end-to-end run tells the stand-in agent.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PiScript {
+    /// The bound repository's absolute path (the developer's main working tree).
+    pub repo_root: PathBuf,
+    /// The requirement every submission names (single-brief default).
+    pub brief_id: String,
+    /// The commit the Stage 2 snapshot is detached at (single-brief default).
+    pub head_commit_sha: String,
+    /// The integration branch a conflicted Phase B must absorb (single-brief default).
+    pub integration_branch: String,
+    /// Stage 2.1 behaviour (single-brief default).
+    pub explore: ExploreScript,
+    /// Stage 2.3 behaviour (single-brief default).
+    pub compare: CompareScript,
+    /// Per-ticket Stage 3 behaviour, keyed by ticket id (single-brief default).
+    pub tickets: std::collections::BTreeMap<String, TicketScript>,
+    /// Optional per-brief overrides keyed by `brief_id` (used by concurrent multi-brief scenarios).
+    #[serde(default)]
+    pub briefs: std::collections::BTreeMap<String, BriefScript>,
     /// The TypeScript entry point the child runs to submit Stage 2 through the real L1 bridge
     /// (`packages/pi-panel-bridge`), rather than posting the IPC envelope itself.
     #[serde(default)]
     pub bridge_cli: Option<PathBuf>,
     /// The TypeScript entry point the child runs to ask the same extension's `tool_call` hook for a
-    /// verdict on a write, before it touches an out-of-bounds path.
+    /// verdict on a write or shell call.
     #[serde(default)]
     pub gate_cli: Option<PathBuf>,
 }
@@ -198,6 +216,15 @@ pub struct TicketScript {
     /// has to catch — the second, independent half of the boundary.
     #[serde(default)]
     pub unhooked_writes: Vec<(String, String)>,
+    /// High-risk shell commands the initial turn puts to the real L1 `tool_call` hook
+    /// (`toolName: "bash"`), exercising blocking Tier 2 approval (`POST /ipc/v1/tier2/gate-check`).
+    #[serde(default)]
+    pub tier2_commands: Vec<String>,
+    /// When true, the initial turn waits mid-turn for a live `streamingBehavior: "steer"` prompt
+    /// delivered on stdin via `HubCommand::InjectFeedback`, records it in `state/steers/`, and
+    /// then completes the turn in the same live process.
+    #[serde(default)]
+    pub await_steer_feedback: bool,
 }
 
 /// Which verification phase a scripted repair answers.
@@ -278,6 +305,22 @@ pub struct GateProbeRecord {
     pub reason: String,
     /// Whether the child wrote the file anyway (it must not, when `blocked`).
     pub written: bool,
+    /// How long the hook call took in milliseconds (useful for asserting in-place blocking waits).
+    #[serde(default)]
+    pub elapsed_ms: u64,
+}
+
+/// One live `streamingBehavior: "steer"` feedback prompt received mid-turn on stdin.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SteerRecord {
+    /// The `PANEL_SESSION_ID` that received the steer prompt.
+    pub session_id: String,
+    /// The ticket the session was implementing, when ticket-scoped.
+    pub ticket_id: Option<String>,
+    /// The `streamingBehavior` field carried on the JSONL command.
+    pub streaming_behavior: String,
+    /// The Commander's message text.
+    pub message: String,
 }
 
 /// The read-only snapshot facts the child observed from *inside* the snapshot.

@@ -7,15 +7,18 @@
  * exactly as the Rust leg scripts the *agent*: it uploads the same `WorkerEvent`s through the same
  * bearer-authenticated routes, so what the console sees is what a Hub with a live Worker publishes.
  *
- * Covered here:
+ * Covered here, live in **one uninterrupted SSE session** (no forced reconnect until the final
+ * healing check):
  *
+ * * the Stage 1 `baseline_scanned` frame lands on the project;
  * * the Attention Inbox arrives ranked by `priority_score` and its cards leave the store on the
- *   Hub's own `attention_card_resolved` frame;
+ *   Hub's own `attention_card_resolved` frame — including the `FreezeSpec` spec gate;
  * * the Spec Studio's mandatory `open_questions` gate and the frozen ticket DAG are what the
  *   Hub's read model returns, so "approve" is gated by real data rather than a fixture;
+ * * Stage 3 ticket progression, including a Phase A repair that advances `retry_count`;
  * * the sign-off stage sees the `Stage4SignOff` card and the persisted, sanitized
  *   `AcceptanceBundle` (ADR 0008: the console reads it over REST);
- * * a dropped stream re-reads the Hub's snapshot on reconnect and heals what it missed.
+ * * finally, a deliberately dropped stream re-reads the Hub's snapshot on reconnect.
  *
  * The requirement is `fast_track = true`, so Stage 2.2 has no external proposal to wait for: the
  * blind `solution-mcp` round — and the zero-`WorkerProposal` redline around it — is driven end to
@@ -268,6 +271,31 @@ describe("the console state store against a real Hub", () => {
     await store.connect();
     expect(store.getState().connection).toBe("live");
 
+    // -- Stage 1: the Worker's baseline reaches the store live ---------------
+    const baselineSha = "1".repeat(40);
+    expectStatus(
+      await uploadEvents([
+        {
+          type: "baseline_scanned",
+          data: {
+            facts: {
+              project_id: projectId,
+              head_commit_sha: baselineSha,
+              tech_stack: ["rust"],
+              module_topology: [
+                { path: "<REPO_ROOT>/crates/alpha", summary: "alpha module", depends_on: [] },
+              ],
+              build_and_test_cmds: ["cargo test"],
+              scanned_at_ms: 1_732_000_000_000,
+            },
+          },
+        },
+      ]),
+    );
+    await waitFor(
+      () => store.getState().projectsById[projectId]?.baseline_commit_sha === baselineSha,
+      "the Stage 1 baseline frame",
+    );
     // -- Stage 1/2: the brief, and the fast-track comparison -----------------
     const headCommitSha = "0".repeat(40);
     await client.createBrief(projectId, {
@@ -329,21 +357,23 @@ describe("the console state store against a real Hub", () => {
     expect(resolved.dispatched_ticket_ids.length).toBeGreaterThan(0);
     expect((await client.inbox()).cards).toEqual([]);
 
-    // The Hub closes the gate in the database but publishes no `attention_card_resolved` frame for
-    // the freeze route (it publishes the stage change and the ticket frames instead), so the store
-    // converges through its documented healing path — the reconnect snapshot read — rather than
-    // through a frame that never arrives. Reported as a Hub-side gap in the suite's findings.
-    store.disconnect();
-    await store.connect();
-    expect(store.getState().attentionCardsById[gate.card_id]).toBeUndefined();
+    // The freeze route publishes `attention_card_resolved` for the gate, so the card leaves the store
+    // live — one uninterrupted SSE session, no reconnect snapshot.
+    await waitFor(
+      () => store.getState().attentionCardsById[gate.card_id] === undefined,
+      "the spec gate's attention_card_resolved frame",
+    );
+    expect(store.getState().connection).toBe("live");
     const round = store.getState().roundsByBriefId[BRIEF_ID];
     const questions = round?.comparison_report?.open_questions ?? [];
     expect(questions.some((question) => question.mandatory)).toBe(true);
     expect(round?.comparison_report?.execution_plan.tickets.length).toBe(2);
 
-    // -- Stage 3: the frozen tickets are on the board -----------------------
-    store.disconnect();
-    await store.connect();
+    // -- Stage 3: the frozen tickets arrive on the board as live frames -----
+    await waitFor(
+      () => Object.keys(store.getState().ticketsByBriefId[BRIEF_ID] ?? {}).length === 2,
+      "the frozen tickets' live frames",
+    );
     const board = store.getState().ticketsByBriefId[BRIEF_ID] ?? {};
     expect(Object.keys(board).sort()).toEqual(["T1", "T2"]);
     expect(board.T1?.status).toBe("ready");
@@ -366,6 +396,41 @@ describe("the console state store against a real Hub", () => {
     await waitFor(
       () => store.getState().ticketsByBriefId[BRIEF_ID]?.T1?.status === "running",
       "T1 moved to running",
+    );
+
+    // -- Stage 3: a Phase A repair advances `retry_count` live ---------------
+    expectStatus(
+      await uploadEvents([
+        {
+          type: "ticket_status_changed",
+          data: {
+            brief_id: BRIEF_ID,
+            ticket_id: "T1",
+            from: "running",
+            to: "verifying_ticket",
+            verify_report: null,
+            repair_count: null,
+          },
+        },
+        {
+          type: "ticket_status_changed",
+          data: {
+            brief_id: BRIEF_ID,
+            ticket_id: "T1",
+            from: "verifying_ticket",
+            to: "running",
+            verify_report: { ...verifyReport("T1", "phase_a"), passed: false },
+            repair_count: 1,
+          },
+        },
+      ]),
+    );
+    await waitFor(
+      () => {
+        const ticket = store.getState().ticketsByBriefId[BRIEF_ID]?.T1;
+        return ticket?.status === "running" && ticket.retry_count === 1;
+      },
+      "T1's Phase A repair (retry_count = 1)",
     );
 
     // -- Stage 4: the bundle, then the sign-off card ------------------------
@@ -456,6 +521,12 @@ describe("the console state store against a real Hub", () => {
     await openSecondRequirement();
     await waitForCard(store, "stage2_spec_gate");
     const signoff = await waitForCard(store, "stage4_sign_off");
+    // Stage 4 reaches the store live: the brief advanced to `accept` without a reconnect.
+    expect(store.getState().connection).toBe("live");
+    await waitFor(
+      () => store.getState().projectsById[projectId]?.current_stage === "accept",
+      "the project_stage_changed → accept frame",
+    );
     const hubCards = (await client.inbox()).cards;
     expect(hubCards.map((card) => card.kind).sort()).toEqual(["stage2_spec_gate", "stage4_sign_off"]);
     // The score carries a saturating wait-age term recomputed per request, so the two reads cannot

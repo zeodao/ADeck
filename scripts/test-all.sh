@@ -14,4 +14,5 @@ cargo test --workspace
 if command -v pnpm >/dev/null 2>&1 && [ -f pnpm-workspace.yaml ]; then
   pnpm -r --if-present run typecheck
   pnpm -r --if-present run test
+  pnpm --filter panel-web build
 fi

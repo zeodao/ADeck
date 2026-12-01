@@ -31,7 +31,7 @@ pub struct McpStand {
     pub token: String,
     /// Every request this server received.
     pub tap: Tap,
-    /// The controlled runner's call log, so the harness can see how often it was asked.
+    /// The controlled runner's call log, when started with [`Self::start`].
     pub backend: Arc<MockSolutionBackend>,
     accept: JoinHandle<()>,
 }
@@ -39,19 +39,34 @@ pub struct McpStand {
 impl McpStand {
     /// Serve the MCP endpoint with `proposal` as the controlled runner's output.
     pub async fn start(proposal: ProposalBody) -> Self {
-        let token = "mcp_live_e2e_5c1f7a9d".to_string();
-        let mut tokens = TokenRegistry::new();
-        tokens.register(McpTokenConfig::from_plaintext("hub-e2e", &token, 4));
         let backend = Arc::new(MockSolutionBackend::with_proposal(
             MockMode::Valid,
             proposal,
         ));
+        Self::start_with_custom_backend(
+            Arc::clone(&backend) as Arc<dyn solution_mcp::SolutionBackend>,
+            backend,
+        )
+        .await
+    }
+
+    /// Serve the MCP endpoint backed by any [`solution_mcp::SolutionBackend`] implementation
+    /// (for scenarios that inject per-brief failures or drive the real `AgyCliBackend`).
+    pub async fn start_with_backend(backend: Arc<dyn solution_mcp::SolutionBackend>) -> Self {
+        let placeholder = Arc::new(MockSolutionBackend::new(MockMode::Valid));
+        Self::start_with_custom_backend(backend, placeholder).await
+    }
+
+    async fn start_with_custom_backend(
+        active_backend: Arc<dyn solution_mcp::SolutionBackend>,
+        mock_handle: Arc<MockSolutionBackend>,
+    ) -> Self {
+        let token = "mcp_live_e2e_5c1f7a9d".to_string();
+        let mut tokens = TokenRegistry::new();
+        tokens.register(McpTokenConfig::from_plaintext("hub-e2e", &token, 4));
         let server = McpServer::new(
             Arc::new(tokens),
-            Arc::new(JobManager::new(
-                Arc::clone(&backend) as Arc<dyn solution_mcp::SolutionBackend>,
-                Duration::from_secs(30),
-            )),
+            Arc::new(JobManager::new(active_backend, Duration::from_secs(30))),
         );
 
         let tap = Tap::new();
@@ -72,7 +87,7 @@ impl McpStand {
             url: format!("http://{addr}/mcp"),
             token,
             tap,
-            backend,
+            backend: mock_handle,
             accept,
         }
     }
