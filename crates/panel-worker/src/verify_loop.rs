@@ -92,15 +92,17 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use panel_protocol::{
-    AcceptanceBundle, AcceptanceBundleReadyEvent, AttentionResolution, ContractChange,
-    ContractDiffSummary, FileDiffSummary, FinalizeAcceptanceCommand, FinalizeAcceptanceMode,
-    TicketFailedEvent, TicketSpec, TicketStatus, TicketStatusChangedEvent, TicketSucceededEvent,
-    VerifyCmdResult, VerifyPhase, VerifyReport, WorkerEvent, WorkerEventEnvelope,
+    AcceptanceBundle, AcceptanceBundleReadyEvent, AcceptanceFinalizeFailedEvent,
+    AttentionResolution, ContractChange, ContractDiffSummary, FileDiffSummary,
+    FinalizeAcceptanceCommand, FinalizeAcceptanceMode, TicketFailedEvent, TicketSpec, TicketStatus,
+    TicketStatusChangedEvent, TicketSucceededEvent, VerifyCmdResult, VerifyPhase, VerifyReport,
+    WorkerEvent, WorkerEventEnvelope,
 };
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 use tokio::sync::{broadcast, OwnedMutexGuard};
 
+use crate::daemon::{LiveSessionGuard, SessionRegistry};
 use crate::drivers::{
     AgentDriver, AgentSessionProfile, AgentTelemetryEvent, DriverError, ManagedAgentSession,
     SpawnConfig,
@@ -141,6 +143,9 @@ pub const LOG_TAIL_MAX_BYTES: usize = 4096;
 /// Directory-name suffix of the Stage 4 acceptance checkout beside the ticket worktrees.
 pub const ACCEPTANCE_CHECKOUT_SUFFIX: &str = "acceptance";
 
+/// Directory-name suffix of the Stage 4 finalize-merge temporary checkout beside the ticket worktrees.
+pub const FINALIZE_CHECKOUT_SUFFIX: &str = "finalize";
+
 /// The process exit code reported for a `verify_cmds` entry that hit [`VerifyLoop::verify_cmd_timeout`].
 ///
 /// `124` is what GNU `timeout` uses, so a report cannot be mistaken for a command that ran and
@@ -150,12 +155,14 @@ pub const TIMEOUT_EXIT_CODE: i32 = 124;
 /// The identity the daemon commits with when it captures an agent's uncommitted work.
 ///
 /// A ticket worktree belongs to `panel-worker`, not to the developer, and a host whose Git has no
-/// `user.email` configured must not turn "the agent forgot to commit" into a failed ticket.
+/// `user.email` configured must not turn "the agent forgot to commit" into a failed ticket. Uses
+/// `.invalid` (RFC 2606) rather than `.local` so a commit author line never trips the sanitizer's
+/// L2 private-network rule.
 const DAEMON_GIT_IDENTITY: [&str; 4] = [
     "-c",
     "user.name=panel-worker",
     "-c",
-    "user.email=panel-worker@panel.local",
+    "user.email=panel-worker@panel.invalid",
 ];
 
 // ---------------------------------------------------------------------------
@@ -284,6 +291,23 @@ pub enum VerifyLoopError {
         target_head: String,
         /// The accepted integration commit.
         integration_commit_sha: String,
+    },
+    /// Merging the signed-off integration commit into `target_branch` hit a Git merge conflict.
+    ///
+    /// The merge was aborted cleanly, `target_branch` was left untouched, and
+    /// `WorkerEvent::AcceptanceFinalizeFailed` has already been queued for the Hub.
+    #[error("merging {integration_commit_sha} into {target_branch} at {target_head} conflicted: {reason}")]
+    MergeConflict {
+        /// The local branch that was left untouched.
+        target_branch: String,
+        /// Its unchanged head commit.
+        target_head: String,
+        /// The accepted integration commit that could not merge cleanly.
+        integration_commit_sha: String,
+        /// Conflicted repository-relative paths.
+        files: Vec<String>,
+        /// Sanitized diagnostic queued in `AcceptanceFinalizeFailed`.
+        reason: String,
     },
     /// `TagArchive` would have overwritten an existing tag.
     #[error("tag {tag} already exists; refusing to move it")]
@@ -855,12 +879,8 @@ enum PhaseAVerdict {
 /// released.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PhaseBOutcome {
-    /// The integration pointer advanced; the outcome carries the worktree teardown result.
-    Succeeded {
-        integration_commit_sha: String,
-        report: VerifyReport,
-        worktree_teardown_failure: Option<String>,
-    },
+    /// The integration pointer advanced, the ledger persisted, and the success events were queued.
+    Succeeded(Box<TicketVerification>),
     /// The integration head could not be merged; the dirty merge state was aborted.
     MergeConflict {
         integration_head_sha: String,
@@ -922,7 +942,10 @@ pub struct VerifyLoop {
     outbound: Arc<dyn OutboundEventSink>,
     sanitizer: Sanitizer,
     agent: AgentSpawnDefaults,
+    extension_paths: Vec<PathBuf>,
     merge_lock: IntegrationMergeLock,
+    acceptance_lock: IntegrationMergeLock,
+    sessions: Option<Arc<SessionRegistry>>,
     progress: Mutex<HashMap<String, BriefProgress>>,
     agent_turn_timeout: Duration,
     verify_cmd_timeout: Duration,
@@ -948,7 +971,10 @@ impl VerifyLoop {
             outbound,
             sanitizer,
             agent,
+            extension_paths: Vec::new(),
             merge_lock: IntegrationMergeLock::new(),
+            acceptance_lock: IntegrationMergeLock::new(),
+            sessions: None,
             progress: Mutex::new(HashMap::new()),
             agent_turn_timeout: DEFAULT_AGENT_TURN_TIMEOUT,
             verify_cmd_timeout: DEFAULT_VERIFY_CMD_TIMEOUT,
@@ -960,6 +986,19 @@ impl VerifyLoop {
     /// against the same requirement.
     pub fn with_integration_merge_lock(mut self, merge_lock: IntegrationMergeLock) -> Self {
         self.merge_lock = merge_lock;
+        self
+    }
+
+    /// Load these L1 extensions (`--extension <path>`) in every Stage 3 session.
+    pub fn with_extension_paths(mut self, extension_paths: Vec<PathBuf>) -> Self {
+        self.extension_paths = extension_paths;
+        self
+    }
+
+    /// Attach live Stage 3 session handles to `sessions` so `HubCommand::InjectFeedback` can steer
+    /// them directly via `RpcCommand::feedback`.
+    pub fn with_session_registry(mut self, sessions: Arc<SessionRegistry>) -> Self {
+        self.sessions = Some(sessions);
         self
     }
 
@@ -1092,6 +1131,23 @@ impl VerifyLoop {
         Ok(path)
     }
 
+    /// Record every non-empty ticket id in `ticket_ids` as expected for `brief_id`.
+    pub fn record_expected_tickets(
+        &self,
+        project_id: &str,
+        brief_id: &str,
+        ticket_ids: &[String],
+    ) -> Result<(), VerifyLoopError> {
+        for ticket_id in ticket_ids {
+            let trimmed = ticket_id.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            self.record_expected_ticket(project_id, brief_id, trimmed)?;
+        }
+        Ok(())
+    }
+
     /// Every ticket `brief_id` is expected to land, in ticket-id order.
     pub fn expected_ticket_ids(&self, project_id: &str, brief_id: &str) -> Vec<String> {
         let dir = self.expected_ticket_dir(project_id, brief_id);
@@ -1208,8 +1264,9 @@ impl VerifyLoop {
     /// "resume" means. `worktree_mgr::WorktreeManager::ensure_integration_branch` owns that rule, so
     /// the two entry points cannot disagree.
     ///
-    /// Starting Stage 3 also forgets any progress recorded for the requirement, because a new run
-    /// re-lands its tickets from scratch.
+    /// Unlike [`Self::restart_stage3`], this deliberately preserves any already-recorded in-memory
+    /// progress for the requirement, because concurrent tickets of one brief each call
+    /// `start_stage3` before opening their worktree and must not wipe an earlier ticket's reports.
     pub async fn start_stage3(
         &self,
         request: &Stage3Request,
@@ -1227,10 +1284,6 @@ impl VerifyLoop {
             .git()
             .run(&["rev-parse", &format!("refs/heads/{integration_branch}")])
             .await?;
-        self.progress
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&Self::progress_key(&request.project_id, &request.brief_id));
         Ok(Stage3Start {
             integration_branch,
             base_commit_sha: request.base_commit_sha.clone(),
@@ -1351,8 +1404,13 @@ impl VerifyLoop {
         &self,
         request: TicketRunRequest,
     ) -> Result<TicketVerification, VerifyLoopError> {
-        request.validate()?;
         let ticket = request.ticket.clone();
+        if let Err(error) = request.validate() {
+            if !ticket.ticket_id.trim().is_empty() {
+                let _ = self.emit_ticket_failed(&ticket.brief_id, &ticket.ticket_id, &error);
+            }
+            return Err(error);
+        }
 
         // A re-delivered `DispatchTicket` is answered from the durable ledger instead of being
         // implemented twice: the Hub hands a command out until its `cmd_id` is retired, and the
@@ -1369,7 +1427,7 @@ impl VerifyLoop {
                 ticket.ticket_id, landed.integration_commit_sha
             );
             self.emit(WorkerEvent::TicketSucceeded(TicketSucceededEvent {
-                brief_id: None,
+                brief_id: Some(ticket.brief_id.clone()),
                 ticket_id: ticket.ticket_id.clone(),
                 integration_commit_sha: landed.integration_commit_sha.clone(),
                 verify_report: landed.phase_b.clone(),
@@ -1377,20 +1435,37 @@ impl VerifyLoop {
             return Ok(landed);
         }
 
-        let expected_branch = self.worktrees.integration_branch(&ticket.brief_id)?;
+        let expected_branch = match self.worktrees.integration_branch(&ticket.brief_id) {
+            Ok(branch) => branch,
+            Err(error) => {
+                let error = VerifyLoopError::from(error);
+                let _ = self.emit_ticket_failed(&ticket.brief_id, &ticket.ticket_id, &error);
+                return Err(error);
+            }
+        };
         if !ticket.integration_branch.is_empty() && ticket.integration_branch != expected_branch {
-            return Err(VerifyLoopError::InvalidRequest(format!(
+            let error = VerifyLoopError::InvalidRequest(format!(
                 "ticket {} names integration branch {:?} but requirement {} owns {:?}",
                 ticket.ticket_id, ticket.integration_branch, ticket.brief_id, expected_branch
-            )));
+            ));
+            let _ = self.emit_ticket_failed(&ticket.brief_id, &ticket.ticket_id, &error);
+            return Err(error);
         }
 
         // AC 1: one isolated read-write worktree per dispatched ticket, cut from the integration
         // branch, at `<worktrees>/<project_id>/<brief_id>-<ticket_id>`.
-        let guard = self
+        let guard = match self
             .worktrees
             .create_ticket_worktree(&request.project_id, &ticket.brief_id, &ticket.ticket_id)
-            .await?;
+            .await
+        {
+            Ok(guard) => guard,
+            Err(error) => {
+                let error = VerifyLoopError::from(error);
+                let _ = self.emit_ticket_failed(&ticket.brief_id, &ticket.ticket_id, &error);
+                return Err(error);
+            }
+        };
         let worktree_path = guard.path().to_path_buf();
         let mut worktree = Some(guard);
 
@@ -1405,46 +1480,92 @@ impl VerifyLoop {
             ipc_url: self.agent.ipc_url.clone(),
             ipc_token: self.agent.ipc_token.clone(),
             pi_binary_path: self.agent.pi_binary_path.clone(),
-            // Ticket 26 added the L1 extension list and the brief scope to `SpawnConfig`; filling
-            // them from this module's own config is ticket 28's wiring, so they stay empty here.
-            extension_paths: Vec::new(),
-            brief_id: None,
+            extension_paths: self.extension_paths.clone(),
+            brief_id: Some(ticket.brief_id.clone()),
         };
-        let mut session = match self.driver.spawn(spawn_config).await {
-            Ok(session) => session,
+        let session = match self.driver.spawn(spawn_config).await {
+            Ok(session) => Arc::new(tokio::sync::Mutex::new(session)),
             Err(error) => {
                 // Nothing was implemented, so the worktree holds nothing worth keeping.
                 if let Some(guard) = worktree.take() {
                     let _ = guard.release().await;
                 }
-                return Err(error.into());
+                let error = VerifyLoopError::from(error);
+                let _ = self.emit_ticket_failed(&ticket.brief_id, &ticket.ticket_id, &error);
+                return Err(error);
             }
         };
+        let live_guard = self.sessions.as_ref().map(|registry| {
+            registry.attach_live_session(&session_id, Arc::clone(&session));
+            LiveSessionGuard::new(Arc::clone(registry), session_id.clone())
+        });
 
         // The dispatched ticket is `Running` before its agent works. That is the edge the Hub cannot
         // take for itself (see this method's docs): it is also what lets the Hub attribute a
         // `HumanDecisionRequested`/`Tier2ApprovalRequested` from this session to the ticket — it only
         // blocks a `Running` row — and accept every later status report of it.
-        self.transition(
+        if let Err(error) = self.transition(
+            &ticket.brief_id,
             &ticket.ticket_id,
             TicketStatus::Ready,
             TicketStatus::Running,
             None,
-        )?;
+        ) {
+            drop(live_guard);
+            let _ = session.lock().await.abort().await;
+            return Err(error);
+        }
 
+        let mut current_status = TicketStatus::Running;
         let outcome = self
             .drive_ticket(
                 &request,
                 &session_id,
                 &worktree_path,
-                &mut session,
+                &session,
                 &mut worktree,
+                &mut current_status,
             )
             .await;
-        // The session is over on every path: success, exhausted budget, driver failure. A session
-        // that outlived its ticket would keep editing a worktree nobody verifies.
-        let _ = session.abort().await;
+        // Detach before aborting so no late `InjectFeedback` races with teardown; the session is
+        // over on every path: success, exhausted budget, driver failure.
+        drop(live_guard);
+        let _ = session.lock().await.abort().await;
+
+        // Surface non-budget failures (`AgentCommandRejected`, `AgentTurnTimedOut`, driver/git/io
+        // errors) to the Hub as `TicketStatusChanged(-> Failed)` + `TicketFailed` instead of only
+        // returning an error for `eprintln!`. `RetryBudgetExhausted` already emitted both via
+        // `fail_ticket`, and `Outbound` means the event sink itself just failed.
+        if let Err(ref error) = outcome {
+            if !matches!(
+                error,
+                VerifyLoopError::RetryBudgetExhausted { .. } | VerifyLoopError::Outbound(_)
+            ) {
+                let _ = self.transition(
+                    &ticket.brief_id,
+                    &ticket.ticket_id,
+                    current_status,
+                    TicketStatus::Failed,
+                    None,
+                );
+                let _ = self.emit_ticket_failed(&ticket.brief_id, &ticket.ticket_id, error);
+            }
+        }
         outcome
+    }
+
+    fn emit_ticket_failed(
+        &self,
+        brief_id: &str,
+        ticket_id: &str,
+        error: &VerifyLoopError,
+    ) -> Result<WorkerEventEnvelope, VerifyLoopError> {
+        let reason = self.scrubbed_text(&error.to_string());
+        self.emit(WorkerEvent::TicketFailed(TicketFailedEvent {
+            brief_id: (!brief_id.trim().is_empty()).then(|| brief_id.to_string()),
+            ticket_id: ticket_id.to_string(),
+            reason,
+        }))
     }
 
     /// The Phase A → Phase B loop for one ticket, with the repair edges.
@@ -1453,8 +1574,9 @@ impl VerifyLoop {
         request: &TicketRunRequest,
         session_id: &str,
         worktree_path: &Path,
-        session: &mut Box<dyn ManagedAgentSession>,
+        session: &Arc<tokio::sync::Mutex<Box<dyn ManagedAgentSession>>>,
         worktree: &mut Option<TicketWorktreeGuard>,
+        status: &mut TicketStatus,
     ) -> Result<TicketVerification, VerifyLoopError> {
         let ticket = &request.ticket;
         let integration_branch = self.worktrees.integration_branch(&ticket.brief_id)?;
@@ -1467,9 +1589,6 @@ impl VerifyLoop {
         };
 
         let mut repairs: u32 = 0;
-        // The row is already `Running`: [`Self::run_ticket`] reported `Ready → Running` once this
-        // session came up, so the loop only walks the edges below it.
-        let mut status = TicketStatus::Running;
 
         let mut message = prompt;
         let mut kind = PromptKind::Initial;
@@ -1479,12 +1598,13 @@ impl VerifyLoop {
 
             // ---- Phase A -------------------------------------------------
             self.transition(
+                &ticket.brief_id,
                 &ticket.ticket_id,
-                status,
+                *status,
                 TicketStatus::VerifyingTicket,
                 None,
             )?;
-            status = TicketStatus::VerifyingTicket;
+            *status = TicketStatus::VerifyingTicket;
 
             let phase_a = self
                 .phase_a(worktree_path, ticket, &integration_branch)
@@ -1495,17 +1615,25 @@ impl VerifyLoop {
                     let diagnosis = self.phase_a_diagnosis(ticket, &failure);
                     if repairs >= budget {
                         return Err(self
-                            .fail_ticket(&ticket.ticket_id, status, repairs, diagnosis, None)
+                            .fail_ticket(
+                                &ticket.brief_id,
+                                &ticket.ticket_id,
+                                *status,
+                                repairs,
+                                diagnosis,
+                                None,
+                            )
                             .await);
                     }
                     repairs += 1;
                     self.transition_after_repair(
+                        &ticket.brief_id,
                         &ticket.ticket_id,
-                        status,
+                        *status,
                         TicketStatus::Running,
                         repairs,
                     )?;
-                    status = TicketStatus::Running;
+                    *status = TicketStatus::Running;
                     message = diagnosis;
                     kind = PromptKind::Feedback;
                     continue;
@@ -1514,12 +1642,13 @@ impl VerifyLoop {
 
             // ---- Phase B -------------------------------------------------
             self.transition(
+                &ticket.brief_id,
                 &ticket.ticket_id,
-                status,
+                *status,
                 TicketStatus::MergingIntegration,
                 Some(phase_a_report.clone()),
             )?;
-            status = TicketStatus::MergingIntegration;
+            *status = TicketStatus::MergingIntegration;
 
             match self
                 .phase_b(
@@ -1528,55 +1657,23 @@ impl VerifyLoop {
                     worktree_path,
                     &integration_branch,
                     worktree,
+                    &phase_a_report,
+                    repairs,
                 )
                 .await?
             {
-                PhaseBOutcome::Succeeded {
-                    integration_commit_sha,
-                    report,
-                    worktree_teardown_failure,
-                } => {
-                    self.transition(
-                        &ticket.ticket_id,
-                        status,
-                        TicketStatus::Succeeded,
-                        Some(report.clone()),
-                    )?;
-                    self.record_success(
-                        &request.project_id,
-                        &ticket.brief_id,
-                        &ticket.ticket_id,
-                        vec![phase_a_report.clone(), report.clone()],
-                    );
-                    let landed = TicketVerification {
-                        ticket_id: ticket.ticket_id.clone(),
-                        integration_commit_sha,
-                        phase_a: phase_a_report,
-                        phase_b: report,
-                        repair_attempts: repairs,
-                        worktree_path: worktree_path.to_path_buf(),
-                        worktree_teardown_failure,
-                    };
-                    // Durable before it is returned: Stage 4 must see this ticket even if the daemon
-                    // restarts between here and the sign-off, and the ledger is the only record the
-                    // next process can read.
-                    if let Err(error) =
-                        self.persist_landed_ticket(&request.project_id, &ticket.brief_id, &landed)
-                    {
-                        eprintln!(
-                            "panel-worker: ticket {} landed but its ledger record could not be                              written: {error}",
-                            landed.ticket_id
-                        );
-                    }
-                    return Ok(landed);
+                PhaseBOutcome::Succeeded(landed) => {
+                    *status = TicketStatus::Succeeded;
+                    return Ok(*landed);
                 }
                 failure => {
                     let diagnosis = self.phase_b_diagnosis(ticket, &integration_branch, &failure);
                     if repairs >= budget {
                         return Err(self
                             .fail_ticket(
+                                &ticket.brief_id,
                                 &ticket.ticket_id,
-                                status,
+                                *status,
                                 repairs,
                                 diagnosis,
                                 Some(phase_a_report),
@@ -1585,12 +1682,13 @@ impl VerifyLoop {
                     }
                     repairs += 1;
                     self.transition_after_repair(
+                        &ticket.brief_id,
                         &ticket.ticket_id,
-                        status,
+                        *status,
                         TicketStatus::Running,
                         repairs,
                     )?;
-                    status = TicketStatus::Running;
+                    *status = TicketStatus::Running;
                     message = diagnosis;
                     kind = PromptKind::Feedback;
                 }
@@ -1651,6 +1749,7 @@ impl VerifyLoop {
     /// has to repair against the merged tree, and rebuilding the same merge on the next pass would
     /// only redo work that already succeeded. A *conflicted* merge is the opposite case and is
     /// aborted, because a half-merged index is not a state anyone can repair from.
+    #[allow(clippy::too_many_arguments)]
     async fn phase_b(
         &self,
         project_id: &str,
@@ -1658,6 +1757,8 @@ impl VerifyLoop {
         worktree_path: &Path,
         integration_branch: &str,
         worktree: &mut Option<TicketWorktreeGuard>,
+        phase_a_report: &VerifyReport,
+        repairs: u32,
     ) -> Result<PhaseBOutcome, VerifyLoopError> {
         let git = self.git();
         let lock_key = IntegrationMergeLock::key(project_id, &ticket.brief_id);
@@ -1719,17 +1820,46 @@ impl VerifyLoop {
             Some(guard) => guard.release().await.err().map(|error| error.to_string()),
             None => None,
         };
-        self.emit(WorkerEvent::TicketSucceeded(TicketSucceededEvent {
-            brief_id: None,
+
+        let landed = TicketVerification {
             ticket_id: ticket.ticket_id.clone(),
             integration_commit_sha: verified_head.clone(),
+            phase_a: phase_a_report.clone(),
+            phase_b: report.clone(),
+            repair_attempts: repairs,
+            worktree_path: worktree_path.to_path_buf(),
+            worktree_teardown_failure,
+        };
+        // Persist `tickets/<ticket_id>.json` and update in-memory progress BEFORE emitting
+        // `TicketSucceeded` and `TicketStatusChanged(MergingIntegration -> Succeeded)` so a crash
+        // or a concurrent Stage 4 check observing the events always finds the ledger on disk.
+        self.record_success(
+            project_id,
+            &ticket.brief_id,
+            &ticket.ticket_id,
+            vec![phase_a_report.clone(), report.clone()],
+        );
+        if let Err(error) = self.persist_landed_ticket(project_id, &ticket.brief_id, &landed) {
+            eprintln!(
+                "panel-worker: ticket {} landed but its ledger record could not be written: {error}",
+                landed.ticket_id
+            );
+        }
+
+        self.emit(WorkerEvent::TicketSucceeded(TicketSucceededEvent {
+            brief_id: Some(ticket.brief_id.clone()),
+            ticket_id: ticket.ticket_id.clone(),
+            integration_commit_sha: verified_head,
             verify_report: report.clone(),
         }))?;
-        Ok(PhaseBOutcome::Succeeded {
-            integration_commit_sha: verified_head,
-            report,
-            worktree_teardown_failure,
-        })
+        self.transition(
+            &ticket.brief_id,
+            &ticket.ticket_id,
+            TicketStatus::MergingIntegration,
+            TicketStatus::Succeeded,
+            Some(report),
+        )?;
+        Ok(PhaseBOutcome::Succeeded(Box::new(landed)))
     }
 
     /// Merge the integration head into the ticket worktree, aborting the dirty state on conflict.
@@ -1874,10 +2004,12 @@ impl VerifyLoop {
                 .kill_on_drop(true);
             #[cfg(unix)]
             command_process.process_group(0);
-            // `spawn` + `wait_with_output` rather than `output()`, because the timeout branch needs
-            // the group id to kill the tree; `output()` keeps the pid to itself.
+            // `spawn` + `wait_with_output` rather than `output()`, because both the timeout branch
+            // and an abrupt future cancellation (e.g. `AbortSession` or daemon shutdown) need the
+            // group id to kill the whole process tree; `output()` keeps the pid to itself.
             let spawn = command_process.spawn();
             let group_id = spawn.as_ref().ok().and_then(tokio::process::Child::id);
+            let mut pg_guard = ProcessGroupDropGuard(group_id);
             let run = async {
                 match spawn {
                     Ok(child) => child.wait_with_output().await,
@@ -1886,6 +2018,8 @@ impl VerifyLoop {
             };
             let (exit_code, raw) = match tokio::time::timeout(self.verify_cmd_timeout, run).await {
                 Ok(Ok(output)) => {
+                    // The child exited and was reaped: disarm so the pid is never signalled later.
+                    pg_guard.disarm();
                     let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
                     let stderr = String::from_utf8_lossy(&output.stderr);
                     if !stderr.trim().is_empty() {
@@ -1896,15 +2030,15 @@ impl VerifyLoop {
                     }
                     (output.status.code().unwrap_or(-1), combined)
                 }
-                Ok(Err(error)) => (127, format!("command could not be spawned: {error}")),
+                Ok(Err(error)) => {
+                    pg_guard.disarm();
+                    (127, format!("command could not be spawned: {error}"))
+                }
                 Err(_) => {
                     // The `wait_with_output` future was dropped by the timeout, so `kill_on_drop`
-                    // already signalled the leader. Every descendant it forked is reachable only
-                    // through the group, so the group is what has to die for "and was killed" to be
-                    // true of the whole tree instead of just `sh`.
-                    if let Some(group_id) = group_id {
-                        crate::drivers::process_group::terminate_process_group(group_id);
-                    }
+                    // already signalled the leader. Terminate the entire process group now so no
+                    // descendant survives into the next command or repair turn.
+                    pg_guard.terminate_now();
                     (
                         TIMEOUT_EXIT_CODE,
                         format!(
@@ -2151,6 +2285,11 @@ impl VerifyLoop {
         target_branch: &str,
         global_acceptance_cmds: &[String],
     ) -> Result<Option<Stage4Acceptance>, VerifyLoopError> {
+        // Guard with a per-brief async mutex so concurrent ticket completions cannot collide on
+        // `<brief_id>-acceptance` or race past `stage4_offered` to emit duplicate bundles.
+        let lock_key = IntegrationMergeLock::key(project_id, brief_id);
+        let _guard = self.acceptance_lock.acquire(&lock_key).await;
+
         if self.stage4_offered(project_id, brief_id) {
             return Ok(None);
         }
@@ -2182,9 +2321,13 @@ impl VerifyLoop {
     /// Finish the accepted requirement locally: merge the integration branch into `target_branch`,
     /// or archive it as a tag.
     ///
-    /// Refs move; nothing is checked out. The developer's own working tree is the one place a
-    /// `panel-worker` command must never disturb, so `LocalMerge` is a fast-forward of
-    /// `refs/heads/<target_branch>` and refuses when that would rewrite history.
+    /// The developer's own working tree is never touched: a fast-forward moves
+    /// `refs/heads/<target_branch>` directly via `git update-ref`, and a diverged `target_branch`
+    /// (for example when a sibling brief already merged into `main`) is merged inside a temporary
+    /// detached checkout. If that merge hits a Git conflict, `git merge --abort` cleans up the
+    /// checkout, `target_branch` is left completely untouched, `WorkerEvent::AcceptanceFinalizeFailed`
+    /// is queued with the sanitized conflict summary, and [`VerifyLoopError::MergeConflict`] is
+    /// returned — never silently overwriting or mutating an already-signed-off branch (ADR-0011).
     pub async fn finalize_acceptance(
         &self,
         command: FinalizeAcceptanceCommand,
@@ -2216,12 +2359,39 @@ impl VerifyLoop {
             FinalizeAcceptanceMode::LocalMerge => {
                 let target_ref = format!("refs/heads/{}", command.target_branch);
                 let target_head = git.run(&["rev-parse", "--verify", &target_ref]).await?;
-                if !self
+                if self
                     .is_ancestor(
                         &git,
                         self.worktrees.repo_root(),
                         &target_head,
                         &command.integration_commit_sha,
+                    )
+                    .await?
+                {
+                    git.run(&[
+                        "update-ref",
+                        &target_ref,
+                        &command.integration_commit_sha,
+                        &target_head,
+                    ])
+                    .await?;
+                    return Ok(FinalizeOutcome {
+                        mode: command.mode,
+                        commit_sha: command.integration_commit_sha,
+                        target_branch: Some(command.target_branch),
+                        tag: None,
+                    });
+                }
+
+                // If the signed-off commit is already behind `target_branch` (for example already
+                // merged before newer commits landed on `target_branch`), report `NotFastForward`
+                // instead of attempting a redundant merge.
+                if self
+                    .is_ancestor(
+                        &git,
+                        self.worktrees.repo_root(),
+                        &command.integration_commit_sha,
+                        &target_head,
                     )
                     .await?
                 {
@@ -2231,16 +2401,122 @@ impl VerifyLoop {
                         integration_commit_sha: command.integration_commit_sha,
                     });
                 }
-                git.run(&[
-                    "update-ref",
-                    &target_ref,
-                    &command.integration_commit_sha,
-                    &target_head,
-                ])
-                .await?;
+
+                // Diverged branches (e.g. concurrent Brief #1 already merged into `main`): perform
+                // a real three-way merge inside a temporary detached worktree so the developer's
+                // checkout is untouched, and fail closed with `git merge --abort` +
+                // `AcceptanceFinalizeFailed` on any conflict.
+                let merge_dir = self.worktrees.ticket_worktree_path(
+                    &command.project_id,
+                    &command.brief_id,
+                    FINALIZE_CHECKOUT_SUFFIX,
+                )?;
+                if let Some(parent) = merge_dir.parent() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|source| VerifyLoopError::io(parent, source))?;
+                }
+                if merge_dir.exists() {
+                    Self::remove_checkout(&git, &merge_dir).await;
+                }
+                let merge_dir_str = utf8_path(&merge_dir)?;
+                git.run(&["worktree", "add", "--detach", merge_dir_str, &target_head])
+                    .await?;
+
+                let merge_message = format!(
+                    "merge {} into {}",
+                    command.integration_branch, command.target_branch
+                );
+                let merge_output = git
+                    .execute(
+                        &merge_dir,
+                        &[
+                            "merge",
+                            "--no-edit",
+                            "-m",
+                            &merge_message,
+                            &command.integration_commit_sha,
+                        ],
+                    )
+                    .await;
+
+                let merge_output = match merge_output {
+                    Ok(output) => output,
+                    Err(error) => {
+                        Self::remove_checkout(&git, &merge_dir).await;
+                        return Err(error);
+                    }
+                };
+
+                if !merge_output.status.success() {
+                    let stderr = String::from_utf8_lossy(&merge_output.stderr)
+                        .trim()
+                        .to_string();
+                    let stdout = String::from_utf8_lossy(&merge_output.stdout)
+                        .trim()
+                        .to_string();
+                    let files: Vec<String> = git
+                        .run_in(&merge_dir, &["diff", "--name-only", "--diff-filter=U"])
+                        .await
+                        .unwrap_or_default()
+                        .lines()
+                        .map(|line| line.trim().to_string())
+                        .filter(|line| !line.is_empty())
+                        .collect();
+                    // Abort the conflicted merge cleanly before removing the temporary worktree,
+                    // leaving `target_branch` completely untouched.
+                    let _ = git.execute(&merge_dir, &["merge", "--abort"]).await;
+                    Self::remove_checkout(&git, &merge_dir).await;
+
+                    let conflict_detail = if !stderr.is_empty() { stderr } else { stdout };
+                    let raw_reason = if files.is_empty() {
+                        format!(
+                            "merge into `{}` failed: {}",
+                            command.target_branch, conflict_detail
+                        )
+                    } else {
+                        let rendered_files: Vec<String> = files
+                            .iter()
+                            .map(|file| format!("{REPO_ROOT_PLACEHOLDER}/{file}"))
+                            .collect();
+                        format!(
+                            "merge conflict against `{}` in {}: {}",
+                            command.target_branch,
+                            rendered_files.join(", "),
+                            conflict_detail
+                        )
+                    };
+                    let reason = self.scrubbed_text(&raw_reason);
+                    let _ = self.emit(WorkerEvent::AcceptanceFinalizeFailed(
+                        AcceptanceFinalizeFailedEvent {
+                            brief_id: command.brief_id.clone(),
+                            target_branch: command.target_branch.clone(),
+                            head_commit_sha: command.integration_commit_sha.clone(),
+                            reason: reason.clone(),
+                        },
+                    ));
+                    return Err(VerifyLoopError::MergeConflict {
+                        target_branch: command.target_branch,
+                        target_head,
+                        integration_commit_sha: command.integration_commit_sha,
+                        files,
+                        reason,
+                    });
+                }
+
+                let merged_sha = match git.run_in(&merge_dir, &["rev-parse", "HEAD"]).await {
+                    Ok(sha) => sha,
+                    Err(error) => {
+                        Self::remove_checkout(&git, &merge_dir).await;
+                        return Err(error);
+                    }
+                };
+                Self::remove_checkout(&git, &merge_dir).await;
+
+                git.run(&["update-ref", &target_ref, &merged_sha, &target_head])
+                    .await?;
                 Ok(FinalizeOutcome {
                     mode: command.mode,
-                    commit_sha: command.integration_commit_sha,
+                    commit_sha: merged_sha,
                     target_branch: Some(command.target_branch),
                     tag: None,
                 })
@@ -2519,19 +2795,25 @@ impl VerifyLoop {
     /// `pi` is telling us it has not finished.
     async fn drive_agent(
         &self,
-        session: &mut Box<dyn ManagedAgentSession>,
+        session: &Arc<tokio::sync::Mutex<Box<dyn ManagedAgentSession>>>,
         session_id: &str,
         message: &str,
         kind: PromptKind,
         ticket_id: &str,
     ) -> Result<(), VerifyLoopError> {
         // Subscribe before prompting: a broadcast channel only delivers what is published after the
-        // subscription, and a fast agent can finish inside `send_prompt`.
-        let mut events = session.subscribe_events();
-        match kind {
-            PromptKind::Initial => session.send_prompt(message).await?,
-            PromptKind::Feedback => session.inject_feedback(message).await?,
-        }
+        // subscription, and a fast agent can finish inside `send_prompt`. Release the session mutex
+        // immediately afterwards so `HubCommand::InjectFeedback` can steer the live agent while
+        // this task awaits `SessionEnded`.
+        let mut events = {
+            let mut guard = session.lock().await;
+            let events = guard.subscribe_events();
+            match kind {
+                PromptKind::Initial => guard.send_prompt(message).await?,
+                PromptKind::Feedback => guard.inject_feedback(message).await?,
+            }
+            events
+        };
         let wait = async {
             loop {
                 match events.recv().await {
@@ -2574,6 +2856,7 @@ impl VerifyLoop {
     /// reason.
     async fn fail_ticket(
         &self,
+        brief_id: &str,
         ticket_id: &str,
         status: TicketStatus,
         attempts: u32,
@@ -2582,11 +2865,17 @@ impl VerifyLoop {
     ) -> VerifyLoopError {
         // A failure is the one Stage 3 outcome a human sees, so it goes through the sanitizer too.
         let reason = self.scrubbed_text(&diagnosis);
-        if let Err(error) = self.transition(ticket_id, status, TicketStatus::Failed, last_report) {
+        if let Err(error) = self.transition(
+            brief_id,
+            ticket_id,
+            status,
+            TicketStatus::Failed,
+            last_report,
+        ) {
             return error;
         }
         if let Err(error) = self.emit(WorkerEvent::TicketFailed(TicketFailedEvent {
-            brief_id: None,
+            brief_id: Some(brief_id.to_string()),
             ticket_id: ticket_id.to_string(),
             reason: reason.clone(),
         })) {
@@ -2618,12 +2907,13 @@ impl VerifyLoop {
     /// Emit a `TicketStatusChanged` event after checking the transition against `panel-protocol`.
     fn transition(
         &self,
+        brief_id: &str,
         ticket_id: &str,
         from: TicketStatus,
         to: TicketStatus,
         report: Option<VerifyReport>,
     ) -> Result<(), VerifyLoopError> {
-        self.status_changed(ticket_id, from, to, report, None)
+        self.status_changed(brief_id, ticket_id, from, to, report, None)
     }
 
     /// A Phase A/B retry edge (`VerifyingTicket → Running`, `MergingIntegration → Running`).
@@ -2634,17 +2924,19 @@ impl VerifyLoop {
     /// carries `None`, so a re-delivered report cannot reset a count the Hub already records.
     fn transition_after_repair(
         &self,
+        brief_id: &str,
         ticket_id: &str,
         from: TicketStatus,
         to: TicketStatus,
         repairs: u32,
     ) -> Result<(), VerifyLoopError> {
-        self.status_changed(ticket_id, from, to, None, Some(repairs))
+        self.status_changed(brief_id, ticket_id, from, to, None, Some(repairs))
     }
 
     /// The one emitter behind [`Self::transition`] and [`Self::transition_after_repair`].
     fn status_changed(
         &self,
+        brief_id: &str,
         ticket_id: &str,
         from: TicketStatus,
         to: TicketStatus,
@@ -2659,7 +2951,7 @@ impl VerifyLoop {
                 detail: error.to_string(),
             })?;
         self.emit(WorkerEvent::TicketStatusChanged(TicketStatusChangedEvent {
-            brief_id: None,
+            brief_id: Some(brief_id.to_string()),
             ticket_id: ticket_id.to_string(),
             from,
             to,
@@ -2708,6 +3000,28 @@ impl std::fmt::Debug for VerifyLoop {
             .field("agent_turn_timeout", &self.agent_turn_timeout)
             .field("verify_cmd_timeout", &self.verify_cmd_timeout)
             .finish_non_exhaustive()
+    }
+}
+
+/// RAII guard that kills a `verify_cmds` child's entire OS process group if the command times out
+/// or if the surrounding task is cancelled/dropped before the child exits cleanly.
+struct ProcessGroupDropGuard(Option<u32>);
+
+impl ProcessGroupDropGuard {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+
+    fn terminate_now(&mut self) {
+        if let Some(group_id) = self.0.take() {
+            crate::drivers::process_group::terminate_process_group(group_id);
+        }
+    }
+}
+
+impl Drop for ProcessGroupDropGuard {
+    fn drop(&mut self) {
+        self.terminate_now();
     }
 }
 
@@ -4386,6 +4700,68 @@ mod tests {
             panel_process::wait_until_process_dead(descendant, Duration::from_secs(5)),
             "the timed-out command's descendant {descendant} survived the group kill"
         );
+        assert!(
+            !panel_process::is_process_alive(descendant),
+            "panel_process::is_process_alive must report the killed descendant as dead"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn cancelling_run_verify_cmds_kills_its_whole_process_group() {
+        let repo = TempRepo::init();
+        let pid_file = repo.temp_dir().join("cancelled-descendant.pid");
+        let loop_ = Arc::new(
+            VerifyLoop::new(
+                manager(&repo),
+                Arc::new(ScriptedDriver::new(Arc::new(Diary::default()))),
+                Arc::new(RecordingSink::default()),
+                sanitizer(&repo),
+                AgentSpawnDefaults {
+                    ipc_url: "http://127.0.0.1:43117".to_string(),
+                    ipc_token: "ipc-token".to_string(),
+                    pi_binary_path: PathBuf::from(TEST_AGENT_BINARY),
+                },
+            )
+            .with_verify_cmd_timeout(Duration::from_secs(60)),
+        );
+
+        let commands = vec![format!(
+            "sleep 120 & echo $! > {} ; wait",
+            pid_file.display()
+        )];
+        let task = tokio::spawn({
+            let loop_ = Arc::clone(&loop_);
+            let root = repo.root().to_path_buf();
+            async move {
+                loop_
+                    .run_verify_cmds(&root, None, &commands, VerifyPhase::PhaseA)
+                    .await
+            }
+        });
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let descendant: u32 = loop {
+            if let Ok(raw) = std::fs::read_to_string(&pid_file) {
+                if let Ok(pid) = raw.trim().parse::<u32>() {
+                    break pid;
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "descendant pid file was never written"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+
+        task.abort();
+        let _ = task.await;
+
+        assert!(
+            panel_process::wait_until_process_dead(descendant, Duration::from_secs(5)),
+            "aborting run_verify_cmds must kill its whole process group"
+        );
+        assert!(!panel_process::is_process_alive(descendant));
     }
 
     // -- Stage 4 across a restart ------------------------------------------
@@ -5043,5 +5419,441 @@ mod tests {
                 .await,
             Err(VerifyLoopError::NotFastForward { .. })
         ));
+    }
+
+    #[test]
+    fn daemon_git_identity_avoids_private_local_domain() {
+        for arg in DAEMON_GIT_IDENTITY {
+            assert!(
+                !arg.contains(".local"),
+                "DAEMON_GIT_IDENTITY must not use .local (trips L2 sanitizer): {arg}"
+            );
+        }
+        assert!(DAEMON_GIT_IDENTITY
+            .iter()
+            .any(|arg| arg.contains("panel.invalid")));
+    }
+
+    #[tokio::test]
+    async fn start_stage3_preserves_existing_brief_progress() {
+        let repo = TempRepo::init();
+        let diary = Arc::new(Diary::default());
+        let sink = Arc::new(RecordingSink::default());
+        let driver = ScriptedDriver::new(Arc::clone(&diary)).with_steps(
+            "T1",
+            vec![Step::write(vec![(
+                "crates/demo/src/lib.rs",
+                "pub fn base() -> u32 {\n    1\n}\n\npub fn extra() -> u32 {\n    2\n}\n",
+            )])],
+        );
+        let loop_ = verify_loop(&repo, driver, Arc::clone(&sink));
+        let request = stage3_request(&repo);
+
+        loop_.start_stage3(&request).await.expect("first start");
+        loop_
+            .run_ticket(TicketRunRequest::new(
+                PROJECT_ID,
+                ticket(
+                    "T1",
+                    &["crates/demo/**"],
+                    &["grep -q 'pub fn extra' crates/demo/src/lib.rs"],
+                ),
+            ))
+            .await
+            .expect("T1 lands");
+
+        // A second concurrent ticket calling `start_stage3` must not wipe T1's in-memory progress.
+        loop_.start_stage3(&request).await.expect("second start");
+        let progress = loop_.progress.lock().unwrap();
+        let brief = progress
+            .get(&VerifyLoop::progress_key(PROJECT_ID, BRIEF_ID))
+            .expect("brief progress survives start_stage3");
+        assert!(brief.reports.contains_key("T1"));
+    }
+
+    /// Proves that `tickets/<ticket_id>.json` is persisted on disk BEFORE `TicketSucceeded` and
+    /// `TicketStatusChanged(MergingIntegration -> Succeeded)` are emitted, and that every Stage 3
+    /// event carries `brief_id: Some(BRIEF_ID)`.
+    #[tokio::test]
+    async fn ticket_ledger_persists_before_success_events_and_all_stage3_events_stamp_brief_id() {
+        struct LedgerOrderCheckingSink {
+            ledger_path: PathBuf,
+            events: Mutex<Vec<WorkerEvent>>,
+            assigned: AtomicU64,
+            saw_succeeded_with_ledger: std::sync::atomic::AtomicBool,
+            saw_status_succeeded_with_ledger: std::sync::atomic::AtomicBool,
+        }
+
+        impl OutboundEventSink for LedgerOrderCheckingSink {
+            fn enqueue_event(
+                &self,
+                event: WorkerEvent,
+            ) -> Result<WorkerEventEnvelope, HubLinkError> {
+                match &event {
+                    WorkerEvent::TicketSucceeded(succeeded) => {
+                        assert_eq!(succeeded.brief_id.as_deref(), Some(BRIEF_ID));
+                        assert!(
+                            self.ledger_path.is_file(),
+                            "tickets/<ticket_id>.json must exist before TicketSucceeded is emitted"
+                        );
+                        self.saw_succeeded_with_ledger.store(true, Ordering::SeqCst);
+                    }
+                    WorkerEvent::TicketStatusChanged(changed) => {
+                        assert_eq!(changed.brief_id.as_deref(), Some(BRIEF_ID));
+                        if changed.from == TicketStatus::MergingIntegration
+                            && changed.to == TicketStatus::Succeeded
+                        {
+                            assert!(
+                                self.ledger_path.is_file(),
+                                "tickets/<ticket_id>.json must exist before Succeeded transition"
+                            );
+                            self.saw_status_succeeded_with_ledger
+                                .store(true, Ordering::SeqCst);
+                        }
+                    }
+                    _ => {}
+                }
+                let seq_id = self.assigned.fetch_add(1, Ordering::SeqCst) + 1;
+                self.events.lock().unwrap().push(event.clone());
+                Ok(WorkerEventEnvelope {
+                    seq_id,
+                    worker_id: "worker-test".to_string(),
+                    emitted_at_ms: 1_732_000_000_000,
+                    event,
+                })
+            }
+        }
+
+        let repo = TempRepo::init();
+        let ledger_path = repo
+            .temp_dir()
+            .join("worktrees")
+            .join(PROJECT_ID)
+            .join(BRIEF_ID)
+            .join("tickets")
+            .join("T1.json");
+        let sink = Arc::new(LedgerOrderCheckingSink {
+            ledger_path,
+            events: Mutex::new(Vec::new()),
+            assigned: AtomicU64::new(0),
+            saw_succeeded_with_ledger: std::sync::atomic::AtomicBool::new(false),
+            saw_status_succeeded_with_ledger: std::sync::atomic::AtomicBool::new(false),
+        });
+        let diary = Arc::new(Diary::default());
+        let driver = ScriptedDriver::new(Arc::clone(&diary)).with_steps(
+            "T1",
+            vec![Step::write(vec![(
+                "crates/demo/src/lib.rs",
+                "pub fn base() -> u32 {\n    1\n}\n\npub fn extra() -> u32 {\n    2\n}\n",
+            )])],
+        );
+        let loop_ = VerifyLoop::new(
+            manager(&repo),
+            Arc::new(driver),
+            Arc::clone(&sink) as Arc<dyn OutboundEventSink>,
+            sanitizer(&repo),
+            AgentSpawnDefaults {
+                ipc_url: "http://127.0.0.1:43117".to_string(),
+                ipc_token: "ipc-token".to_string(),
+                pi_binary_path: PathBuf::from(TEST_AGENT_BINARY),
+            },
+        )
+        .with_extension_paths(vec![PathBuf::from("/opt/panel/bridge.ts")]);
+
+        loop_
+            .start_stage3(&stage3_request(&repo))
+            .await
+            .expect("start");
+        loop_
+            .run_ticket(TicketRunRequest::new(
+                PROJECT_ID,
+                ticket(
+                    "T1",
+                    &["crates/demo/**"],
+                    &["grep -q 'pub fn extra' crates/demo/src/lib.rs"],
+                ),
+            ))
+            .await
+            .expect("T1 lands");
+
+        assert!(sink.saw_succeeded_with_ledger.load(Ordering::SeqCst));
+        assert!(sink.saw_status_succeeded_with_ledger.load(Ordering::SeqCst));
+        let spawns = diary.spawns.lock().unwrap();
+        assert_eq!(spawns[0].brief_id.as_deref(), Some(BRIEF_ID));
+        assert_eq!(
+            spawns[0].extension_paths,
+            vec![PathBuf::from("/opt/panel/bridge.ts")]
+        );
+    }
+
+    #[tokio::test]
+    async fn non_budget_stage3_failures_emit_ticket_failed_with_brief_id() {
+        struct FailingDriver;
+
+        #[async_trait]
+        impl AgentDriver for FailingDriver {
+            async fn spawn(
+                &self,
+                _cfg: SpawnConfig,
+            ) -> Result<Box<dyn ManagedAgentSession>, DriverError> {
+                Err(DriverError::Io(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "pi executable missing",
+                )))
+            }
+        }
+
+        let repo = TempRepo::init();
+        let sink = Arc::new(RecordingSink::default());
+        let loop_ = VerifyLoop::new(
+            manager(&repo),
+            Arc::new(FailingDriver),
+            Arc::clone(&sink) as Arc<dyn OutboundEventSink>,
+            sanitizer(&repo),
+            AgentSpawnDefaults {
+                ipc_url: "http://127.0.0.1:43117".to_string(),
+                ipc_token: "ipc-token".to_string(),
+                pi_binary_path: PathBuf::from(TEST_AGENT_BINARY),
+            },
+        );
+        loop_
+            .start_stage3(&stage3_request(&repo))
+            .await
+            .expect("start");
+
+        let error = loop_
+            .run_ticket(TicketRunRequest::new(
+                PROJECT_ID,
+                ticket("T1", &["crates/demo/**"], &["true"]),
+            ))
+            .await
+            .expect_err("spawn failure fails ticket");
+        assert!(matches!(error, VerifyLoopError::Driver(_)), "{error:?}");
+        assert!(
+            sink.events().iter().any(|event| matches!(
+                event,
+                WorkerEvent::TicketFailed(failed)
+                    if failed.brief_id.as_deref() == Some(BRIEF_ID)
+                        && failed.ticket_id == "T1"
+                        && failed.reason.contains("pi executable missing")
+            )),
+            "spawn failure must emit TicketFailed: {:?}",
+            sink.events()
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_accept_when_complete_serializes_and_emits_only_one_bundle() {
+        let repo = TempRepo::init();
+        let diary = Arc::new(Diary::default());
+        let sink = Arc::new(RecordingSink::default());
+        let driver = ScriptedDriver::new(Arc::clone(&diary)).with_steps(
+            "T1",
+            vec![Step::write(vec![(
+                "crates/demo/src/lib.rs",
+                "pub fn base() -> u32 {\n    1\n}\n\npub fn extra() -> u32 {\n    2\n}\n",
+            )])],
+        );
+        let loop_ = Arc::new(verify_loop(&repo, driver, Arc::clone(&sink)));
+        loop_
+            .start_stage3(&stage3_request(&repo))
+            .await
+            .expect("start");
+        loop_
+            .record_expected_tickets(PROJECT_ID, BRIEF_ID, &["T1".to_string()])
+            .expect("expected");
+        loop_
+            .run_ticket(TicketRunRequest::new(
+                PROJECT_ID,
+                ticket("T1", &["crates/demo/**"], &["true"]),
+            ))
+            .await
+            .expect("T1 lands");
+
+        // Fire 4 concurrent `accept_when_complete` calls: the per-brief mutex serializes them so
+        // they never collide on `<brief_id>-acceptance` and exactly one bundle is produced.
+        let cmds = vec!["sleep 0.05 && test -f crates/demo/src/lib.rs".to_string()];
+        let (r1, r2, r3, r4) = tokio::join!(
+            loop_.accept_when_complete(PROJECT_ID, BRIEF_ID, "main", &cmds),
+            loop_.accept_when_complete(PROJECT_ID, BRIEF_ID, "main", &cmds),
+            loop_.accept_when_complete(PROJECT_ID, BRIEF_ID, "main", &cmds),
+            loop_.accept_when_complete(PROJECT_ID, BRIEF_ID, "main", &cmds),
+        );
+        let outcomes = [r1, r2, r3, r4];
+        let offered_count = outcomes
+            .into_iter()
+            .map(|res| res.expect("no worktree collision").is_some())
+            .filter(|offered| *offered)
+            .count();
+        assert_eq!(offered_count, 1, "exactly one concurrent caller bundles");
+        assert_eq!(sink.bundles().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn finalize_acceptance_aborts_main_merge_conflict_and_emits_acceptance_finalize_failed() {
+        let repo = TempRepo::init();
+        let base = repo.head_sha();
+        let diary = Arc::new(Diary::default());
+        let sink = Arc::new(RecordingSink::default());
+
+        // Brief 1 modifies `crates/demo/src/lib.rs` and lands into `main`.
+        let driver1 = ScriptedDriver::new(Arc::clone(&diary)).with_steps(
+            "T1",
+            vec![Step::write(vec![(
+                "crates/demo/src/lib.rs",
+                "pub fn base() -> u32 {\n    101\n}\n",
+            )])],
+        );
+        let loop1 = verify_loop(&repo, driver1, Arc::clone(&sink));
+        loop1
+            .start_stage3(&Stage3Request {
+                project_id: PROJECT_ID.to_string(),
+                brief_id: "b1".to_string(),
+                base_commit_sha: base.clone(),
+            })
+            .await
+            .expect("start b1");
+        let t1 = loop1
+            .run_ticket(TicketRunRequest::new(
+                PROJECT_ID,
+                ticket("T1", &["crates/demo/**"], &["true"]),
+            ))
+            .await
+            .expect("b1 T1 lands");
+        loop1
+            .finalize_acceptance(FinalizeAcceptanceCommand {
+                project_id: PROJECT_ID.to_string(),
+                brief_id: "b1".to_string(),
+                integration_branch: "panel/b1/integration".to_string(),
+                integration_commit_sha: t1.integration_commit_sha.clone(),
+                target_branch: "main".to_string(),
+                mode: FinalizeAcceptanceMode::LocalMerge,
+            })
+            .await
+            .expect("b1 fast-forwards main");
+        let main_after_b1 = repo.git(&["rev-parse", "refs/heads/main"]);
+        assert_eq!(main_after_b1, t1.integration_commit_sha);
+
+        // Brief 2 forked from the original `base` and makes a conflicting edit to the same file.
+        let mut b2_ticket = ticket("T1", &["crates/demo/**"], &["true"]);
+        b2_ticket.brief_id = "b2".to_string();
+        b2_ticket.integration_branch = "panel/b2/integration".to_string();
+        let driver2 = ScriptedDriver::new(Arc::clone(&diary)).with_steps(
+            "T1",
+            vec![Step::write(vec![(
+                "crates/demo/src/lib.rs",
+                "pub fn base() -> u32 {\n    202\n}\n",
+            )])],
+        );
+        let loop2 = verify_loop(&repo, driver2, Arc::clone(&sink));
+        loop2
+            .start_stage3(&Stage3Request {
+                project_id: PROJECT_ID.to_string(),
+                brief_id: "b2".to_string(),
+                base_commit_sha: base.clone(),
+            })
+            .await
+            .expect("start b2");
+        let t2 = loop2
+            .run_ticket(TicketRunRequest::new(PROJECT_ID, b2_ticket))
+            .await
+            .expect("b2 T1 lands");
+
+        let err = loop2
+            .finalize_acceptance(FinalizeAcceptanceCommand {
+                project_id: PROJECT_ID.to_string(),
+                brief_id: "b2".to_string(),
+                integration_branch: "panel/b2/integration".to_string(),
+                integration_commit_sha: t2.integration_commit_sha.clone(),
+                target_branch: "main".to_string(),
+                mode: FinalizeAcceptanceMode::LocalMerge,
+            })
+            .await
+            .expect_err("conflicting merge into main must fail closed");
+
+        assert!(
+            matches!(err, VerifyLoopError::MergeConflict { ref files, .. } if files.iter().any(|f| f == "crates/demo/src/lib.rs")),
+            "expected MergeConflict naming crates/demo/src/lib.rs, got {err:?}"
+        );
+        assert_eq!(
+            repo.git(&["rev-parse", "refs/heads/main"]),
+            main_after_b1,
+            "main must remain completely untouched after a finalize merge conflict"
+        );
+        assert!(
+            !repo
+                .temp_dir()
+                .join("worktrees")
+                .join(PROJECT_ID)
+                .join("b2-finalize")
+                .exists(),
+            "temporary finalize worktree must be cleaned up after git merge --abort"
+        );
+        let finalize_failed = sink
+            .events()
+            .into_iter()
+            .find_map(|event| match event {
+                WorkerEvent::AcceptanceFinalizeFailed(failed) => Some(failed),
+                _ => None,
+            })
+            .expect("AcceptanceFinalizeFailed event must be emitted");
+        assert_eq!(finalize_failed.brief_id, "b2");
+        assert_eq!(finalize_failed.target_branch, "main");
+        assert_eq!(finalize_failed.head_commit_sha, t2.integration_commit_sha);
+        assert!(
+            finalize_failed
+                .reason
+                .contains("<REPO_ROOT>/crates/demo/src/lib.rs"),
+            "conflict summary must cite sanitized paths: {}",
+            finalize_failed.reason
+        );
+        assert!(
+            !finalize_failed
+                .reason
+                .contains(repo.root().to_str().expect("utf-8")),
+            "conflict summary must not leak repo_root: {}",
+            finalize_failed.reason
+        );
+
+        // Clean diverged Brief 3 (edits a disjoint file `README.md`) still merges cleanly into main.
+        let mut b3_ticket = ticket("T1", &["README.md"], &["true"]);
+        b3_ticket.brief_id = "b3".to_string();
+        b3_ticket.integration_branch = "panel/b3/integration".to_string();
+        let driver3 = ScriptedDriver::new(Arc::clone(&diary)).with_steps(
+            "T1",
+            vec![Step::write(vec![("README.md", "brief 3 update\n")])],
+        );
+        let loop3 = verify_loop(&repo, driver3, Arc::clone(&sink));
+        loop3
+            .start_stage3(&Stage3Request {
+                project_id: PROJECT_ID.to_string(),
+                brief_id: "b3".to_string(),
+                base_commit_sha: base,
+            })
+            .await
+            .expect("start b3");
+        let t3 = loop3
+            .run_ticket(TicketRunRequest::new(PROJECT_ID, b3_ticket))
+            .await
+            .expect("b3 T1 lands");
+        let merged = loop3
+            .finalize_acceptance(FinalizeAcceptanceCommand {
+                project_id: PROJECT_ID.to_string(),
+                brief_id: "b3".to_string(),
+                integration_branch: "panel/b3/integration".to_string(),
+                integration_commit_sha: t3.integration_commit_sha.clone(),
+                target_branch: "main".to_string(),
+                mode: FinalizeAcceptanceMode::LocalMerge,
+            })
+            .await
+            .expect("non-conflicting diverged brief merges cleanly");
+        assert_eq!(
+            repo.git(&["rev-parse", "refs/heads/main"]),
+            merged.commit_sha
+        );
+        assert_eq!(repo.git(&["show", "main:README.md"]), "brief 3 update");
+        assert!(repo
+            .git(&["show", "main:crates/demo/src/lib.rs"])
+            .contains("101"));
     }
 }

@@ -13,19 +13,25 @@
 //!
 //! | Variable | Required | Meaning |
 //! | :--- | :--- | :--- |
-//! | `PANEL_HUB_URL` | yes | Hub base URL, e.g. `https://hub.example.com` |
-//! | `PANEL_WORKER_ID` | yes | this Worker's identity (`workers.worker_id` on the Hub) |
-//! | `PANEL_NODE_TOKEN` | yes | the Worker `Node Token` the Hub issued |
-//! | `PANEL_REPO_ROOT` | yes | the bound repository Git worktrees are cut from |
-//! | `PANEL_PROJECT_ID` | yes | the project the repository is bound to on the Hub |
-//! | `PANEL_PI_BINARY` | yes | resolved absolute path of the `pi` executable |
+//! | `PANEL_HUB_URL` | yes* | Hub base URL, e.g. `https://hub.example.com` |
+//! | `PANEL_WORKER_ID` | yes* | this Worker's identity (`workers.worker_id` on the Hub) |
+//! | `PANEL_NODE_TOKEN` | yes* | the Worker `Node Token` the Hub issued |
+//! | `PANEL_PI_BINARY` | yes* | resolved absolute path of the `pi` executable |
+//! | `PANEL_WORKER_CONFIG` | no | path to `worker.toml` / `worker.json` (defaults to `~/.panel/worker.toml`) |
+//! | `PANEL_REPO_ROOT` | fallback | bound repository when no config file defines `[[projects]]` |
+//! | `PANEL_PROJECT_ID` | fallback | project id when no config file defines `[[projects]]` |
+//! | `PANEL_MAX_CONCURRENT_SESSIONS` | no | global concurrency cap across Stage 2/3 sessions (default `4`) |
+//! | `PANEL_BRIDGE_EXTENSION` | no | path to `pi-panel-bridge/src/index.ts` loaded via `--extension` |
 //! | `PANEL_HUB_CA_CERT` | no | PEM root CA of the enterprise TLS proxy |
 //! | `PANEL_IPC_PORT` | no | loopback port for `local_ipc`; default `0` (ephemeral) |
 //! | `PANEL_TARGET_BRANCH` | no | local branch a Stage 4 sign-off merges into; default `main` |
-//! | `PANEL_ACCEPTANCE_CMDS` | no | comma-separated Stage 4 `global_acceptance_cmds` |
+//! | `PANEL_ACCEPTANCE_CMDS` | no | Stage 4 `global_acceptance_cmds` (JSON array, `;;`, newline, or CSV) |
+//!
+//! (*May also be supplied in `worker.toml` / `worker.json`.)
 //!
 //! `HOME` must be set: the offline queue, the `0600` IPC token and every worktree live under
-//! `~/.panel`, and the daemon refuses to fall back to the working directory.
+//! `~/.panel`, and the daemon refuses to fall back to the working directory. Send `SIGHUP` to
+//! hot-reload `worker.toml` and re-sync projects with the Hub.
 //!
 //! ```text
 //! PANEL_HUB_URL=https://hub.example.com \
@@ -50,14 +56,24 @@ async fn main() -> Result<(), Box<dyn Error>> {
             std::process::exit(2);
         }
     };
+    let projects = config.effective_projects();
     println!(
-        "panel-worker {} — hub {} as worker {} for project {} (repo {})",
+        "panel-worker {} — hub {} as worker {} ({} project(s), max_concurrent_sessions={})",
         env!("CARGO_PKG_VERSION"),
         config.hub_base_url,
         config.worker_id,
-        config.project_id,
-        config.repo_root.display()
+        projects.len(),
+        config.max_concurrent_sessions
     );
+    for project in &projects {
+        println!(
+            "  project {} ({:?}) -> {} [target={}]",
+            project.project_id,
+            project.name,
+            project.repo_root.display(),
+            project.target_branch
+        );
+    }
 
     let daemon = Daemon::start(config).await?;
     println!(

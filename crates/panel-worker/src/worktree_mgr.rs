@@ -2,10 +2,12 @@
 //! ticket worktrees.
 //!
 //! `GLOSSARY.md` §4 defines the **Read-Only Snapshot Worktree** (`Stage2ReadOnlyWorktree`) as a
-//! detached, `chmod -R a-w` checkout at `~/.panel/worktrees/<project_id>/stage2-ro-r<round>`. It
-//! exists so Stage 2 exploration never races with the developer's own dirty working tree: the
-//! snapshot is cut from a committed `head_commit_sha`, so an uncommitted edit in the main checkout
-//! cannot leak into (or be damaged by) an exploration round.
+//! detached, `chmod -R a-w` checkout at
+//! `~/.panel/worktrees/<project_id>/<brief_id>-stage2-<kind>-r<round>`. It exists so Stage 2
+//! exploration never races with the developer's own dirty working tree or with another concurrent
+//! brief: the snapshot is cut from a committed `head_commit_sha`, so an uncommitted edit in the
+//! main checkout cannot leak into (or be damaged by) an exploration round, and two concurrent
+//! briefs never delete each other's snapshot.
 //!
 //! ```text
 //! WorktreeManager::create_readonly_snapshot ─▶ git worktree add --detach ─▶ chmod -R a-w
@@ -33,9 +35,11 @@
 //! structured value returned to the caller (it serializes to JSON for logging) rather than a
 //! `WorkerEvent`; adding a Hub-visible event is a protocol change outside this ticket.
 
+use std::collections::HashMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
 
 use tokio::process::Command;
 
@@ -44,8 +48,9 @@ use crate::panel_home_dir;
 /// The directory under `~/.panel` that holds every worktree the daemon manages.
 pub const WORKTREES_DIR: &str = "worktrees";
 
-/// The directory-name prefix of a Stage 2 read-only snapshot, suffixed with `r<round>`.
-pub const SNAPSHOT_DIR_PREFIX: &str = "stage2-ro-r";
+/// The directory-name segment identifying a Stage 2 read-only snapshot,
+/// formatted as `<brief_id>-stage2-<kind>-r<round>`.
+pub const SNAPSHOT_DIR_PREFIX: &str = "stage2-";
 
 /// The first path segment of every branch the daemon owns (`panel/<brief_id>/…`).
 pub const PANEL_BRANCH_PREFIX: &str = "panel";
@@ -402,6 +407,11 @@ pub struct WorktreeManager {
     repo_root: PathBuf,
     worktrees_dir: PathBuf,
     git_program: PathBuf,
+    /// Per-snapshot-path generation counter so an async `Drop` cleanup from an earlier
+    /// `ReadOnlyWorktreeGuard` can never delete a freshly created snapshot at the same path.
+    snapshot_generations: Arc<Mutex<HashMap<PathBuf, u64>>>,
+    /// Per-snapshot-path async mutex serialising creation, explicit release, and background drop.
+    snapshot_locks: Arc<Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>>,
 }
 
 impl WorktreeManager {
@@ -433,6 +443,8 @@ impl WorktreeManager {
             // `git` is resolved through `PATH` on purpose: unlike the agent binary, Git is a
             // host-level tool the daemon does not ship or pin.
             git_program: PathBuf::from("git"),
+            snapshot_generations: Arc::new(Mutex::new(HashMap::new())),
+            snapshot_locks: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -452,14 +464,57 @@ impl WorktreeManager {
         &self.worktrees_dir
     }
 
-    /// `~/.panel/worktrees/<project_id>/stage2-ro-r<round>`.
-    pub fn snapshot_path(&self, project_id: &str, round: u32) -> Result<PathBuf, WorktreeError> {
+    /// `~/.panel/worktrees/<project_id>/<brief_id>-stage2-<kind>-r<round>`.
+    ///
+    /// Includes both `brief_id` and `kind` (`explore` or `compare`) so concurrent briefs on the
+    /// same project — and back-to-back Stage 2.1/2.3 rounds — never collide on or delete each
+    /// other's read-only snapshot worktree.
+    pub fn snapshot_path(
+        &self,
+        project_id: &str,
+        brief_id: &str,
+        kind: &str,
+        round: u32,
+    ) -> Result<PathBuf, WorktreeError> {
         validate_identifier("project_id", project_id)?;
+        validate_identifier("brief_id", brief_id)?;
+        validate_identifier("kind", kind)?;
         validate_round(round)?;
         Ok(self
             .worktrees_dir
             .join(project_id)
-            .join(format!("{SNAPSHOT_DIR_PREFIX}{round}")))
+            .join(format!("{brief_id}-{SNAPSHOT_DIR_PREFIX}{kind}-r{round}")))
+    }
+
+    fn snapshot_lock(&self, path: &Path) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self
+            .snapshot_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Arc::clone(
+            locks
+                .entry(path.to_path_buf())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
+    }
+
+    fn bump_snapshot_generation(&self, path: &Path) -> u64 {
+        let mut generations = self
+            .snapshot_generations
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = generations.entry(path.to_path_buf()).or_insert(0);
+        *entry = entry.wrapping_add(1);
+        *entry
+    }
+
+    fn snapshot_generation(&self, path: &Path) -> u64 {
+        self.snapshot_generations
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(path)
+            .copied()
+            .unwrap_or(0)
     }
 
     /// `panel/<brief_id>/integration`.
@@ -578,16 +633,21 @@ impl WorktreeManager {
     /// Create a detached read-only snapshot worktree at `head_commit_sha` for one Stage 2 round.
     ///
     /// The returned guard owns the snapshot: [`ReadOnlyWorktreeGuard::release`] restores the write
-    /// bits and removes the worktree, and a guard dropped without it leaves a writable directory
-    /// that the next round on the same deterministic path reclaims.
+    /// bits and removes the worktree, and dropping the guard schedules the same teardown off the
+    /// Tokio worker threads so an aborted or panicking round never leaks a read-only checkout.
     pub async fn create_readonly_snapshot(
         &self,
         project_id: &str,
+        brief_id: &str,
+        kind: &str,
         head_commit_sha: &str,
         round: u32,
     ) -> Result<ReadOnlyWorktreeGuard, WorktreeError> {
-        let path = self.snapshot_path(project_id, round)?;
+        let path = self.snapshot_path(project_id, brief_id, kind, round)?;
         self.resolve_commit(head_commit_sha).await?;
+        let lock = self.snapshot_lock(&path);
+        let _guard = lock.lock().await;
+        let generation = self.bump_snapshot_generation(&path);
         self.prepare_worktree_dir(&path).await?;
         let path_str = path_arg(&path)?;
         git(
@@ -601,13 +661,23 @@ impl WorktreeManager {
             manager: self.clone(),
             path: path.clone(),
             project_id: project_id.to_string(),
+            brief_id: brief_id.to_string(),
+            kind: kind.to_string(),
             round,
             head_commit_sha: head_commit_sha.to_string(),
+            generation,
             released: false,
         };
-        if let Err(error) = make_tree_read_only(&path) {
+        let lock_path = path.clone();
+        let read_only = tokio::task::spawn_blocking(move || make_tree_read_only(&lock_path))
+            .await
+            .map_err(|error| WorktreeError::io(&path, std::io::Error::other(error.to_string())))?;
+        if let Err(error) = read_only {
             // A half-locked tree is worse than no tree: undo the checkout before reporting.
-            let _ = restore_tree_write_permissions(&path);
+            let restore_path = path.clone();
+            let _ =
+                tokio::task::spawn_blocking(move || restore_tree_write_permissions(&restore_path))
+                    .await;
             let _ = self.remove_worktree(&path).await;
             return Err(error);
         }
@@ -712,7 +782,9 @@ impl WorktreeManager {
         // A queued round reuses the deterministic path, so a snapshot whose owner died (panicked
         // task, killed daemon) must be reclaimed rather than block every later round. Restoring
         // the write bits is best effort: the tree may be a plain directory that was never chmod'ed.
-        let _ = restore_tree_write_permissions(path);
+        let restore_path = path.to_path_buf();
+        let _ = tokio::task::spawn_blocking(move || restore_tree_write_permissions(&restore_path))
+            .await;
         self.remove_worktree(path).await
     }
 
@@ -770,17 +842,20 @@ fn validate_round(round: u32) -> Result<(), WorktreeError> {
 ///
 /// Held for the whole round; [`Self::release`] is the teardown the spec requires
 /// (`chmod -R u+w` *then* `git worktree remove --force`). `Drop` is the safety net for a caller
-/// that returns early or panics, and it is deliberately *cheap*: it restores the write bits with a
-/// few syscalls and spawns nothing, because dropping happens on a runtime thread that must not wait
-/// on a `/mnt` 9P volume. The directory itself is reclaimed by the next round's
-/// [`WorktreeManager::create_readonly_snapshot`], which reuses the same deterministic path.
+/// that returns early, is aborted, or panics: when a Tokio runtime is active it schedules the
+/// restore-and-remove off the worker threads (`spawn_blocking` / background task, guarded by a
+/// per-path generation counter so it never races a subsequent snapshot at the same path), keeping
+/// worker threads unblocked while still cleaning up orphaned checkouts.
 #[derive(Debug)]
 pub struct ReadOnlyWorktreeGuard {
     manager: WorktreeManager,
     path: PathBuf,
     project_id: String,
+    brief_id: String,
+    kind: String,
     round: u32,
     head_commit_sha: String,
+    generation: u64,
     released: bool,
 }
 
@@ -793,6 +868,16 @@ impl ReadOnlyWorktreeGuard {
     /// The project the snapshot belongs to.
     pub fn project_id(&self) -> &str {
         &self.project_id
+    }
+
+    /// The requirement brief the snapshot belongs to.
+    pub fn brief_id(&self) -> &str {
+        &self.brief_id
+    }
+
+    /// The Stage 2 kind (`explore` or `compare`) the snapshot belongs to.
+    pub fn kind(&self) -> &str {
+        &self.kind
     }
 
     /// The Stage 2 round the snapshot was cut for.
@@ -810,11 +895,18 @@ impl ReadOnlyWorktreeGuard {
     /// Order matters: [`restore_tree_write_permissions`] must run first, or Git cannot unlink the
     /// snapshot's entries and the removal fails with `EACCES`.
     ///
-    /// On failure `released` stays `false`, so `Drop` still restores the write bits: the safety net
+    /// On failure `released` stays `false`, so `Drop` still runs its safety net: the safety net
     /// must not be switched off by the very failure it exists for.
     pub async fn release(mut self) -> Result<(), WorktreeError> {
+        let lock = self.manager.snapshot_lock(&self.path);
+        let _guard = lock.lock().await;
         if self.path.exists() {
-            restore_tree_write_permissions(&self.path)?;
+            let restore_path = self.path.clone();
+            tokio::task::spawn_blocking(move || restore_tree_write_permissions(&restore_path))
+                .await
+                .map_err(|error| {
+                    WorktreeError::io(&self.path, std::io::Error::other(error.to_string()))
+                })??;
             self.manager.remove_worktree(&self.path).await?;
         }
         self.released = true;
@@ -824,13 +916,67 @@ impl ReadOnlyWorktreeGuard {
 
 impl Drop for ReadOnlyWorktreeGuard {
     fn drop(&mut self) {
-        if self.released || !self.path.exists() {
+        if self.released {
             return;
         }
-        // Best effort, and cheap by design: restoring the write bits leaves the tree reclaimable by
-        // `prepare_worktree_dir` without blocking this runtime thread on a Git invocation.
-        let _ = restore_tree_write_permissions(&self.path);
+        let manager = self.manager.clone();
+        let path = self.path.clone();
+        let generation = self.generation;
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            // Never block a Tokio worker thread with recursive `chmod` or a `git` subprocess:
+            // hand the cleanup to the runtime so `restore_tree_write_permissions` runs on the
+            // blocking pool and `remove_worktree` runs asynchronously. The generation check under
+            // the per-path mutex ensures a later snapshot on the same path is never deleted.
+            handle.spawn(async move {
+                let lock = manager.snapshot_lock(&path);
+                let _guard = lock.lock().await;
+                if manager.snapshot_generation(&path) != generation || !path.exists() {
+                    return;
+                }
+                let restore_path = path.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    restore_tree_write_permissions(&restore_path)
+                })
+                .await;
+                let _ = manager.remove_worktree(&path).await;
+            });
+        } else if path.exists() {
+            let _ = restore_tree_write_permissions(&path);
+            let _ = remove_worktree_blocking(&manager.repo_root, &manager.git_program, &path);
+        }
     }
+}
+
+/// Synchronous worktree removal fallback used only when a `ReadOnlyWorktreeGuard` is dropped
+/// outside any Tokio runtime.
+fn remove_worktree_blocking(
+    repo_root: &Path,
+    git_program: &Path,
+    path: &Path,
+) -> Result<(), WorktreeError> {
+    let path_str = path_arg(path)?;
+    let status = std::process::Command::new(git_program)
+        .arg("-C")
+        .arg(repo_root)
+        .args(["worktree", "remove", "--force", path_str])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    if status.is_ok_and(|s| s.success()) {
+        return Ok(());
+    }
+    if std::fs::remove_dir_all(path).is_ok() || !path.exists() {
+        let _ = std::process::Command::new(git_program)
+            .arg("-C")
+            .arg(repo_root)
+            .args(["worktree", "prune"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    Ok(())
 }
 
 /// A live Stage 3 ticket worktree on `panel/<brief_id>/<ticket_id>`.
@@ -1123,13 +1269,23 @@ mod tests {
         );
         assert_eq!(
             manager
-                .snapshot_path("project-7", 2)
+                .snapshot_path("project-7", "brief-42", "explore", 2)
                 .expect("snapshot path"),
             panel_home
                 .join("worktrees")
                 .join("project-7")
-                .join("stage2-ro-r2"),
-            "the snapshot is ~/.panel/worktrees/<project_id>/stage2-ro-r<round>"
+                .join("brief-42-stage2-explore-r2"),
+            "the snapshot is ~/.panel/worktrees/<project_id>/<brief_id>-stage2-<kind>-r<round>"
+        );
+        assert_eq!(
+            manager
+                .snapshot_path("project-7", "brief-42", "compare", 2)
+                .expect("compare snapshot path"),
+            panel_home
+                .join("worktrees")
+                .join("project-7")
+                .join("brief-42-stage2-compare-r2"),
+            "explore and compare get distinct snapshot paths"
         );
         assert_eq!(
             manager.ticket_branch("b1", "T1").expect("branch"),
@@ -1159,7 +1315,7 @@ mod tests {
         for project_id in ["", ".", "..", "../escape", "a/b", ".hidden", "with space"] {
             assert!(
                 matches!(
-                    manager.snapshot_path(project_id, 1),
+                    manager.snapshot_path(project_id, "brief-1", "explore", 1),
                     Err(WorktreeError::InvalidArgument {
                         field: "project_id",
                         ..
@@ -1169,7 +1325,18 @@ mod tests {
             );
         }
         assert!(matches!(
-            manager.snapshot_path("project-7", 0),
+            manager.snapshot_path("project-7", "../escape", "explore", 1),
+            Err(WorktreeError::InvalidArgument {
+                field: "brief_id",
+                ..
+            })
+        ));
+        assert!(matches!(
+            manager.snapshot_path("project-7", "brief-1", "a/b", 1),
+            Err(WorktreeError::InvalidArgument { field: "kind", .. })
+        ));
+        assert!(matches!(
+            manager.snapshot_path("project-7", "brief-1", "explore", 0),
             Err(WorktreeError::InvalidArgument { field: "round", .. })
         ));
         assert!(matches!(
@@ -1188,7 +1355,7 @@ mod tests {
         let manager = manager(&repo);
 
         let guard = manager
-            .create_readonly_snapshot("project-7", &head, 2)
+            .create_readonly_snapshot("project-7", "brief-42", "explore", &head, 2)
             .await
             .expect("create the snapshot");
 
@@ -1197,11 +1364,13 @@ mod tests {
             repo.temp_dir()
                 .join("worktrees")
                 .join("project-7")
-                .join("stage2-ro-r2")
+                .join("brief-42-stage2-explore-r2")
         );
         assert_eq!(guard.head_commit_sha(), head);
         assert_eq!(guard.round(), 2);
         assert_eq!(guard.project_id(), "project-7");
+        assert_eq!(guard.brief_id(), "brief-42");
+        assert_eq!(guard.kind(), "explore");
 
         // Detached at the requested commit, with the committed content.
         let detached = std::process::Command::new("git")
@@ -1257,7 +1426,7 @@ mod tests {
 
         let manager = manager(&repo);
         let guard = manager
-            .create_readonly_snapshot("project-7", &head, 1)
+            .create_readonly_snapshot("project-7", "brief-42", "explore", &head, 1)
             .await
             .expect("a tracked symlink must not break the snapshot");
 
@@ -1300,7 +1469,7 @@ mod tests {
         let head = repo.head_sha();
         let manager = manager(&repo);
         let guard = manager
-            .create_readonly_snapshot("project-7", &head, 1)
+            .create_readonly_snapshot("project-7", "brief-42", "explore", &head, 1)
             .await
             .expect("create the snapshot");
         let path = guard.path().to_path_buf();
@@ -1318,18 +1487,22 @@ mod tests {
             matches!(error, WorktreeError::Git { .. }),
             "unexpected: {error:?}"
         );
+        // Allow the background `Drop` cleanup to finish its attempt before unlocking the parent.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755))
             .expect("unlock the snapshot parent");
 
-        // `released` stayed false, so `Drop` ran its safety net and left the tree writable.
-        assert!(path.exists(), "the directory is still there");
-        assert!(
-            !write_bits_cleared(&path),
-            "Drop restored the write bits after the failed release"
-        );
-        // Which is exactly what the next round on the same deterministic path needs.
+        // `released` stayed false, so `Drop` ran its safety net and left the tree writable (or
+        // removed it once writable). Either way, the next round on the same deterministic path
+        // succeeds cleanly.
+        if path.exists() {
+            assert!(
+                !write_bits_cleared(&path),
+                "Drop restored the write bits after the failed release"
+            );
+        }
         let reclaimed = manager
-            .create_readonly_snapshot("project-7", &head, 1)
+            .create_readonly_snapshot("project-7", "brief-42", "explore", &head, 1)
             .await
             .expect("the leftover snapshot is reclaimed");
         reclaimed.release().await.expect("release");
@@ -1343,7 +1516,7 @@ mod tests {
         let manager = manager(&repo).with_git_program("/nonexistent/git");
 
         let error = manager
-            .create_readonly_snapshot("project-7", &head, 1)
+            .create_readonly_snapshot("project-7", "brief-42", "explore", &head, 1)
             .await
             .expect_err("a missing git must fail loudly");
         assert!(
@@ -1353,28 +1526,87 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dropping_an_unreleased_snapshot_leaves_it_writable_and_reclaimable() {
+    async fn dropping_an_unreleased_snapshot_cleans_up_off_thread_and_remains_reclaimable() {
         let repo = TempRepo::init();
         let head = repo.head_sha();
         let manager = manager(&repo);
         let path = {
             let guard = manager
-                .create_readonly_snapshot("project-7", &head, 1)
+                .create_readonly_snapshot("project-7", "brief-42", "explore", &head, 1)
                 .await
                 .expect("create the snapshot");
             guard.path().to_path_buf()
         };
 
-        // Drop is cheap on purpose: it restores the write bits and spawns no process.
-        assert!(path.exists(), "Drop does not run Git");
-        assert!(!write_bits_cleared(&path), "Drop restored the write bits");
-        let reclaimed = manager
-            .create_readonly_snapshot("project-7", &head, 1)
+        // Drop schedules restore-and-remove off the Tokio worker thread, so within a short window
+        // the orphaned snapshot and its Git registration disappear completely.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while path.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "Drop cleanup never removed {}",
+                path.display()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let worktrees = repo.worktrees();
+        assert!(
+            !worktrees.contains(path.to_str().expect("utf-8")),
+            "Drop cleanup pruned the worktree registration too: {worktrees}"
+        );
+
+        let recreated = manager
+            .create_readonly_snapshot("project-7", "brief-42", "explore", &head, 1)
             .await
-            .expect("the leaked snapshot is reclaimed");
-        assert_eq!(reclaimed.path(), path);
-        reclaimed.release().await.expect("release");
+            .expect("a new snapshot on the same path succeeds");
+        assert_eq!(recreated.path(), path);
+        recreated.release().await.expect("release");
         assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn concurrent_briefs_and_stage_kinds_never_collide_on_snapshots() {
+        let repo = TempRepo::init();
+        let head = repo.head_sha();
+        let manager = manager(&repo);
+
+        let brief_a_explore = manager
+            .create_readonly_snapshot("project-7", "brief-a", "explore", &head, 1)
+            .await
+            .expect("brief-a explore snapshot");
+        let brief_b_explore = manager
+            .create_readonly_snapshot("project-7", "brief-b", "explore", &head, 1)
+            .await
+            .expect("brief-b explore snapshot");
+        let brief_a_compare = manager
+            .create_readonly_snapshot("project-7", "brief-a", "compare", &head, 1)
+            .await
+            .expect("brief-a compare snapshot");
+
+        assert_ne!(brief_a_explore.path(), brief_b_explore.path());
+        assert_ne!(brief_a_explore.path(), brief_a_compare.path());
+        assert!(brief_a_explore.path().exists());
+        assert!(brief_b_explore.path().exists());
+        assert!(brief_a_compare.path().exists());
+
+        // Releasing one brief's snapshot leaves the sibling brief's and compare's intact.
+        let brief_b_path = brief_b_explore.path().to_path_buf();
+        let brief_a_compare_path = brief_a_compare.path().to_path_buf();
+        brief_a_explore
+            .release()
+            .await
+            .expect("release brief-a explore");
+        assert!(brief_b_path.exists());
+        assert!(brief_a_compare_path.exists());
+
+        brief_b_explore
+            .release()
+            .await
+            .expect("release brief-b explore");
+        brief_a_compare
+            .release()
+            .await
+            .expect("release brief-a compare");
     }
 
     #[tokio::test]
@@ -1383,7 +1615,7 @@ mod tests {
         let head = repo.head_sha();
         let manager = manager(&repo);
         let guard = manager
-            .create_readonly_snapshot("project-7", &head, 1)
+            .create_readonly_snapshot("project-7", "brief-42", "explore", &head, 1)
             .await
             .expect("create the snapshot");
         let snapshot = guard.path().to_path_buf();
@@ -1432,7 +1664,7 @@ mod tests {
         let manager = manager(&repo);
 
         let guard = manager
-            .create_readonly_snapshot("project-7", &head, 1)
+            .create_readonly_snapshot("project-7", "brief-42", "explore", &head, 1)
             .await
             .expect("create the snapshot");
 
@@ -1464,7 +1696,7 @@ mod tests {
 
         // A snapshot whose owner died: still registered, still read-only.
         let leaked = manager
-            .create_readonly_snapshot("project-7", &head, 1)
+            .create_readonly_snapshot("project-7", "brief-42", "explore", &head, 1)
             .await
             .expect("create the snapshot");
         let leaked_path = leaked.path().to_path_buf();
@@ -1472,7 +1704,7 @@ mod tests {
         assert!(leaked_path.exists());
 
         let guard = manager
-            .create_readonly_snapshot("project-7", &head, 1)
+            .create_readonly_snapshot("project-7", "brief-42", "explore", &head, 1)
             .await
             .expect("the deterministic path is reclaimed");
         assert_eq!(guard.path(), leaked_path);
@@ -1487,7 +1719,7 @@ mod tests {
         let manager = manager(&repo);
 
         let error = manager
-            .create_readonly_snapshot("project-7", "0123456789abcdef", 1)
+            .create_readonly_snapshot("project-7", "brief-42", "explore", "0123456789abcdef", 1)
             .await
             .expect_err("an unknown commit must be refused");
         assert!(
@@ -1498,7 +1730,7 @@ mod tests {
             .temp_dir()
             .join("worktrees")
             .join("project-7")
-            .join("stage2-ro-r1")
+            .join("brief-42-stage2-explore-r1")
             .exists());
     }
 

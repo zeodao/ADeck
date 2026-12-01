@@ -89,7 +89,10 @@ pub mod verify_loop;
 pub mod worktree_mgr;
 
 pub use baseline_scanner::{BaselineScanError, BaselineScanner};
-pub use daemon::{Daemon, DaemonConfig, DaemonError, SessionRegistry};
+pub use daemon::{
+    Daemon, DaemonConfig, DaemonError, LiveSessionGuard, LiveSessionHandle, ProjectConfig,
+    SessionRegistry, WorkerConfigFile, DEFAULT_MAX_CONCURRENT_SESSIONS,
+};
 pub use explore_compare_runner::{
     ExploreCompareRunner, Stage2IpcEndpoint, Stage2RoundKind, Stage2RunError, Stage2RunOutcome,
     Stage2RunRequest, DEFAULT_STAGE2_TIMEOUT,

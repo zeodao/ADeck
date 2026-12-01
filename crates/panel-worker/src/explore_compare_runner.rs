@@ -55,6 +55,7 @@ use panel_protocol::{
 };
 use tokio::sync::broadcast;
 
+use crate::daemon::{LiveSessionGuard, SessionRegistry};
 use crate::drivers::{
     AgentDriver, AgentSessionProfile, AgentTelemetryEvent, DriverError, SpawnConfig,
 };
@@ -322,7 +323,9 @@ pub struct ExploreCompareRunner {
     outbound: Arc<dyn OutboundEventSink>,
     timeout: Duration,
     agent_binary_path: PathBuf,
+    extension_paths: Vec<PathBuf>,
     sanitizer: Option<Sanitizer>,
+    sessions: Option<Arc<SessionRegistry>>,
 }
 
 impl ExploreCompareRunner {
@@ -346,7 +349,9 @@ impl ExploreCompareRunner {
             outbound,
             timeout: DEFAULT_STAGE2_TIMEOUT,
             agent_binary_path: agent_binary_path.into(),
+            extension_paths: Vec::new(),
             sanitizer: None,
+            sessions: None,
         }
     }
 
@@ -356,6 +361,19 @@ impl ExploreCompareRunner {
     /// diagnostic that quotes a path still leaves the workstation as `<REPO_ROOT>/…`.
     pub fn with_sanitizer(mut self, sanitizer: Sanitizer) -> Self {
         self.sanitizer = Some(sanitizer);
+        self
+    }
+
+    /// Load these L1 extensions (`--extension <path>`) in every Stage 2 session.
+    pub fn with_extension_paths(mut self, extension_paths: Vec<PathBuf>) -> Self {
+        self.extension_paths = extension_paths;
+        self
+    }
+
+    /// Attach live Stage 2 session handles to `sessions` so `HubCommand::InjectFeedback` can steer
+    /// them directly via `RpcCommand::feedback`.
+    pub fn with_session_registry(mut self, sessions: Arc<SessionRegistry>) -> Self {
+        self.sessions = Some(sessions);
         self
     }
 
@@ -373,18 +391,36 @@ impl ExploreCompareRunner {
     /// Run one round: snapshot, spawn, prompt, await the validated submission, tear down, report.
     ///
     /// The teardown runs on every path — success, timeout, abort, agent crash — because a leaked
-    /// `chmod -R a-w` worktree would break the next round on the same deterministic path.
+    /// `chmod -R a-w` worktree would break the next round on the same deterministic path. Every
+    /// failure before submission (validation, snapshot creation, `driver.spawn`, prompt rejection,
+    /// timeout, dead session, closed pipeline) also queues `WorkerEvent::Stage2Failed` so the Hub
+    /// can open a recovery card instead of leaving the brief stranded.
     pub async fn run(&self, request: Stage2RunRequest) -> Result<Stage2RunOutcome, Stage2RunError> {
-        request.validate()?;
         let session_id = request.session_id();
-        let snapshot = self
+        if let Err(error) = request.validate() {
+            if !request.brief_id.trim().is_empty() {
+                self.log_report_failure(&request, &session_id, &error);
+            }
+            return Err(error);
+        }
+        let snapshot = match self
             .worktrees
             .create_readonly_snapshot(
                 &request.project_id,
+                &request.brief_id,
+                request.round_kind.as_str(),
                 &request.head_commit_sha,
                 request.proposal_round,
             )
-            .await?;
+            .await
+        {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                let error = Stage2RunError::from(error);
+                self.log_report_failure(&request, &session_id, &error);
+                return Err(error);
+            }
+        };
         let snapshot_path = snapshot.path().to_path_buf();
 
         // Subscribe before the prompt is sent: a broadcast channel only delivers what is published
@@ -401,23 +437,29 @@ impl ExploreCompareRunner {
             ipc_url: self.ipc.ipc_base_url(),
             ipc_token: self.ipc.ipc_token(),
             pi_binary_path: self.agent_binary_path.clone(),
-            // Ticket 26 added the L1 extension list and the brief scope to `SpawnConfig`; populating
-            // them from the daemon's config is ticket 28's wiring, so they stay empty here.
-            extension_paths: Vec::new(),
-            brief_id: None,
+            extension_paths: self.extension_paths.clone(),
+            brief_id: Some(request.brief_id.clone()),
         };
-        let mut session = match self.driver.spawn(spawn_config).await {
-            Ok(session) => session,
+        let session = match self.driver.spawn(spawn_config).await {
+            Ok(session) => Arc::new(tokio::sync::Mutex::new(session)),
             Err(error) => {
                 let _ = snapshot.release().await;
-                return Err(error.into());
+                let error = Stage2RunError::from(error);
+                self.log_report_failure(&request, &session_id, &error);
+                return Err(error);
             }
         };
+        let live_guard = self.sessions.as_ref().map(|registry| {
+            registry.attach_live_session(&session_id, Arc::clone(&session));
+            LiveSessionGuard::new(Arc::clone(registry), session_id.clone())
+        });
         // One deadline covers the prompt *and* the wait: an agent that never finishes its first
-        // turn must time out exactly like one that never submits.
+        // turn must time out exactly like one that never submits. Note that the session mutex is
+        // NOT held across `await_submission`, so `HubCommand::InjectFeedback` can steer the live
+        // session mid-round.
         let round = async {
-            let mut telemetry = session.subscribe_events();
-            session.send_prompt(&request.prompt).await?;
+            let mut telemetry = session.lock().await.subscribe_events();
+            session.lock().await.send_prompt(&request.prompt).await?;
             self.await_submission(&request, &session_id, &mut accepted, &mut telemetry)
                 .await
         };
@@ -429,8 +471,10 @@ impl ExploreCompareRunner {
             })
             .and_then(|result| result);
 
-        // Stop the agent before its working directory disappears, then reclaim the snapshot.
-        let _ = session.abort().await;
+        // Detach before aborting so no late `InjectFeedback` races with teardown, stop the agent
+        // before its working directory disappears, then reclaim the snapshot.
+        drop(live_guard);
+        let _ = session.lock().await.abort().await;
         let released = snapshot.release().await;
 
         // A failed round still owes the Hub an event: `Stage2Failed` is what reaches the Hub's
@@ -441,12 +485,7 @@ impl ExploreCompareRunner {
         let event = match submission {
             Ok(event) => event,
             Err(error) => {
-                if let Err(sink_error) = self.report_failure(&request, &error) {
-                    eprintln!(
-                        "panel-worker: could not queue the Stage 2 failure report for \
-                         {session_id}: {sink_error}"
-                    );
-                }
+                self.log_report_failure(&request, &session_id, &error);
                 return Err(error);
             }
         };
@@ -458,6 +497,20 @@ impl ExploreCompareRunner {
             envelope,
             snapshot_teardown_failure: released.err().map(|error| error.to_string()),
         })
+    }
+
+    fn log_report_failure(
+        &self,
+        request: &Stage2RunRequest,
+        session_id: &str,
+        error: &Stage2RunError,
+    ) {
+        if let Err(sink_error) = self.report_failure(request, error) {
+            eprintln!(
+                "panel-worker: could not queue the Stage 2 failure report for \
+                 {session_id}: {sink_error}"
+            );
+        }
     }
 
     /// Queue `WorkerEvent::Stage2Failed` for a round that produced no submission.
@@ -885,6 +938,7 @@ mod tests {
     struct Diary {
         spawns: Mutex<Vec<SpawnConfig>>,
         prompts: Mutex<Vec<String>>,
+        feedback: Mutex<Vec<String>>,
         probes: Mutex<Vec<Probe>>,
         submissions: Mutex<Vec<(u16, serde_json::Value)>>,
         aborts: AtomicUsize,
@@ -1050,7 +1104,12 @@ mod tests {
             self.run_step().await
         }
 
-        async fn inject_feedback(&mut self, _message: &str) -> Result<(), DriverError> {
+        async fn inject_feedback(&mut self, message: &str) -> Result<(), DriverError> {
+            self.diary
+                .feedback
+                .lock()
+                .unwrap()
+                .push(message.to_string());
             Ok(())
         }
 
@@ -1161,9 +1220,13 @@ mod tests {
         }
 
         fn snapshot_path(&self, round: u32) -> PathBuf {
+            self.snapshot_path_for(BRIEF_ID, Stage2RoundKind::Explore, round)
+        }
+
+        fn snapshot_path_for(&self, brief_id: &str, kind: Stage2RoundKind, round: u32) -> PathBuf {
             self.worktrees_dir
                 .join(PROJECT_ID)
-                .join(format!("stage2-ro-r{round}"))
+                .join(format!("{brief_id}-stage2-{}-r{round}", kind.as_str()))
         }
 
         /// A Stage 2.1 submission that cites the repository the way an agent would, so the scrubbed
@@ -1345,7 +1408,9 @@ mod tests {
             "<REPO_ROOT>/GLOSSARY.md:1"
         );
         assert_eq!(outcome.event, events[0]);
-        assert!(!harness.snapshot_path(2).exists());
+        assert!(!harness
+            .snapshot_path_for(BRIEF_ID, Stage2RoundKind::Compare, 2)
+            .exists());
     }
 
     #[tokio::test]
@@ -1634,7 +1699,7 @@ mod tests {
         // The next round on the same deterministic path reclaims what the failed teardown left.
         let reclaimed = harness
             .manager()
-            .create_readonly_snapshot(PROJECT_ID, &head, 1)
+            .create_readonly_snapshot(PROJECT_ID, BRIEF_ID, "explore", &head, 1)
             .await
             .expect("the leftover snapshot is reclaimed");
         reclaimed
@@ -1747,6 +1812,95 @@ mod tests {
         assert!(
             !harness.snapshot_path(1).exists(),
             "no snapshot was created"
+        );
+    }
+
+    #[tokio::test]
+    async fn stage2_spawn_forwards_extension_paths_and_brief_id() {
+        let harness = Harness::start().await;
+        let head = harness.repo.head_sha();
+        let request = explore_request(&head);
+        let diary = Arc::new(Diary::default());
+        let driver = Arc::new(ScriptedDriver::new(
+            Step::Submit(Box::new(harness.explore_submission(&request))),
+            Arc::clone(&diary),
+        ));
+        let extension = PathBuf::from("/opt/panel/pi-panel-bridge/src/index.ts");
+        let runner = harness
+            .runner(driver, Duration::from_secs(30))
+            .with_extension_paths(vec![extension.clone()]);
+
+        runner
+            .run(request)
+            .await
+            .expect("the round succeeds with extension paths wired");
+
+        let spawn = diary.spawn();
+        assert_eq!(spawn.extension_paths, vec![extension]);
+        assert_eq!(spawn.brief_id.as_deref(), Some(BRIEF_ID));
+    }
+
+    struct FailingSpawnDriver;
+
+    #[async_trait]
+    impl AgentDriver for FailingSpawnDriver {
+        async fn spawn(
+            &self,
+            _cfg: SpawnConfig,
+        ) -> Result<Box<dyn crate::drivers::ManagedAgentSession>, DriverError> {
+            Err(DriverError::Io(io::Error::new(
+                io::ErrorKind::NotFound,
+                "pi binary missing",
+            )))
+        }
+    }
+
+    #[tokio::test]
+    async fn worktree_and_spawn_failures_emit_stage2_failed() {
+        let harness = Harness::start().await;
+
+        // 1. Worktree failure (unknown commit) still emits Stage2Failed.
+        let diary = Arc::new(Diary::default());
+        let driver = Arc::new(ScriptedDriver::new(
+            Step::EndWithoutSubmit,
+            Arc::clone(&diary),
+        ));
+        let runner = harness.runner(driver, Duration::from_secs(30));
+        let error = runner
+            .run(explore_request("0123456789abcdef"))
+            .await
+            .expect_err("unknown commit fails");
+        assert!(matches!(error, Stage2RunError::Worktree(_)), "{error:?}");
+        assert!(
+            matches!(
+                harness.sink.events().last(),
+                Some(WorkerEvent::Stage2Failed(event))
+                    if event.brief_id == BRIEF_ID
+                        && event.substate == Stage2SubState::WorkerExploring
+                        && event.error.contains("read-only snapshot failed")
+            ),
+            "worktree creation failure must emit Stage2Failed: {:?}",
+            harness.sink.events()
+        );
+
+        // 2. Driver spawn failure also emits Stage2Failed and reclaims the snapshot.
+        let head = harness.repo.head_sha();
+        let runner = harness.runner(Arc::new(FailingSpawnDriver), Duration::from_secs(30));
+        let error = runner
+            .run(explore_request(&head))
+            .await
+            .expect_err("missing binary fails");
+        assert!(matches!(error, Stage2RunError::Driver(_)), "{error:?}");
+        assert!(!harness.snapshot_path(1).exists());
+        assert!(
+            matches!(
+                harness.sink.events().last(),
+                Some(WorkerEvent::Stage2Failed(event))
+                    if event.brief_id == BRIEF_ID
+                        && event.error.contains("agent session failed")
+            ),
+            "driver.spawn failure must emit Stage2Failed: {:?}",
+            harness.sink.events()
         );
     }
 }
