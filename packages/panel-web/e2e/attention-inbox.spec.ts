@@ -1,0 +1,182 @@
+import { expect, test } from "@playwright/test";
+
+import { attentionCard, quickBatch } from "../test/support/fixtures";
+import { MockHub } from "./support/mock_hub";
+
+test.describe("Attention Inbox", () => {
+  test("renders empty inbox message when no cards are open", async ({ page }) => {
+    await MockHub.install(page, { cards: [] });
+
+    await page.goto("/");
+    await expect(page.getByTestId("connection")).toHaveText("live");
+    await expect(
+      page.getByText("Nothing is waiting on you — the Attention Inbox is empty."),
+    ).toBeVisible();
+  });
+
+  test("ranks cards by priority_score, highlights recommended option, and removes card on SSE frame", async ({
+    page,
+  }) => {
+    const lowCard = attentionCard({
+      card_id: "card-low",
+      title: "Low priority ask",
+      priority_score: 12,
+      priority: {
+        business_priority: 1,
+        downstream_blocked_count: 1,
+        quick_win_speed: 1,
+        stage_weight: 1,
+        wait_age_ms: 0,
+      },
+      kind: "stage3_blocked_question",
+      question: "Which cache strategy? agent recommends `In-memory`",
+      options: [
+        { option_id: "redis", label: "Redis", description: "external store" },
+        { option_id: "mem", label: "In-memory", description: "fast local LRU" },
+      ],
+    });
+    const highCard = attentionCard({
+      card_id: "card-high",
+      title: "Critical Tier 2 approval",
+      tier: "tier_2",
+      kind: "tier2_approval_gate",
+      priority_score: 95,
+      priority: {
+        business_priority: 3,
+        downstream_blocked_count: 5,
+        quick_win_speed: 1,
+        stage_weight: 3,
+        wait_age_ms: 0,
+      },
+      options: [
+        { option_id: "tier2_approve", label: "Approve command", description: "allow once" },
+        { option_id: "tier2_deny", label: "Deny", description: "block execution" },
+      ],
+    });
+
+    const hub = await MockHub.install(page, { cards: [lowCard, highCard] });
+
+    await page.goto("/");
+    await expect(page.getByTestId("connection")).toHaveText("live");
+
+    // Verify descending priority order.
+    const items = page.getByTestId("inbox-cards").locator("> li");
+    await expect(items).toHaveCount(2);
+    await expect(items.nth(0)).toHaveAttribute("data-testid", "card-card-high");
+    await expect(items.nth(1)).toHaveAttribute("data-testid", "card-card-low");
+
+    // Verify tags and recommended highlight.
+    const highItem = page.getByTestId("card-card-high");
+    await expect(highItem).toContainText("Tier 2 · Approval gate");
+    await expect(highItem).toContainText("Unlocks 5 downstream tickets");
+
+    const lowItem = page.getByTestId("card-card-low");
+    await expect(lowItem).toContainText("Unlocks 1 downstream ticket");
+    await expect(lowItem.locator('[data-option-id="mem"]')).toHaveAttribute(
+      "data-recommended",
+      "true",
+    );
+
+    // Resolve the high-priority card.
+    await highItem.getByRole("button", { name: "Approve command" }).click();
+    await expect(page.getByRole("status")).toContainText("Decided “Approve command”.");
+
+    const resolveReqs = hub.recorded("POST", "/api/v1/attention-inbox/card-high/resolve");
+    expect(resolveReqs).toHaveLength(1);
+    expect(resolveReqs[0]?.csrfHeader).toBe("csrf-playwright-token");
+    expect(resolveReqs[0]?.body).toEqual({ chosen_option_id: "tier2_approve" });
+
+    // Card leaves the DOM when the Hub emits attention_card_resolved.
+    await hub.emit("attention_card_resolved", {
+      card_id: "card-high",
+      card_kind: "tier2_approval_gate",
+      resolution: { chosen_option_id: "tier2_approve", decided_at_ms: Date.now() },
+    });
+    await expect(page.getByTestId("card-card-high")).toBeHidden();
+
+    // Remaining card disappears on attention_card_superseded (Hub removes it before broadcasting).
+    hub.cards = hub.cards.filter((card) => card.card_id !== "card-low");
+    await hub.emit("attention_card_superseded", {
+      card_id: "card-low",
+      brief_id: "brief-1",
+      proposal_round: 1,
+      superseded_at_ms: Date.now(),
+    });
+    await expect(page.getByTestId("card-card-low")).toBeHidden();
+    await expect(
+      page.getByText("Nothing is waiting on you — the Attention Inbox is empty."),
+    ).toBeVisible();
+  });
+
+  test("Quick Batch: unticking an exception sends exclude_card_ids and resolves the rest", async ({
+    page,
+  }) => {
+    const card1 = attentionCard({
+      card_id: "card-b1",
+      title: "Approve helper A",
+      priority_score: 50,
+    });
+    const card2 = attentionCard({
+      card_id: "card-b2",
+      title: "Approve helper B",
+      priority_score: 40,
+    });
+    const card3 = attentionCard({
+      card_id: "card-b3",
+      title: "Approve helper C",
+      priority_score: 30,
+    });
+
+    const batch = quickBatch({
+      batch_group_id: "batch-tier1",
+      card_ids: ["card-b1", "card-b2", "card-b3"],
+    });
+
+    const hub = await MockHub.install(page, {
+      cards: [card1, card2, card3],
+      batches: [batch],
+    });
+
+    await page.goto("/");
+    const batchSection = page.getByTestId("quick-batch-batch-tier1");
+    await expect(batchSection).toBeVisible();
+    await expect(batchSection.getByRole("button", { name: "Approve Batch (3)" })).toBeVisible();
+
+    // Untick card-b2 as an exception.
+    await batchSection.getByLabel("Approve helper B").uncheck();
+    await expect(batchSection.getByRole("button", { name: "Approve Batch (2)" })).toBeVisible();
+
+    await batchSection.getByRole("button", { name: "Approve Batch (2)" }).click();
+    await expect(page.getByRole("status")).toContainText("Approved 2 cards.");
+
+    const batchReqs = hub.recorded("POST", "/api/v1/attention-inbox/batch-resolve");
+    expect(batchReqs).toHaveLength(1);
+    expect(batchReqs[0]?.body).toEqual({
+      batch_group_id: "batch-tier1",
+      chosen_option_id: "approve",
+      exclude_card_ids: ["card-b2"],
+    });
+  });
+
+  test("SSE disconnect enters reconnecting and heals missed cards on reconnect", async ({
+    page,
+  }) => {
+    const card1 = attentionCard({ card_id: "card-1", title: "Initial card" });
+    const card2 = attentionCard({ card_id: "card-2", title: "Healed card after reconnect" });
+    const hub = await MockHub.install(page, { cards: [card1] });
+
+    await page.goto("/");
+    await expect(page.getByTestId("connection")).toHaveText("live");
+    await expect(page.getByTestId("card-card-1")).toBeVisible();
+
+    // Mutate server state while disconnected, then drop the SSE stream.
+    hub.cards = [card2];
+    await hub.dropStream();
+
+    await expect(page.getByTestId("connection")).toHaveText("reconnecting");
+    // Store retries after 1s default backoff and reloads the snapshot.
+    await expect(page.getByTestId("connection")).toHaveText("live", { timeout: 5_000 });
+    await expect(page.getByTestId("card-card-1")).toBeHidden();
+    await expect(page.getByTestId("card-card-2")).toBeVisible();
+  });
+});

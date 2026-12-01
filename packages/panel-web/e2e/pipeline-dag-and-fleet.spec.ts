@@ -1,0 +1,187 @@
+import { expect, test } from "@playwright/test";
+
+import {
+  acceptanceBundle,
+  agentHeartbeat,
+  attentionCard,
+  briefSummary,
+  projectResponse,
+  ticketResponse,
+  ticketSpec,
+} from "../test/support/fixtures";
+import { MockHub } from "./support/mock_hub";
+
+test.describe("Pipeline DAG Board & Stage 4 Acceptance", () => {
+  test("renders layered DAG, live SSE ticket status & merge lock updates, and Stage 4 sign-off", async ({
+    page,
+  }) => {
+    const project = projectResponse({
+      project_id: "proj-1",
+      name: "Panel",
+      current_stage: "implement",
+    });
+    const brief = briefSummary({
+      brief_id: "brief-1",
+      project_id: "proj-1",
+      stage2_substate: "spec_frozen",
+    });
+    const t1 = ticketResponse({
+      ticket_id: "T1",
+      status: "succeeded",
+      depends_on: [],
+      retry_count: 1,
+      spec: ticketSpec({ ticket_id: "T1", title: "Core protocol", depends_on: [] }),
+    });
+    const t2 = ticketResponse({
+      ticket_id: "T2",
+      status: "merging_integration",
+      depends_on: ["T1"],
+      retry_count: 0,
+      spec: ticketSpec({ ticket_id: "T2", title: "Hub router", depends_on: ["T1"] }),
+    });
+    const t3 = ticketResponse({
+      ticket_id: "T3",
+      status: "pending",
+      depends_on: ["T2"],
+      retry_count: 0,
+      spec: ticketSpec({ ticket_id: "T3", title: "Console board", depends_on: ["T2"] }),
+    });
+
+    const signOffCard = attentionCard({
+      card_id: "card-stage4",
+      brief_id: "brief-1",
+      project_id: "proj-1",
+      kind: "stage4_sign_off",
+      title: "Stage 4 sign-off: panel/brief-1/integration",
+      options: [
+        { option_id: "accept_and_merge", label: "Sign-off & Merge", description: "merge to main" },
+      ],
+    });
+    const bundle = acceptanceBundle({ brief_id: "brief-1", project_id: "proj-1" });
+
+    const hub = await MockHub.install(page, {
+      projects: [project],
+      briefs: [brief],
+      tickets: { "brief-1": [t1, t2, t3] },
+      cards: [signOffCard],
+      acceptanceBundles: { "brief-1": bundle },
+    });
+
+    await page.goto("/");
+    await page.getByRole("button", { name: "Pipeline DAG" }).click();
+
+    // Verify 3 dependency layers and retry count.
+    await expect(page.getByTestId("dag-layer-0")).toContainText("Core protocol");
+    await expect(page.getByTestId("dag-layer-1")).toContainText("Hub router");
+    await expect(page.getByTestId("dag-layer-2")).toContainText("Console board");
+    await expect(page.getByTestId("ticket-retries-T1")).toHaveText("retry 1 / 3");
+
+    // Verify IntegrationMergeLock is held by T2.
+    await expect(page.getByTestId("merge-lock")).toContainText("held by T2");
+    await expect(page.getByTestId("ticket-lock-T2")).toBeVisible();
+
+    // Push live SSE ticket_status_changed frames: T2 succeeds, T3 takes the merge lock.
+    await hub.emit("ticket_status_changed", {
+      brief_id: "brief-1",
+      ticket_id: "T2",
+      from: "merging_integration",
+      to: "succeeded",
+    });
+    await expect(page.getByTestId("ticket-status-T2")).toHaveText("Succeeded");
+    await expect(page.getByTestId("merge-lock")).toContainText("free");
+
+    await hub.emit("ticket_status_changed", {
+      brief_id: "brief-1",
+      ticket_id: "T3",
+      from: "pending",
+      to: "merging_integration",
+    });
+    await expect(page.getByTestId("ticket-status-T3")).toHaveText("MergingIntegration (Phase B)");
+    await expect(page.getByTestId("merge-lock")).toContainText("held by T3");
+
+    // Stage 4 acceptance bundle is fetched over REST and rendered.
+    const stage4 = page.getByTestId("stage4");
+    await expect(stage4).toBeVisible();
+    await expect(page.getByTestId("bundle-files")).toContainText("packages/panel-web/src/App.tsx");
+    await expect(page.getByTestId("bundle-contracts")).toContainText("pub fn resolve_card");
+    await expect(page.getByTestId("verify-command-T1-0")).toContainText("cargo clippy");
+    await expect(page.getByTestId("verify-exit-global-0")).toHaveText("2");
+
+    // Sign-off & Merge posts accept_and_merge.
+    await stage4.getByRole("button", { name: "Sign-off & Merge" }).click();
+    await expect(page.getByTestId("sign-off-note")).toContainText(
+      "Signed off panel/brief-1/integration",
+    );
+
+    const resolveReqs = hub.recorded("POST", "/api/v1/attention-inbox/card-stage4/resolve");
+    expect(resolveReqs).toHaveLength(1);
+    expect(resolveReqs[0]?.body).toEqual({ chosen_option_id: "accept_and_merge" });
+  });
+});
+
+test.describe("Agent Fleet Monitor", () => {
+  test("displays live managed and unmanaged sessions via SSE and removes ended sessions", async ({
+    page,
+  }) => {
+    const blockedCard = attentionCard({
+      card_id: "card-ask-1",
+      ticket_id: "T1",
+      kind: "stage3_blocked_question",
+      answer_to: { session_id: "sess-managed-1", ask_id: "ask-1" },
+    });
+
+    const hub = await MockHub.install(page, { cards: [blockedCard] });
+
+    await page.goto("/");
+    await page.getByRole("button", { name: "Fleet Monitor" }).click();
+
+    await expect(page.getByText("No agent session is reporting.")).toBeVisible();
+    await expect(page.getByTestId("fleet-actions-unavailable")).toBeVisible();
+
+    // Emit managed and unmanaged heartbeats.
+    const now = Date.now();
+    await hub.emit("agent_telemetry", {
+      heartbeat: agentHeartbeat({
+        session_id: "sess-managed-1",
+        managed: true,
+        state: "awaiting_human",
+        active_tool: "human_ask",
+        reported_at_ms: now - 3_000,
+      }),
+    });
+    await hub.emit("agent_telemetry", {
+      heartbeat: agentHeartbeat({
+        session_id: "sess-unmanaged-1",
+        managed: false,
+        state: "running",
+        active_tool: "bash",
+        reported_at_ms: now - 2_000,
+      }),
+    });
+
+    const managedRow = page.getByTestId("session-sess-managed-1");
+    await expect(managedRow).toBeVisible();
+    await expect(managedRow.getByTestId("session-tag")).toHaveText("Managed · Worktree T1");
+    await expect(managedRow.getByTestId("session-binding")).toHaveText("Ticket T1");
+    await expect(managedRow.getByRole("button", { name: "Inject Feedback" })).toBeDisabled();
+    await expect(managedRow.getByRole("button", { name: "Abort Session" })).toBeDisabled();
+
+    const unmanagedRow = page.getByTestId("session-sess-unmanaged-1");
+    await expect(unmanagedRow).toBeVisible();
+    await expect(unmanagedRow.getByTestId("session-tag")).toHaveText("Unmanaged · Terminal");
+    await expect(unmanagedRow.getByRole("button")).toHaveCount(0);
+
+    // End the managed session via SSE and verify it leaves the table.
+    await hub.emit("session_ended", {
+      event: {
+        session_id: "sess-managed-1",
+        managed: true,
+        ended_at_ms: Date.now(),
+        exit_reason: "completed",
+      },
+    });
+    await expect(managedRow).toBeHidden();
+    await expect(page.getByText("No managed session is running.")).toBeVisible();
+    await expect(unmanagedRow).toBeVisible();
+  });
+});

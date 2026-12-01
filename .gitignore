@@ -12,3 +12,7 @@ target/
 node_modules/
 dist/
 *.tsbuildinfo
+
+# Playwright test artifacts
+playwright-report/
+test-results/
