@@ -5,6 +5,7 @@ import {
   attentionCard,
   briefSummary,
   comparisonReport,
+  openQuestion,
   projectResponse,
   repoBaselineFacts,
   roundResponse,
@@ -235,5 +236,110 @@ test.describe("Discuss & Spec Studio", () => {
     expect(resolveReqs[0]?.body).toEqual({
       chosen_option_id: "degrade_to_single_proposal",
     });
+  });
+
+  test("Stage 2 worker_exploring session failure renders Retry Stage 2 Session recovery action", async ({
+    page,
+  }) => {
+    const project = projectResponse({ project_id: "proj-1" });
+    const brief = briefSummary({
+      brief_id: "brief-1",
+      project_id: "proj-1",
+      stage2_substate: "worker_exploring",
+      active_round: 1,
+    });
+    const retryCard = attentionCard({
+      card_id: "card-stage2-crash",
+      brief_id: "brief-1",
+      project_id: "proj-1",
+      kind: "degraded_recovery",
+      question: "Stage 2 Worker exploration crashed with exit code 1.",
+      options: [
+        {
+          option_id: "retry_stage2_session",
+          label: "Retry Stage 2 Session",
+          description: "Re-run Stage 2 exploration",
+        },
+      ],
+    });
+
+    const hub = await MockHub.install(page, {
+      projects: [project],
+      briefs: [brief],
+      cards: [retryCard],
+    });
+
+    await page.goto("/");
+    await page.getByRole("button", { name: "Spec Studio" }).click();
+
+    await expect(page.getByTestId("stage2-session-recovery")).toBeVisible();
+    await expect(page.getByTestId("stage2-session-recovery")).toContainText(
+      "Stage 2 Worker exploration crashed with exit code 1.",
+    );
+    await page.getByRole("button", { name: "Retry Stage 2 Session" }).click();
+    await expect(page.getByTestId("stage2-retry-status")).toContainText(
+      "Retry dispatched for Round 1",
+    );
+
+    const resolveReqs = hub.recorded("POST", "/api/v1/attention-inbox/card-stage2-crash/resolve");
+    expect(resolveReqs).toHaveLength(1);
+    expect(resolveReqs[0]?.body).toEqual({
+      chosen_option_id: "retry_stage2_session",
+    });
+  });
+
+  test("Stage 2 wait_decision gates freeze only on mandatory open_questions", async ({ page }) => {
+    const project = projectResponse({ project_id: "proj-1" });
+    const brief = briefSummary({
+      brief_id: "brief-1",
+      project_id: "proj-1",
+      stage2_substate: "wait_decision",
+      active_round: 1,
+    });
+    const report = comparisonReport({
+      brief_id: "brief-1",
+      project_id: "proj-1",
+      open_questions: [
+        openQuestion({
+          question_id: "q-req",
+          question: "Required transport?",
+          options: ["HTTP", "gRPC"],
+          mandatory: true,
+        }),
+        openQuestion({
+          question_id: "q-opt",
+          question: "Optional log format?",
+          options: ["JSON", "Text"],
+          mandatory: false,
+        }),
+      ],
+    });
+    const gateCard = attentionCard({
+      card_id: "card-gate-opt",
+      brief_id: "brief-1",
+      project_id: "proj-1",
+      kind: "stage2_spec_gate",
+    });
+
+    const hub = await MockHub.install(page, {
+      projects: [project],
+      briefs: [brief],
+      rounds: { "brief-1": roundResponse({ round: 1, comparison_report: report }) },
+      cards: [gateCard],
+    });
+
+    await page.goto("/");
+    await page.getByRole("button", { name: "Spec Studio" }).click();
+
+    const approveBtn = page.getByRole("button", { name: "Approve & Freeze Spec" });
+    await expect(approveBtn).toBeDisabled();
+    await page.getByLabel("HTTP").check();
+    await expect(approveBtn).toBeEnabled();
+    await approveBtn.click();
+
+    const resolveReqs = hub.recorded("POST", "/api/v1/attention-inbox/card-gate-opt/resolve");
+    expect(resolveReqs).toHaveLength(1);
+    const payload = resolveReqs[0]?.body as ResolveCardRequest;
+    expect(payload.open_question_answers).toEqual([{ question_id: "q-req", answer: "HTTP" }]);
   });
 });

@@ -8,7 +8,7 @@
  * Same seam as the rest of the console (§Testing Decisions §1): the view over the real `SseStore`
  * and `PanelClient`, driven through the deterministic Mock REST + SSE transport.
  */
-import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { ReactElement } from "react";
 import { useSyncExternalStore } from "react";
@@ -20,10 +20,20 @@ import type { PanelState } from "../src/api/sse_store";
 import { SseStore } from "../src/api/sse_store";
 import { FleetMonitor, WSL_MNT_WARNING_CODE } from "../src/views/FleetMonitor";
 import type { EnvWarning } from "../src/views/FleetMonitor";
-import { agentHeartbeat, attentionCard, briefDetail, briefSummary, projectResponse } from "./support/fixtures";
+import {
+  agentHeartbeat,
+  attentionCard,
+  briefDetail,
+  briefSummary,
+  projectResponse,
+  wslMountWarning,
+} from "./support/fixtures";
 import { FakeTimers, MockEventSourceFactory, MockHub, eventually } from "./support/mock_transport";
 
-afterEach(cleanup);
+afterEach(() => {
+  vi.useRealTimers();
+  cleanup();
+});
 
 const INBOX_PATH = "/api/v1/attention-inbox";
 const PROJECTS_PATH = "/api/v1/projects";
@@ -202,7 +212,7 @@ describe("FleetMonitor", () => {
     expect(within(row).getByTestId("session-tag")).toHaveTextContent("Managed · Stage 2 round 2");
   });
 
-  test("Inject Feedback hands the text to the session, once", async () => {
+  test("Inject Feedback hands the text to the session, once, and surfaces status feedback", async () => {
     const user = userEvent.setup();
     const onInjectFeedback = vi.fn(async () => undefined);
     const { store } = await live(scriptedHub(), [managedHeartbeat]);
@@ -217,11 +227,12 @@ describe("FleetMonitor", () => {
       { session_id: "sess-T1", managed: true },
       "rebase onto integration, keep both",
     );
-    // The composer closes once the feedback is away.
+    // The composer closes and reports success once the feedback is away.
     await eventually(() => expect(screen.queryByLabelText(/feedback for sess-T1/i)).toBeNull());
+    expect(screen.getByTestId("session-status-sess-T1")).toHaveTextContent(/Feedback sent to sess-T1/);
   });
 
-  test("Abort Session reaches the session after one click", async () => {
+  test("Abort Session requires confirmation before calling the Hub, and Cancel leaves the session running", async () => {
     const user = userEvent.setup();
     const onAbortSession = vi.fn(async () => undefined);
     const { store } = await live(scriptedHub(), [managedHeartbeat, unmanagedHeartbeat]);
@@ -230,11 +241,103 @@ describe("FleetMonitor", () => {
     const managed = screen.getByTestId("managed-sessions");
     await user.click(within(managed).getByRole("button", { name: /abort session/i }));
 
+    // First click opens inline confirmation without firing abort yet.
+    expect(screen.getByTestId("abort-confirm-sess-T1")).toBeTruthy();
+    expect(onAbortSession).not.toHaveBeenCalled();
+
+    // Cancel closes the confirmation safely.
+    await user.click(within(managed).getByRole("button", { name: /^cancel$/i }));
+    expect(screen.queryByTestId("abort-confirm-sess-T1")).toBeNull();
+    expect(onAbortSession).not.toHaveBeenCalled();
+
+    // Confirming fires abort and shows status feedback.
+    await user.click(within(managed).getByRole("button", { name: /abort session/i }));
+    await user.click(within(managed).getByRole("button", { name: /confirm abort/i }));
+
     await waitFor(() => expect(onAbortSession).toHaveBeenCalledTimes(1));
     expect(onAbortSession).toHaveBeenCalledWith({ session_id: "sess-T1", managed: true });
+    expect(await screen.findByTestId("session-status-sess-T1")).toHaveTextContent(
+      /Abort requested for sess-T1/,
+    );
     // An unmanaged terminal session is not the console's to kill.
     const unmanaged = screen.getByTestId("unmanaged-sessions");
     expect(within(unmanaged).queryByRole("button", { name: /abort session/i })).toBeNull();
+  });
+
+  test("surfaces clear error alerts when Inject Feedback or Abort Session fails", async () => {
+    const user = userEvent.setup();
+    const onAbortSession = vi.fn(async () => {
+      throw new Error("worker is offline");
+    });
+    const { store } = await live(scriptedHub(), [managedHeartbeat]);
+
+    renderMonitor(store, { onAbortSession });
+    await user.click(screen.getByRole("button", { name: /abort session/i }));
+    await user.click(screen.getByRole("button", { name: /confirm abort/i }));
+
+    expect(await screen.findByTestId("session-error-sess-T1")).toHaveTextContent("worker is offline");
+  });
+
+  test("renders Unmanaged · Terminal <cwd> when cwd is reported and falls back when absent", async () => {
+    const withCwd = agentHeartbeat({
+      session_id: "sess-cwd",
+      managed: false,
+      state: "running",
+      cwd: "/home/dev/panel",
+      reported_at_ms: 9_500,
+    });
+    const withoutCwd = agentHeartbeat({
+      session_id: "sess-nocwd",
+      managed: false,
+      state: "running",
+      cwd: null,
+      reported_at_ms: 9_000,
+    });
+    const { store } = await live(scriptedHub(), [withCwd, withoutCwd]);
+
+    renderMonitor(store);
+
+    expect(
+      within(screen.getByTestId("session-sess-cwd")).getByTestId("session-tag"),
+    ).toHaveTextContent("Unmanaged · Terminal /home/dev/panel");
+    expect(
+      within(screen.getByTestId("session-sess-nocwd")).getByTestId("session-tag"),
+    ).toHaveTextContent(/^Unmanaged · Terminal$/);
+  });
+
+  test("renders the WSL /mnt/* banner directly from state.workerWarnings", async () => {
+    const { store, streams } = await live(scriptedHub(), [managedHeartbeat]);
+    renderMonitor(store);
+    expect(screen.queryByTestId("wsl-warning")).toBeNull();
+
+    streams.latest?.emit("worker_warning", {
+      type: "worker_warning",
+      data: { worker_id: "worker-1", warning: wslMountWarning({ repo_path: "/mnt/d/src/app", mount_root: "/mnt/d", drive_letter: "d" }) },
+    });
+
+    const banner = await screen.findByTestId("wsl-warning");
+    expect(banner).toHaveTextContent("/mnt/d/src/app");
+    expect(banner).toHaveTextContent("/mnt/d");
+  });
+
+  test("refreshes heartbeat age labels every 30s and clears its interval on unmount", async () => {
+    const { store } = await live(scriptedHub(), [managedHeartbeat]);
+    vi.useFakeTimers();
+    const clearSpy = vi.spyOn(globalThis, "clearInterval");
+    let currentNow = 15_000;
+
+    const { unmount } = renderMonitor(store, { now: () => currentNow });
+    expect(screen.getByTestId("session-age-sess-T1")).toHaveTextContent("6 s ago");
+
+    currentNow = 75_000;
+    await act(async () => {
+      vi.advanceTimersByTime(30_000);
+    });
+    expect(screen.getByTestId("session-age-sess-T1")).toHaveTextContent("1 min ago");
+
+    unmount();
+    expect(clearSpy).toHaveBeenCalled();
+    clearSpy.mockRestore();
   });
 
   test("the session controls say so when the console has no way to reach the Worker yet", async () => {

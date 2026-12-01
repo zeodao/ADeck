@@ -45,19 +45,24 @@
 import { useState } from "react";
 import type { ReactElement } from "react";
 
-import type { AcceptanceBundle, AttentionCard, VerifyReport } from "../api/client";
+import type { AcceptanceBundle, AttentionCard, AttentionOption, VerifyReport } from "../api/client";
 import type { PanelClient } from "../api/client";
-import type { TicketResponse } from "../api/hub_rest";
+import {
+  CARD_OPTION_ACCEPT_AND_MERGE,
+  CARD_OPTION_ACCEPT_AND_TAG,
+  type ResolveCardRequest,
+  type TicketResponse,
+} from "../api/hub_rest";
 import type { PanelState } from "../api/sse_store";
 import { selectOpenCards } from "../api/sse_store";
 import { messageOf } from "../lib/format";
 
 /**
- * The option `panel-hub` maps to `FinalizeAcceptanceMode::LocalMerge`
- * (`panel-hub::web_api::CARD_OPTION_ACCEPT_AND_MERGE`): resolving the sign-off card with it enqueues
- * `HubCommand::FinalizeAcceptance` and the Worker merges the integration branch locally.
+ * Re-exported M1-generated Stage 4 option constants (`panel_protocol::CARD_OPTION_CONSTANTS`,
+ * ADR-0008 §7). `ACCEPT_AND_MERGE_OPTION` is retained as a backwards-compatible alias.
  */
-export const ACCEPT_AND_MERGE_OPTION = "accept_and_merge";
+export { CARD_OPTION_ACCEPT_AND_MERGE, CARD_OPTION_ACCEPT_AND_TAG };
+export const ACCEPT_AND_MERGE_OPTION = CARD_OPTION_ACCEPT_AND_MERGE;
 
 /** What the board needs. */
 export interface PipelineDagBoardProps {
@@ -180,7 +185,7 @@ function TicketNode({
   );
 }
 
-/** The Stage 4 review: the bundle, then the one decision that lands it. */
+/** The Stage 4 review: the bundle, the target branch, and both acceptance actions. */
 function Stage4Review({
   card,
   bundle,
@@ -190,7 +195,8 @@ function Stage4Review({
   bundle: AcceptanceBundle | null;
   client: PanelClient | undefined;
 }): ReactElement | null {
-  const [signingOff, setSigningOff] = useState(false);
+  const [targetBranch, setTargetBranch] = useState("main");
+  const [signingOffOption, setSigningOffOption] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -199,28 +205,40 @@ function Stage4Review({
   // narrowed inside a callback.
   const signOffCard = card;
 
-  // The Hub owns which options a card offers. A sign-off card that does not offer the merge option
-  // is a card this button cannot honour — the Hub's own trim might mean `accept_and_tag` only — so
-  // there is no substitution to a nearby option: the button stays disabled and says why.
+  // The Hub owns which options a card offers. For example, a Stage 4 merge-conflict recovery card
+  // offers `accept_and_tag` without `accept_and_merge`, so each button honours its own option.
   const mergeOption = signOffCard.options.find(
-    (option) => option.option_id === ACCEPT_AND_MERGE_OPTION,
+    (option) => option.option_id === CARD_OPTION_ACCEPT_AND_MERGE,
   );
-  const actionable = client !== undefined && mergeOption !== undefined;
+  const tagOption = signOffCard.options.find(
+    (option) => option.option_id === CARD_OPTION_ACCEPT_AND_TAG,
+  );
+  const busy = signingOffOption !== null;
+  const trimmedBranch = targetBranch.trim();
+  const canMerge = client !== undefined && mergeOption !== undefined && trimmedBranch !== "";
+  const canTag = client !== undefined && tagOption !== undefined;
 
-  async function signOffTarget(): Promise<void> {
-    if (client === undefined || mergeOption === undefined) return;
-    setSigningOff(true);
+  async function finalizeWith(option: AttentionOption): Promise<void> {
+    if (client === undefined) return;
+    setSigningOffOption(option.option_id);
     setNote(null);
     setError(null);
+    const body: ResolveCardRequest = {
+      chosen_option_id: option.option_id,
+      ...(trimmedBranch === "" ? {} : { target_branch: trimmedBranch }),
+    };
     try {
-      await client.resolveCard(signOffCard.card_id, { chosen_option_id: mergeOption.option_id });
+      await client.resolveCard(signOffCard.card_id, body);
+      const subject = signOffCard.title.split(": ")[1] ?? signOffCard.title;
       setNote(
-        `Signed off ${signOffCard.title.split(": ")[1] ?? signOffCard.title} — the Hub is landing the integration branch.`,
+        option.option_id === CARD_OPTION_ACCEPT_AND_TAG
+          ? `Accepted & tagged ${subject} — the Hub is archiving the integration branch.`
+          : `Signed off ${subject} — the Hub is landing the integration branch into ${trimmedBranch || "main"}.`,
       );
     } catch (failure) {
       setError(messageOf(failure));
     } finally {
-      setSigningOff(false);
+      setSigningOffOption(null);
     }
   }
 
@@ -241,18 +259,45 @@ function Stage4Review({
         <BundleReview bundle={bundle} />
       )}
 
-      <p>
-        <button type="button" disabled={!actionable || signingOff} onClick={() => void signOffTarget()}>
-          {signingOff ? "Signing off…" : "Sign-off & Merge"}
-        </button>
-        {client !== undefined && mergeOption === undefined && (
-          <span className="hint" data-testid="sign-off-unavailable">
-            {" "}
-            This card offers no <code>{ACCEPT_AND_MERGE_OPTION}</code> option, so the console cannot
-            merge from here; pick the archive option in the card instead.
-          </span>
+      <div className="stage4-controls">
+        <div className="stage4-branch">
+          <label htmlFor="stage4-target-branch">Target branch</label>
+          <input
+            id="stage4-target-branch"
+            name="target-branch"
+            type="text"
+            value={targetBranch}
+            disabled={busy}
+            onChange={(event) => setTargetBranch(event.target.value)}
+          />
+        </div>
+        <div className="stage4-actions">
+          <button
+            type="button"
+            disabled={!canMerge || busy}
+            onClick={() => {
+              if (mergeOption !== undefined) void finalizeWith(mergeOption);
+            }}
+          >
+            {signingOffOption === CARD_OPTION_ACCEPT_AND_MERGE ? "Signing off…" : "Sign-off & Merge"}
+          </button>
+          <button
+            type="button"
+            disabled={!canTag || busy}
+            onClick={() => {
+              if (tagOption !== undefined) void finalizeWith(tagOption);
+            }}
+          >
+            {signingOffOption === CARD_OPTION_ACCEPT_AND_TAG ? "Archiving…" : "Accept & Tag"}
+          </button>
+        </div>
+        {client !== undefined && mergeOption === undefined && tagOption === undefined && (
+          <p className="hint" data-testid="sign-off-unavailable">
+            This card offers neither <code>{CARD_OPTION_ACCEPT_AND_MERGE}</code> nor{" "}
+            <code>{CARD_OPTION_ACCEPT_AND_TAG}</code>, so the console cannot finalize from here.
+          </p>
         )}
-      </p>
+      </div>
       {note !== null && (
         <p role="status" data-testid="sign-off-note">
           {note}
@@ -331,12 +376,8 @@ function BundleReview({ bundle }: { bundle: AcceptanceBundle }): ReactElement {
 }
 
 /**
- * One `VerifyReport`: the commands that ran and what each of them exited with.
- *
- * The `log_tail` column is a single cell on purpose for now: `docs/specs/m5-panel-web.md` US#12 asks
- * for expandable command output, and this is the shortfall `docs/adr/0008` decision 6 records — the
- * command, its exit code and its duration are the evidence a sign-off needs, and the tail is context.
- * Making it a `<details>` is the follow-up that closes it.
+ * One `VerifyReport`: the commands that ran, what each exited with, and an accessible disclosure
+ * element for the command's `log_tail` (ADR-0008 §6).
  */
 function VerifyReportTable({ report }: { report: VerifyReport }): ReactElement {
   const key = report.ticket_id ?? "global";
@@ -360,7 +401,16 @@ function VerifyReportTable({ report }: { report: VerifyReport }): ReactElement {
             <td data-testid={`verify-command-${key}-${index}`}>{result.command}</td>
             <td data-testid={`verify-exit-${key}-${index}`}>{result.exit_code}</td>
             <td>{formatDuration(result.duration_ms)}</td>
-            <td>{result.log_tail === "" ? "—" : result.log_tail}</td>
+            <td>
+              {result.log_tail === "" ? (
+                "—"
+              ) : (
+                <details className="log-tail" data-testid={`verify-log-${key}-${index}`}>
+                  <summary>View log tail</summary>
+                  <pre>{result.log_tail}</pre>
+                </details>
+              )}
+            </td>
           </tr>
         ))}
       </tbody>
@@ -435,12 +485,18 @@ export function ticketStatusLabel(status: TicketResponse["status"]): string {
   }
 }
 
-/** The newest open `Stage4SignOff` card of `briefId`, when the Hub has offered one. */
+/** The newest open Stage 4 sign-off or finalize-recovery card of `briefId`. */
 function signOffCardFor(state: PanelState, briefId: string | undefined): AttentionCard | undefined {
   return selectOpenCards(state)
     .filter(
       (card) =>
-        card.kind === "stage4_sign_off" && (briefId === undefined || card.brief_id === briefId),
+        (card.kind === "stage4_sign_off" ||
+          card.options.some(
+            (option) =>
+              option.option_id === CARD_OPTION_ACCEPT_AND_MERGE ||
+              option.option_id === CARD_OPTION_ACCEPT_AND_TAG,
+          )) &&
+        (briefId === undefined || card.brief_id === briefId),
     )
     .sort((a, b) => b.created_at_ms - a.created_at_ms)[0];
 }

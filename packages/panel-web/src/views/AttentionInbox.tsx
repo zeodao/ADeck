@@ -13,37 +13,17 @@
  *   groups, because eligibility is a router fact (`web_api::is_batchable`) rather than something the
  *   browser may re-derive from `tier` and `batch_group_id`; the view joins each group to the open
  *   cards it names and renders nothing for a group whose members have all left.
+ * * **Quick Batch option selection.** A batch defaults to the group's common recommended option,
+ *   while allowing the Commander to switch to any shared option in the group and inspect each
+ *   member card's question summary before resolving.
  * * **The leverage badge is the card's own count.** `priority.downstream_blocked_count` is the
  *   `N_downstream` term of the score ([ADR 0005](../../../../docs/adr/0005-attention-score-is-an-additive-weighted-sum.md)),
  *   so the badge the Commander reads is the same number that ranked the card.
  * * **The wait age is computed, not stored.** ADR 0005 makes wait age `now - created_at_ms` and
- *   explicitly not a column, so the view derives it from the card and an injected clock; the
- *   `priority.wait_age_ms` snapshot is the Hub's value at ranking time and is not re-used here.
- * * **The recommended option is derived, because the card does not carry one.** M1's `AttentionCard`
- *   has no `recommended_option` field; the two places a recommendation exists are the Hub's option
- *   order (every builder writes its affirmative option first — `approve_and_freeze`, `tier2_approve`,
- *   `accept_and_merge`) and the Stage 3 ask text, where `web_api::stage3_question_card` folds
- *   `HumanDecisionRequestedEvent::recommended_option` into `question` as ``agent recommends `X` ``.
- *   [`recommendedOption`] reads the named recommendation first and falls back to the first option, so
- *   an agent's own recommendation is never overridden by a convention. The highlight is a hint, not a
- *   default: it never decides anything on its own.
- * * **Every card is decidable, batched or not.** A Quick Batch only ever carries a homogeneous
- *   `Tier 1` group of two or more (`attention_ranker::quick_batches`), so a `tier2_approval_gate` is
- *   never a member and one `stage3_blocked_question` without a twin gets no batch either. Every card
- *   therefore renders one button per option, and each calls `client.resolveCard` with that
- *   `chosen_option_id` — the same route the Spec Studio and the board use. The Hub owns what happens
- *   next (build a DAG, land a branch, reply to a waiting ask and resume the blocked ticket); the view
- *   only reports the pending state and the answer, and the card leaves on the Hub's own
- *   `attention_card_resolved` frame. A card whose options need answers the inbox cannot collect (a
- *   Stage 2 gate with mandatory `open_questions`) is refused by the Hub and that refusal is what the
- *   Commander reads, because inventing an answer here would be deciding for them.
- * * **A Quick Batch decision sends exclusions, because that is the wire contract.**
- *   `POST /api/v1/attention-inbox/batch-resolve` takes `batch_group_id` plus `exclude_card_ids`, and
- *   the Hub resolves `batch.card_ids` minus that list (`web_api::resolve_batch`). The deselected ids
- *   are therefore what travels, and every other member is resolved — sending the selected ids instead
- *   would be a field the Hub does not have. The view never removes the cards itself on the reply:
- *   the resolved card leaves when the Hub says so, on its `attention_card_resolved` frames, and until
- *   then the outcome line reports what the reply claimed.
+ *   explicitly not a column, so the view derives it from the card and an injected clock, refreshed
+ *   periodically so quiet views stay current.
+ * * **Cross-pane inspection.** Brief- and ticket-scoped cards offer an `"Inspect"` button that
+ *   jumps straight to `SpecStudio` or `PipelineDagBoard` scoped to that card's project and brief.
  * * **Removal is the store's, and instant.** `applyEvent` deletes a card on
  *   `attention_card_resolved` / `attention_card_superseded`, so a card whose Stage 2 round was
  *   superseded leaves the DOM on the frame, with no reload and no view-side bookkeeping.
@@ -58,9 +38,40 @@ import type { ReactElement } from "react";
 
 import type { PanelClient } from "../api/client";
 import type { AttentionCard, AttentionKind, AttentionOption } from "../api/client";
+import { CARD_OPTION_ACCEPT_AND_MERGE, CARD_OPTION_ACCEPT_AND_TAG } from "../api/hub_rest";
 import type { PanelState } from "../api/sse_store";
 import { selectOpenCards } from "../api/sse_store";
 import { formatWaitAge, messageOf } from "../lib/format";
+import { useAgeTick } from "../lib/use_age_tick";
+
+/** Detail panes an AttentionCard's "Inspect" action can jump to. */
+export type InspectTargetPane = "spec-studio" | "pipeline-dag";
+
+/** Whether `card` carries a Stage 4 acceptance/recovery option (`accept_and_merge` / `accept_and_tag`). */
+export function isStage4OfferCard(card: AttentionCard): boolean {
+  return (
+    card.kind === "stage4_sign_off" ||
+    card.options.some(
+      (option) =>
+        option.option_id === CARD_OPTION_ACCEPT_AND_MERGE ||
+        option.option_id === CARD_OPTION_ACCEPT_AND_TAG,
+    )
+  );
+}
+
+/** Which detail pane a card's "Inspect" action opens. */
+export function targetPaneForCard(card: AttentionCard): InspectTargetPane {
+  if (isStage4OfferCard(card)) return "pipeline-dag";
+  switch (card.kind) {
+    case "stage2_spec_gate":
+    case "degraded_recovery":
+      return "spec-studio";
+    case "stage3_blocked_question":
+    case "tier2_approval_gate":
+    case "stage4_sign_off":
+      return "pipeline-dag";
+  }
+}
 
 /** The one batch a Commander may resolve in a single click. */
 export interface QuickBatchGroup {
@@ -78,6 +89,12 @@ export interface AttentionInboxProps {
   client: PanelClient;
   /** Clock for the wait ages, injected so a test reads a fixed "now". */
   now?: () => number;
+  /** Jump from a brief/ticket-scoped card to its owning project, brief, and detail pane. */
+  onInspectCard?: (
+    projectId: string,
+    briefId: string | null,
+    targetPane: InspectTargetPane,
+  ) => void;
 }
 
 /** The human name of each card kind, which is the stage the decision belongs to. */
@@ -125,6 +142,20 @@ export function recommendedOption(card: AttentionCard): AttentionOption | null {
   return match ?? fallback;
 }
 
+/** Options shared across every card in a homogeneous Quick Batch, preserving the first card's order. */
+export function sharedBatchOptions(cards: readonly AttentionCard[]): AttentionOption[] {
+  const first = cards[0];
+  if (first === undefined) return [];
+  if (cards.length === 1) return first.options;
+  const otherOptionSets = cards
+    .slice(1)
+    .map((card) => new Set(card.options.map((option) => option.option_id)));
+  const intersection = first.options.filter((option) =>
+    otherOptionSets.every((set) => set.has(option.option_id)),
+  );
+  return intersection.length > 0 ? intersection : first.options;
+}
+
 /**
  * The Hub's Quick Batches, joined to the open cards each one names.
  *
@@ -151,8 +182,12 @@ export function AttentionInbox({
   state,
   client,
   now = () => Date.now(),
+  onInspectCard,
 }: AttentionInboxProps): ReactElement {
+  useAgeTick();
+
   const [excludedCardIds, setExcludedCardIds] = useState<readonly string[]>([]);
+  const [batchOptionById, setBatchOptionById] = useState<Record<string, string>>({});
   const [pendingBatchId, setPendingBatchId] = useState<string | null>(null);
   const [pendingDecision, setPendingDecision] = useState<{
     cardId: string;
@@ -173,12 +208,11 @@ export function AttentionInbox({
     });
   }
 
-  async function approve(group: QuickBatchGroup): Promise<void> {
-    const member = group.cards[0];
-    const choice = member === undefined ? null : recommendedOption(member);
-    // A group is homogeneous by construction (`sha256(project + kind + ordered option ids)`), so the
-    // first member's option is the option every member has. Nothing is sent without one: the Hub
-    // requires a `chosen_option_id` (`web_api::resolution_for`).
+  async function applyBatch(
+    group: QuickBatchGroup,
+    choice: AttentionOption | null,
+    isDefaultOption: boolean,
+  ): Promise<void> {
     if (choice === null) return;
     const excluded = group.cards
       .filter((card) => excludedCardIds.includes(card.card_id))
@@ -194,7 +228,11 @@ export function AttentionInbox({
         exclude_card_ids: excluded,
       });
       const count = reply.resolved_card_ids.length;
-      setOutcome(`Approved ${count} ${count === 1 ? "card" : "cards"}.`);
+      setOutcome(
+        isDefaultOption
+          ? `Approved ${count} ${count === 1 ? "card" : "cards"}.`
+          : `Applied “${choice.label}” to ${count} ${count === 1 ? "card" : "cards"}.`,
+      );
     } catch (failure) {
       setError(messageOf(failure));
     } finally {
@@ -238,9 +276,23 @@ export function AttentionInbox({
 
       {groups.map((group) => {
         const selected = group.cards.filter((card) => !excludedCardIds.includes(card.card_id));
+        const sharedOptions = sharedBatchOptions(group.cards);
         const member = group.cards[0];
-        const choice = member === undefined ? null : recommendedOption(member);
+        const defaultChoice = member === undefined ? null : recommendedOption(member);
+        const pickedId = batchOptionById[group.batchGroupId];
+        const choice =
+          sharedOptions.find((option) => option.option_id === pickedId) ??
+          (defaultChoice !== null &&
+          sharedOptions.some((option) => option.option_id === defaultChoice.option_id)
+            ? defaultChoice
+            : sharedOptions[0]) ??
+          null;
+        const isDefaultOption =
+          choice !== null &&
+          defaultChoice !== null &&
+          choice.option_id === defaultChoice.option_id;
         const pending = pendingBatchId === group.batchGroupId;
+        const optionSelectId = `quick-batch-option-${group.batchGroupId}`;
         return (
           <section
             key={group.batchGroupId}
@@ -252,6 +304,28 @@ export function AttentionInbox({
               Quick Batch · {group.cards.length} homogeneous Tier 1 card
               {group.cards.length === 1 ? "" : "s"}
             </h2>
+            {sharedOptions.length > 0 && (
+              <div className="quick-batch-option">
+                <label htmlFor={optionSelectId}>Batch option</label>
+                <select
+                  id={optionSelectId}
+                  value={choice?.option_id ?? ""}
+                  disabled={pending}
+                  onChange={(event) =>
+                    setBatchOptionById((current) => ({
+                      ...current,
+                      [group.batchGroupId]: event.target.value,
+                    }))
+                  }
+                >
+                  {sharedOptions.map((option) => (
+                    <option key={option.option_id} value={option.option_id}>
+                      {option.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
             <p className="quick-batch-note">
               One click applies <strong>{choice?.label ?? "the recommended option"}</strong> to the{" "}
               {selected.length} selected card{selected.length === 1 ? "" : "s"}; untick an exception
@@ -266,17 +340,29 @@ export function AttentionInbox({
                       checked={!excludedCardIds.includes(card.card_id)}
                       onChange={(event) => toggleMember(card.card_id, event.target.checked)}
                     />
-                    <span>{card.title}</span>
+                    <span className="quick-batch-item-title">{card.title}</span>
                   </label>
+                  {card.question.trim() !== "" && (
+                    <p
+                      className="quick-batch-item-summary"
+                      data-testid={`quick-batch-summary-${card.card_id}`}
+                    >
+                      {card.question}
+                    </p>
+                  )}
                 </li>
               ))}
             </ul>
             <button
               type="button"
-              disabled={pending || selected.length === 0}
-              onClick={() => void approve(group)}
+              disabled={pending || selected.length === 0 || choice === null}
+              onClick={() => void applyBatch(group, choice, isDefaultOption)}
             >
-              {pending ? "Approving…" : `Approve Batch (${selected.length})`}
+              {pending
+                ? "Approving…"
+                : isDefaultOption || choice === null
+                  ? `Approve Batch (${selected.length})`
+                  : `Apply “${choice.label}” (${selected.length})`}
             </button>
           </section>
         );
@@ -306,6 +392,7 @@ export function AttentionInbox({
               }
               deciding={pendingDecision !== null || pendingBatchId !== null}
               onDecide={(option) => void decide(card, option)}
+              {...(onInspectCard === undefined ? {} : { onInspectCard })}
             />
           ))}
         </ol>
@@ -314,7 +401,7 @@ export function AttentionInbox({
   );
 }
 
-/** One card of the ranked feed, with the controls that decide it. */
+/** One card of the ranked feed, with the controls that decide or inspect it. */
 function CardItem({
   card,
   nowMs,
@@ -322,6 +409,7 @@ function CardItem({
   pendingOptionId,
   deciding,
   onDecide,
+  onInspectCard,
 }: {
   card: AttentionCard;
   nowMs: number;
@@ -331,15 +419,38 @@ function CardItem({
   /** Whether any decision is in flight, which disables every option so two cannot race. */
   deciding: boolean;
   onDecide: (option: AttentionOption) => void;
+  onInspectCard?: (
+    projectId: string,
+    briefId: string | null,
+    targetPane: InspectTargetPane,
+  ) => void;
 }): ReactElement {
   const recommended = recommendedOption(card);
+  const hasBrief = card.brief_id.trim() !== "";
+  const hasTicket = card.ticket_id != null && card.ticket_id.trim() !== "";
+  const inspectable = onInspectCard !== undefined && (hasBrief || hasTicket);
+  const targetPane = targetPaneForCard(card);
+
   return (
     <li
       className="inbox-card"
       data-testid={`card-${card.card_id}`}
       data-priority-score={card.priority_score}
     >
-      <h3>{card.title}</h3>
+      <div className="inbox-card-header">
+        <h3>{card.title}</h3>
+        {inspectable && (
+          <button
+            type="button"
+            className="card-inspect"
+            data-testid={`inspect-card-${card.card_id}`}
+            title={targetPane === "spec-studio" ? "Open in Spec Studio" : "Open in Pipeline DAG"}
+            onClick={() => onInspectCard(card.project_id, hasBrief ? card.brief_id : null, targetPane)}
+          >
+            Inspect
+          </button>
+        )}
+      </div>
       <p className="inbox-card-tags">
         <span className="tag-stage">{stageTag(card.kind)}</span>
         <span className="tag-tier">{card.tier === "tier_1" ? "Tier 1" : "Tier 2"}</span>

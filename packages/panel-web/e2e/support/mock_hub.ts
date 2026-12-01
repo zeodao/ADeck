@@ -17,6 +17,7 @@ import type {
   AgentSessionResponse,
   BriefSummary,
   CreateBriefRequest,
+  CreateProjectRequest,
   IssueWorkerTokenRequest,
   LoginRequest,
   ProjectResponse,
@@ -83,6 +84,7 @@ export class MockHub {
   sessions: AgentSessionResponse[];
   readonly requests: RecordedRequest[] = [];
   private nextWorkerSeq = 100;
+  private nextProjectSeq = 100;
   private nextCmdSeq = 1;
 
   private constructor(page: Page, options: MockHubOptions) {
@@ -386,6 +388,21 @@ export class MockHub {
     // --- Projects & Briefs ---
     if (method === "GET" && path === "/api/v1/projects") {
       return json(route, 200, this.projects);
+    }
+
+    if (method === "POST" && path === "/api/v1/projects") {
+      const req = body as CreateProjectRequest;
+      this.nextProjectSeq += 1;
+      const created: ProjectResponse = {
+        project_id: `proj-${this.nextProjectSeq}`,
+        name: req.name.trim(),
+        worker_id: req.worker_id ?? null,
+        current_stage: "discuss",
+        baseline_commit_sha: null,
+        baseline_facts: null,
+      };
+      this.projects = [...this.projects, created];
+      return json(route, 201, created);
     }
 
     const projectDetailMatch = /^\/api\/v1\/projects\/([^/]+)$/.exec(path);

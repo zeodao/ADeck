@@ -100,7 +100,7 @@ test.describe("Pipeline DAG Board & Stage 4 Acceptance", () => {
     await expect(page.getByTestId("ticket-status-T3")).toHaveText("MergingIntegration (Phase B)");
     await expect(page.getByTestId("merge-lock")).toContainText("held by T3");
 
-    // Stage 4 acceptance bundle is fetched over REST and rendered.
+    // Stage 4 acceptance bundle is fetched over REST and rendered with expandable log_tail.
     const stage4 = page.getByTestId("stage4");
     await expect(stage4).toBeVisible();
     await expect(page.getByTestId("bundle-files")).toContainText("packages/panel-web/src/App.tsx");
@@ -108,7 +108,14 @@ test.describe("Pipeline DAG Board & Stage 4 Acceptance", () => {
     await expect(page.getByTestId("verify-command-T1-0")).toContainText("cargo clippy");
     await expect(page.getByTestId("verify-exit-global-0")).toHaveText("2");
 
-    // Sign-off & Merge posts accept_and_merge.
+    const logDetails = page.getByTestId("verify-log-global-0");
+    await expect(logDetails).not.toHaveAttribute("open", "");
+    await logDetails.locator("summary").click();
+    await expect(logDetails).toHaveAttribute("open", "");
+    await expect(logDetails.locator("pre")).toContainText("2 tests failed");
+
+    // Sign-off & Merge posts accept_and_merge with default target_branch "main".
+    await expect(stage4.getByLabel("Target branch")).toHaveValue("main");
     await stage4.getByRole("button", { name: "Sign-off & Merge" }).click();
     await expect(page.getByTestId("sign-off-note")).toContainText(
       "Signed off panel/brief-1/integration",
@@ -116,7 +123,52 @@ test.describe("Pipeline DAG Board & Stage 4 Acceptance", () => {
 
     const resolveReqs = hub.recorded("POST", "/api/v1/attention-inbox/card-stage4/resolve");
     expect(resolveReqs).toHaveLength(1);
-    expect(resolveReqs[0]?.body).toEqual({ chosen_option_id: "accept_and_merge" });
+    expect(resolveReqs[0]?.body).toEqual({
+      chosen_option_id: "accept_and_merge",
+      target_branch: "main",
+    });
+  });
+
+  test("Stage 4 Accept & Tag sends accept_and_tag with custom target_branch", async ({ page }) => {
+    const project = projectResponse({ project_id: "proj-1", current_stage: "accept" });
+    const brief = briefSummary({
+      brief_id: "brief-1",
+      project_id: "proj-1",
+      stage2_substate: "spec_frozen",
+    });
+    const signOffCard = attentionCard({
+      card_id: "card-stage4-tag",
+      brief_id: "brief-1",
+      project_id: "proj-1",
+      kind: "stage4_sign_off",
+      title: "Stage 4 sign-off: panel/brief-1/integration",
+      options: [
+        { option_id: "accept_and_merge", label: "Sign-off & Merge", description: "merge" },
+        { option_id: "accept_and_tag", label: "Accept & Tag", description: "archive as tag" },
+      ],
+    });
+    const hub = await MockHub.install(page, {
+      projects: [project],
+      briefs: [brief],
+      tickets: { "brief-1": [ticketResponse({ ticket_id: "T1", status: "succeeded" })] },
+      cards: [signOffCard],
+      acceptanceBundles: { "brief-1": acceptanceBundle({ brief_id: "brief-1", project_id: "proj-1" }) },
+    });
+
+    await page.goto("/");
+    await page.getByRole("button", { name: "Pipeline DAG" }).click();
+
+    const stage4 = page.getByTestId("stage4");
+    await stage4.getByLabel("Target branch").fill("release/1.0");
+    await stage4.getByRole("button", { name: "Accept & Tag" }).click();
+    await expect(page.getByTestId("sign-off-note")).toContainText("Accepted & tagged");
+
+    const resolveReqs = hub.recorded("POST", "/api/v1/attention-inbox/card-stage4-tag/resolve");
+    expect(resolveReqs).toHaveLength(1);
+    expect(resolveReqs[0]?.body).toEqual({
+      chosen_option_id: "accept_and_tag",
+      target_branch: "release/1.0",
+    });
   });
 });
 
@@ -163,6 +215,7 @@ test.describe("Agent Fleet Monitor", () => {
         managed: false,
         state: "running",
         active_tool: "bash",
+        cwd: "/home/dev/panel",
         reported_at_ms: now - 2_000,
       }),
     });
@@ -174,23 +227,39 @@ test.describe("Agent Fleet Monitor", () => {
     await expect(managedRow.getByRole("button", { name: "Inject Feedback" })).toBeEnabled();
     await expect(managedRow.getByRole("button", { name: "Abort Session" })).toBeEnabled();
 
-    // Inject Feedback and Abort Session post with CSRF token to the Hub session routes.
+    // Inject Feedback and two-step Abort Session post with CSRF token to the Hub session routes.
     await managedRow.getByRole("button", { name: "Inject Feedback" }).click();
     await managedRow.getByLabel("Feedback for sess-managed-1").fill("Check edge cases");
     await managedRow.getByRole("button", { name: "Send feedback" }).click();
     await expect.poll(() => hub.recorded("POST", "/api/v1/sessions/sess-managed-1/feedback").length).toBe(1);
+    await expect(managedRow.getByTestId("session-status-sess-managed-1")).toContainText(
+      "Feedback sent to sess-managed-1.",
+    );
     const fbReq = hub.recorded("POST", "/api/v1/sessions/sess-managed-1/feedback")[0];
     expect(fbReq?.csrfHeader).toBe("csrf-playwright-token");
     expect(fbReq?.body).toEqual({ message: "Check edge cases" });
 
+    // Two-step abort confirmation: Cancel keeps running, Confirm abort posts to Hub.
     await managedRow.getByRole("button", { name: "Abort Session" }).click();
+    await expect(managedRow.getByTestId("abort-confirm-sess-managed-1")).toBeVisible();
+    expect(hub.recorded("POST", "/api/v1/sessions/sess-managed-1/abort")).toHaveLength(0);
+    await managedRow.getByRole("button", { name: "Cancel" }).click();
+    await expect(managedRow.getByTestId("abort-confirm-sess-managed-1")).toBeHidden();
+
+    await managedRow.getByRole("button", { name: "Abort Session" }).click();
+    await managedRow.getByRole("button", { name: "Confirm abort" }).click();
     await expect.poll(() => hub.recorded("POST", "/api/v1/sessions/sess-managed-1/abort").length).toBe(1);
+    await expect(managedRow.getByTestId("session-status-sess-managed-1")).toContainText(
+      "Abort requested for sess-managed-1.",
+    );
     const abortReq = hub.recorded("POST", "/api/v1/sessions/sess-managed-1/abort")[0];
     expect(abortReq?.csrfHeader).toBe("csrf-playwright-token");
 
     const unmanagedRow = page.getByTestId("session-sess-unmanaged-1");
     await expect(unmanagedRow).toBeVisible();
-    await expect(unmanagedRow.getByTestId("session-tag")).toHaveText("Unmanaged · Terminal");
+    await expect(unmanagedRow.getByTestId("session-tag")).toHaveText(
+      "Unmanaged · Terminal /home/dev/panel",
+    );
     await expect(unmanagedRow.getByRole("button")).toHaveCount(0);
 
     // End the managed session via SSE and verify it leaves the table.

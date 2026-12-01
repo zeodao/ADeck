@@ -14,9 +14,19 @@ import { afterEach, describe, expect, test } from "vitest";
 
 import { CSRF_HEADER, PanelClient } from "../src/api/client";
 import type { AttentionCard, ComparisonReport, Stage2SubState } from "../src/api/client";
-import type { CreateBriefRequest, ResolveCardRequest } from "../src/api/hub_rest";
+import {
+  CARD_OPTION_APPROVE_AND_FREEZE,
+  CARD_OPTION_DEGRADE_TO_SINGLE_PROPOSAL,
+  CARD_OPTION_REFINE_MCP_SOLUTION,
+  CARD_OPTION_REJECT_AND_RE_EXPLORE,
+  CARD_OPTION_RETRY_MCP,
+  CARD_OPTION_RETRY_STAGE2_SESSION,
+  type CreateBriefRequest,
+  type ResolveCardRequest,
+} from "../src/api/hub_rest";
 import { SseStore } from "../src/api/sse_store";
 import {
+  CARD_OPTION_RETRY_STAGE2_SESSION as STUDIO_RETRY_STAGE2_SESSION,
   SpecStudio,
   realityCheckCounts,
   stage2SubstateLabel,
@@ -26,6 +36,7 @@ import {
   attentionCard,
   briefSummary,
   comparisonReport,
+  openQuestion,
   projectResponse,
   repoBaselineFacts,
   realityCheck,
@@ -227,6 +238,14 @@ describe("SpecStudio", () => {
         "Round 1 · Worker exploring",
       );
     });
+
+    test("Stage 1 Fast-Track help text omits raw internal doc pointers", async () => {
+      await mountStudio({ briefId: null });
+
+      const studioText = document.body.textContent ?? "";
+      expect(studioText).not.toContain("GLOSSARY.md");
+      expect(studioText).not.toContain("§3");
+    });
   });
 
   describe("Stage 1 guards", () => {
@@ -407,6 +426,79 @@ describe("SpecStudio", () => {
         "T2: verify_cmds must not be empty.",
       );
     });
+
+    test("gates Approve & Freeze Spec only on mandatory open_questions while submitting chosen optional answers", async () => {
+      const user = userEvent.setup();
+      const mixedReport = comparisonReport({
+        open_questions: [
+          openQuestion({
+            question_id: "q-req",
+            question: "Required storage engine?",
+            options: ["sqlite", "postgres"],
+            mandatory: true,
+          }),
+          openQuestion({
+            question_id: "q-opt",
+            question: "Optional naming style?",
+            options: ["kebab-case", "snake_case"],
+            mandatory: false,
+          }),
+        ],
+      });
+      const { hub } = await mountStudio({ report: mixedReport });
+
+      const approve = screen.getByRole("button", { name: /approve & freeze spec/i });
+      expect(approve).toBeDisabled();
+      expect(screen.getByTestId("approve-gate")).toHaveTextContent(
+        "Answer 1 open question to freeze the spec.",
+      );
+
+      // Answering only the mandatory question unlocks freezing immediately.
+      await user.click(answerRadio(/Required storage engine/, "sqlite"));
+      expect(approve).toBeEnabled();
+      expect(screen.queryByTestId("approve-gate")).toBeNull();
+
+      // Optional answer is still submitted when the Commander chooses one.
+      await user.click(answerRadio(/Optional naming style/, "kebab-case"));
+      await user.click(approve);
+
+      await waitFor(() =>
+        expect(hub.requestsTo("POST", `${INBOX_PATH}/${GATE_CARD}/resolve`)).toHaveLength(1),
+      );
+      const body = hub.requestsTo("POST", `${INBOX_PATH}/${GATE_CARD}/resolve`)[0]
+        ?.body as ResolveCardRequest;
+      expect(body.chosen_option_id).toBe(CARD_OPTION_APPROVE_AND_FREEZE);
+      expect(body.open_question_answers).toEqual([
+        { question_id: "q-req", answer: "sqlite" },
+        { question_id: "q-opt", answer: "kebab-case" },
+      ]);
+    });
+
+    test("allows freezing with unanswered optional questions and omits them from the payload", async () => {
+      const user = userEvent.setup();
+      const optionalOnly = comparisonReport({
+        open_questions: [
+          openQuestion({
+            question_id: "q-opt-only",
+            question: "Optional telemetry verbosity?",
+            options: ["quiet", "verbose"],
+            mandatory: false,
+          }),
+        ],
+      });
+      const { hub } = await mountStudio({ report: optionalOnly });
+
+      const approve = screen.getByRole("button", { name: /approve & freeze spec/i });
+      expect(approve).toBeEnabled();
+      await user.click(approve);
+
+      await waitFor(() =>
+        expect(hub.requestsTo("POST", `${INBOX_PATH}/${GATE_CARD}/resolve`)).toHaveLength(1),
+      );
+      const body = hub.requestsTo("POST", `${INBOX_PATH}/${GATE_CARD}/resolve`)[0]
+        ?.body as ResolveCardRequest;
+      expect(body.open_question_answers).toEqual([]);
+    });
   });
 
   describe("Stage 2 · sending the round back", () => {
@@ -541,6 +633,84 @@ describe("SpecStudio", () => {
           "Round 1 · Comparing proposals",
         ),
       );
+    });
+
+    test("renders Retry Stage 2 Session recovery banner during worker_exploring when a Worker session fails", async () => {
+      const user = userEvent.setup();
+      const sessionRecoveryCard = attentionCard({
+        card_id: RECOVERY_CARD,
+        kind: "degraded_recovery",
+        tier: "tier_1",
+        title: "Stage 2 exploration failed on round 1",
+        question: "Worker explore session exited with status 1; retry this round?",
+        options: [
+          {
+            option_id: CARD_OPTION_RETRY_STAGE2_SESSION,
+            label: "Retry Stage 2 Session",
+            description: "re-dispatch Stage 2 exploration",
+          },
+        ],
+      });
+      const { hub } = await mountStudio({
+        substate: "worker_exploring",
+        report: null,
+        cards: [sessionRecoveryCard],
+      });
+
+      expect(STUDIO_RETRY_STAGE2_SESSION).toBe(CARD_OPTION_RETRY_STAGE2_SESSION);
+      // Must NOT hide behind "Round 1 is running..."
+      expect(screen.queryByText(/Round 1 is running/i)).toBeNull();
+      const banner = screen.getByTestId("stage2-session-recovery");
+      expect(banner).toHaveTextContent(/Worker explore session exited with status 1/);
+
+      await user.click(within(banner).getByRole("button", { name: /retry stage 2 session/i }));
+
+      await waitFor(() =>
+        expect(hub.requestsTo("POST", `${INBOX_PATH}/${RECOVERY_CARD}/resolve`)).toHaveLength(1),
+      );
+      const body = hub.requestsTo("POST", `${INBOX_PATH}/${RECOVERY_CARD}/resolve`)[0]
+        ?.body as ResolveCardRequest;
+      expect(body.chosen_option_id).toBe(CARD_OPTION_RETRY_STAGE2_SESSION);
+      expect(await screen.findByTestId("stage2-retry-status")).toHaveTextContent(
+        /Retry dispatched for Round 1/,
+      );
+    });
+
+    test("renders Retry Stage 2 Session recovery banner during worker_comparing as well", async () => {
+      const sessionRecoveryCard = attentionCard({
+        card_id: RECOVERY_CARD,
+        kind: "degraded_recovery",
+        tier: "tier_1",
+        title: "Stage 2 compare failed on round 2",
+        question: "Worker compare session timed out.",
+        options: [
+          {
+            option_id: CARD_OPTION_RETRY_STAGE2_SESSION,
+            label: "Retry Stage 2 Session",
+            description: "re-dispatch comparison",
+          },
+        ],
+      });
+      await mountStudio({
+        substate: "worker_comparing",
+        activeRound: 2,
+        report: null,
+        cards: [sessionRecoveryCard],
+      });
+
+      expect(screen.queryByText(/Round 2 is running/i)).toBeNull();
+      expect(screen.getByTestId("stage2-session-recovery")).toHaveTextContent(
+        /Worker compare session timed out/,
+      );
+      expect(
+        screen.getByRole("button", { name: /retry stage 2 session/i }),
+      ).toBeEnabled();
+      expect([
+        CARD_OPTION_REJECT_AND_RE_EXPLORE,
+        CARD_OPTION_REFINE_MCP_SOLUTION,
+        CARD_OPTION_RETRY_MCP,
+        CARD_OPTION_DEGRADE_TO_SINGLE_PROPOSAL,
+      ]).toHaveLength(4);
     });
   });
 });

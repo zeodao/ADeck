@@ -336,11 +336,95 @@ describe("App navigation", () => {
     expect(fbReq?.body).toEqual({ message: "run cargo test" });
 
     await user.click(screen.getByRole("button", { name: /abort session/i }));
+    await user.click(screen.getByRole("button", { name: /confirm abort/i }));
     await waitFor(() =>
       expect(hub.requestsTo("POST", "/api/v1/sessions/sess-live-1/abort")).toHaveLength(1),
     );
     const [abReq] = hub.requestsTo("POST", "/api/v1/sessions/sess-live-1/abort");
     expect(abReq?.headers[CSRF_HEADER.toLowerCase()]).toBe("csrf-1");
+  });
+
+  test("clicking Inspect on an Attention Inbox card jumps to its scoped project, brief, and pane", async () => {
+    const user = userEvent.setup();
+    const project2 = projectResponse({ project_id: "project-2", name: "Beta" });
+    const brief2 = briefSummary({
+      brief_id: "brief-2",
+      project_id: "project-2",
+      requirement: requirementBrief({
+        brief_id: "brief-2",
+        project_id: "project-2",
+        title: "Beta Feature",
+      }),
+    });
+    const stage3Card = attentionCard({
+      card_id: "card-jump-beta",
+      project_id: "project-2",
+      brief_id: "brief-2",
+      ticket_id: "T9",
+      kind: "stage3_blocked_question",
+      title: "Beta T9 blocked",
+    });
+    const hub = scriptedHub()
+      .reply("GET", INBOX_PATH, { cards: [stage3Card], batches: [], generated_at_ms: 10 })
+      .reply("GET", PROJECTS_PATH, [projectResponse(), project2])
+      .reply("GET", "/api/v1/projects/project-2", { project: project2, briefs: [brief2] })
+      .reply(
+        "GET",
+        "/api/v1/briefs/brief-2",
+        briefDetail({ brief: brief2, tickets: [ticketResponse({ ticket_id: "T9" })] }),
+      );
+    await renderApp(hub);
+
+    await user.click(await screen.findByTestId("inspect-card-card-jump-beta"));
+
+    expect(await screen.findByTestId("pane-pipeline-dag")).toBeTruthy();
+    expect(screen.getByLabelText(/^project$/i)).toHaveValue("project-2");
+    expect(screen.getByLabelText(/^requirement$/i)).toHaveValue("brief-2");
+    expect(screen.getByTestId("ticket-node-T9")).toBeTruthy();
+  });
+
+  test("empty-project Spec Studio lets an operator register a project directly in the console", async () => {
+    const user = userEvent.setup();
+    const createdProject = projectResponse({
+      project_id: "proj-created",
+      name: "Fresh Repo",
+      worker_id: "worker-1",
+      baseline_facts: null,
+      baseline_commit_sha: null,
+    });
+    const hub = scriptedHub()
+      .reply("GET", PROJECTS_PATH, [])
+      .reply("GET", TOKENS_PATH, {
+        workers: [
+          {
+            worker_id: "worker-1",
+            name: "work-wsl-01",
+            last_seen_at_ms: 9_000,
+            last_ack_seq_id: 1,
+            status: "active",
+            revoked_at_ms: null,
+          },
+        ],
+      })
+      .reply("POST", PROJECTS_PATH, createdProject, 201);
+    await renderApp(hub);
+
+    await user.click(screen.getByRole("button", { name: /spec studio/i }));
+    const emptySection = await screen.findByTestId("no-project");
+    expect(emptySection).toBeTruthy();
+
+    await user.type(screen.getByLabelText(/project name/i), "Fresh Repo");
+    await user.selectOptions(screen.getByLabelText(/assigned worker/i), "worker-1");
+    await user.click(screen.getByRole("button", { name: /register project/i }));
+
+    await waitFor(() => expect(hub.requestsTo("POST", PROJECTS_PATH)).toHaveLength(1));
+    expect(hub.requestsTo("POST", PROJECTS_PATH)[0]?.body).toEqual({
+      name: "Fresh Repo",
+      worker_id: "worker-1",
+    });
+    // The new project is immediately selected in the shell and opens Stage 1.
+    expect(await screen.findByLabelText(/^project$/i)).toHaveValue("proj-created");
+    expect(await screen.findByText(/Stage 1 · Requirement brief/i)).toBeTruthy();
   });
 
   test("targetPaneForCard routes Stage 2, Stage 3, and Stage 4 (including conflict recovery) cards", () => {

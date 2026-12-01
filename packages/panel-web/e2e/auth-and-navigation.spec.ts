@@ -192,4 +192,62 @@ test.describe("Auth, shell navigation, and Worker Tokens", () => {
 
     await expect(page.getByRole("heading", { name: "Administrator login" })).toBeVisible();
   });
+
+  test("registers a new project from empty Spec Studio and rebinds its Worker in Worker Tokens", async ({
+    page,
+  }) => {
+    const hub = await MockHub.install(page, {
+      projects: [],
+      workers: [
+        {
+          worker_id: "worker-1",
+          name: "work-wsl-01",
+          status: "active",
+          last_seen_at_ms: Date.now() - 5_000,
+          last_ack_seq_id: 1,
+          revoked_at_ms: null,
+        },
+        {
+          worker_id: "worker-2",
+          name: "work-linux-02",
+          status: "active",
+          last_seen_at_ms: Date.now() - 10_000,
+          last_ack_seq_id: 2,
+          revoked_at_ms: null,
+        },
+      ],
+    });
+
+    await page.goto("/");
+    await page.getByRole("button", { name: "Spec Studio" }).click();
+    await expect(page.getByTestId("no-project")).toBeVisible();
+
+    await page.getByLabel("Project name").fill("Panel E2E");
+    await page.getByLabel("Assigned worker").selectOption("worker-1");
+    await page.getByRole("button", { name: "Register project" }).click();
+
+    // Immediately switches RequirementPicker and Spec Studio onto the new project.
+    await expect(page.getByLabel("Project")).toHaveValue("proj-101");
+    await expect(page.getByRole("heading", { name: "Stage 1 · Requirement brief" })).toBeVisible();
+
+    const createReqs = hub.recorded("POST", "/api/v1/projects");
+    expect(createReqs).toHaveLength(1);
+    expect(createReqs[0]?.csrfHeader).toBe("csrf-playwright-token");
+    expect(createReqs[0]?.body).toEqual({ name: "Panel E2E", worker_id: "worker-1" });
+
+    // Rebind the project to worker-2 from Worker Tokens -> Projects & Worker bindings.
+    await page.getByRole("button", { name: "Worker Tokens" }).click();
+    const projectRow = page.getByTestId("project-row-proj-101");
+    await expect(projectRow).toBeVisible();
+    await projectRow.getByLabel("Worker for Panel E2E").selectOption("worker-2");
+    await projectRow.getByRole("button", { name: "Rebind worker" }).click();
+
+    await expect(page.getByTestId("project-rebind-status")).toContainText(
+      "Rebound Panel E2E to work-linux-02.",
+    );
+    const patchReqs = hub.recorded("PATCH", "/api/v1/projects/proj-101");
+    expect(patchReqs).toHaveLength(1);
+    expect(patchReqs[0]?.csrfHeader).toBe("csrf-playwright-token");
+    expect(patchReqs[0]?.body).toEqual({ worker_id: "worker-2" });
+  });
 });

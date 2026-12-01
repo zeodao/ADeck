@@ -7,20 +7,30 @@
  * The view is driven the way a Commander drives it: type into the forms, click the buttons, and
  * assert both the DOM and the requests `panel-hub` actually received.
  */
-import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, test, vi } from "vitest";
 
 import { CSRF_HEADER, PanelClient } from "../src/api/client";
-import type { LoginResponse, SessionResponse, WorkerTokenSummary } from "../src/api/hub_rest";
+import type {
+  LoginResponse,
+  ProjectResponse,
+  SessionResponse,
+  WorkerTokenSummary,
+} from "../src/api/hub_rest";
 import { formatLastSeen } from "../src/lib/format";
-import { AuthAndTokens } from "../src/views/AuthAndTokens";
+import { AuthAndTokens, ProjectRegistrationPanel } from "../src/views/AuthAndTokens";
+import { projectResponse } from "./support/fixtures";
 import { MockHub } from "./support/mock_transport";
 
-afterEach(cleanup);
+afterEach(() => {
+  vi.useRealTimers();
+  cleanup();
+});
 
 const LOGIN_PATH = "/api/v1/auth/login";
 const TOKENS_PATH = "/api/v1/admin/worker-tokens";
+const PROJECTS_PATH = "/api/v1/projects";
 
 /** The session a login hands back. */
 const SESSION: SessionResponse = {
@@ -306,6 +316,183 @@ describe("AuthAndTokens", () => {
       expect(formatLastSeen(NOW - 5 * 60_000, NOW)).toBe("last seen 5 min ago");
       expect(formatLastSeen(NOW - 3 * 3_600_000, NOW)).toBe("last seen 3 h ago");
       expect(formatLastSeen(NOW - 2 * 86_400_000, NOW)).toBe("last seen 2 d ago");
+    });
+  });
+
+  describe("Projects & Worker bindings (P0-12)", () => {
+    test("registers a new project bound to an active Worker and excludes revoked Workers", async () => {
+      const user = userEvent.setup();
+      const createdProject: ProjectResponse = projectResponse({
+        project_id: "proj-new",
+        name: "panel-core",
+        worker_id: "worker-1",
+      });
+      const hub = scriptedHub([
+        worker({ worker_id: "worker-1", name: "work-wsl-01", status: "active" }),
+        worker({
+          worker_id: "worker-revoked",
+          name: "work-old",
+          status: "revoked",
+          revoked_at_ms: NOW - 5_000,
+        }),
+      ])
+        .reply("GET", PROJECTS_PATH, [])
+        .reply("POST", PROJECTS_PATH, createdProject, 201);
+
+      const client = new PanelClient({ fetch: hub.fetch });
+      client.setCsrfToken(SESSION.csrf_token);
+      const onProjectSaved = vi.fn();
+      render(
+        <AuthAndTokens
+          client={client}
+          session={SESSION}
+          onSessionChange={vi.fn()}
+          now={() => NOW}
+          projects={[]}
+          onProjectSaved={onProjectSaved}
+        />,
+      );
+
+      await screen.findByText("work-wsl-01");
+      const section = screen.getByTestId("projects-management");
+      const workerSelect = within(section).getByLabelText(/assigned worker/i);
+      expect(within(workerSelect).getByRole("option", { name: /work-wsl-01/i })).toBeTruthy();
+      expect(within(workerSelect).queryByRole("option", { name: /work-old/i })).toBeNull();
+
+      await user.type(within(section).getByLabelText(/project name/i), "panel-core");
+      await user.selectOptions(workerSelect, "worker-1");
+      await user.click(within(section).getByRole("button", { name: /register project/i }));
+
+      await waitFor(() => expect(hub.requestsTo("POST", PROJECTS_PATH)).toHaveLength(1));
+      const [request] = hub.requestsTo("POST", PROJECTS_PATH);
+      expect(request?.body).toEqual({ name: "panel-core", worker_id: "worker-1" });
+      expect(request?.headers[CSRF_HEADER.toLowerCase()]).toBe("csrf-1");
+      expect(onProjectSaved).toHaveBeenCalledWith(createdProject, { select: false });
+      expect(await within(section).findByTestId("project-created-status")).toHaveTextContent(
+        /panel-core/,
+      );
+      expect(within(section).getByTestId("project-row-proj-new")).toBeTruthy();
+    });
+
+    test("rebinds an existing project to another active Worker via PATCH /api/v1/projects/{id}", async () => {
+      const user = userEvent.setup();
+      const existing = projectResponse({
+        project_id: "proj-1",
+        name: "Panel",
+        worker_id: "worker-1",
+      });
+      const rebound: ProjectResponse = { ...existing, worker_id: "worker-2" };
+      const hub = scriptedHub([
+        worker({ worker_id: "worker-1", name: "work-wsl-01", status: "active" }),
+        worker({ worker_id: "worker-2", name: "work-linux-02", status: "active" }),
+      ])
+        .reply("GET", PROJECTS_PATH, [existing])
+        .reply("PATCH", `${PROJECTS_PATH}/proj-1`, rebound);
+
+      const client = new PanelClient({ fetch: hub.fetch });
+      client.setCsrfToken(SESSION.csrf_token);
+      const onProjectSaved = vi.fn();
+      render(
+        <AuthAndTokens
+          client={client}
+          session={SESSION}
+          onSessionChange={vi.fn()}
+          now={() => NOW}
+          projects={[existing]}
+          onProjectSaved={onProjectSaved}
+        />,
+      );
+
+      await screen.findByText("work-linux-02");
+      const row = screen.getByTestId("project-row-proj-1");
+      const rebindButton = within(row).getByRole("button", { name: /rebind worker/i });
+      // Selecting the already-bound Worker leaves rebind disabled.
+      expect(rebindButton).toBeDisabled();
+
+      await user.selectOptions(within(row).getByLabelText(/worker for panel/i), "worker-2");
+      expect(rebindButton).toBeEnabled();
+      await user.click(rebindButton);
+
+      await waitFor(() =>
+        expect(hub.requestsTo("PATCH", `${PROJECTS_PATH}/proj-1`)).toHaveLength(1),
+      );
+      const [request] = hub.requestsTo("PATCH", `${PROJECTS_PATH}/proj-1`);
+      expect(request?.body).toEqual({ worker_id: "worker-2" });
+      expect(request?.headers[CSRF_HEADER.toLowerCase()]).toBe("csrf-1");
+      expect(onProjectSaved).toHaveBeenCalledWith(rebound, { select: false });
+      expect(await screen.findByTestId("project-rebind-status")).toHaveTextContent(
+        /Rebound Panel to work-linux-02/,
+      );
+    });
+
+    test("standalone ProjectRegistrationPanel fetches active Workers and registers a project", async () => {
+      const user = userEvent.setup();
+      const created = projectResponse({
+        project_id: "proj-empty-1",
+        name: "first-repo",
+        worker_id: "worker-1",
+      });
+      const hub = scriptedHub([worker({ worker_id: "worker-1", name: "work-wsl-01" })]).reply(
+        "POST",
+        PROJECTS_PATH,
+        created,
+        201,
+      );
+      const client = new PanelClient({ fetch: hub.fetch });
+      client.setCsrfToken(SESSION.csrf_token);
+      const onCreated = vi.fn();
+
+      render(<ProjectRegistrationPanel client={client} onProjectCreated={onCreated} />);
+
+      const workerSelect = screen.getByLabelText(/assigned worker/i);
+      await waitFor(() =>
+        expect(within(workerSelect).getByRole("option", { name: /work-wsl-01/i })).toBeTruthy(),
+      );
+      await user.type(screen.getByLabelText(/project name/i), "first-repo");
+      await user.selectOptions(workerSelect, "worker-1");
+      await user.click(screen.getByRole("button", { name: /register project/i }));
+
+      await waitFor(() => expect(onCreated).toHaveBeenCalledWith(created));
+    });
+  });
+
+  describe("relative age periodic refresh", () => {
+    test("refreshes Worker liveness every 30s and clears its interval on unmount", async () => {
+      vi.useFakeTimers();
+      const clearSpy = vi.spyOn(globalThis, "clearInterval");
+      let currentNow = NOW;
+      const hub = scriptedHub([worker({ last_seen_at_ms: NOW - 20_000 })]).reply(
+        "GET",
+        PROJECTS_PATH,
+        [],
+      );
+      const client = new PanelClient({ fetch: hub.fetch });
+      client.setCsrfToken(SESSION.csrf_token);
+
+      const { unmount } = render(
+        <AuthAndTokens
+          client={client}
+          session={SESSION}
+          onSessionChange={vi.fn()}
+          now={() => currentNow}
+          projects={[]}
+        />,
+      );
+
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(screen.getByText(/last seen 20 s ago/)).toBeTruthy();
+
+      currentNow = NOW + 60_000;
+      await act(async () => {
+        vi.advanceTimersByTime(30_000);
+      });
+      expect(screen.getByText(/last seen 1 min ago/)).toBeTruthy();
+
+      unmount();
+      expect(clearSpy).toHaveBeenCalled();
+      clearSpy.mockRestore();
     });
   });
 });

@@ -13,9 +13,9 @@
  * stream, and a DOM assertion afterwards.
  */
 import { useCallback, useSyncExternalStore } from "react";
-import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, describe, expect, test } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 
 import { CSRF_HEADER, PanelClient } from "../src/api/client";
 import type { AttentionCard } from "../src/api/client";
@@ -34,7 +34,10 @@ import { attentionCard, quickBatch } from "./support/fixtures";
 import { FakeTimers, MockEventSourceFactory, MockHub } from "./support/mock_transport";
 import type { MockEventSource } from "./support/mock_transport";
 
-afterEach(cleanup);
+afterEach(() => {
+  vi.useRealTimers();
+  cleanup();
+});
 
 const INBOX_PATH = "/api/v1/attention-inbox";
 const PROJECTS_PATH = "/api/v1/projects";
@@ -387,6 +390,146 @@ describe("AttentionInbox", () => {
 
       expect(screen.queryByTestId("quick-batch-bg-1")).toBeNull();
       expect(screen.getByRole("status")).toHaveTextContent(/may be out of date/i);
+    });
+
+    test("allows choosing a different shared option in Quick Batch and displays each card's question summary", async () => {
+      const user = userEvent.setup();
+      const cards = [
+        attentionCard({
+          card_id: "card-q1",
+          title: "Confirm card-q1",
+          question: "Apply migration to staging DB?",
+          kind: "stage3_blocked_question",
+          tier: "tier_1",
+          batch_group_id: "bg-opt",
+          priority_score: 80,
+        }),
+        attentionCard({
+          card_id: "card-q2",
+          title: "Confirm card-q2",
+          question: "Apply migration to analytics DB?",
+          kind: "stage3_blocked_question",
+          tier: "tier_1",
+          batch_group_id: "bg-opt",
+          priority_score: 75,
+        }),
+      ];
+      const hub = new MockHub().reply("POST", BATCH_PATH, {
+        batch_group_id: "bg-opt",
+        resolved_card_ids: ["card-q1", "card-q2"],
+        excluded_card_ids: [],
+      });
+      renderState(
+        stateWith(cards, {
+          quickBatches: [
+            quickBatch({
+              batch_group_id: "bg-opt",
+              kind: "stage3_blocked_question",
+              card_ids: ["card-q1", "card-q2"],
+            }),
+          ],
+        }),
+        signedInClient(hub),
+      );
+
+      const banner = screen.getByTestId("quick-batch-bg-opt");
+      expect(within(banner).getByTestId("quick-batch-summary-card-q1")).toHaveTextContent(
+        "Apply migration to staging DB?",
+      );
+      expect(within(banner).getByTestId("quick-batch-summary-card-q2")).toHaveTextContent(
+        "Apply migration to analytics DB?",
+      );
+
+      const optionSelect = within(banner).getByLabelText(/batch option/i);
+      expect(optionSelect).toHaveValue("approve");
+      await user.selectOptions(optionSelect, "reject");
+
+      await user.click(within(banner).getByRole("button", { name: /apply “reject” \(2\)/i }));
+
+      await waitFor(() => expect(hub.requestsTo("POST", BATCH_PATH)).toHaveLength(1));
+      expect(hub.requestsTo("POST", BATCH_PATH)[0]?.body).toEqual({
+        batch_group_id: "bg-opt",
+        chosen_option_id: "reject",
+        exclude_card_ids: [],
+      });
+      expect(await screen.findByRole("status")).toHaveTextContent("Applied “Reject” to 2 cards.");
+    });
+  });
+
+  describe("Inspect navigation & relative age ticking", () => {
+    test("renders Inspect button on brief/ticket-scoped cards and invokes onInspectCard with target pane", async () => {
+      const user = userEvent.setup();
+      const onInspectCard = vi.fn();
+      const stage2 = attentionCard({
+        card_id: "card-s2",
+        project_id: "proj-alpha",
+        brief_id: "brief-s2",
+        kind: "stage2_spec_gate",
+        priority_score: 90,
+      });
+      const stage3 = attentionCard({
+        card_id: "card-s3",
+        project_id: "proj-beta",
+        brief_id: "brief-s3",
+        ticket_id: "T4",
+        kind: "stage3_blocked_question",
+        priority_score: 80,
+      });
+      const unscoped = attentionCard({
+        card_id: "card-unscoped",
+        project_id: "proj-beta",
+        brief_id: "",
+        ticket_id: null,
+        kind: "degraded_recovery",
+        priority_score: 50,
+      });
+
+      render(
+        <AttentionInbox
+          state={stateWith([stage2, stage3, unscoped])}
+          client={silentClient()}
+          now={() => NOW}
+          onInspectCard={onInspectCard}
+        />,
+      );
+
+      await user.click(screen.getByTestId("inspect-card-card-s2"));
+      expect(onInspectCard).toHaveBeenCalledWith("proj-alpha", "brief-s2", "spec-studio");
+
+      await user.click(screen.getByTestId("inspect-card-card-s3"));
+      expect(onInspectCard).toHaveBeenCalledWith("proj-beta", "brief-s3", "pipeline-dag");
+
+      expect(screen.queryByTestId("inspect-card-card-unscoped")).toBeNull();
+    });
+
+    test("refreshes relative wait age labels every 30s and clears its interval on unmount", async () => {
+      vi.useFakeTimers();
+      const clearSpy = vi.spyOn(globalThis, "clearInterval");
+      let currentNow = NOW;
+      const card = attentionCard({
+        card_id: "card-age",
+        created_at_ms: NOW - 20_000,
+      });
+
+      const { unmount } = render(
+        <AttentionInbox
+          state={stateWith([card])}
+          client={silentClient()}
+          now={() => currentNow}
+        />,
+      );
+
+      expect(cardElement("card-age")).toHaveTextContent("waiting 20 s");
+
+      currentNow = NOW + 60_000;
+      await act(async () => {
+        vi.advanceTimersByTime(30_000);
+      });
+      expect(cardElement("card-age")).toHaveTextContent("waiting 1 min");
+
+      unmount();
+      expect(clearSpy).toHaveBeenCalled();
+      clearSpy.mockRestore();
     });
   });
 

@@ -52,26 +52,34 @@ import type {
   Stage2SubState,
   TicketDAGDraft,
 } from "../api/client";
-import type { BriefSummary, ResolveCardRequest, RoundResponse } from "../api/hub_rest";
+import {
+  CARD_OPTION_APPROVE_AND_FREEZE,
+  CARD_OPTION_DEGRADE_TO_SINGLE_PROPOSAL,
+  CARD_OPTION_REFINE_MCP_SOLUTION,
+  CARD_OPTION_REJECT_AND_RE_EXPLORE,
+  CARD_OPTION_RETRY_MCP,
+  CARD_OPTION_RETRY_STAGE2_SESSION,
+  type BriefSummary,
+  type ResolveCardRequest,
+  type RoundResponse,
+} from "../api/hub_rest";
 import type { SseStore } from "../api/sse_store";
 import { selectOpenCards } from "../api/sse_store";
 import { messageOf } from "../lib/format";
 import { usePanelState } from "../lib/use_panel_state";
 
 /**
- * The Stage 2 card options the Hub routes
- * (`crates/panel-hub/src/workflow_engine.rs::Stage2Decision`).
- *
- * They are wire vocabulary, not protocol types: `panel-protocol`'s `export_schemas` emits types, not
- * constants, so the console must send the exact strings the Hub's state machine matches on.
- * Generating them is M1's job and is recorded, not forgotten, in
- * `docs/adr/0008-the-console-reads-persisted-stage-3-4-facts.md` §7.
+ * Re-exported M1-generated Stage 2 card option constants (`panel_protocol::CARD_OPTION_CONSTANTS`,
+ * ADR-0008 §7) so callers and tests stay anchored to the single Rust-generated vocabulary.
  */
-export const CARD_OPTION_APPROVE_AND_FREEZE = "approve_and_freeze";
-export const CARD_OPTION_REJECT_AND_RE_EXPLORE = "reject_and_re_explore";
-export const CARD_OPTION_REFINE_MCP_SOLUTION = "refine_mcp_solution";
-export const CARD_OPTION_RETRY_MCP = "retry_mcp";
-export const CARD_OPTION_DEGRADE_TO_SINGLE_PROPOSAL = "degrade_to_single_proposal";
+export {
+  CARD_OPTION_APPROVE_AND_FREEZE,
+  CARD_OPTION_DEGRADE_TO_SINGLE_PROPOSAL,
+  CARD_OPTION_REFINE_MCP_SOLUTION,
+  CARD_OPTION_REJECT_AND_RE_EXPLORE,
+  CARD_OPTION_RETRY_MCP,
+  CARD_OPTION_RETRY_STAGE2_SESSION,
+};
 
 /** What the studio needs from the console shell. */
 export interface SpecStudioProps {
@@ -290,8 +298,8 @@ function StageOneDraft({
               Fast-Track
             </label>
             <p className="hint">
-              Fast-Track skips the blind external proposal and produces a single-proposal comparison
-              report during Stage 2.1 (`GLOSSARY.md` §3, Fast-Track Mode).
+              Fast-Track skips the external proposal and builds a single-proposal comparison report
+              directly from the repository exploration.
             </p>
             <button type="submit" disabled={freezing || title.trim() === "" || goal.trim() === ""}>
               {freezing ? "Freezing…" : "Freeze brief & start Stage 2"}
@@ -384,6 +392,14 @@ function StageTwoReview({
       </p>
       {substate === "failed_degraded" ? (
         <DegradedRecovery client={client} round={activeRound} card={recovery} onDecided={setPending} />
+      ) : (substate === "worker_exploring" || substate === "worker_comparing") &&
+        recovery !== null ? (
+        <Stage2SessionRecovery
+          client={client}
+          round={activeRound}
+          substate={substate}
+          card={recovery}
+        />
       ) : report !== null && substate === "wait_decision" ? (
         <ReportPanel
           client={client}
@@ -435,14 +451,14 @@ function ReportPanel({
 
   const draft = textToDag(report.execution_plan, dagText);
   const problems = validateTicketDag(draft);
-  const unanswered = report.open_questions.filter(
-    (question) => answers[question.question_id] === undefined,
+  const unansweredMandatory = report.open_questions.filter(
+    (question) => question.mandatory && answers[question.question_id] === undefined,
   );
   const blocker =
     gate === null
       ? "This round has no open spec-gate card to resolve."
-      : unanswered.length > 0
-        ? `Answer ${unanswered.length} open question${unanswered.length === 1 ? "" : "s"} to freeze the spec.`
+      : unansweredMandatory.length > 0
+        ? `Answer ${unansweredMandatory.length} open question${unansweredMandatory.length === 1 ? "" : "s"} to freeze the spec.`
         : (problems[0] ?? null);
   const canApprove = blocker === null;
 
@@ -662,6 +678,71 @@ function DegradedRecovery({
   );
 }
 
+/**
+ * Recovery banner for a failed Stage 2 Worker session (`worker_exploring` or `worker_comparing`).
+ *
+ * When a Worker session crashes during exploration or comparison, the Hub keeps `stage2_substate`
+ * on the interrupted phase and opens a `degraded_recovery` card offering
+ * `CARD_OPTION_RETRY_STAGE2_SESSION`. Rendering it here ensures the Commander sees the failure and
+ * can re-dispatch the Stage 2 session rather than staring at a misleading "running" banner.
+ */
+function Stage2SessionRecovery({
+  client,
+  round,
+  substate,
+  card,
+}: {
+  client: PanelClient;
+  round: number;
+  substate: "worker_exploring" | "worker_comparing";
+  card: AttentionCard;
+}): ReactElement {
+  const [busy, setBusy] = useState(false);
+  const [retriedCardId, setRetriedCardId] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const retryOption = card.options.find(
+    (option) => option.option_id === CARD_OPTION_RETRY_STAGE2_SESSION,
+  );
+  const alreadyRetried = retriedCardId === card.card_id;
+
+  async function retrySession(): Promise<void> {
+    setBusy(true);
+    setError(null);
+    try {
+      await client.resolveCard(card.card_id, {
+        chosen_option_id: CARD_OPTION_RETRY_STAGE2_SESSION,
+      });
+      setRetriedCardId(card.card_id);
+    } catch (failure) {
+      setError(messageOf(failure));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="degraded" role="alert" data-testid="stage2-session-recovery">
+      <h3>Stage 2 session recovery</h3>
+      <p>{card.question}</p>
+      <button
+        type="button"
+        disabled={busy || alreadyRetried}
+        onClick={() => void retrySession()}
+      >
+        {busy ? "Retrying…" : (retryOption?.label ?? "Retry Stage 2 Session")}
+      </button>
+      {alreadyRetried && (
+        <p role="status" data-testid="stage2-retry-status">
+          Retry dispatched for Round {round} ({stage2SubstateLabel(substate).toLowerCase()}) —
+          waiting for the Worker to resume.
+        </p>
+      )}
+      {error !== null && <p role="alert">{error}</p>}
+    </div>
+  );
+}
+
 /** The reality-check stat bar: the first thing a Commander reads. */
 function RealityCheckBar({
   report,
@@ -735,10 +816,11 @@ function ProposalView({ body }: { body: ProposalBody }): ReactElement {
 }
 
 /**
- * The mandatory `open_questions` selectors.
+ * The `open_questions` selectors.
  *
  * Every question is a single-choice decision; `mandatory` marks the ones the Hub refuses a frozen
- * spec without, and this view gates on all of them so a non-mandatory fork cannot be frozen silent.
+ * spec without. Only mandatory questions gate `Approve & Freeze Spec`; optional questions may be
+ * left unanswered or answered and included in the freeze payload.
  */
 function OpenQuestionPicker({
   questions,
@@ -750,15 +832,27 @@ function OpenQuestionPicker({
   onAnswer: (questionId: string, answer: string) => void;
 }): ReactElement | null {
   if (questions.length === 0) return null;
+  const hasMandatory = questions.some((question) => question.mandatory);
+  const hasOptional = questions.some((question) => !question.mandatory);
   return (
     <>
       <h3>Open questions</h3>
-      <p className="hint">Answer every question to freeze the spec.</p>
+      <p className="hint">
+        {hasMandatory && hasOptional
+          ? "Answer every required question to freeze the spec; optional questions may be left unanswered or selected now."
+          : hasMandatory
+            ? "Answer every required question to freeze the spec."
+            : "All open questions below are optional; select any preferences or freeze the spec directly."}
+      </p>
       {questions.map((question) => (
         <fieldset className="question" key={question.question_id}>
           <legend>
             {question.question}
-            {question.mandatory && <span className="mandatory"> (required)</span>}
+            {question.mandatory ? (
+              <span className="mandatory"> (required)</span>
+            ) : (
+              <span className="optional"> (optional)</span>
+            )}
           </legend>
           {question.options.map((option) => (
             <label key={option}>

@@ -41,24 +41,26 @@ import { useCallback, useEffect, useState } from "react";
 import type { ReactElement } from "react";
 
 import { ApiError, PanelClient } from "./api/client";
-import type { AcceptanceBundle, AttentionCard } from "./api/client";
+import type { AcceptanceBundle } from "./api/client";
 import type { WorkerWarningEntry } from "./api/events";
-import {
-  CARD_OPTION_ACCEPT_AND_MERGE,
-  CARD_OPTION_ACCEPT_AND_TAG,
-  type SessionResponse,
-} from "./api/hub_rest";
+import type { ProjectResponse, SessionResponse } from "./api/hub_rest";
 import { SseStore } from "./api/sse_store";
 import type { PanelState } from "./api/sse_store";
 import { selectOpenCards } from "./api/sse_store";
 import { messageOf } from "./lib/format";
 import { usePanelState } from "./lib/use_panel_state";
-import { AttentionInbox } from "./views/AttentionInbox";
-import { AuthAndTokens } from "./views/AuthAndTokens";
+import {
+  AttentionInbox,
+  isStage4OfferCard,
+  targetPaneForCard,
+} from "./views/AttentionInbox";
+import { AuthAndTokens, ProjectRegistrationPanel } from "./views/AuthAndTokens";
 import type { ClipboardWriter } from "./views/AuthAndTokens";
 import { FleetMonitor, type FleetSessionTarget } from "./views/FleetMonitor";
 import { PipelineDagBoard } from "./views/PipelineDagBoard";
 import { SpecStudio } from "./views/SpecStudio";
+
+export { targetPaneForCard };
 
 /** What the shell needs. */
 export interface AppProps {
@@ -117,6 +119,10 @@ export interface ViewProps {
   onAbortSession: (target: FleetSessionTarget) => Promise<void>;
   /** Worker environment warnings streamed over SSE (`worker_warning`). */
   warnings: readonly WorkerWarningEntry[];
+  /** Merged projects list (live store + newly created/rebound projects). */
+  projects: readonly ProjectResponse[];
+  /** Record a newly created or rebound project so the shell updates immediately. */
+  onProjectSaved: (project: ProjectResponse, options?: { select?: boolean }) => void;
 }
 
 /** The panes the nav bar offers, in reading order. */
@@ -130,32 +136,6 @@ const PANES = [
 
 /** Which pane is on screen. */
 export type PaneId = (typeof PANES)[number]["id"];
-
-/** Whether `card` carries a Stage 4 acceptance/recovery option (`accept_and_merge` / `accept_and_tag`). */
-function isStage4OfferCard(card: AttentionCard): boolean {
-  return (
-    card.kind === "stage4_sign_off" ||
-    card.options.some(
-      (option) =>
-        option.option_id === CARD_OPTION_ACCEPT_AND_MERGE ||
-        option.option_id === CARD_OPTION_ACCEPT_AND_TAG,
-    )
-  );
-}
-
-/** Which detail pane a card's "Inspect" action opens. */
-export function targetPaneForCard(card: AttentionCard): PaneId {
-  if (isStage4OfferCard(card)) return "pipeline-dag";
-  switch (card.kind) {
-    case "stage2_spec_gate":
-    case "degraded_recovery":
-      return "spec-studio";
-    case "stage3_blocked_question":
-    case "tier2_approval_gate":
-    case "stage4_sign_off":
-      return "pipeline-dag";
-  }
-}
 
 /**
  * The landing pane: the Attention Inbox.
@@ -181,6 +161,7 @@ export function App({ client, store, now, clipboard }: AppProps): ReactElement {
   const [knownBriefIdsBeforeNew, setKnownBriefIdsBeforeNew] = useState<ReadonlySet<string> | null>(
     null,
   );
+  const [localProjects, setLocalProjects] = useState<Record<string, ProjectResponse>>({});
   const [bundle, setBundle] = useState<AcceptanceBundle | null>(null);
 
   // Expiry is a shell concern: one handler, one transition, whoever hit the `401`.
@@ -197,6 +178,7 @@ export function App({ client, store, now, clipboard }: AppProps): ReactElement {
     setPickedProjectId(null);
     setPickedBriefId(null);
     setKnownBriefIdsBeforeNew(null);
+    setLocalProjects({});
     setBundle(null);
     setPane(LANDING_PANE);
   }, [session]);
@@ -236,9 +218,33 @@ export function App({ client, store, now, clipboard }: AppProps): ReactElement {
 
   const state = usePanelState(store);
 
+  // Drop local project overrides once the live store snapshot has caught up with the same binding.
+  useEffect(() => {
+    if (state === null) return;
+    setLocalProjects((current) => {
+      let changed = false;
+      const next: Record<string, ProjectResponse> = {};
+      for (const [id, local] of Object.entries(current)) {
+        const live = state.projectsById[id];
+        if (live !== undefined && live.worker_id === local.worker_id) {
+          changed = true;
+          continue;
+        }
+        next[id] = local;
+      }
+      return changed ? next : current;
+    });
+  }, [state]);
+
   // The requirement on screen: the Commander's pick when it still exists, the snapshot's first
   // project and that project's first brief otherwise. Both come from the Hub's own records.
-  const projects = (state === null ? [] : Object.values(state.projectsById)).sort((a, b) =>
+  const mergedProjectsById: Record<string, ProjectResponse> = { ...(state?.projectsById ?? {}) };
+  for (const [id, local] of Object.entries(localProjects)) {
+    const live = mergedProjectsById[id];
+    mergedProjectsById[id] =
+      live === undefined ? local : { ...live, worker_id: local.worker_id };
+  }
+  const projects = Object.values(mergedProjectsById).sort((a, b) =>
     a.project_id.localeCompare(b.project_id),
   );
   const projectId =
@@ -328,6 +334,18 @@ export function App({ client, store, now, clipboard }: AppProps): ReactElement {
     [client],
   );
 
+  const handleProjectSaved = useCallback(
+    (project: ProjectResponse, options?: { select?: boolean }): void => {
+      setLocalProjects((current) => ({ ...current, [project.project_id]: project }));
+      if (options?.select) {
+        setPickedProjectId(project.project_id);
+        setPickedBriefId(null);
+        setKnownBriefIdsBeforeNew(null);
+      }
+    },
+    [],
+  );
+
   const viewProps: ViewProps = {
     client,
     session,
@@ -343,6 +361,8 @@ export function App({ client, store, now, clipboard }: AppProps): ReactElement {
     onInjectFeedback: handleInjectFeedback,
     onAbortSession: handleAbortSession,
     warnings: state?.workerWarnings ?? [],
+    projects,
+    onProjectSaved: handleProjectSaved,
   };
 
   return (
@@ -502,6 +522,8 @@ function Pane({ pane, view }: { pane: PaneId; view: ViewProps }): ReactElement {
         client={client}
         session={session}
         onSessionChange={view.onSessionChange}
+        projects={view.projects}
+        onProjectSaved={view.onProjectSaved}
         {...(now === undefined ? {} : { now })}
         {...(clipboard === undefined ? {} : { clipboard })}
       />
@@ -514,13 +536,24 @@ function Pane({ pane, view }: { pane: PaneId; view: ViewProps }): ReactElement {
   switch (pane) {
     case "inbox":
       return (
-        <AttentionInbox state={state} client={client} {...(now === undefined ? {} : { now })} />
+        <AttentionInbox
+          state={state}
+          client={client}
+          onInspectCard={view.onInspectCard}
+          {...(now === undefined ? {} : { now })}
+        />
       );
     case "spec-studio":
       return store === undefined ? (
         <p>The Spec Studio needs the live store the shell connects.</p>
       ) : projectId === null ? (
-        <p data-testid="no-project">The Hub reports no project yet, so there is no baseline to scope a brief from.</p>
+        <section className="empty-project" data-testid="no-project">
+          <p>The Hub reports no project yet, so there is no baseline to scope a brief from.</p>
+          <ProjectRegistrationPanel
+            client={client}
+            onProjectCreated={(created) => view.onProjectSaved(created, { select: true })}
+          />
+        </section>
       ) : (
         <SpecStudio
           key={`${projectId}:${briefId ?? NEW_BRIEF_SELECTION}`}

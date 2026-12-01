@@ -16,7 +16,11 @@ import { afterEach, describe, expect, test } from "vitest";
 import type { AttentionCard } from "../src/api/client";
 import { PanelClient } from "../src/api/client";
 import { SseStore } from "../src/api/sse_store";
-import { PipelineDagBoard } from "../src/views/PipelineDagBoard";
+import {
+  CARD_OPTION_ACCEPT_AND_MERGE,
+  CARD_OPTION_ACCEPT_AND_TAG,
+  PipelineDagBoard,
+} from "../src/views/PipelineDagBoard";
 import {
   acceptanceBundle,
   attentionCard,
@@ -284,26 +288,100 @@ describe("PipelineDagBoard", () => {
     expect(within(reports).getByTestId("verify-exit-global-0")).toHaveTextContent("2");
   });
 
-  test("Sign-off & Merge lands the integration branch through the sign-off card", async () => {
+  test("Sign-off & Merge lands the integration branch through the sign-off card with default target_branch", async () => {
     const user = userEvent.setup();
     const resolvePath = "/api/v1/attention-inbox/card-signoff/resolve";
     const { hub, store, client } = await live(
       scriptedHub([ticket("T1", [], "succeeded")], [signOffCard()]).reply("POST", resolvePath, {
         card_id: "card-signoff",
-        chosen_option_id: "accept_and_merge",
+        chosen_option_id: CARD_OPTION_ACCEPT_AND_MERGE,
         resolved_card_ids: ["card-signoff"],
         dispatched_ticket_ids: [],
       }),
     );
 
     renderBoard(store, { client, bundle: acceptanceBundle() });
+    expect(screen.getByLabelText(/target branch/i)).toHaveValue("main");
     await user.click(screen.getByRole("button", { name: /sign-off & merge/i }));
 
     await waitFor(() => expect(hub.requestsTo("POST", resolvePath)).toHaveLength(1));
     expect(hub.requestsTo("POST", resolvePath)[0]?.body).toEqual({
-      chosen_option_id: "accept_and_merge",
+      chosen_option_id: CARD_OPTION_ACCEPT_AND_MERGE,
+      target_branch: "main",
     });
     expect(await screen.findByTestId("sign-off-note")).toHaveTextContent(/signed off/i);
+  });
+
+  test("Accept & Tag and editable target_branch are wired on Stage 4 sign-off", async () => {
+    const user = userEvent.setup();
+    const resolvePath = "/api/v1/attention-inbox/card-signoff/resolve";
+    const { hub, store, client } = await live(
+      scriptedHub([ticket("T1", [], "succeeded")], [signOffCard()]).reply("POST", resolvePath, {
+        card_id: "card-signoff",
+        chosen_option_id: CARD_OPTION_ACCEPT_AND_TAG,
+        resolved_card_ids: ["card-signoff"],
+        dispatched_ticket_ids: [],
+      }),
+    );
+
+    renderBoard(store, { client, bundle: acceptanceBundle() });
+    const branchInput = screen.getByLabelText(/target branch/i);
+    await user.clear(branchInput);
+    await user.type(branchInput, "release/v2");
+    await user.click(screen.getByRole("button", { name: /accept & tag/i }));
+
+    await waitFor(() => expect(hub.requestsTo("POST", resolvePath)).toHaveLength(1));
+    expect(hub.requestsTo("POST", resolvePath)[0]?.body).toEqual({
+      chosen_option_id: CARD_OPTION_ACCEPT_AND_TAG,
+      target_branch: "release/v2",
+    });
+    expect(await screen.findByTestId("sign-off-note")).toHaveTextContent(/accepted & tagged/i);
+  });
+
+  test("Stage 4 conflict recovery card offering only accept_and_tag enables Accept & Tag", async () => {
+    const recoveryCard = attentionCard({
+      card_id: "card-stage4-recovery",
+      kind: "degraded_recovery",
+      tier: "tier_2",
+      title: "Stage 4 merge conflict: panel/brief-1/integration",
+      question: "Merge into main conflicted; archive as a tag instead.",
+      options: [
+        { option_id: CARD_OPTION_ACCEPT_AND_TAG, label: "Accept & Tag", description: "archive" },
+      ],
+    });
+    const { store, client } = await live(
+      scriptedHub([ticket("T1", [], "succeeded")], [recoveryCard]),
+    );
+
+    renderBoard(store, { client, bundle: acceptanceBundle() });
+
+    expect(screen.getByRole("button", { name: /sign-off & merge/i })).toBeDisabled();
+    expect(screen.getByRole("button", { name: /accept & tag/i })).toBeEnabled();
+  });
+
+  test("VerifyReport wraps non-empty log_tail in an expandable <details><summary><pre> disclosure", async () => {
+    const user = userEvent.setup();
+    const { store, client } = await live(
+      scriptedHub([ticket("T1", [], "succeeded")], [signOffCard()]),
+    );
+
+    renderBoard(store, { client, bundle: acceptanceBundle() });
+
+    // Empty log_tail renders a dash with no disclosure toggle.
+    expect(screen.queryByTestId("verify-log-T1-0")).toBeNull();
+    expect(screen.getByTestId("verify-result-T1-0")).toHaveTextContent("—");
+
+    // Non-empty log_tail renders an accessible expandable <details> element.
+    const details = screen.getByTestId("verify-log-global-0") as HTMLDetailsElement;
+    expect(details.tagName).toBe("DETAILS");
+    expect(details.open).toBe(false);
+    const summary = details.querySelector("summary");
+    const pre = details.querySelector("pre");
+    expect(summary).toHaveTextContent(/view log tail/i);
+    expect(pre).toHaveTextContent("2 tests failed");
+
+    await user.click(summary as HTMLElement);
+    expect(details.open).toBe(true);
   });
 
   test("Stage 4 with no streamed bundle still shows what the sign-off card carries", async () => {

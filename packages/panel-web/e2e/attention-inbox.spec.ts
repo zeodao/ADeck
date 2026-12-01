@@ -1,6 +1,13 @@
 import { expect, test } from "@playwright/test";
 
-import { attentionCard, quickBatch } from "../test/support/fixtures";
+import {
+  attentionCard,
+  briefSummary,
+  projectResponse,
+  quickBatch,
+  requirementBrief,
+  ticketResponse,
+} from "../test/support/fixtures";
 import { MockHub } from "./support/mock_hub";
 
 test.describe("Attention Inbox", () => {
@@ -178,5 +185,84 @@ test.describe("Attention Inbox", () => {
     await expect(page.getByTestId("connection")).toHaveText("live", { timeout: 5_000 });
     await expect(page.getByTestId("card-card-1")).toBeHidden();
     await expect(page.getByTestId("card-card-2")).toBeVisible();
+  });
+
+  test("Quick Batch supports choosing a shared option & question summaries, and Inspect jumps to scoped detail pane", async ({
+    page,
+  }) => {
+    const projectA = projectResponse({ project_id: "proj-a", name: "Alpha" });
+    const projectB = projectResponse({ project_id: "proj-b", name: "Beta" });
+    const briefB = briefSummary({
+      brief_id: "brief-b",
+      project_id: "proj-b",
+      requirement: requirementBrief({
+        brief_id: "brief-b",
+        project_id: "proj-b",
+        title: "Beta Pipeline",
+      }),
+    });
+    const card1 = attentionCard({
+      card_id: "card-opt-1",
+      project_id: "proj-b",
+      brief_id: "brief-b",
+      ticket_id: "T5",
+      kind: "stage3_blocked_question",
+      title: "Approve helper 1",
+      question: "Use streaming parser for Beta?",
+      priority_score: 60,
+    });
+    const card2 = attentionCard({
+      card_id: "card-opt-2",
+      project_id: "proj-b",
+      brief_id: "brief-b",
+      ticket_id: "T6",
+      kind: "stage3_blocked_question",
+      title: "Approve helper 2",
+      question: "Enable strict UTF-8 mode for Beta?",
+      priority_score: 55,
+    });
+    const batch = quickBatch({
+      batch_group_id: "batch-choose",
+      project_id: "proj-b",
+      kind: "stage3_blocked_question",
+      card_ids: ["card-opt-1", "card-opt-2"],
+    });
+
+    const hub = await MockHub.install(page, {
+      projects: [projectA, projectB],
+      briefs: [briefB],
+      tickets: { "brief-b": [ticketResponse({ ticket_id: "T5" })] },
+      cards: [card1, card2],
+      batches: [batch],
+    });
+
+    await page.goto("/");
+    const batchSection = page.getByTestId("quick-batch-batch-choose");
+    await expect(batchSection.getByTestId("quick-batch-summary-card-opt-1")).toContainText(
+      "Use streaming parser for Beta?",
+    );
+    await expect(batchSection.getByTestId("quick-batch-summary-card-opt-2")).toContainText(
+      "Enable strict UTF-8 mode for Beta?",
+    );
+
+    // Choose non-default shared option ("reject") and resolve batch.
+    await batchSection.getByLabel("Batch option").selectOption("reject");
+    await batchSection.getByRole("button", { name: "Apply “Reject” (2)" }).click();
+    await expect(page.getByRole("status")).toContainText("Applied “Reject” to 2 cards.");
+
+    const batchReqs = hub.recorded("POST", "/api/v1/attention-inbox/batch-resolve");
+    expect(batchReqs).toHaveLength(1);
+    expect(batchReqs[0]?.body).toEqual({
+      batch_group_id: "batch-choose",
+      chosen_option_id: "reject",
+      exclude_card_ids: [],
+    });
+
+    // Click Inspect on card-opt-1 to jump directly to Pipeline DAG scoped to proj-b / brief-b.
+    await page.getByTestId("inspect-card-card-opt-1").click();
+    await expect(page.getByTestId("pane-pipeline-dag")).toBeVisible();
+    await expect(page.getByLabel("Project")).toHaveValue("proj-b");
+    await expect(page.getByLabel("Requirement")).toHaveValue("brief-b");
+    await expect(page.getByTestId("ticket-node-T5")).toBeVisible();
   });
 });

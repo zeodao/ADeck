@@ -1,5 +1,6 @@
 /**
- * The Agent Fleet Monitor: every agent running on the Work PC, and the two controls that matter.
+ * The Agent Fleet Monitor: every agent running on the Work PC, and the live controls that steer or
+ * stop managed sessions.
  *
  * `docs/specs/m5-panel-web.md` §Solution §5 and `GLOSSARY.md` §1 name the two populations this view
  * must never blur:
@@ -10,8 +11,8 @@
  *   (`AgentHeartbeatEvent.managed == true`).
  * * **`UnmanagedAgentSession`** — an interactive `pi` the developer started by hand, observed
  *   passively through the L1 `pi-panel-bridge` reporting to `/ipc/v1/unmanaged/heartbeat`
- *   (`managed == false`). The console shows it and offers no controls: it is the developer's own
- *   shell.
+ *   (`managed == false`). The console shows it (including its `<cwd>` when reported) and offers no
+ *   controls: it is the developer's own shell.
  *
  * # The binding, and where it comes from
  *
@@ -22,48 +23,26 @@
  * `Managed · Worktree T1` or `Managed · Stage 2 round 2`. A session with no open ask is simply
  * `Managed`: nothing claims a binding it cannot prove.
  *
- * "Open" is [`selectOpenCards`]'s answer, not this view's: the binding reads the same selector the
- * Attention Inbox renders, so a card that is not waiting for the Commander cannot bind a row here
- * while being absent there.
+ * # Live controls & environment warnings (ADR-0008 §3–5)
  *
- * # Two inputs with no channel yet
- *
- * * **Feedback and abort.** The Hub's console island has no route for either — its worker-facing
- *   surface (`/api/v1/worker/*`) is where `HubCommand::AbortSession` leaves from, and `panel-hub`
- *   currently enqueues it from a `ReconcileSnapshot`, never from the console. The view therefore
- *   takes `onInjectFeedback` / `onAbortSession` as its seams, and says so in the UI when the shell
- *   has no transport to give them rather than pretending a click went somewhere. Ticket 19 AC3 asks
- *   for both controls, so they stay on screen disabled; `docs/adr/0008` decision 4 is the record of
- *   the missing M2 route.
- * * **The WSL `/mnt/*` warning.** `worktree_mgr::WslMountWarning` is a Worker-local struct with no
- *   `WorkerEvent` variant (`crates/panel-worker/src/worktree_mgr.rs`), so nothing carries it to the
- *   console: the daemon writes it as a JSON log line, and this view takes it as the `warnings` input
- *   for the day a `worker_warning` frame exists. `docs/adr/0008` records that gap and the exact
- *   wiring it needs; because the shell passes no warnings today, the banner below is hidden rather
- *   than filled with a guess. It renders prominently when it does appear, because a repository on a
- *   9P mount is a 10x-slower build and a Git lock hazard, not a cosmetic note.
- * * **`Unmanaged · Terminal <cwd>`.** `docs/specs/m5-panel-web.md` §Implementation Decisions §2 asks
- *   for the session's working directory in the unmanaged tag, and `AgentHeartbeatEvent` carries no
- *   `cwd` — the L1 bridge knows it but the protocol has no field for it. The tag therefore reads
- *   `Unmanaged · Terminal`, and the missing field is recorded in `docs/adr/0008` beside the frame
- *   gap so the two land together; inventing a path here would be worse than the shorter label.
+ * * **Feedback and abort.** Managed rows wire `Inject Feedback` (`POST /api/v1/sessions/{id}/feedback`)
+ *   and two-step confirmed `Abort Session` (`POST /api/v1/sessions/{id}/abort`) via `onInjectFeedback`
+ *   / `onAbortSession` (or `client`), surfacing explicit status/error feedback.
+ * * **WSL `/mnt/*` warnings.** Rendered prominently whenever `state.workerWarnings` (streamed over
+ *   `worker_warning` SSE frames) or the `warnings` prop carries a `wsl_mnt_9p_path` warning for a
+ *   `/mnt/<drive>` path.
  */
 import { useState } from "react";
 import type { ReactElement } from "react";
 
-import type { AgentHeartbeatEvent } from "../api/client";
+import type { AgentHeartbeatEvent, PanelClient } from "../api/client";
 import type { PanelState } from "../api/sse_store";
 import { selectAgentFleet, selectOpenCards } from "../api/sse_store";
-import { formatHeartbeatAge } from "../lib/format";
+import { formatHeartbeatAge, messageOf } from "../lib/format";
+import { useAgeTick } from "../lib/use_age_tick";
 
 /**
- * A local environment warning reported by the Work PC daemon.
- *
- * It is field-for-field `panel-worker::worktree_mgr::WslMountWarning`, deliberately: when the
- * `worker_warning` frame lands (`docs/adr/0008`) the wire payload becomes this interface with no
- * renaming, no dropped field and no second interpretation of what a warning is. Nothing produces one
- * today — the daemon logs the warning and the protocol has no `WorkerEvent` variant for it — which is
- * why the shell passes no `warnings` and the banner stays hidden rather than guessing.
+ * A local environment warning reported by the Work PC daemon (`WslMountWarningEvent`).
  */
 export interface EnvWarning {
   /** Stable warning code ([`WSL_MNT_WARNING_CODE`]). */
@@ -92,35 +71,58 @@ export interface FleetSessionTarget {
 export interface FleetMonitorProps {
   /** The live store snapshot; the fleet itself is `agentFleetById`. */
   state: PanelState;
+  /** Optional REST client fallback when callback handlers are not passed directly. */
+  client?: PanelClient;
   /** Clock for the heartbeat ages, injected so a test reads a fixed "now". */
   now?: () => number;
-  /** Send feedback into a managed session. No Hub route exists yet (see the module docs). */
+  /** Send feedback into a managed session (`POST /api/v1/sessions/{session_id}/feedback`). */
   onInjectFeedback?: (target: FleetSessionTarget, feedback: string) => void | Promise<void>;
-  /** Abort a managed session. No Hub route exists yet (see the module docs). */
+  /** Abort a managed session (`POST /api/v1/sessions/{session_id}/abort`). */
   onAbortSession?: (target: FleetSessionTarget) => void | Promise<void>;
-  /** Environment warnings the daemon reported, e.g. a repository on a WSL `/mnt/<drive>` mount. */
+  /** Extra environment warnings merged with `state.workerWarnings`. */
   warnings?: readonly EnvWarning[];
 }
 
 /** The fleet monitor. */
 export function FleetMonitor({
   state,
+  client,
   now = () => Date.now(),
   onInjectFeedback,
   onAbortSession,
   warnings = [],
 }: FleetMonitorProps): ReactElement {
+  useAgeTick();
+
+  const nowMs = now();
   const fleet = selectAgentFleet(state);
   const managed = fleet.filter((session) => session.managed);
   const unmanaged = fleet.filter((session) => !session.managed);
   const bindings = sessionBindings(state);
-  const actionable = onInjectFeedback !== undefined || onAbortSession !== undefined;
+
+  const injectHandler =
+    onInjectFeedback ??
+    (client === undefined
+      ? undefined
+      : async (target: FleetSessionTarget, feedback: string): Promise<void> => {
+          await client.injectSessionFeedback(target.session_id, feedback);
+        });
+  const abortHandler =
+    onAbortSession ??
+    (client === undefined
+      ? undefined
+      : async (target: FleetSessionTarget): Promise<void> => {
+          await client.abortSession(target.session_id);
+        });
+
+  const actionable = injectHandler !== undefined || abortHandler !== undefined;
+  const allWarnings = mergeWarnings(state.workerWarnings, warnings);
 
   return (
     <section className="fleet-monitor" aria-labelledby="fleet-title">
       <h2 id="fleet-title">Agent fleet</h2>
 
-      <WslWarnings warnings={warnings} />
+      <WslWarnings warnings={allWarnings} />
 
       {fleet.length === 0 ? (
         <p>No agent session is reporting.</p>
@@ -144,9 +146,9 @@ export function FleetMonitor({
                   key={session.session_id}
                   session={session}
                   binding={bindings[session.session_id]}
-                  nowMs={now()}
-                  {...(onInjectFeedback === undefined ? {} : { onInjectFeedback })}
-                  {...(onAbortSession === undefined ? {} : { onAbortSession })}
+                  nowMs={nowMs}
+                  {...(injectHandler === undefined ? {} : { onInjectFeedback: injectHandler })}
+                  {...(abortHandler === undefined ? {} : { onAbortSession: abortHandler })}
                 />
               ))}
             </tbody>
@@ -174,13 +176,13 @@ export function FleetMonitor({
                   <td>
                     <code>{session.session_id}</code>{" "}
                     <span className="session-tag" data-testid="session-tag">
-                      Unmanaged · Terminal
+                      {unmanagedSessionTag(session.cwd)}
                     </span>
                   </td>
                   <td>{session.state}</td>
                   <td>{session.active_tool ?? "—"}</td>
                   <td data-testid={`session-age-${session.session_id}`}>
-                    {formatHeartbeatAge(session.reported_at_ms, now())}
+                    {formatHeartbeatAge(session.reported_at_ms, nowMs)}
                   </td>
                 </tr>
               ))}
@@ -192,12 +194,36 @@ export function FleetMonitor({
 
       {!actionable && (
         <p className="fleet-actions-unavailable" data-testid="fleet-actions-unavailable">
-          Feedback and abort need a Hub route the console does not have yet; the session controls
-          stay disabled until one exists.
+          Feedback and abort controls are unavailable until the console is connected to a Hub
+          session route.
         </p>
       )}
     </section>
   );
+}
+
+/** Format the unmanaged session badge, appending `<cwd>` whenever reported. */
+export function unmanagedSessionTag(cwd: string | null | undefined): string {
+  const trimmed = cwd?.trim();
+  return trimmed !== undefined && trimmed !== ""
+    ? `Unmanaged · Terminal ${trimmed}`
+    : "Unmanaged · Terminal";
+}
+
+/** Deduplicate warnings from the live store and any explicit prop override. */
+function mergeWarnings(
+  fromState: readonly EnvWarning[],
+  fromProp: readonly EnvWarning[],
+): EnvWarning[] {
+  const seen = new Set<string>();
+  const merged: EnvWarning[] = [];
+  for (const warning of [...fromState, ...fromProp]) {
+    const key = `${warning.code}:${warning.repo_path}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    merged.push(warning);
+  }
+  return merged;
 }
 
 /** One managed session: its `PANEL_SESSION_ID`, the work it is bound to, and its two controls. */
@@ -216,18 +242,45 @@ function ManagedSessionRow({
 }): ReactElement {
   const [composing, setComposing] = useState(false);
   const [feedback, setFeedback] = useState("");
+  const [sendingFeedback, setSendingFeedback] = useState(false);
+  const [confirmingAbort, setConfirmingAbort] = useState(false);
+  const [aborting, setAborting] = useState(false);
+  const [status, setStatus] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const target: FleetSessionTarget = { session_id: session.session_id, managed: true };
 
   async function send(): Promise<void> {
     if (onInjectFeedback === undefined) return;
+    const message = feedback.trim();
+    if (message === "") return;
+    setSendingFeedback(true);
+    setStatus(null);
     setError(null);
     try {
-      await onInjectFeedback(target, feedback.trim());
+      await onInjectFeedback(target, message);
       setFeedback("");
       setComposing(false);
+      setStatus(`Feedback sent to ${session.session_id}.`);
     } catch (failure) {
-      setError(failure instanceof Error ? failure.message : "The feedback did not reach the session.");
+      setError(messageOf(failure));
+    } finally {
+      setSendingFeedback(false);
+    }
+  }
+
+  async function confirmAbort(): Promise<void> {
+    if (onAbortSession === undefined) return;
+    setAborting(true);
+    setStatus(null);
+    setError(null);
+    try {
+      await onAbortSession(target);
+      setConfirmingAbort(false);
+      setStatus(`Abort requested for ${session.session_id}.`);
+    } catch (failure) {
+      setError(messageOf(failure));
+    } finally {
+      setAborting(false);
     }
   }
 
@@ -246,22 +299,48 @@ function ManagedSessionRow({
         {formatHeartbeatAge(session.reported_at_ms, nowMs)}
       </td>
       <td>
-        <button
-          type="button"
-          disabled={onInjectFeedback === undefined}
-          onClick={() => setComposing((open) => !open)}
-        >
-          Inject Feedback
-        </button>
-        <button
-          type="button"
-          disabled={onAbortSession === undefined}
-          onClick={() => {
-            void onAbortSession?.(target);
-          }}
-        >
-          Abort Session
-        </button>
+        <div className="fleet-row-actions">
+          <button
+            type="button"
+            disabled={onInjectFeedback === undefined || sendingFeedback || aborting}
+            onClick={() => {
+              setComposing((open) => !open);
+              setError(null);
+            }}
+          >
+            Inject Feedback
+          </button>
+          {confirmingAbort ? (
+            <span className="confirm" data-testid={`abort-confirm-${session.session_id}`}>
+              Abort <code>{session.session_id}</code>?
+              <button
+                type="button"
+                disabled={aborting}
+                onClick={() => void confirmAbort()}
+              >
+                {aborting ? "Aborting…" : "Confirm abort"}
+              </button>
+              <button
+                type="button"
+                disabled={aborting}
+                onClick={() => setConfirmingAbort(false)}
+              >
+                Cancel
+              </button>
+            </span>
+          ) : (
+            <button
+              type="button"
+              disabled={onAbortSession === undefined || sendingFeedback || aborting}
+              onClick={() => {
+                setConfirmingAbort(true);
+                setError(null);
+              }}
+            >
+              Abort Session
+            </button>
+          )}
+        </div>
         {composing && (
           <div className="feedback">
             <label htmlFor={`feedback-${session.session_id}`}>
@@ -270,18 +349,37 @@ function ManagedSessionRow({
             <textarea
               id={`feedback-${session.session_id}`}
               value={feedback}
+              disabled={sendingFeedback}
               onChange={(event) => setFeedback(event.target.value)}
             />
-            <button
-              type="button"
-              disabled={onInjectFeedback === undefined || feedback.trim() === ""}
-              onClick={() => void send()}
-            >
-              Send feedback
-            </button>
+            <div className="feedback-actions">
+              <button
+                type="button"
+                disabled={onInjectFeedback === undefined || sendingFeedback || feedback.trim() === ""}
+                onClick={() => void send()}
+              >
+                {sendingFeedback ? "Sending…" : "Send feedback"}
+              </button>
+              <button
+                type="button"
+                disabled={sendingFeedback}
+                onClick={() => setComposing(false)}
+              >
+                Cancel
+              </button>
+            </div>
           </div>
         )}
-        {error !== null && <p role="alert">{error}</p>}
+        {status !== null && (
+          <p role="status" className="fleet-row-status" data-testid={`session-status-${session.session_id}`}>
+            {status}
+          </p>
+        )}
+        {error !== null && (
+          <p role="alert" data-testid={`session-error-${session.session_id}`}>
+            {error}
+          </p>
+        )}
       </td>
     </tr>
   );
