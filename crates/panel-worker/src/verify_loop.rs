@@ -4382,14 +4382,10 @@ mod tests {
             .trim()
             .parse()
             .expect("pid");
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Path::new(&format!("/proc/{descendant}")).exists() {
-            assert!(
-                Instant::now() < deadline,
-                "the timed-out command's descendant {descendant} survived the group kill"
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        assert!(
+            panel_process::wait_until_process_dead(descendant, Duration::from_secs(5)),
+            "the timed-out command's descendant {descendant} survived the group kill"
+        );
     }
 
     // -- Stage 4 across a restart ------------------------------------------
