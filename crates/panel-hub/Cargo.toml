@@ -9,9 +9,11 @@ publish = false
 
 [dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
-tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { version = "1", features = ["fs", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite"] }
 
+# OS-level signal handling for graceful shutdown (`SIGTERM` + `Ctrl-C`).
+panel-process = { path = "../panel-process" }
 # M1 contract: the Hub ↔ Worker envelopes, reconcile frames and stage payloads.
 panel-protocol = { path = "../panel-protocol" }
 

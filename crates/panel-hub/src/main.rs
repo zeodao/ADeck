@@ -14,6 +14,7 @@
 //! | `PANEL_HUB_SOLUTION_MCP_URL` | — | `solution-mcp` endpoint; with the token, Stage 2 decisions are enabled |
 //! | `PANEL_HUB_SOLUTION_MCP_TOKEN` | — | Domain C `MCP Bearer Token`; never logged |
 //! | `PANEL_HUB_TARGET_BRANCH` | `main` | local branch a Stage 4 sign-off merges into |
+//! | `PANEL_HUB_WEB_DIST` | — | optional directory of built `panel-web` static assets (same-origin SPA hosting) |
 //!
 //! Session cookies are always `HttpOnly; Secure; SameSite=Lax`; there is no setting that relaxes
 //! that. The Hub therefore has to be reached over HTTPS (Chromium and Firefox also treat
@@ -23,21 +24,24 @@
 //! limiter uses the TCP peer address and cannot be spoofed; behind a proxy that overwrites
 //! `X-Forwarded-For`, turn it on so each real client gets its own bucket.
 //!
-//! At boot the Hub replays the applied-event ledger
-//! (`WebRuntime::apply_pending`): an event that was acknowledged but whose state-machine effect did
-//! not land is applied before the listener opens, so the ingest transaction's ack can never lose it.
+//! At boot the Hub replays the applied-event ledger (`WebRuntime::apply_pending`) and recovers any
+//! brief left in `Stage2SubState::McpSolving` (`WebRuntime::recover_stage2_drivers`): an event that
+//! was acknowledged but whose state-machine effect did not land is applied before the listener
+//! opens, and any persisted `solution-mcp` job resumes background polling (or degrades cleanly if
+//! `solution-mcp` is unavailable).
 //!
 //! `PANEL_HUB_SOLUTION_MCP_URL` and `PANEL_HUB_SOLUTION_MCP_TOKEN` attach the
-//! [`BlindMcpClient`] the Stage 2 decision cards need: without them the Hub still ranks the inbox,
-//! schedules Stage 3 and signs off Stage 4, but resolving a Stage 2 decision answers
-//! `503 stage2_engine_unavailable` instead of pretending the external proposal round ran.
+//! [`BlindMcpClient`] standard-mode Stage 2 rounds need: without them Stage 1 (`BaselineScanned`),
+//! `fast_track = true` briefs, Stage 3, and Stage 4 still run normally, while standard-mode MCP
+//! operations answer `503 stage2_engine_unavailable`.
 
 use std::error::Error;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 
 use panel_hub::{
-    bootstrap_admin_user, router, AppState, AuthConfig, BlindMcpClient, ClientAddressSource, Db,
-    SchedulerConfig, DEFAULT_TARGET_BRANCH,
+    bootstrap_admin_user, router_with_web_dist, AppState, AuthConfig, BlindMcpClient,
+    ClientAddressSource, Db, SchedulerConfig, DEFAULT_TARGET_BRANCH,
 };
 
 #[tokio::main]
@@ -96,8 +100,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
 
     // Boot replay: anything the previous process ingested but never applied (a crash between the
-    // ingest transaction and the workflow effect, or a Stage 2 event that arrived before its brief)
-    // is applied now, so the ledger starts the boot empty rather than owing work forever.
+    // ingest transaction and the workflow effect) is applied now, so the ledger starts the boot
+    // empty rather than owing work forever.
     match state.web.apply_pending(&state.gateway).await {
         Ok(applied) if !applied.is_empty() => {
             println!(
@@ -109,13 +113,53 @@ async fn main() -> Result<(), Box<dyn Error>> {
         Err(error) => eprintln!("panel-hub: boot replay left events owed: {error}"),
     }
 
+    // Boot recovery (P1-5): resume background polling for any brief left in `McpSolving` with a
+    // persisted `mcp_task_id`, or degrade cleanly if `solution-mcp` is unavailable.
+    match state.web.recover_stage2_drivers().await {
+        Ok((resumed, degraded)) if resumed > 0 || degraded > 0 => {
+            println!(
+                "panel-hub: Stage 2.2 boot recovery resumed {resumed} driver(s), degraded {degraded} brief(s)"
+            );
+        }
+        Ok(_) => {}
+        Err(error) => eprintln!("panel-hub: Stage 2.2 boot recovery failed: {error}"),
+    }
+
+    let web_dist = match std::env::var("PANEL_HUB_WEB_DIST") {
+        Ok(raw) if !raw.trim().is_empty() => {
+            let path = PathBuf::from(raw.trim());
+            let canonical = std::fs::canonicalize(&path).map_err(|err| {
+                format!(
+                    "PANEL_HUB_WEB_DIST `{}` is not a valid directory: {err}",
+                    path.display()
+                )
+            })?;
+            if !canonical.is_dir() {
+                return Err(format!(
+                    "PANEL_HUB_WEB_DIST `{}` is not a directory",
+                    canonical.display()
+                )
+                .into());
+            }
+            println!(
+                "panel-hub: serving static web console from {}",
+                canonical.display()
+            );
+            Some(canonical)
+        }
+        _ => None,
+    };
+
     let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
     println!("panel-hub: listening on http://{}", listener.local_addr()?);
-    // Connect info gives the login limiter the real peer address.
+    // Connect info gives the login limiter the real peer address; `shutdown_signal` handles both
+    // `SIGTERM` and `Ctrl-C` cleanly.
     axum::serve(
         listener,
-        router(state).into_make_service_with_connect_info::<SocketAddr>(),
+        router_with_web_dist(state, web_dist).into_make_service_with_connect_info::<SocketAddr>(),
     )
+    .with_graceful_shutdown(panel_process::shutdown_signal())
     .await?;
+    println!("panel-hub: shutdown complete");
     Ok(())
 }

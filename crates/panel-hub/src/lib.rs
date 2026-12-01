@@ -83,15 +83,18 @@ pub use auth::{
 pub use db::{Db, DbError};
 pub use mcp_client::{BlindMcpClient, McpCallPolicy, McpJobTicket};
 pub use web_api::{
-    acceptance_bundle_route, attention_inbox, batch_resolve_route, brief_detail_route,
-    create_brief_route, create_project_route, event_stream, integration_branch, list_briefs_route,
-    list_projects_route, project_detail_route, resolve_card_route, AcceptanceBundleResponse,
-    AttentionInboxResponse, BatchResolveReply, BatchResolveRequest, BriefDetailResponse,
-    BriefSummary, CreateBriefReply, CreateBriefRequest, CreateProjectRequest, EventBus, HubEvent,
+    abort_session_route, acceptance_bundle_route, attention_inbox, batch_resolve_route,
+    brief_detail_route, create_brief_route, create_project_route, event_stream, health_route,
+    inject_feedback_route, integration_branch, list_briefs_route, list_projects_route,
+    list_sessions_route, project_detail_route, resolve_card_route, update_project_route,
+    AbortSessionRequest, AcceptanceBundleResponse, AgentSessionResponse, AttentionInboxResponse,
+    BatchResolveReply, BatchResolveRequest, BriefDetailResponse, BriefSummary, CreateBriefReply,
+    CreateBriefRequest, CreateProjectRequest, EventBus, HubEvent, InjectFeedbackRequest,
     ProjectDetailResponse, ProjectResponse, ResolveCardRequest, ResolveReply, RoundResponse,
-    SchedulerConfig, TicketResponse, TicketScheduler, WebError, WebRuntime,
-    CARD_OPTION_ACCEPT_AND_MERGE, CARD_OPTION_ACCEPT_AND_TAG, CARD_OPTION_TIER2_APPROVE,
-    CARD_OPTION_TIER2_DENY, DEFAULT_MAX_VERIFY_RETRIES, DEFAULT_TARGET_BRANCH, EVENT_BUS_CAPACITY,
+    SchedulerConfig, SessionActionReply, SessionListQuery, SessionListResponse, TicketResponse,
+    TicketScheduler, UpdateProjectRequest, WebError, WebRuntime, CARD_OPTION_ACCEPT_AND_MERGE,
+    CARD_OPTION_ACCEPT_AND_TAG, CARD_OPTION_TIER2_APPROVE, CARD_OPTION_TIER2_DENY,
+    DEFAULT_MAX_VERIFY_RETRIES, DEFAULT_TARGET_BRANCH, EVENT_BUS_CAPACITY,
 };
 pub use worker_gateway::{
     clamp_timeout_secs, poll_commands, reconcile, session_binding, submit_events, EventsAccepted,
@@ -282,10 +285,28 @@ pub enum HubError {
     /// No Stage 3 ticket carries this identifier, so the directive it implies has no work item.
     #[error("unknown ticket `{0}`")]
     UnknownTicket(String),
+    /// A brief with this identifier has already been frozen.
+    #[error("brief `{0}` already exists")]
+    DuplicateBrief(String),
+    /// No agent session carries this identifier.
+    #[error("unknown agent session `{0}`")]
+    UnknownSession(String),
+    /// The session is an unmanaged developer terminal and cannot be steered or aborted by the Hub.
+    #[error("session `{0}` is unmanaged and cannot be controlled by the Hub")]
+    SessionNotManaged(String),
+    /// The session has already ended and can no longer receive commands.
+    #[error("session `{0}` has already ended")]
+    SessionEnded(String),
 }
 
+use std::path::{Component, Path, PathBuf};
+
+use axum::body::Body;
+use axum::http::{header, Method, StatusCode, Uri};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
-use axum::{middleware, Router};
+use axum::{middleware, Json, Router};
+use serde_json::json;
 
 /// Shared state handed to every handler: the database, the authentication service, the Worker
 /// gateway that owns the outbox wake channels, and the Web-side runtime that ranks the inbox,
@@ -353,6 +374,7 @@ impl AppState {
     /// `GET /api/v1/worker/poll` through the gateway's wake channel.
     pub fn workflow_engine(&self, mcp: BlindMcpClient) -> WorkflowEngine {
         WorkflowEngine::new(self.db.clone(), Arc::clone(&self.gateway), mcp)
+            .with_events(Arc::clone(&self.events))
     }
 }
 
@@ -406,16 +428,25 @@ pub async fn bootstrap_admin_user(
         .await?)
 }
 
-/// Compose the Hub's HTTP router.
+/// Compose the Hub's HTTP router without static Web hosting.
+pub fn router(state: AppState) -> Router {
+    router_with_web_dist(state, None)
+}
+
+/// Compose the Hub's HTTP router, optionally serving the built `panel-web` static assets from
+/// `web_dist` (`PANEL_HUB_WEB_DIST`) with strict traversal checks and SPA `index.html` fallback
+/// for non-`/api/*` routes.
 ///
-/// Three disjoint islands:
+/// Three disjoint API islands plus optional static hosting:
 ///
-/// * `/api/v1/auth/login` is public.
-/// * The Web-session island (`/api/v1/auth/*`, `/api/v1/admin/*`) is guarded by
-///   [`auth::require_web_session`], which also enforces `X-CSRF-Token` on mutations.
+/// * `/health` and `/api/v1/auth/login` are public.
+/// * The Web-session island (`/api/v1/auth/*`, `/api/v1/admin/*`, `/api/v1/projects/*`,
+///   `/api/v1/briefs/*`, `/api/v1/sessions/*`, `/api/v1/attention-inbox/*`,
+///   `/api/v1/events/stream`) is guarded by [`auth::require_web_session`], which also enforces
+///   `X-CSRF-Token` on mutations.
 /// * The Worker island (`/api/v1/worker/*`) is guarded by [`auth::require_worker_node`] and never
 ///   looks at cookies.
-pub fn router(state: AppState) -> Router {
+pub fn router_with_web_dist(state: AppState, web_dist: Option<PathBuf>) -> Router {
     let web = Router::new()
         .route("/api/v1/auth/session", get(session_info))
         .route("/api/v1/auth/logout", post(logout))
@@ -431,7 +462,10 @@ pub fn router(state: AppState) -> Router {
             "/api/v1/projects",
             post(create_project_route).get(list_projects_route),
         )
-        .route("/api/v1/projects/{project_id}", get(project_detail_route))
+        .route(
+            "/api/v1/projects/{project_id}",
+            get(project_detail_route).patch(update_project_route),
+        )
         .route(
             "/api/v1/projects/{project_id}/briefs",
             post(create_brief_route).get(list_briefs_route),
@@ -440,6 +474,15 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/v1/briefs/{brief_id}/acceptance-bundle",
             get(acceptance_bundle_route),
+        )
+        .route("/api/v1/sessions", get(list_sessions_route))
+        .route(
+            "/api/v1/sessions/{session_id}/abort",
+            post(abort_session_route),
+        )
+        .route(
+            "/api/v1/sessions/{session_id}/feedback",
+            post(inject_feedback_route),
         )
         .route("/api/v1/attention-inbox", get(attention_inbox))
         .route(
@@ -466,9 +509,165 @@ pub fn router(state: AppState) -> Router {
             require_worker_node,
         ));
 
-    let public = Router::new().route("/api/v1/auth/login", post(login));
+    let public = Router::new()
+        .route("/health", get(health_route))
+        .route("/api/v1/auth/login", post(login));
 
-    public.merge(web).merge(worker).with_state(state)
+    let mut app = public.merge(web).merge(worker).with_state(state);
+    if let Some(root) = web_dist {
+        let canonical_root = std::fs::canonicalize(&root).unwrap_or(root);
+        let root_arc = Arc::new(canonical_root);
+        app = app.fallback(move |method: Method, uri: Uri| {
+            let root = Arc::clone(&root_arc);
+            async move { serve_static_web(root, method, uri).await }
+        });
+    }
+    app
+}
+
+/// Serve static files from `root` (`PANEL_HUB_WEB_DIST`) with strict path-traversal protection and
+/// SPA fallback to `index.html` for non-`/api/*` routes.
+async fn serve_static_web(root: Arc<PathBuf>, method: Method, uri: Uri) -> Response {
+    let path = uri.path();
+    if path == "/api" || path.starts_with("/api/") {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "not_found", "message": "route not found" })),
+        )
+            .into_response();
+    }
+    if method != Method::GET && method != Method::HEAD {
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    }
+
+    let Some(decoded) = percent_decode_path(path) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    if contains_traversal(&decoded) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+
+    let trimmed = decoded.trim_start_matches('/');
+    let rel = Path::new(trimmed);
+    for component in rel.components() {
+        match component {
+            Component::Normal(_) => {}
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return StatusCode::FORBIDDEN.into_response();
+            }
+        }
+    }
+
+    if !trimmed.is_empty() {
+        let candidate = root.join(rel);
+        match tokio::fs::canonicalize(&candidate).await {
+            Ok(canonical) => {
+                if !canonical.starts_with(root.as_ref()) {
+                    return StatusCode::FORBIDDEN.into_response();
+                }
+                if tokio::fs::metadata(&canonical)
+                    .await
+                    .is_ok_and(|meta| meta.is_file())
+                {
+                    return file_response(&canonical, method == Method::HEAD).await;
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return StatusCode::FORBIDDEN.into_response(),
+        }
+    }
+
+    // SPA fallback: serve `index.html` for non-`/api/*` routes.
+    let index_path = root.join("index.html");
+    match tokio::fs::canonicalize(&index_path).await {
+        Ok(canonical) if canonical.starts_with(root.as_ref()) => {
+            file_response(&canonical, method == Method::HEAD).await
+        }
+        _ => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn file_response(path: &Path, head_only: bool) -> Response {
+    match tokio::fs::read(path).await {
+        Ok(bytes) => {
+            let content_type = content_type_for(path);
+            let len = bytes.len();
+            let body = if head_only {
+                Body::empty()
+            } else {
+                Body::from(bytes)
+            };
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, content_type)
+                .header(header::CONTENT_LENGTH, len)
+                .body(body)
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
+        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+fn percent_decode_path(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = from_hex_digit(bytes[i + 1])?;
+            let lo = from_hex_digit(bytes[i + 2])?;
+            let decoded = (hi << 4) | lo;
+            if decoded == 0 {
+                return None;
+            }
+            out.push(decoded);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn from_hex_digit(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn contains_traversal(decoded: &str) -> bool {
+    decoded.contains('\\') || decoded.contains('\0') || decoded.split('/').any(|seg| seg == "..")
+}
+
+fn content_type_for(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("html" | "htm") => "text/html; charset=utf-8",
+        Some("js" | "mjs") => "application/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("svg") => "image/svg+xml",
+        Some("json") => "application/json; charset=utf-8",
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("ico") => "image/x-icon",
+        Some("woff2") => "font/woff2",
+        Some("woff") => "font/woff",
+        Some("txt") => "text/plain; charset=utf-8",
+        Some("wasm") => "application/wasm",
+        _ => "application/octet-stream",
+    }
 }
 
 #[cfg(test)]
@@ -581,5 +780,142 @@ mod tests {
             .expect("lookup")
             .expect("user exists");
         assert_eq!(first, second);
+    }
+
+    #[tokio::test]
+    async fn static_web_dist_serves_assets_with_mime_types_spa_fallback_and_blocks_traversal() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db = Db::open(dir.path().join("panel-hub.sqlite3"))
+            .await
+            .expect("open db");
+        db.init().await.expect("init");
+
+        let dist = dir.path().join("dist");
+        let assets = dist.join("assets");
+        std::fs::create_dir_all(&assets).expect("create dist/assets");
+        std::fs::write(
+            dist.join("index.html"),
+            "<!doctype html><div id=root></div>",
+        )
+        .expect("index.html");
+        std::fs::write(assets.join("app.js"), "console.log('panel');").expect("app.js");
+        std::fs::write(assets.join("app.css"), "body { color: #111; }").expect("app.css");
+        std::fs::write(assets.join("logo.svg"), "<svg></svg>").expect("logo.svg");
+        // Secret file outside `dist/` that traversal must never reach.
+        std::fs::write(dir.path().join("secret.txt"), "TOP-SECRET").expect("secret");
+
+        let state = AppState::new(db, AuthConfig::default());
+        let app = router_with_web_dist(state, Some(dist));
+
+        // 1) Root serves index.html with text/html MIME.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/")
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("route");
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("text/html; charset=utf-8")
+        );
+        let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .expect("body");
+        assert!(String::from_utf8_lossy(&body).contains("id=root"));
+
+        // 2) Static assets carry proper MIME types (.js, .css, .svg).
+        for (uri, expected_mime) in [
+            ("/assets/app.js", "application/javascript; charset=utf-8"),
+            ("/assets/app.css", "text/css; charset=utf-8"),
+            ("/assets/logo.svg", "image/svg+xml"),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .body(Body::empty())
+                        .expect("req"),
+                )
+                .await
+                .expect("route");
+            assert_eq!(resp.status(), StatusCode::OK, "asset {uri}");
+            assert_eq!(
+                resp.headers()
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok()),
+                Some(expected_mime),
+                "MIME for {uri}"
+            );
+        }
+
+        // 3) SPA fallback serves `index.html` for non-`/api/*` client routes.
+        let spa = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/projects/proj-1/briefs/brief-2")
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("route");
+        assert_eq!(spa.status(), StatusCode::OK);
+        assert_eq!(
+            spa.headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("text/html; charset=utf-8")
+        );
+
+        // 4) Unknown `/api/*` paths return 404 JSON, never `index.html`.
+        let api_missing = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/does-not-exist")
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("route");
+        assert_eq!(api_missing.status(), StatusCode::NOT_FOUND);
+
+        // 5) Directory traversal (`..` and percent-encoded `%2e%2e`) is blocked.
+        for bad_uri in [
+            "/../secret.txt",
+            "/assets/../../secret.txt",
+            "/%2e%2e/secret.txt",
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(bad_uri)
+                        .body(Body::empty())
+                        .expect("req"),
+                )
+                .await
+                .expect("route");
+            assert_eq!(
+                resp.status(),
+                StatusCode::FORBIDDEN,
+                "traversal must be blocked for {bad_uri}"
+            );
+            let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+                .await
+                .expect("body");
+            assert!(
+                !String::from_utf8_lossy(&bytes).contains("TOP-SECRET"),
+                "must never leak outside files for {bad_uri}"
+            );
+        }
     }
 }

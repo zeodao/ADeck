@@ -66,8 +66,11 @@ const JSON_RPC_ID: u32 = 1;
 pub struct McpCallPolicy {
     /// Ceiling on one HTTP request, including connect and body read.
     pub request_timeout: Duration,
-    /// How long to sleep between `get_solution_status` polls.
+    /// Initial sleep between `get_solution_status` polls (grows exponentially up to
+    /// [`Self::poll_max_interval`]).
     pub poll_interval: Duration,
+    /// Ceiling on the exponential polling backoff between `get_solution_status` polls.
+    pub poll_max_interval: Duration,
     /// Total budget for one job to reach `succeeded` or `failed`.
     pub solution_budget: Duration,
     /// Attempts per HTTP call before a transport failure becomes [`HubError::McpTransport`].
@@ -81,6 +84,7 @@ impl Default for McpCallPolicy {
         Self {
             request_timeout: Duration::from_secs(20),
             poll_interval: Duration::from_millis(250),
+            poll_max_interval: Duration::from_secs(2),
             solution_budget: Duration::from_secs(180),
             max_attempts: 3,
             retry_backoff: Duration::from_millis(200),
@@ -94,6 +98,7 @@ impl McpCallPolicy {
         Self {
             request_timeout: Duration::from_secs(5),
             poll_interval: Duration::from_millis(5),
+            poll_max_interval: Duration::from_millis(40),
             solution_budget: Duration::from_millis(500),
             max_attempts: 2,
             retry_backoff: Duration::from_millis(5),
@@ -251,6 +256,8 @@ impl BlindMcpClient {
         ticket: &McpJobTicket,
     ) -> Result<ProposalBody, HubError> {
         let started = std::time::Instant::now();
+        let max_delay = self.policy.poll_max_interval.max(self.policy.poll_interval);
+        let mut delay = self.policy.poll_interval;
         loop {
             let args = GetSolutionStatusArgs {
                 task_id: ticket.task_id.clone(),
@@ -272,13 +279,16 @@ impl BlindMcpClient {
                     })
                 }
                 McpJobStatus::Queued | McpJobStatus::Running => {
-                    if started.elapsed() >= self.policy.solution_budget {
+                    let elapsed = started.elapsed();
+                    if elapsed >= self.policy.solution_budget {
                         return Err(HubError::McpTimeout {
                             task_id: ticket.task_id.clone(),
                             budget_ms: self.policy.solution_budget.as_millis() as u64,
                         });
                     }
-                    tokio::time::sleep(self.policy.poll_interval).await;
+                    let remaining = self.policy.solution_budget.saturating_sub(elapsed);
+                    tokio::time::sleep(delay.min(remaining)).await;
+                    delay = delay.saturating_mul(2).min(max_delay);
                 }
             }
         }
@@ -351,18 +361,25 @@ impl BlindMcpClient {
             }));
         }
 
-        let body: Value = response.json().await.map_err(|error| {
-            Attempt::Fatal(HubError::McpRefused {
-                detail: format!("response body is not JSON: {error}"),
-            })
-        })?;
+        // A truncated or non-JSON body on a 200 is usually a proxy reset or HTML gateway page
+        // rather than a definitive refusal, so retry within `max_attempts`.
+        let body: Value = response
+            .json()
+            .await
+            .map_err(|error| Attempt::Retryable(format!("response body is not JSON: {error}")))?;
 
-        if let Some(id) = body.get("id") {
-            if id.as_u64() != Some(u64::from(JSON_RPC_ID)) {
+        match body.get("id") {
+            Some(id) if id.as_u64() == Some(u64::from(JSON_RPC_ID)) => {}
+            Some(id) => {
                 return Err(Attempt::Fatal(HubError::McpRefused {
                     detail: format!(
                         "the JSON-RPC answer carries id {id}, not this call's {JSON_RPC_ID}"
                     ),
+                }));
+            }
+            None => {
+                return Err(Attempt::Fatal(HubError::McpRefused {
+                    detail: format!("the JSON-RPC answer is missing id (expected {JSON_RPC_ID})"),
                 }));
             }
         }
@@ -457,6 +474,13 @@ pub(crate) mod mock {
         ProtocolError(String),
         /// Answer a valid result, but under another request's JSON-RPC `id`.
         ForeignResponseId,
+        /// Answer a valid result, but omit the JSON-RPC `id` field altogether.
+        MissingResponseId,
+        /// Return a truncated non-JSON 200 body for the first request, then succeed normally.
+        TruncatedThenSucceeds {
+            /// The proposal returned once JSON resumes.
+            proposal: Box<ProposalBody>,
+        },
     }
 
     #[derive(Debug, Default)]
@@ -561,6 +585,18 @@ pub(crate) mod mock {
         if let Script::TransportFailure = shared.script {
             return (StatusCode::INTERNAL_SERVER_ERROR, "transport failure").into_response();
         }
+        if let Script::TruncatedThenSucceeds { .. } = shared.script {
+            let count = shared
+                .state
+                .lock()
+                .expect("mock state is not poisoned")
+                .requests
+                .len();
+            if count == 1 {
+                return (StatusCode::OK, "{\"jsonrpc\":\"2.0\",\"result\":{truncated")
+                    .into_response();
+            }
+        }
         if let Script::ProtocolError(detail) = &shared.script {
             return Json(json!({
                 "jsonrpc": "2.0",
@@ -623,6 +659,9 @@ pub(crate) mod mock {
             }
         };
 
+        if matches!(shared.script, Script::MissingResponseId) {
+            return Json(json!({ "jsonrpc": "2.0", "result": result })).into_response();
+        }
         Json(json!({ "jsonrpc": "2.0", "id": response_id, "result": result })).into_response()
     }
 
@@ -678,11 +717,13 @@ pub(crate) mod mock {
                     succeeded(proposal)
                 }
             }
+            Script::TruncatedThenSucceeds { proposal } => succeeded(proposal),
             Script::JobFails(detail) => failed(detail),
             Script::NeverCompletes
             | Script::TransportFailure
             | Script::ProtocolError(_)
-            | Script::ForeignResponseId => running(),
+            | Script::ForeignResponseId
+            | Script::MissingResponseId => running(),
         };
         json!(result)
     }
@@ -1161,6 +1202,82 @@ mod tests {
             server.requests().len(),
             1,
             "a refusal is definitive: retrying cannot fix a rejected argument"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_result_missing_json_rpc_id_is_refused_without_retrying() {
+        let server = MockSolutionMcp::start(Script::MissingResponseId).await;
+        let client = client(&server);
+
+        let error = client
+            .submit_blind_solution(&sample_brief(false), &sample_repo_facts())
+            .await
+            .expect_err("a JSON-RPC response without an id must be refused");
+
+        match error {
+            HubError::McpRefused { detail } => {
+                assert!(detail.contains("missing id"), "{detail}");
+            }
+            other => panic!("expected McpRefused, got {other:?}"),
+        }
+        assert_eq!(
+            server.requests().len(),
+            1,
+            "missing id is a protocol refusal, not a retryable transport fault"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_truncated_non_json_response_is_retried_and_recovers() {
+        let server = MockSolutionMcp::start(Script::TruncatedThenSucceeds {
+            proposal: Box::new(sample_mcp_proposal()),
+        })
+        .await;
+        let client = client(&server);
+
+        let ticket = client
+            .submit_blind_solution(&sample_brief(false), &sample_repo_facts())
+            .await
+            .expect("retry recovers after a truncated response");
+
+        assert_eq!(ticket, McpJobTicket::new("task_1"));
+        assert_eq!(
+            server.requests().len(),
+            2,
+            "first truncated 200 body was retried and succeeded on the second attempt"
+        );
+    }
+
+    #[tokio::test]
+    async fn polling_backs_off_exponentially_up_to_cap() {
+        let default_policy = McpCallPolicy::default();
+        assert_eq!(default_policy.poll_interval, Duration::from_millis(250));
+        assert_eq!(default_policy.poll_max_interval, Duration::from_secs(2));
+
+        let server = MockSolutionMcp::start(Script::NeverCompletes).await;
+        let client = BlindMcpClient::new(server.endpoint(), "mcp_live_test_token").with_policy(
+            McpCallPolicy {
+                request_timeout: Duration::from_secs(5),
+                poll_interval: Duration::from_millis(10),
+                poll_max_interval: Duration::from_millis(80),
+                solution_budget: Duration::from_millis(200),
+                max_attempts: 1,
+                retry_backoff: Duration::from_millis(5),
+            },
+        );
+
+        let error = client
+            .await_blind_solution(&McpJobTicket::new("task_1"))
+            .await
+            .expect_err("never completes");
+        assert!(matches!(error, HubError::McpTimeout { .. }));
+        // Without backoff, 200ms / 10ms would issue ~20 polls; with 10->20->40->80->80ms backoff,
+        // it issues far fewer polls (around 5-7).
+        let polls = server.requests().len();
+        assert!(
+            (3..=10).contains(&polls),
+            "exponential backoff should bound poll count between 3 and 10, got {polls}"
         );
     }
 }

@@ -122,7 +122,7 @@ use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -133,12 +133,17 @@ use panel_protocol::domain::{
     HumanAskIdentity, QuestionAnswer, RepoBaselineFacts, RequirementBrief, TicketDAGDraft,
     TicketSpec, Tier2ApprovalTarget,
 };
-use panel_protocol::state::{Stage2SubState, TicketStatus, WorkflowStage};
+use panel_protocol::state::{AgentRunState, Stage2SubState, TicketStatus, WorkflowStage};
 use panel_protocol::wire::{
-    AgentHeartbeatEvent, DecisionReplyCommand, DispatchTicketCommand, FinalizeAcceptanceCommand,
-    FinalizeAcceptanceMode, HubCommand, HumanDecisionRequestedEvent, SessionEndedEvent,
+    AbortSessionCommand, AcceptanceFinalizeFailedEvent, AgentHeartbeatEvent, DecisionReplyCommand,
+    DispatchTicketCommand, FinalizeAcceptanceCommand, FinalizeAcceptanceMode, HubCommand,
+    HumanDecisionRequestedEvent, InjectFeedbackCommand, ScanBaselineCommand, SessionEndedEvent,
     TicketFailedEvent, TicketStatusChangedEvent, TicketSucceededEvent, Tier2ApprovalRequestedEvent,
-    WorkerEvent,
+    WorkerEvent, WorkerEventEnvelope, WslMountWarningEvent,
+};
+pub use panel_protocol::{
+    CARD_OPTION_ACCEPT_AND_MERGE, CARD_OPTION_ACCEPT_AND_TAG, CARD_OPTION_TIER2_APPROVE,
+    CARD_OPTION_TIER2_DENY,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -148,19 +153,16 @@ use tokio_stream::StreamExt;
 
 use crate::attention_ranker::{AttentionInbox, AttentionRanker, QuickBatch, TicketGraph};
 use crate::auth::WebSession;
-use crate::db::{Db, EnterAcceptStage, ResumedTicket, Stage2Freeze, TicketRow, TicketTransition};
+use crate::db::{
+    AgentSessionRow, AgentSessionUpsert, Db, DbError, EnterAcceptStage, ResumedTicket,
+    Stage2Freeze, TicketRow, TicketTransition,
+};
+use crate::mcp_client::McpJobTicket;
 use crate::worker_gateway::WorkerGateway;
-use crate::workflow_engine::{Stage2Decision, WorkflowEngine, CARD_OPTION_APPROVE_AND_FREEZE};
+use crate::workflow_engine::{
+    Stage2Decision, Stage2Step, WorkflowEngine, CARD_OPTION_APPROVE_AND_FREEZE,
+};
 use crate::{now_ms, random_hex, AppState, HubError};
-
-/// Card option: accept the bundle and merge the integration branch locally.
-pub const CARD_OPTION_ACCEPT_AND_MERGE: &str = "accept_and_merge";
-/// Card option: accept the bundle and archive the integration commit as a tag instead.
-pub const CARD_OPTION_ACCEPT_AND_TAG: &str = "accept_and_tag";
-/// Card option: allow the Tier 2 operation the agent asked for.
-pub const CARD_OPTION_TIER2_APPROVE: &str = "tier2_approve";
-/// Card option: refuse the Tier 2 operation the agent asked for.
-pub const CARD_OPTION_TIER2_DENY: &str = "tier2_deny";
 
 /// The branch a `FinalizeAcceptance` lands on when the Commander names none.
 ///
@@ -240,15 +242,43 @@ pub enum HubEvent {
         from: TicketStatus,
         /// The status it entered.
         to: TicketStatus,
+        /// The ticket's persisted Phase A/B self-repair count, when known.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        retry_count: Option<u32>,
     },
-    /// A project advanced to another macro stage.
+    /// A project or brief advanced to another macro stage.
     ProjectStageChanged {
         /// The project that moved.
         project_id: String,
+        /// The requirement whose lifecycle drove the stage change, when brief-scoped.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        brief_id: Option<String>,
         /// The stage it left.
         from: WorkflowStage,
         /// The stage it entered.
         to: WorkflowStage,
+    },
+    /// A project was manually created through the Web console.
+    ProjectCreated {
+        /// The created project row.
+        project: ProjectResponse,
+    },
+    /// A Worker synchronized or rebound a project definition.
+    ProjectSynced {
+        /// The updated project row.
+        project: ProjectResponse,
+    },
+    /// A project's Stage 1 repository baseline was scanned by its Worker.
+    BaselineScanned {
+        /// The project whose baseline updated.
+        project_id: String,
+        /// The sanitized baseline facts.
+        facts: RepoBaselineFacts,
+    },
+    /// A Stage 1 `RequirementBrief` was frozen and entered Stage 2.
+    BriefCreated {
+        /// The newly frozen brief summary.
+        brief: BriefSummary,
     },
     /// An agent session heartbeat, managed or unmanaged.
     AgentTelemetry {
@@ -259,6 +289,13 @@ pub enum HubEvent {
     SessionEnded {
         /// The terminal event.
         event: SessionEndedEvent,
+    },
+    /// A Worker reported a warning (e.g. repository on a WSL `/mnt/<drive>` 9p mount).
+    WorkerWarning {
+        /// The Worker that observed the warning.
+        worker_id: String,
+        /// The structured warning payload.
+        warning: WslMountWarningEvent,
     },
 }
 
@@ -272,8 +309,13 @@ impl HubEvent {
             HubEvent::Stage2SubstateChanged { .. } => "stage2_substate_changed",
             HubEvent::TicketStatusChanged { .. } => "ticket_status_changed",
             HubEvent::ProjectStageChanged { .. } => "project_stage_changed",
+            HubEvent::ProjectCreated { .. } => "project_created",
+            HubEvent::ProjectSynced { .. } => "project_synced",
+            HubEvent::BaselineScanned { .. } => "baseline_scanned",
+            HubEvent::BriefCreated { .. } => "brief_created",
             HubEvent::AgentTelemetry { .. } => "agent_telemetry",
             HubEvent::SessionEnded { .. } => "session_ended",
+            HubEvent::WorkerWarning { .. } => "worker_warning",
         }
     }
 }
@@ -387,6 +429,87 @@ impl From<&crate::db::ProjectRow> for ProjectResponse {
     }
 }
 
+/// `PATCH /api/v1/projects/{project_id}`: rebind a project to a live Worker.
+#[derive(Debug, Clone, Deserialize)]
+pub struct UpdateProjectRequest {
+    /// The live Worker identifier to bind the project to.
+    pub worker_id: String,
+}
+
+/// Optional query filter for `GET /api/v1/sessions`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SessionListQuery {
+    /// Narrow to sessions belonging to a single Worker.
+    #[serde(default)]
+    pub worker_id: Option<String>,
+}
+
+/// One live agent session from `agent_sessions`, as `GET /api/v1/sessions` renders it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AgentSessionResponse {
+    /// Session identifier (`PANEL_SESSION_ID`).
+    pub session_id: String,
+    /// Owning Worker identifier.
+    pub worker_id: String,
+    /// True for a managed `panel-worker` session, false for an unmanaged terminal run.
+    pub managed: bool,
+    /// Last reported run state.
+    pub state: AgentRunState,
+    /// Tool currently running, if any.
+    pub active_tool: Option<String>,
+    /// `<REPO_ROOT>`-normalized working directory, when known.
+    pub cwd: Option<String>,
+    /// Last heartbeat timestamp in Unix milliseconds.
+    pub reported_at_ms: i64,
+}
+
+impl From<&AgentSessionRow> for AgentSessionResponse {
+    fn from(row: &AgentSessionRow) -> Self {
+        Self {
+            session_id: row.session_id.clone(),
+            worker_id: row.worker_id.clone(),
+            managed: row.managed,
+            state: row.state,
+            active_tool: row.active_tool.clone(),
+            cwd: row.cwd.clone(),
+            reported_at_ms: row.reported_at_ms,
+        }
+    }
+}
+
+/// `GET /api/v1/sessions`: live fleet snapshot from `agent_sessions`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SessionListResponse {
+    /// Active (non-ended) sessions, newest heartbeat first.
+    pub sessions: Vec<AgentSessionResponse>,
+}
+
+/// `POST /api/v1/sessions/{session_id}/abort` request body.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct AbortSessionRequest {
+    /// Optional reason logged by the Worker when aborting the session.
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// `POST /api/v1/sessions/{session_id}/feedback` request body.
+#[derive(Debug, Clone, Deserialize)]
+pub struct InjectFeedbackRequest {
+    /// Live steering feedback injected into the running managed `pi` session.
+    pub message: String,
+}
+
+/// Reply for `POST /api/v1/sessions/{session_id}/abort` and `/feedback`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SessionActionReply {
+    /// The targeted session identifier.
+    pub session_id: String,
+    /// The Worker the directive was enqueued for.
+    pub worker_id: String,
+    /// The outbox command identifier enqueued for the Worker.
+    pub cmd_id: String,
+}
+
 /// One brief as the console lists it.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct BriefSummary {
@@ -402,6 +525,8 @@ pub struct BriefSummary {
     pub stage2_substate: Stage2SubState,
     /// The 1-based round in flight.
     pub active_round: u32,
+    /// The macro `WorkflowStage` this brief owns (ADR-0011).
+    pub stage: WorkflowStage,
 }
 
 impl From<&crate::db::BriefRow> for BriefSummary {
@@ -413,6 +538,7 @@ impl From<&crate::db::BriefRow> for BriefSummary {
             fast_track: row.fast_track,
             stage2_substate: row.stage2_substate,
             active_round: row.active_round,
+            stage: row.stage,
         }
     }
 }
@@ -566,6 +692,9 @@ impl TicketScheduler {
             WorkerEvent::AcceptanceBundleReady(event) => {
                 self.on_acceptance_bundle(&event.bundle).await
             }
+            WorkerEvent::AcceptanceFinalizeFailed(event) => {
+                self.on_acceptance_finalize_failed(event).await
+            }
             _ => Ok(Vec::new()),
         }
     }
@@ -643,15 +772,18 @@ impl TicketScheduler {
             .can_transition_to(Stage2SubState::SpecFrozen, brief.fast_track)
             .map_err(HubError::Transition)?;
 
+        // ADR-0011: `WorkflowStage` belongs to each `RequirementBrief` (`briefs.stage`), not
+        // `projects.current_stage`, so concurrent briefs on the same project freeze independently.
+        brief
+            .stage
+            .can_transition_to(WorkflowStage::Implement)
+            .map_err(HubError::Transition)?;
+
         let project = self
             .db
             .project(&brief.project_id)
             .await?
             .ok_or_else(|| HubError::UnknownProject(brief.project_id.clone()))?;
-        project
-            .current_stage
-            .can_transition_to(WorkflowStage::Implement)
-            .map_err(HubError::Transition)?;
         project
             .worker_id
             .clone()
@@ -694,12 +826,23 @@ impl TicketScheduler {
                 active_round: brief.active_round,
             });
         }
+        self.db
+            .transition_brief_stage(&brief.brief_id, brief.stage, WorkflowStage::Implement)
+            .await?;
 
-        let mut events = vec![HubEvent::ProjectStageChanged {
-            project_id: brief.project_id.clone(),
-            from: project.current_stage,
-            to: WorkflowStage::Implement,
-        }];
+        let mut events = vec![
+            HubEvent::AttentionCardResolved {
+                card_id: card.card_id.clone(),
+                card_kind: card.kind,
+                resolution: resolution.clone(),
+            },
+            HubEvent::ProjectStageChanged {
+                project_id: brief.project_id.clone(),
+                brief_id: Some(brief.brief_id.clone()),
+                from: brief.stage,
+                to: WorkflowStage::Implement,
+            },
+        ];
         // The roots are exactly the tickets with no dependency, which is what this unlock step
         // derives — the same code path every later `TicketSucceeded` uses.
         events.extend(self.unlock(&brief.brief_id).await?);
@@ -714,7 +857,7 @@ impl TicketScheduler {
         event: &TicketStatusChangedEvent,
     ) -> Result<Vec<HubEvent>, HubError> {
         let Some(row) = self
-            .rows_of(&event.ticket_id)
+            .rows_of(event.brief_id.as_deref(), &event.ticket_id)
             .await?
             .into_iter()
             .find(|row| row.status == event.from)
@@ -749,6 +892,7 @@ impl TicketScheduler {
             ticket_id: row.ticket_id.clone(),
             from: event.from,
             to: event.to,
+            retry_count: Some(event.repair_count.unwrap_or(row.retry_count)),
         }];
         // A coalesced report can name `Succeeded` only through `TicketSucceeded`, but unlocking is
         // idempotent, so it is re-evaluated here too rather than trusting the report order.
@@ -756,21 +900,14 @@ impl TicketScheduler {
         Ok(events)
     }
 
-    /// Phase B is green: the integration branch advanced past this ticket.
-    ///
-    /// The report is coalesced, not refused, when the row it describes can no longer take the single
-    /// `MergingIntegration → Succeeded` edge: an escalation answered after its agent's run ended
-    /// leaves the ticket `Blocked` (no waiter existed to continue it) or `Running` (the Hub resumed
-    /// it and re-dispatched the session) behind a Worker that has already run both phases. Refusing
-    /// those kept the applied-event ledger row for ever (`docs/adr/0001-…`), so dependents never
-    /// unlocked and Stage 4 was refused for the whole requirement; [`Self::success_edges`] documents
-    /// which rows are coalesced and why. Every edge written is still one the M1 state machine allows,
-    /// and the last one carries the report's own evidence.
     async fn on_ticket_succeeded(
         &self,
         event: &TicketSucceededEvent,
     ) -> Result<Vec<HubEvent>, HubError> {
-        let Some((row, edges)) = self.success_edges(&event.ticket_id).await? else {
+        let Some((row, edges)) = self
+            .success_edges(event.brief_id.as_deref(), &event.ticket_id)
+            .await?
+        else {
             return Ok(Vec::new());
         };
 
@@ -800,6 +937,7 @@ impl TicketScheduler {
                 ticket_id: row.ticket_id.clone(),
                 from,
                 to,
+                retry_count: Some(row.retry_count),
             });
             from = to;
         }
@@ -808,30 +946,12 @@ impl TicketScheduler {
         Ok(events)
     }
 
-    /// The stored row a success report describes, and the edges that take it to `Succeeded`.
-    ///
-    /// `Ok(None)` means "nothing to do": no such ticket, or a replay whose row is already
-    /// `Succeeded`. The ordinary row is `MergingIntegration`, one edge away. The two rows a Hub
-    /// resume can leave behind are coalesced through the edges the Worker actually walked, because a
-    /// `TicketSucceeded` is only ever emitted after Phase A *and* Phase B passed (`panel-worker::
-    /// verify_loop::drive_ticket`, or its landed-ticket ledger re-reporting what it already did):
-    ///
-    /// * `Running` — the Hub resumed the row and re-dispatched it, and the report belongs to the
-    ///   abandoned session that had already merged;
-    /// * `Blocked` — the same, before the Commander's answer arrived, so the card stays open with a
-    ///   landed ticket behind it (`blocked_ticket_of` then resumes nothing, which is correct: there
-    ///   is nothing left to resume);
-    /// * `VerifyingTicket` — the same, one edge short: the report means the ticket passed Phase A
-    ///   *and* Phase B, so a row that has not yet announced its end of Phase A is still a row whose
-    ///   landing is true.
-    ///
-    /// Anything else (`Pending`, `Ready`, `Failed`) is still a stage-machine violation and is
-    /// reported as one.
     async fn success_edges(
         &self,
+        brief_id: Option<&str>,
         ticket_id: &str,
     ) -> Result<Option<(TicketRow, Vec<TicketStatus>)>, HubError> {
-        let rows = self.rows_of(ticket_id).await?;
+        let rows = self.rows_of(brief_id, ticket_id).await?;
         if let Some(row) = rows.iter().find(|row| {
             row.status
                 .can_transition_to(TicketStatus::Succeeded)
@@ -885,7 +1005,11 @@ impl TicketScheduler {
     /// A ticket exhausted its self-repair budget.
     async fn on_ticket_failed(&self, event: &TicketFailedEvent) -> Result<Vec<HubEvent>, HubError> {
         let Some(row) = self
-            .row_that_reaches(&event.ticket_id, TicketStatus::Failed)
+            .row_that_reaches(
+                event.brief_id.as_deref(),
+                &event.ticket_id,
+                TicketStatus::Failed,
+            )
             .await?
         else {
             return Ok(Vec::new());
@@ -911,6 +1035,7 @@ impl TicketScheduler {
             ticket_id: row.ticket_id.clone(),
             from: row.status,
             to: TicketStatus::Failed,
+            retry_count: Some(row.retry_count),
         }])
     }
 
@@ -923,7 +1048,10 @@ impl TicketScheduler {
         &self,
         event: &HumanDecisionRequestedEvent,
     ) -> Result<Vec<HubEvent>, HubError> {
-        let Some(row) = self.running_row(&event.ticket_id).await? else {
+        let Some(row) = self
+            .running_row(event.brief_id.as_deref(), &event.ticket_id)
+            .await?
+        else {
             return Ok(Vec::new());
         };
         let options: Vec<AttentionOption> = event
@@ -951,7 +1079,10 @@ impl TicketScheduler {
         &self,
         event: &Tier2ApprovalRequestedEvent,
     ) -> Result<Vec<HubEvent>, HubError> {
-        let Some(row) = self.running_row(&event.ticket_id).await? else {
+        let Some(row) = self
+            .running_row(event.brief_id.as_deref(), &event.ticket_id)
+            .await?
+        else {
             return Ok(Vec::new());
         };
         let project_id = self.project_of(&row.brief_id).await?;
@@ -989,6 +1120,7 @@ impl TicketScheduler {
                     ticket_id: row.ticket_id.clone(),
                     from: TicketStatus::Running,
                     to: TicketStatus::Blocked,
+                    retry_count: Some(row.retry_count),
                 });
             }
         }
@@ -1047,25 +1179,22 @@ impl TicketScheduler {
                 ticket_id,
                 from: TicketStatus::Pending,
                 to: TicketStatus::Ready,
+                retry_count: Some(0),
             })
             .collect())
     }
 
     /// The commit a newly dispatched ticket should start from.
     ///
-    /// The last ticket that landed is the integration head; before anything landed it is the commit
-    /// the frozen round was explored at. It is a hint for the Worker's worktree, which remains the
-    /// authority on its own branch.
+    /// Selects the ticket with the most recent landing timestamp (`landed_at_ms`), rather than
+    /// reverse DAG declaration order (P1-6); before anything landed it falls back to the commit
+    /// the frozen round was explored at.
     async fn integration_head_sha(
         &self,
         brief: &crate::db::BriefRow,
         tickets: &[TicketRow],
     ) -> Result<String, HubError> {
-        if let Some(sha) = tickets
-            .iter()
-            .rev()
-            .find_map(|row| row.integration_commit_sha.clone())
-        {
+        if let Some(sha) = latest_landed_commit_sha(tickets) {
             return Ok(sha);
         }
         let stage2_round = self
@@ -1108,6 +1237,21 @@ impl TicketScheduler {
             });
         }
 
+        // ADR-0011: acceptance is gated on `briefs.stage`, never `projects.current_stage`, so two
+        // concurrent briefs on the same project can both enter Stage 4 independently.
+        if brief.stage == WorkflowStage::Accept {
+            if let Some(accepted) = self.db.acceptance_bundle(&bundle.brief_id).await? {
+                if accepted.head_commit_sha != bundle.head_commit_sha {
+                    eprintln!(
+                        "panel-hub: absorbed a re-offered acceptance bundle for {} naming {}; the \
+                         signed-off head is {}",
+                        bundle.brief_id, bundle.head_commit_sha, accepted.head_commit_sha
+                    );
+                }
+            }
+            return Ok(Vec::new());
+        }
+
         let tickets = self.db.tickets(&bundle.brief_id).await?;
         let pending: Vec<String> = tickets
             .iter()
@@ -1121,58 +1265,109 @@ impl TicketScheduler {
             });
         }
 
-        let project = self
-            .db
-            .project(&bundle.project_id)
-            .await?
-            .ok_or_else(|| HubError::UnknownProject(bundle.project_id.clone()))?;
-        if project.current_stage == WorkflowStage::Accept {
-            // Already accepted: this is a re-delivery, so absorb it. A bundle naming a different
-            // integration head than the one the Commander signed off is still absorbed — the stage
-            // machine has no edge back out of `Accept` — but it is worth a line, because the Worker
-            // and the Hub disagree about what was signed.
-            if let Some(accepted) = self.db.acceptance_bundle(&bundle.brief_id).await? {
-                if accepted.head_commit_sha != bundle.head_commit_sha {
-                    eprintln!(
-                        "panel-hub: absorbed a re-offered acceptance bundle for {} naming {}; the \
-                         signed-off head is {}",
-                        bundle.brief_id, bundle.head_commit_sha, accepted.head_commit_sha
-                    );
-                }
-            }
-            return Ok(Vec::new());
+        // Strict completeness guard (P0-6): `bundle.ticket_reports` must cover every frozen ticket
+        // of the brief, and `bundle.head_commit_sha` must match the latest chronologically landed
+        // `integration_commit_sha`.
+        let reported: BTreeSet<&str> = bundle
+            .ticket_reports
+            .iter()
+            .filter_map(|report| report.ticket_id.as_deref())
+            .collect();
+        let missing_reports: Vec<String> = tickets
+            .iter()
+            .filter(|row| !reported.contains(row.ticket_id.as_str()))
+            .map(|row| row.ticket_id.clone())
+            .collect();
+        if !missing_reports.is_empty() {
+            return Err(HubError::AcceptanceNotReady {
+                brief_id: bundle.brief_id.clone(),
+                pending_tickets: missing_reports,
+            });
         }
-        project
-            .current_stage
+        if let Some(expected_head) = latest_landed_commit_sha(&tickets) {
+            if bundle.head_commit_sha != expected_head {
+                return Err(HubError::BundleMismatch {
+                    brief_id: bundle.brief_id.clone(),
+                    project_id: bundle.project_id.clone(),
+                });
+            }
+        }
+
+        brief
+            .stage
             .can_transition_to(WorkflowStage::Accept)
             .map_err(HubError::Transition)?;
-        let card = stage4_sign_off_card(bundle);
-        let entered = self
+        if self.db.project(&bundle.project_id).await?.is_none() {
+            return Err(HubError::UnknownProject(bundle.project_id.clone()));
+        }
+
+        // Per-brief CAS: exactly one writer transitions this brief `Implement -> Accept`.
+        let moved = self
             .db
-            .enter_accept_stage(EnterAcceptStage {
-                project_id: &bundle.project_id,
-                brief_id: &bundle.brief_id,
-                expected: project.current_stage,
-                next: WorkflowStage::Accept,
-                bundle,
-                card: &card,
-            })
+            .transition_brief_stage(&brief.brief_id, brief.stage, WorkflowStage::Accept)
             .await?;
+        if !moved {
+            return Ok(Vec::new());
+        }
+
+        let card = stage4_sign_off_card(bundle);
+        // `db::enter_accept_stage` uses `projects.current_stage` as its CAS column, which another
+        // concurrent brief on the same project may have moved to `Accept` or `Implement`. Because
+        // we already won the per-brief `briefs.stage` CAS above, retry reading the project's
+        // display stage so the bundle and sign-off card always land cleanly.
+        let mut entered = false;
+        for _ in 0..5 {
+            let project = self
+                .db
+                .project(&bundle.project_id)
+                .await?
+                .ok_or_else(|| HubError::UnknownProject(bundle.project_id.clone()))?;
+            if self
+                .db
+                .enter_accept_stage(EnterAcceptStage {
+                    project_id: &bundle.project_id,
+                    brief_id: &bundle.brief_id,
+                    expected: project.current_stage,
+                    next: WorkflowStage::Accept,
+                    bundle,
+                    card: &card,
+                })
+                .await?
+            {
+                entered = true;
+                break;
+            }
+        }
         if !entered {
-            // A concurrent writer moved the project between the read above and this compare-and-set.
-            // Same verdict as the `Accept` branch: the sign-off already exists, so this bundle adds
-            // nothing.
             return Ok(Vec::new());
         }
 
         Ok(vec![
             HubEvent::ProjectStageChanged {
                 project_id: bundle.project_id.clone(),
-                from: project.current_stage,
+                brief_id: Some(bundle.brief_id.clone()),
+                from: brief.stage,
                 to: WorkflowStage::Accept,
             },
             HubEvent::AttentionCardCreated { card },
         ])
+    }
+
+    /// Stage 4 finalization could not land the integration branch cleanly (e.g. concurrent brief
+    /// merge conflict on `main`). Open a high-priority recovery card carrying the conflict
+    /// diagnostic so the Commander can choose `Accept & Tag` or resolve locally and retry merge.
+    async fn on_acceptance_finalize_failed(
+        &self,
+        event: &AcceptanceFinalizeFailedEvent,
+    ) -> Result<Vec<HubEvent>, HubError> {
+        let brief = self
+            .db
+            .brief(&event.brief_id)
+            .await?
+            .ok_or_else(|| HubError::UnknownBrief(event.brief_id.clone()))?;
+        let card = stage4_finalize_failed_card(&brief, event);
+        self.db.insert_attention_card(&card).await?;
+        Ok(vec![HubEvent::AttentionCardCreated { card }])
     }
 
     /// The Commander signed off the `Stage4SignOff` card: land the integration branch.
@@ -1216,29 +1411,31 @@ impl TicketScheduler {
 
     // -- internals ---------------------------------------------------------
 
-    /// Every stored ticket a Stage 3 event might be about.
-    ///
-    /// A Worker event names a ticket but no brief, and `tickets` is keyed by `(brief_id, ticket_id)`,
-    /// so two requirements that both declared a `T1` both answer. The caller picks the row whose
-    /// status the event describes, which is what disambiguates them.
-    async fn rows_of(&self, ticket_id: &str) -> Result<Vec<TicketRow>, HubError> {
-        Ok(self.db.tickets_by_id(ticket_id).await?)
+    /// Match `(brief_id, ticket_id)` directly when `brief_id` is `Some` (ADR-0011, P1-6),
+    /// falling back to legacy cross-brief lookup by `ticket_id` only when `brief_id` is `None`.
+    async fn rows_of(
+        &self,
+        brief_id: Option<&str>,
+        ticket_id: &str,
+    ) -> Result<Vec<TicketRow>, HubError> {
+        match brief_id {
+            Some(brief_id) => Ok(self
+                .db
+                .ticket(brief_id, ticket_id)
+                .await?
+                .into_iter()
+                .collect()),
+            None => Ok(self.db.tickets_by_id(ticket_id).await?),
+        }
     }
 
-    /// The stored ticket an event about `ticket_id` describes: the row whose status can legally
-    /// move to `next`.
-    ///
-    /// Only the lifecycle disambiguates two briefs that both declared a `T1`, so an event with no
-    /// `from` field is matched against the transition it asks for. `Ok(None)` means "nothing to do":
-    /// no such ticket, or a replay whose row already *is* `next` — the Worker retrying a batch it
-    /// already delivered. A row that exists but cannot legally move is a stage-machine violation and
-    /// is reported rather than swallowed.
     async fn row_that_reaches(
         &self,
+        brief_id: Option<&str>,
         ticket_id: &str,
         next: TicketStatus,
     ) -> Result<Option<TicketRow>, HubError> {
-        let rows = self.rows_of(ticket_id).await?;
+        let rows = self.rows_of(brief_id, ticket_id).await?;
         if let Some(row) = rows
             .iter()
             .find(|row| row.status.can_transition_to(next).is_ok())
@@ -1260,9 +1457,13 @@ impl TicketScheduler {
 
     /// The stored ticket a `HumanDecisionRequested`/`Tier2ApprovalRequested` is about: the row that
     /// is actually `Running`, because only a running session can block.
-    async fn running_row(&self, ticket_id: &str) -> Result<Option<TicketRow>, HubError> {
+    async fn running_row(
+        &self,
+        brief_id: Option<&str>,
+        ticket_id: &str,
+    ) -> Result<Option<TicketRow>, HubError> {
         Ok(self
-            .rows_of(ticket_id)
+            .rows_of(brief_id, ticket_id)
             .await?
             .into_iter()
             .find(|row| row.status == TicketStatus::Running))
@@ -1371,12 +1572,13 @@ impl TicketScheduler {
             .map(|row| row.spec.clone())
             .ok_or_else(|| HubError::UnknownTicket(ticket_id.to_string()))?;
         let integration_head_sha = self.integration_head_sha(brief, tickets).await?;
+        let all_ticket_ids: Vec<String> = tickets.iter().map(|row| row.ticket_id.clone()).collect();
         self.gateway
             .enqueue_command(
                 worker_id,
                 Some(&brief.project_id),
                 HubCommand::DispatchTicket(DispatchTicketCommand {
-                    all_ticket_ids: vec![],
+                    all_ticket_ids,
                     ticket: spec,
                     integration_head_sha,
                     resume,
@@ -1456,10 +1658,10 @@ impl TicketScheduler {
             return Ok(None);
         };
         Ok(self
-            .rows_of(ticket_id)
+            .rows_of(Some(&card.brief_id), ticket_id)
             .await?
             .into_iter()
-            .find(|row| row.brief_id == card.brief_id && row.status == TicketStatus::Blocked))
+            .find(|row| row.status == TicketStatus::Blocked))
     }
 
     /// The project `brief_id` belongs to.
@@ -1483,6 +1685,21 @@ impl TicketScheduler {
             .clone()
             .ok_or_else(|| HubError::UnboundProject(project_id.to_string()))
     }
+}
+
+/// Select the `integration_commit_sha` of the ticket that landed most recently chronologically
+/// (`landed_at_ms`), breaking ties by later declaration index so legacy rows with `landed_at_ms == None`
+/// keep deterministic reverse-declaration order.
+fn latest_landed_commit_sha(tickets: &[TicketRow]) -> Option<String> {
+    tickets
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, row)| {
+            let sha = row.integration_commit_sha.as_deref()?;
+            Some(((row.landed_at_ms.unwrap_or(i64::MIN), idx), sha))
+        })
+        .max_by_key(|(key, _)| *key)
+        .map(|(_, sha)| sha.to_string())
 }
 
 /// The `HubError` for a Stage 2 round artifact a step needs but the round does not have.
@@ -1568,20 +1785,18 @@ fn tier2_approval_card(
 ) -> AttentionCard {
     AttentionCard {
         card_id: format!("card_{}", random_hex(8)),
-        // A Tier 2 gate blocks a tool call rather than a registered `/ipc/v1/human/ask`, so there is
-        // no waiter to answer: the gate check answered the turn synchronously
-        // (`/ipc/v1/tier2/gate-check`) and no component holds the gated call open. The session is
-        // named for the Commander's benefit only — this card gets no `DecisionReply` — because its
-        // delivery path is the Escalation Resume, which re-dispatches the ticket with the approved
-        // operation on the directive (`docs/adr/0009-a-tier2-approval-is-a-one-shot-grant.md`).
+        // ADR-0013: when `gate_id` is present, store it as `ask_id` so resolving the card wakes
+        // the held `/ipc/v1/tier2/gate-check` HTTP request in place via `DecisionReply` without
+        // risking misdelivery to an unrelated ask. Legacy non-blocking gates leave `ask_id: None`.
         answer_to: Some(HumanAskIdentity {
             session_id: event.session_id.clone(),
-            ask_id: None,
+            ask_id: event.gate_id.clone().filter(|id| !id.is_empty()),
         }),
-        // The operation itself, so an approval can be replayed to the resumed session: the Commander's
-        // allow is echoed onto the resolution and the Worker turns it into a one-shot grant.
+        // The operation itself, scoped by `brief_id` (ADR-0011/0013), so if the in-place gate
+        // already timed out or the Worker restarted, Escalation Resume still grants one-shot
+        // execution to the replacement session.
         tier2_approval: Some(Tier2ApprovalTarget {
-            brief_id: None,
+            brief_id: Some(row.brief_id.clone()),
             ticket_id: row.ticket_id.clone(),
             tool_name: event.tool_name.clone(),
             target: event.target.clone(),
@@ -1668,6 +1883,64 @@ fn stage4_sign_off_card(bundle: &AcceptanceBundle) -> AttentionCard {
             downstream_blocked_count: 0,
             stage_weight: 3.0,
             quick_win_speed: 0.2,
+            business_priority: 0.0,
+            wait_age_ms: 0,
+        },
+        priority_score: 0.0,
+        batch_group_id: None,
+        created_at_ms: now_ms(),
+        resolved_at_ms: None,
+    }
+}
+
+/// High-priority Stage 4 recovery card opened when `FinalizeAcceptance` fails to merge cleanly
+/// (e.g. concurrent brief conflict on `main`, ADR-0011).
+fn stage4_finalize_failed_card(
+    brief: &crate::db::BriefRow,
+    event: &AcceptanceFinalizeFailedEvent,
+) -> AttentionCard {
+    AttentionCard {
+        card_id: format!("card_{}", random_hex(8)),
+        answer_to: None,
+        tier2_approval: None,
+        project_id: brief.project_id.clone(),
+        brief_id: brief.brief_id.clone(),
+        proposal_round: None,
+        ticket_id: None,
+        kind: AttentionKind::Stage4SignOff,
+        tier: AttentionTier::TierTwo,
+        status: AttentionStatus::Open,
+        title: format!(
+            "Stage 4 finalize conflict on `{}` ({})",
+            event.target_branch, brief.requirement.title
+        ),
+        question: format!(
+            "Merging {} into `{}` failed: {}. Archive as a tag (`Accept & Tag`) without \
+             touching `{}`, or retry the merge after resolving locally?",
+            event.head_commit_sha, event.target_branch, event.reason, event.target_branch
+        ),
+        options: vec![
+            AttentionOption {
+                option_id: CARD_OPTION_ACCEPT_AND_TAG.to_string(),
+                label: "Accept & Tag".to_string(),
+                description: format!(
+                    "Archive {} as a tag without modifying `{}`.",
+                    event.head_commit_sha, event.target_branch
+                ),
+            },
+            AttentionOption {
+                option_id: CARD_OPTION_ACCEPT_AND_MERGE.to_string(),
+                label: "Retry Accept & Merge".to_string(),
+                description: format!(
+                    "Retry merging the integration branch into `{}`.",
+                    event.target_branch
+                ),
+            },
+        ],
+        priority: AttentionPriorityFactors {
+            downstream_blocked_count: 0,
+            stage_weight: 3.0,
+            quick_win_speed: 1.0,
             business_priority: 0.0,
             wait_age_ms: 0,
         },
@@ -1852,7 +2125,7 @@ pub struct WebRuntime {
     db: Db,
     gateway: Arc<WorkerGateway>,
     events: Arc<EventBus>,
-    engine: Option<Arc<WorkflowEngine>>,
+    engine: Arc<WorkflowEngine>,
     scheduler: TicketScheduler,
     ranker: AttentionRanker,
 }
@@ -1862,7 +2135,7 @@ impl std::fmt::Debug for WebRuntime {
         f.debug_struct("WebRuntime")
             .field("scheduler", &self.scheduler)
             .field("ranker", &self.ranker)
-            .field("stage2_engine_attached", &self.engine.is_some())
+            .field("stage2_engine_attached", &self.engine.has_mcp())
             .finish_non_exhaustive()
     }
 }
@@ -1871,20 +2144,23 @@ impl WebRuntime {
     /// Build the runtime over `db`, delivering directives through `gateway` and publishing
     /// [`HubEvent`]s on `events`.
     pub fn new(db: Db, gateway: Arc<WorkerGateway>, events: Arc<EventBus>) -> Self {
+        let engine = WorkflowEngine::without_mcp(db.clone(), Arc::clone(&gateway))
+            .with_events(Arc::clone(&events));
         Self {
             scheduler: TicketScheduler::new(db.clone(), Arc::clone(&gateway)),
             db,
             gateway,
             events,
-            engine: None,
+            engine: Arc::new(engine),
             ranker: AttentionRanker::default().with_batch_filter(is_batchable),
         }
     }
 
-    /// Attach the Stage 2 engine from a client, sharing this runtime's `Db` and gateway.
+    /// Attach the Stage 2 engine from a client, sharing this runtime's `Db`, gateway, and SSE bus.
     pub fn attach_stage2_engine(mut self, mcp: crate::mcp_client::BlindMcpClient) -> Self {
-        let engine = WorkflowEngine::new(self.db.clone(), Arc::clone(&self.gateway), mcp);
-        self.engine = Some(Arc::new(engine));
+        let engine = WorkflowEngine::new(self.db.clone(), Arc::clone(&self.gateway), mcp)
+            .with_events(Arc::clone(&self.events));
+        self.engine = Arc::new(engine);
         self
     }
 
@@ -1894,9 +2170,63 @@ impl WebRuntime {
         self
     }
 
-    /// The Stage 2 engine, when one is attached.
+    /// The Stage 2 engine, when a `solution-mcp` client is attached.
     pub fn stage2_engine(&self) -> Option<&Arc<WorkflowEngine>> {
-        self.engine.as_ref()
+        self.engine.has_mcp().then_some(&self.engine)
+    }
+
+    /// On Hub startup, recover any brief left in `Stage2SubState::McpSolving`: re-spawn its
+    /// background polling driver when `solution-mcp` and `mcp_task_id` are available, or degrade
+    /// cleanly to `FailedDegraded` with a `DegradedRecovery` card otherwise (P1-5).
+    ///
+    /// Returns `(resumed_count, degraded_count)`.
+    pub async fn recover_stage2_drivers(&self) -> Result<(usize, usize), HubError> {
+        let mut resumed = 0;
+        let mut degraded = 0;
+        for project in self.db.projects().await? {
+            for brief in self.db.briefs(&project.project_id).await? {
+                if brief.stage2_substate != Stage2SubState::McpSolving {
+                    continue;
+                }
+                let task_id = self
+                    .db
+                    .stage2_round(&brief.brief_id, brief.active_round)
+                    .await?
+                    .and_then(|round| round.mcp_task_id);
+                if self.engine.has_mcp() {
+                    if let Some(task_id) = task_id {
+                        self.engine.spawn_driver(Stage2Step::AwaitingBlindSolution {
+                            brief_id: brief.brief_id.clone(),
+                            proposal_round: brief.active_round,
+                            ticket: McpJobTicket::new(task_id),
+                        });
+                        resumed += 1;
+                        continue;
+                    }
+                }
+                let reason = if !self.engine.has_mcp() {
+                    "solution-mcp is unavailable after Hub restart"
+                } else {
+                    "solution-mcp job id was not persisted before Hub restart"
+                };
+                if let Some(card) = self
+                    .engine
+                    .degrade_on_boot(&brief.brief_id, brief.active_round, reason)
+                    .await?
+                {
+                    self.events.publish(HubEvent::AttentionCardCreated { card });
+                    self.events.publish(HubEvent::Stage2SubstateChanged {
+                        brief_id: brief.brief_id,
+                        project_id: brief.project_id,
+                        proposal_round: brief.active_round,
+                        from: Stage2SubState::McpSolving,
+                        to: Stage2SubState::FailedDegraded,
+                    });
+                    degraded += 1;
+                }
+            }
+        }
+        Ok((resumed, degraded))
     }
 
     /// Rank the inbox as of `now_ms`.
@@ -1913,27 +2243,38 @@ impl WebRuntime {
     /// Apply every ingested event the Hub still owes a state-machine effect, in
     /// `(worker_id, seq_id)` order, closing each ledger row as it lands.
     ///
-    /// This is the recoverable half of ingestion. [`crate::worker_gateway::WorkerGateway::ingest`]
-    /// commits the ack, the ledger rows and `last_ack_seq_id` in one transaction; this method is
-    /// what turns those ledger rows into state, and it is called after every batch, on reconnect
-    /// reconcile and at Hub boot. An event whose application fails keeps its row — so it is retried
-    /// by the next call instead of being lost — and the failure is reported rather than swallowed,
-    /// because a ledger that never drains is the one condition an operator must see.
-    ///
-    /// Every stage step is a compare-and-set ([`crate::db::Db::claim_stage2_explore`],
-    /// [`crate::db::Db::transition_ticket`], …), so re-applying an event whose first attempt
-    /// partially succeeded is safe: the halves that landed are refused and the rest proceed.
+    /// Permanent errors (`UnknownBrief`, `UnknownProject`, `ReportMismatch`,
+    /// `ReportValidationError`, `AcceptanceNotReady`, `BundleMismatch`, illegal `Transition`, …)
+    /// are logged once and dead-lettered so poison events never retry forever on every heartbeat
+    /// (P0-6, P1-3). Transient errors (e.g. `Stage2EngineUnavailable` or storage faults) stay in
+    /// the ledger for the next replay.
     pub async fn apply_pending(&self, gateway: &WorkerGateway) -> Result<Vec<u64>, HubError> {
         let pending = gateway.all_pending_events().await?;
         let mut applied = Vec::new();
         let mut first_error: Option<HubError> = None;
         for envelope in pending {
-            match self.apply_event(&envelope.event).await {
+            match self.apply_envelope(&envelope).await {
                 Ok(()) => {
                     gateway
                         .mark_events_applied(&envelope.worker_id, &[envelope.seq_id])
                         .await?;
                     applied.push(envelope.seq_id);
+                }
+                Err(error) if is_permanent_apply_error(&error) => {
+                    eprintln!(
+                        "panel-hub: dead-lettering worker event `{}` seq {} of {} after permanent \
+                         error: {error}",
+                        envelope.event.event_kind(),
+                        envelope.seq_id,
+                        envelope.worker_id
+                    );
+                    self.db
+                        .dead_letter_worker_event(
+                            &envelope.worker_id,
+                            envelope.seq_id,
+                            &error.to_string(),
+                        )
+                        .await?;
                 }
                 Err(error) => {
                     eprintln!(
@@ -1955,6 +2296,76 @@ impl WebRuntime {
         }
     }
 
+    /// Apply one ingested Worker envelope (with its owning `worker_id` and timestamp), publishing
+    /// every SSE frame the console needs.
+    pub async fn apply_envelope(&self, envelope: &WorkerEventEnvelope) -> Result<(), HubError> {
+        match &envelope.event {
+            WorkerEvent::BaselineScanned(event) => {
+                self.engine.record_repo_baseline(&event.facts).await?;
+                self.events.publish(HubEvent::BaselineScanned {
+                    project_id: event.facts.project_id.clone(),
+                    facts: event.facts.clone(),
+                });
+                Ok(())
+            }
+            WorkerEvent::ProjectSync(event) => {
+                for descriptor in &event.projects {
+                    self.db
+                        .upsert_worker_project(
+                            &envelope.worker_id,
+                            &descriptor.project_id,
+                            &descriptor.name,
+                        )
+                        .await?;
+                    if let Some(row) = self.db.project(&descriptor.project_id).await? {
+                        self.events.publish(HubEvent::ProjectSynced {
+                            project: ProjectResponse::from(&row),
+                        });
+                    }
+                }
+                Ok(())
+            }
+            WorkerEvent::WslMountWarning(warning) => {
+                self.events.publish(HubEvent::WorkerWarning {
+                    worker_id: envelope.worker_id.clone(),
+                    warning: warning.clone(),
+                });
+                Ok(())
+            }
+            WorkerEvent::AgentHeartbeat(heartbeat) => {
+                self.db
+                    .upsert_agent_session(AgentSessionUpsert {
+                        session_id: &heartbeat.session_id,
+                        worker_id: &envelope.worker_id,
+                        managed: heartbeat.managed,
+                        state: heartbeat.state,
+                        active_tool: heartbeat.active_tool.as_deref(),
+                        cwd: heartbeat.cwd.as_deref(),
+                        reported_at_ms: heartbeat.reported_at_ms,
+                    })
+                    .await?;
+                self.events.publish(HubEvent::AgentTelemetry {
+                    heartbeat: heartbeat.clone(),
+                });
+                Ok(())
+            }
+            WorkerEvent::SessionEnded(event) => {
+                self.db
+                    .end_agent_session(
+                        &envelope.worker_id,
+                        &event.session_id,
+                        envelope.emitted_at_ms,
+                    )
+                    .await?;
+                self.events.publish(HubEvent::SessionEnded {
+                    event: event.clone(),
+                });
+                Ok(())
+            }
+            other => self.apply_event(other).await,
+        }
+    }
+
     /// Apply one ingested Worker event, publishing the frames the console needs.
     ///
     /// Stage 2 events go to the [`WorkflowEngine`] (which may leave a `solution-mcp` job in flight,
@@ -1962,8 +2373,15 @@ impl WebRuntime {
     /// telemetry is forwarded to the event bus unchanged.
     pub async fn apply_event(&self, event: &WorkerEvent) -> Result<(), HubError> {
         match event {
-            WorkerEvent::BaselineScanned(_)
-            | WorkerEvent::Stage2ExploreCompleted(_)
+            WorkerEvent::BaselineScanned(event) => {
+                self.engine.record_repo_baseline(&event.facts).await?;
+                self.events.publish(HubEvent::BaselineScanned {
+                    project_id: event.facts.project_id.clone(),
+                    facts: event.facts.clone(),
+                });
+                Ok(())
+            }
+            WorkerEvent::Stage2ExploreCompleted(_)
             | WorkerEvent::Stage2CompareCompleted(_)
             | WorkerEvent::Stage2Failed(_) => self.apply_stage2(event).await,
             WorkerEvent::AgentHeartbeat(heartbeat) => {
@@ -1978,6 +2396,13 @@ impl WebRuntime {
                 });
                 Ok(())
             }
+            WorkerEvent::WslMountWarning(warning) => {
+                self.events.publish(HubEvent::WorkerWarning {
+                    worker_id: String::new(),
+                    warning: warning.clone(),
+                });
+                Ok(())
+            }
             other => {
                 self.publish(self.scheduler.apply_event(other).await?);
                 Ok(())
@@ -1987,7 +2412,8 @@ impl WebRuntime {
 
     // -- Stage 1 surface ---------------------------------------------------
 
-    /// Bind a repository to `worker_id` (or to no Worker) and return the new project row.
+    /// Bind a repository to `worker_id` (or to no Worker), enqueue `ScanBaseline` when bound,
+    /// publish `ProjectCreated`, and return the new project row.
     ///
     /// # Errors
     ///
@@ -2017,12 +2443,165 @@ impl WebRuntime {
             Some(worker_id) => self.db.insert_project(name, worker_id).await?,
             None => self.db.insert_project_unbound(name).await?,
         };
+        if let Some(worker_id) = worker_id {
+            self.gateway
+                .enqueue_command(
+                    worker_id,
+                    Some(&project_id),
+                    HubCommand::ScanBaseline(ScanBaselineCommand {
+                        project_id: project_id.clone(),
+                    }),
+                )
+                .await?;
+        }
         let row = self
             .db
             .project(&project_id)
             .await?
             .ok_or_else(|| HubError::UnknownProject(project_id.clone()))?;
-        Ok(ProjectResponse::from(&row))
+        let response = ProjectResponse::from(&row);
+        self.events.publish(HubEvent::ProjectCreated {
+            project: response.clone(),
+        });
+        Ok(response)
+    }
+
+    /// Rebind an existing project to another live Worker (`PATCH /api/v1/projects/{project_id}`),
+    /// enqueuing `ScanBaseline` on the newly bound Worker and publishing `ProjectSynced`.
+    pub async fn rebind_project(
+        &self,
+        project_id: &str,
+        worker_id: &str,
+    ) -> Result<ProjectResponse, HubError> {
+        let worker_id = worker_id.trim();
+        if worker_id.is_empty() {
+            return Err(HubError::InvalidRequest(
+                "worker_id must not be empty".to_string(),
+            ));
+        }
+        if self.db.worker_by_id(worker_id).await?.is_none() {
+            return Err(HubError::UnknownWorker(worker_id.to_string()));
+        }
+        let moved = self.db.update_project_worker(project_id, worker_id).await?;
+        if !moved {
+            return Err(HubError::UnknownProject(project_id.to_string()));
+        }
+        self.gateway
+            .enqueue_command(
+                worker_id,
+                Some(project_id),
+                HubCommand::ScanBaseline(ScanBaselineCommand {
+                    project_id: project_id.to_string(),
+                }),
+            )
+            .await?;
+        let row = self
+            .db
+            .project(project_id)
+            .await?
+            .ok_or_else(|| HubError::UnknownProject(project_id.to_string()))?;
+        let response = ProjectResponse::from(&row);
+        self.events.publish(HubEvent::ProjectSynced {
+            project: response.clone(),
+        });
+        Ok(response)
+    }
+
+    /// Live (non-ended) agent sessions from `agent_sessions` (`GET /api/v1/sessions`).
+    pub async fn sessions(
+        &self,
+        worker_id: Option<&str>,
+    ) -> Result<Vec<AgentSessionResponse>, HubError> {
+        Ok(self
+            .db
+            .active_agent_sessions(worker_id)
+            .await?
+            .iter()
+            .map(AgentSessionResponse::from)
+            .collect())
+    }
+
+    /// Enqueue `HubCommand::AbortSession` for a live managed session
+    /// (`POST /api/v1/sessions/{session_id}/abort`).
+    pub async fn abort_session(
+        &self,
+        session_id: &str,
+        reason: Option<&str>,
+    ) -> Result<SessionActionReply, HubError> {
+        let session = self
+            .db
+            .agent_session(session_id)
+            .await?
+            .ok_or_else(|| HubError::UnknownSession(session_id.to_string()))?;
+        if session.ended_at_ms.is_some() {
+            return Err(HubError::SessionEnded(session.session_id));
+        }
+        if !session.managed {
+            return Err(HubError::SessionNotManaged(session.session_id));
+        }
+        let reason = reason
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+            .unwrap_or("aborted by Commander")
+            .to_string();
+        let envelope = self
+            .gateway
+            .enqueue_command(
+                &session.worker_id,
+                None,
+                HubCommand::AbortSession(AbortSessionCommand {
+                    session_id: session.session_id.clone(),
+                    reason,
+                }),
+            )
+            .await?;
+        Ok(SessionActionReply {
+            session_id: session.session_id,
+            worker_id: session.worker_id,
+            cmd_id: envelope.cmd_id,
+        })
+    }
+
+    /// Enqueue `HubCommand::InjectFeedback` for a live managed session
+    /// (`POST /api/v1/sessions/{session_id}/feedback`, D-H8).
+    pub async fn inject_feedback(
+        &self,
+        session_id: &str,
+        message: &str,
+    ) -> Result<SessionActionReply, HubError> {
+        let message = message.trim();
+        if message.is_empty() {
+            return Err(HubError::InvalidRequest(
+                "feedback message must not be empty".to_string(),
+            ));
+        }
+        let session = self
+            .db
+            .agent_session(session_id)
+            .await?
+            .ok_or_else(|| HubError::UnknownSession(session_id.to_string()))?;
+        if session.ended_at_ms.is_some() {
+            return Err(HubError::SessionEnded(session.session_id));
+        }
+        if !session.managed {
+            return Err(HubError::SessionNotManaged(session.session_id));
+        }
+        let envelope = self
+            .gateway
+            .enqueue_command(
+                &session.worker_id,
+                None,
+                HubCommand::InjectFeedback(InjectFeedbackCommand {
+                    session_id: session.session_id.clone(),
+                    message: message.to_string(),
+                }),
+            )
+            .await?;
+        Ok(SessionActionReply {
+            session_id: session.session_id,
+            worker_id: session.worker_id,
+            cmd_id: envelope.cmd_id,
+        })
     }
 
     /// Every bound project.
@@ -2058,28 +2637,38 @@ impl WebRuntime {
 
     /// Freeze a Stage 1 brief and open Stage 2, returning the brief and the queued directive.
     ///
-    /// Requires the Stage 2 engine ([`Self::attach_stage2_engine`]): freezing is the engine's step,
-    /// and a Hub booted without a `solution-mcp` client must say so instead of half-applying it.
+    /// `fast_track = true` works even when `solution-mcp` is not configured (P1-9); standard mode
+    /// requires a configured `solution-mcp` client (`Stage2EngineUnavailable`).
     pub async fn freeze_brief(
         &self,
         brief: &RequirementBrief,
         head_commit_sha: &str,
     ) -> Result<CreateBriefReply, HubError> {
-        let engine = self
-            .engine
-            .as_ref()
-            .ok_or(HubError::Stage2EngineUnavailable)?;
-        if self.db.project(&brief.project_id).await?.is_none() {
-            return Err(HubError::UnknownProject(brief.project_id.clone()));
-        }
-        let command = engine.freeze_brief(brief, head_commit_sha).await?;
+        let before_project = self
+            .db
+            .project(&brief.project_id)
+            .await?
+            .ok_or_else(|| HubError::UnknownProject(brief.project_id.clone()))?;
+        let command = self.engine.freeze_brief(brief, head_commit_sha).await?;
         let row = self
             .db
             .brief(&brief.brief_id)
             .await?
             .ok_or_else(|| HubError::UnknownBrief(brief.brief_id.clone()))?;
+        let summary = BriefSummary::from(&row);
+        self.events.publish(HubEvent::BriefCreated {
+            brief: summary.clone(),
+        });
+        if before_project.current_stage == WorkflowStage::Discuss {
+            self.events.publish(HubEvent::ProjectStageChanged {
+                project_id: brief.project_id.clone(),
+                brief_id: Some(brief.brief_id.clone()),
+                from: WorkflowStage::Discuss,
+                to: WorkflowStage::Specify,
+            });
+        }
         Ok(CreateBriefReply {
-            brief: BriefSummary::from(&row),
+            brief: summary,
             command,
         })
     }
@@ -2322,22 +2911,27 @@ impl WebRuntime {
         card: &AttentionCard,
         resolution: &AttentionResolution,
     ) -> Result<Vec<HubEvent>, HubError> {
-        let engine = self
-            .engine
-            .as_ref()
-            .ok_or(HubError::Stage2EngineUnavailable)?;
-        let reply = engine.decide(resolution).await?;
+        let reply = self.engine.decide(resolution).await?;
 
-        let mut events = vec![HubEvent::AttentionCardResolved {
-            card_id: card.card_id.clone(),
-            card_kind: card.kind,
-            resolution: resolution.clone(),
-        }];
+        // `RejectAndReExplore` and `RefineMcpSolution` supersede the card (`AttentionStatus::Superseded`)
+        // via `advance_stage2_round`; `resolve_card` emits `AttentionCardSuperseded` for them, so
+        // do not emit a duplicate `AttentionCardResolved` for the same card.
+        let mut events = Vec::new();
+        if !matches!(
+            reply.decision,
+            Some(Stage2Decision::RejectAndReExplore | Stage2Decision::RefineMcpSolution)
+        ) {
+            events.push(HubEvent::AttentionCardResolved {
+                card_id: card.card_id.clone(),
+                card_kind: card.kind,
+                resolution: resolution.clone(),
+            });
+        }
         if let Some(opened) = reply.card {
             events.push(HubEvent::AttentionCardCreated { card: opened });
         }
-        // A Stage 2.2 refinement leaves a `solution-mcp` job in flight.
-        engine.spawn_driver(reply.step);
+        // A Stage 2.2 refinement or MCP retry leaves a `solution-mcp` job in flight.
+        self.engine.spawn_driver(reply.step);
         Ok(events)
     }
 
@@ -2362,19 +2956,23 @@ impl WebRuntime {
 
     /// Enqueue one `HubCommand::DecisionReply` for `resolution` on `card`'s project Worker.
     ///
-    /// A `Tier2ApprovalGate` card is deliberately **not** replied to. It registered no ask waiter
-    /// (the gate check answered synchronously), so a `DecisionReply` naming its session would be
-    /// delivered to that session's oldest open `/ipc/v1/human/ask` — an unrelated question — and the
-    /// real answer to it would then be dropped as misaddressed. The Escalation Resume **is** that
-    /// card's delivery path: the directive re-dispatches the ticket carrying the resolution, and the
-    /// approved operation on it is what the Worker turns into its one-shot approval
-    /// (`docs/adr/0009-a-tier2-approval-is-a-one-shot-grant.md`).
+    /// ADR-0013: a `Tier2ApprovalGate` card carrying `answer_to.ask_id = Some(gate_id)` receives a
+    /// `DecisionReply` addressed to that exact `gate_id`, waking the held `/ipc/v1/tier2/gate-check`
+    /// request in place (while Escalation Resume remains the fallback if `gate-check` timed out or
+    /// the Worker restarted). A legacy `Tier2ApprovalGate` without an `ask_id` skips
+    /// `DecisionReply` so it can never misdeliver into an unrelated `/ipc/v1/human/ask`.
     async fn reply_to_worker(
         &self,
         card: &AttentionCard,
         resolution: &AttentionResolution,
     ) -> Result<(), HubError> {
-        if card.kind == AttentionKind::Tier2ApprovalGate {
+        if card.kind == AttentionKind::Tier2ApprovalGate
+            && card
+                .answer_to
+                .as_ref()
+                .and_then(|identity| identity.ask_id.as_deref())
+                .is_none()
+        {
             return Ok(());
         }
         let project = self
@@ -2467,17 +3065,13 @@ impl WebRuntime {
 
     /// The Stage 2 event path: engine first, then the frames only the Hub can observe.
     async fn apply_stage2(&self, event: &WorkerEvent) -> Result<(), HubError> {
-        let engine = self
-            .engine
-            .as_ref()
-            .ok_or(HubError::Stage2EngineUnavailable)?;
         let brief_id = stage2_brief_id(event);
         let before = match brief_id {
             Some(brief_id) => self.db.brief(brief_id).await?,
             None => None,
         };
 
-        let reply = engine.apply_event(event).await?;
+        let reply = self.engine.apply_event(event).await?;
         if let Some(card) = reply.card {
             self.events.publish(HubEvent::AttentionCardCreated { card });
         }
@@ -2486,7 +3080,7 @@ impl WebRuntime {
                 self.events.publish(frame);
             }
         }
-        engine.spawn_driver(reply.step);
+        self.engine.spawn_driver(reply.step);
         Ok(())
     }
 
@@ -2532,6 +3126,24 @@ fn superseded_frames(before: &[AttentionCard], after: &[AttentionCard]) -> Vec<H
         .collect()
 }
 
+/// Whether an error encountered while applying an ingested Worker event is permanent (poison)
+/// and should be dead-lettered after logging once instead of retried forever on every heartbeat.
+fn is_permanent_apply_error(err: &HubError) -> bool {
+    matches!(
+        err,
+        HubError::UnknownBrief(_)
+            | HubError::UnknownProject(_)
+            | HubError::ReportMismatch { .. }
+            | HubError::Report(_)
+            | HubError::AcceptanceNotReady { .. }
+            | HubError::BundleMismatch { .. }
+            | HubError::Transition(_)
+            | HubError::Stage2(_)
+            | HubError::Dag(_)
+            | HubError::UnknownTicket(_)
+    )
+}
+
 /// The `Blocked → Running` frame of every ticket an answered card resumed.
 ///
 /// One mapping for both resolve routes: the single-card reply and a Quick Batch resume the same edge
@@ -2544,6 +3156,7 @@ fn resumed_frames(resumed: &[ResumedTicket]) -> Vec<HubEvent> {
             ticket_id: ticket.ticket_id.clone(),
             from: TicketStatus::Blocked,
             to: TicketStatus::Running,
+            retry_count: None,
         })
         .collect()
 }
@@ -2562,6 +3175,21 @@ fn stage2_brief_id(event: &WorkerEvent) -> Option<&str> {
 // Handlers
 // ---------------------------------------------------------------------------
 
+/// Unauthenticated `GET /health`: liveness/readiness check for proxies, containers, and operators.
+pub async fn health_route(State(state): State<AppState>) -> Response {
+    match state.db.journal_mode().await {
+        Ok(_) => (StatusCode::OK, Json(json!({ "status": "ok" }))).into_response(),
+        Err(error) => {
+            eprintln!("panel-hub: /health db check failed: {error}");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "status": "unhealthy" })),
+            )
+                .into_response()
+        }
+    }
+}
+
 /// `POST /api/v1/projects`: bind a repository to the Worker that owns it.
 pub async fn create_project_route(
     State(state): State<AppState>,
@@ -2573,6 +3201,60 @@ pub async fn create_project_route(
         .register_project(&request.name, request.worker_id.as_deref())
         .await?;
     Ok((StatusCode::CREATED, Json(project)))
+}
+
+/// `PATCH /api/v1/projects/{project_id}`: rebind an existing project to another live Worker.
+pub async fn update_project_route(
+    State(state): State<AppState>,
+    Path(project_id): Path<String>,
+    _session: WebSession,
+    Json(request): Json<UpdateProjectRequest>,
+) -> Result<Json<ProjectResponse>, WebError> {
+    let project = state
+        .web
+        .rebind_project(&project_id, &request.worker_id)
+        .await?;
+    Ok(Json(project))
+}
+
+/// `GET /api/v1/sessions`: live agent sessions snapshot from `agent_sessions`.
+pub async fn list_sessions_route(
+    State(state): State<AppState>,
+    Query(query): Query<SessionListQuery>,
+    _session: WebSession,
+) -> Result<Json<SessionListResponse>, WebError> {
+    let sessions = state.web.sessions(query.worker_id.as_deref()).await?;
+    Ok(Json(SessionListResponse { sessions }))
+}
+
+/// `POST /api/v1/sessions/{session_id}/abort`: enqueue `HubCommand::AbortSession` for a managed session.
+pub async fn abort_session_route(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+    _session: WebSession,
+    body: Option<Json<AbortSessionRequest>>,
+) -> Result<Json<SessionActionReply>, WebError> {
+    let reason = body.and_then(|Json(req)| req.reason);
+    let reply = state
+        .web
+        .abort_session(&session_id, reason.as_deref())
+        .await?;
+    Ok(Json(reply))
+}
+
+/// `POST /api/v1/sessions/{session_id}/feedback`: enqueue `HubCommand::InjectFeedback` for a
+/// managed session; rejects unmanaged sessions with `409`.
+pub async fn inject_feedback_route(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+    _session: WebSession,
+    Json(request): Json<InjectFeedbackRequest>,
+) -> Result<Json<SessionActionReply>, WebError> {
+    let reply = state
+        .web
+        .inject_feedback(&session_id, &request.message)
+        .await?;
+    Ok(Json(reply))
 }
 
 /// `GET /api/v1/projects`: every bound project with its Stage 1 baseline.
@@ -2742,11 +3424,15 @@ impl From<HubError> for WebError {
     fn from(err: HubError) -> Self {
         let message = err.to_string();
         match &err {
-            // Storage and transport faults stay server-side: their text can name tables and paths.
-            HubError::Db(_) | HubError::Gateway(_) => Self::internal(err),
+            HubError::InvalidRequest(_) => {
+                Self::new(StatusCode::BAD_REQUEST, "invalid_request", message)
+            }
             HubError::UnknownCard(_)
             | HubError::UnknownBrief(_)
             | HubError::UnknownProject(_)
+            | HubError::UnknownWorker(_)
+            | HubError::UnknownTicket(_)
+            | HubError::UnknownSession(_)
             | HubError::UnknownBatch(_)
             | HubError::MissingAcceptanceBundle(_)
             | HubError::MissingRoundArtifact { .. } => {
@@ -2755,8 +3441,25 @@ impl From<HubError> for WebError {
             HubError::CardNotOpen { .. }
             | HubError::StaleRound { .. }
             | HubError::AcceptanceNotReady { .. }
-            | HubError::DecisionNotOwned { .. } => {
-                Self::new(StatusCode::CONFLICT, "conflict", message)
+            | HubError::DecisionNotOwned { .. }
+            | HubError::UnboundProject(_)
+            | HubError::Stage2SessionNotRetryable { .. }
+            | HubError::DuplicateBrief(_)
+            | HubError::SessionNotManaged(_)
+            | HubError::SessionEnded(_) => Self::new(StatusCode::CONFLICT, "conflict", message),
+            HubError::Db(DbError::WorkerRevoked { .. }) => {
+                Self::new(StatusCode::CONFLICT, "worker_revoked", message)
+            }
+            HubError::Db(DbError::Sql(sql_err))
+                if sql_err
+                    .as_database_error()
+                    .is_some_and(|db_err| db_err.message().contains("briefs.brief_id")) =>
+            {
+                Self::new(
+                    StatusCode::CONFLICT,
+                    "duplicate_brief",
+                    "brief already exists",
+                )
             }
             HubError::Stage2EngineUnavailable => Self::new(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -2773,7 +3476,13 @@ impl From<HubError> for WebError {
             | HubError::Report(_) => {
                 Self::new(StatusCode::UNPROCESSABLE_ENTITY, "unprocessable", message)
             }
-            _ => Self::internal(err),
+            // Storage and transport faults stay server-side: their text can name tables and paths.
+            HubError::Db(_)
+            | HubError::Gateway(_)
+            | HubError::McpTransport { .. }
+            | HubError::McpRefused { .. }
+            | HubError::McpJobFailed { .. }
+            | HubError::McpTimeout { .. } => Self::internal(err),
         }
     }
 }
@@ -3347,6 +4056,7 @@ mod tests {
             let mut report = sample_report(true, 1);
             report.brief_id = brief.brief_id.clone();
             report.project_id = brief.project_id.clone();
+            report.execution_plan.brief_id = brief.brief_id.clone();
             self.publish(vec![WorkerEvent::Stage2CompareCompleted(
                 Stage2CompareCompletedEvent {
                     brief_id: brief.brief_id.clone(),
@@ -3438,7 +4148,10 @@ mod tests {
                     deletions: 4,
                 }],
                 contract_diffs: vec![],
-                ticket_reports: vec![verify_report("T1", VerifyPhase::PhaseB)],
+                ticket_reports: ["T1", "T2", "T3", "T4"]
+                    .into_iter()
+                    .map(|id| verify_report(id, VerifyPhase::PhaseB))
+                    .collect(),
                 global_verify_report: VerifyReport {
                     ticket_id: None,
                     phase: VerifyPhase::GlobalAcceptance,
@@ -4570,17 +5283,17 @@ mod tests {
             "every ingested report has an effect: {directive}"
         );
 
-        // The coalescing is confined to the two rows a Hub resume leaves behind: a success report for
-        // a ticket that never ran is still a stage-machine violation, and it stays owed rather than
-        // landing.
+        // The coalescing is confined to the rows a Hub resume leaves behind: a success report for
+        // a ticket that never ran is still a stage-machine violation, and permanent errors are
+        // dead-lettered instead of retrying forever on every heartbeat (P1-3).
         h.publish(vec![ticket_succeeded("T4", "land-t4")]).await;
         assert_eq!(h.ticket_status("T4").await, "pending");
         let (status, directive) = h.reconcile().await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
             directive["replayed_seq_ids"],
-            json!([h.seq.get()]),
-            "a `Pending` ticket cannot be reported as landed: {directive}"
+            json!([]),
+            "an illegal `Pending -> Succeeded` report is refused and dead-lettered: {directive}"
         );
     }
 
@@ -4694,11 +5407,12 @@ mod tests {
         assert_eq!(
             card["tier2_approval"],
             json!({
+                "brief_id": h.brief.brief_id,
                 "ticket_id": "T1",
                 "tool_name": "bash",
                 "target": "git push origin main",
             }),
-            "the card records the operation it gates: {card}"
+            "the card records the operation it gates (scoped by brief_id): {card}"
         );
 
         h.resolve_option(&card_id, CARD_OPTION_TIER2_APPROVE).await;
@@ -4707,7 +5421,7 @@ mod tests {
             !commands
                 .iter()
                 .any(|command| matches!(command, HubCommand::DecisionReply(_))),
-            "a Tier 2 card has no ask waiter, so a `DecisionReply` naming its session would be \
+            "a legacy Tier 2 card without gate_id skips `DecisionReply` so it cannot be \
              delivered to an unrelated open ask: {commands:?}"
         );
         let resumed = Harness::resumed(&commands);
@@ -4719,7 +5433,7 @@ mod tests {
         assert_eq!(
             answer.tier2_approval,
             Some(Tier2ApprovalTarget {
-                brief_id: None,
+                brief_id: Some(h.brief.brief_id.clone()),
                 ticket_id: "T1".to_string(),
                 tool_name: "bash".to_string(),
                 target: "git push origin main".to_string(),
@@ -5258,77 +5972,1045 @@ mod tests {
         assert_eq!(detail["project"]["current_stage"], json!("specify"));
     }
 
-    /// The apply ledger closes the ack-before-apply window: an event the Hub acknowledged while it
-    /// could not apply it is replayed until its effect lands, and the reconcile directive reports
-    /// both the Hub's `last_ack_seq_id` and what it still owes.
+    /// The apply ledger closes the ack-before-apply window: an event that fails with a *transient*
+    /// error (`Stage2EngineUnavailable` before `solution-mcp` is configured) stays owed and replays
+    /// once the Hub boots with MCP attached, whereas *permanent* poison errors (`UnknownBrief`) are
+    /// dead-lettered immediately so they never block subsequent events (P1-3).
     #[tokio::test]
     async fn an_acked_event_whose_effect_failed_is_replayed_until_it_lands() {
-        let h = harness().await;
-        let project_id = h.bind_project("panel-replay").await;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db = Db::open(dir.path().join("panel-hub.sqlite3"))
+            .await
+            .expect("open db");
+        db.init().await.expect("init");
+        bootstrap_admin_user(&db, USERNAME, PASSWORD)
+            .await
+            .expect("admin");
 
-        // Stage 2.1's completion for a brief nobody has frozen: the ingest transaction commits the
-        // ack, but the engine cannot apply it (`UnknownBrief`).
-        let accepted = h
-            .publish(vec![WorkerEvent::Stage2ExploreCompleted(
-                Stage2ExploreCompletedEvent {
-                    brief_id: "brief-late".to_string(),
-                    proposal_round: 1,
-                    repo_facts: sample_repo_facts(),
-                    worker_proposal: sample_worker_proposal(),
+        // Boot 1: no `solution-mcp` attached yet.
+        let state_without_mcp = AppState::new(db.clone(), AuthConfig::default());
+        let app_without_mcp = router(state_without_mcp.clone());
+
+        let worker_id = db
+            .insert_worker("work-replay", &crate::db::sha256_hex("tok_replay"))
+            .await
+            .expect("worker");
+        let project_id = db
+            .insert_project("panel-replay", &worker_id)
+            .await
+            .expect("project");
+        let mut brief = sample_brief(false);
+        brief.brief_id = "brief-transient".to_string();
+        brief.project_id = project_id.clone();
+        db.insert_brief(&brief, &Stage2SubState::WorkerExploring, HEAD_COMMIT)
+            .await
+            .expect("insert standard brief");
+
+        // Worker uploads Stage 2.1 completion while Hub has no MCP client (`Stage2EngineUnavailable`,
+        // a transient error) plus a poison event for an unknown brief (`UnknownBrief`, permanent).
+        let batch = WorkerEventBatch {
+            worker_id: worker_id.clone(),
+            ack_cmd_ids: Vec::new(),
+            events: vec![
+                WorkerEventEnvelope {
+                    seq_id: 1,
+                    worker_id: worker_id.clone(),
+                    emitted_at_ms: now_ms(),
+                    event: WorkerEvent::Stage2ExploreCompleted(Stage2ExploreCompletedEvent {
+                        brief_id: "brief-unknown-poison".to_string(),
+                        proposal_round: 1,
+                        repo_facts: sample_repo_facts(),
+                        worker_proposal: sample_worker_proposal(),
+                    }),
                 },
-            )])
-            .await;
-        assert_eq!(
-            accepted.applied_seq_ids,
-            vec![1],
-            "the batch is ingested and acknowledged"
-        );
+                WorkerEventEnvelope {
+                    seq_id: 2,
+                    worker_id: worker_id.clone(),
+                    emitted_at_ms: now_ms(),
+                    event: WorkerEvent::Stage2ExploreCompleted(Stage2ExploreCompletedEvent {
+                        brief_id: brief.brief_id.clone(),
+                        proposal_round: 1,
+                        repo_facts: sample_repo_facts(),
+                        worker_proposal: sample_worker_proposal(),
+                    }),
+                },
+            ],
+        };
+        let resp = app_without_mcp
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/worker/events")
+                    .header(header::AUTHORIZATION, "Bearer tok_replay")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(serde_json::to_string(&batch).expect("json")))
+                    .expect("req"),
+            )
+            .await
+            .expect("route");
+        assert_eq!(resp.status(), StatusCode::OK);
 
-        let (status, directive) = h.reconcile().await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(
-            directive["last_ack_seq_id"],
-            json!(1),
-            "the Hub's ingestion position has moved past the event"
-        );
+        // Reconcile shows seq 1 (UnknownBrief) was dead-lettered, while seq 2 (transient
+        // Stage2EngineUnavailable) remains owed.
+        let snapshot = panel_protocol::wire::ReconcileSnapshot {
+            worker_id: worker_id.clone(),
+            reported_seq_id: 2,
+            last_ack_seq_id: 0,
+            active_sessions: Vec::new(),
+            reported_at_ms: now_ms(),
+        };
+        let resp = app_without_mcp
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/worker/reconcile")
+                    .header(header::AUTHORIZATION, "Bearer tok_replay")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(serde_json::to_string(&snapshot).expect("json")))
+                    .expect("req"),
+            )
+            .await
+            .expect("route");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .expect("bytes");
+        let directive: Value = serde_json::from_slice(&bytes).expect("json");
+        assert_eq!(directive["last_ack_seq_id"], json!(2));
         assert_eq!(
             directive["replayed_seq_ids"],
-            json!([1]),
-            "and it is still owed a state-machine effect: {directive}"
+            json!([2]),
+            "permanent UnknownBrief (seq 1) is dead-lettered; transient seq 2 stays owed: {directive}"
         );
 
-        // Now the brief exists, so the owed effect is applicable.
-        let mut brief = sample_brief(true);
-        brief.brief_id = "brief-late".to_string();
-        brief.project_id = project_id.clone();
-        h.freeze(&brief).await;
+        // Boot 2: Hub restarts with `solution-mcp` attached -> replay applies seq 2 cleanly.
+        let server = crate::mcp_client::mock::MockSolutionMcp::start(
+            crate::mcp_client::mock::Script::Succeeds {
+                proposal: Box::new(crate::mcp_client::fixtures::sample_mcp_proposal()),
+                running_polls: 0,
+            },
+        )
+        .await;
+        let state_with_mcp = AppState::new(db.clone(), AuthConfig::default()).with_stage2_engine(
+            BlindMcpClient::new(server.endpoint(), "mcp_live_test_token")
+                .with_policy(crate::mcp_client::McpCallPolicy::with_short_budgets()),
+        );
+        let applied = state_with_mcp
+            .web
+            .apply_pending(&state_with_mcp.gateway)
+            .await
+            .expect("replay succeeds with MCP attached");
+        assert_eq!(applied, vec![2]);
+        assert_eq!(
+            db.unapplied_worker_event_count(&worker_id)
+                .await
+                .expect("count"),
+            0
+        );
+        let round = db
+            .stage2_round(&brief.brief_id, 1)
+            .await
+            .expect("round")
+            .expect("exists");
+        assert!(round.worker_proposal.is_some());
+        assert!(round.mcp_task_id.is_some());
+    }
 
-        let (status, directive) = h.reconcile().await;
+    // -- Ticket #24 hardening tests -----------------------------------------
+
+    /// ADR-0011 + P0-7: two concurrent briefs on the same project run independently through
+    /// Stage 2 -> Stage 3 (`freeze_spec`) -> Stage 4 (`on_acceptance_bundle`) without colliding
+    /// on `projects.current_stage` or `brief_id`-scoped Stage 3 events.
+    #[tokio::test]
+    async fn two_concurrent_briefs_on_one_project_run_independently_through_stage4() {
+        let h = harness().await;
+
+        let mut brief_a = sample_brief(true);
+        brief_a.brief_id = "brief-concurrent-a".to_string();
+        brief_a.project_id = h.project_id.clone();
+
+        let mut brief_b = sample_brief(true);
+        brief_b.brief_id = "brief-concurrent-b".to_string();
+        brief_b.project_id = h.project_id.clone();
+
+        // Approve Brief A into Stage 3 (`Implement`).
+        h.approve_diamond(&brief_a).await;
+        let cmds_a = h.poll().await;
+        let dispatch_a = cmds_a
+            .iter()
+            .find_map(|c| match c {
+                HubCommand::DispatchTicket(d) if d.ticket.brief_id == brief_a.brief_id => Some(d),
+                _ => None,
+            })
+            .expect("brief A dispatched T1");
+        assert_eq!(
+            dispatch_a.all_ticket_ids,
+            vec!["T1", "T2", "T3", "T4"],
+            "DispatchTicket carries all_ticket_ids"
+        );
+
+        // Approve Brief B on the SAME project while Brief A is already in `Implement`.
+        h.approve_diamond(&brief_b).await;
+        let cmds_b = h.poll().await;
+        assert!(
+            cmds_b.iter().any(|c| matches!(
+                c,
+                HubCommand::DispatchTicket(d)
+                    if d.ticket.brief_id == brief_b.brief_id && d.ticket.ticket_id == "T1"
+            )),
+            "Brief B freezes and dispatches without 422 invalid state transition: {cmds_b:?}"
+        );
+
+        // Stage 3 `brief_id` scoping: moving Brief B's T1 does NOT touch Brief A's T1.
+        h.publish(vec![WorkerEvent::TicketStatusChanged(
+            TicketStatusChangedEvent {
+                brief_id: Some(brief_b.brief_id.clone()),
+                ticket_id: "T1".to_string(),
+                from: TicketStatus::Ready,
+                to: TicketStatus::Running,
+                verify_report: None,
+                repair_count: None,
+            },
+        )])
+        .await;
+        let (_, detail_a) = h
+            .get_json(&format!("/api/v1/briefs/{}", brief_a.brief_id))
+            .await;
+        let (_, detail_b) = h
+            .get_json(&format!("/api/v1/briefs/{}", brief_b.brief_id))
+            .await;
+        assert_eq!(detail_a["tickets"][0]["status"], json!("ready"));
+        assert_eq!(detail_b["tickets"][0]["status"], json!("running"));
+
+        // Finish all 4 tickets on Brief A and land its Stage 4 AcceptanceBundle first.
+        for (ticket_id, commit) in [
+            ("T1", "a-t1"),
+            ("T2", "a-t2"),
+            ("T3", "a-t3"),
+            ("T4", "a-t4"),
+        ] {
+            h.publish(vec![
+                WorkerEvent::TicketStatusChanged(TicketStatusChangedEvent {
+                    brief_id: Some(brief_a.brief_id.clone()),
+                    ticket_id: ticket_id.to_string(),
+                    from: TicketStatus::Ready,
+                    to: TicketStatus::Running,
+                    verify_report: None,
+                    repair_count: None,
+                }),
+                WorkerEvent::TicketStatusChanged(TicketStatusChangedEvent {
+                    brief_id: Some(brief_a.brief_id.clone()),
+                    ticket_id: ticket_id.to_string(),
+                    from: TicketStatus::Running,
+                    to: TicketStatus::VerifyingTicket,
+                    verify_report: None,
+                    repair_count: None,
+                }),
+                WorkerEvent::TicketStatusChanged(TicketStatusChangedEvent {
+                    brief_id: Some(brief_a.brief_id.clone()),
+                    ticket_id: ticket_id.to_string(),
+                    from: TicketStatus::VerifyingTicket,
+                    to: TicketStatus::MergingIntegration,
+                    verify_report: None,
+                    repair_count: None,
+                }),
+                WorkerEvent::TicketSucceeded(TicketSucceededEvent {
+                    brief_id: Some(brief_a.brief_id.clone()),
+                    ticket_id: ticket_id.to_string(),
+                    integration_commit_sha: commit.to_string(),
+                    verify_report: verify_report(ticket_id, VerifyPhase::PhaseB),
+                }),
+            ])
+            .await;
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        h.publish(vec![WorkerEvent::AcceptanceBundleReady(
+            AcceptanceBundleReadyEvent {
+                bundle: h.bundle(&brief_a, "a-t4"),
+            },
+        )])
+        .await;
+        let card_a = h.open_card(&brief_a.brief_id, "stage4_sign_off").await;
+        assert!(!card_a.is_empty());
+
+        // Now finish Brief B (projects.current_stage is ALREADY `Accept` from Brief A!).
+        // Brief B must still enter Stage 4 and open its own `Stage4SignOff` card.
+        for (idx, (ticket_id, commit)) in [
+            ("T1", "b-t1"),
+            ("T2", "b-t2"),
+            ("T3", "b-t3"),
+            ("T4", "b-t4"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut events = Vec::new();
+            if idx > 0 {
+                events.push(WorkerEvent::TicketStatusChanged(TicketStatusChangedEvent {
+                    brief_id: Some(brief_b.brief_id.clone()),
+                    ticket_id: ticket_id.to_string(),
+                    from: TicketStatus::Ready,
+                    to: TicketStatus::Running,
+                    verify_report: None,
+                    repair_count: None,
+                }));
+            }
+            events.push(WorkerEvent::TicketStatusChanged(TicketStatusChangedEvent {
+                brief_id: Some(brief_b.brief_id.clone()),
+                ticket_id: ticket_id.to_string(),
+                from: TicketStatus::Running,
+                to: TicketStatus::VerifyingTicket,
+                verify_report: None,
+                repair_count: None,
+            }));
+            events.push(WorkerEvent::TicketStatusChanged(TicketStatusChangedEvent {
+                brief_id: Some(brief_b.brief_id.clone()),
+                ticket_id: ticket_id.to_string(),
+                from: TicketStatus::VerifyingTicket,
+                to: TicketStatus::MergingIntegration,
+                verify_report: None,
+                repair_count: None,
+            }));
+            events.push(WorkerEvent::TicketSucceeded(TicketSucceededEvent {
+                brief_id: Some(brief_b.brief_id.clone()),
+                ticket_id: ticket_id.to_string(),
+                integration_commit_sha: commit.to_string(),
+                verify_report: verify_report(ticket_id, VerifyPhase::PhaseB),
+            }));
+            h.publish(events).await;
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        h.publish(vec![WorkerEvent::AcceptanceBundleReady(
+            AcceptanceBundleReadyEvent {
+                bundle: h.bundle(&brief_b, "b-t4"),
+            },
+        )])
+        .await;
+        let card_b = h.open_card(&brief_b.brief_id, "stage4_sign_off").await;
+        assert_ne!(card_a, card_b, "Brief B opens its own Stage4SignOff card");
+
+        // Stage 4 finalize conflict recovery (ADR-0011):
+        h.publish(vec![WorkerEvent::AcceptanceFinalizeFailed(
+            AcceptanceFinalizeFailedEvent {
+                brief_id: brief_b.brief_id.clone(),
+                target_branch: "main".to_string(),
+                head_commit_sha: "b-t4".to_string(),
+                reason: "CONFLICT (content): Merge conflict in crates/panel-hub/src/lib.rs"
+                    .to_string(),
+            },
+        )])
+        .await;
+        let inbox = h.inbox().await;
+        let recovery = inbox["cards"]
+            .as_array()
+            .expect("cards")
+            .iter()
+            .find(|card| {
+                card["brief_id"] == json!(brief_b.brief_id)
+                    && card["question"]
+                        .as_str()
+                        .is_some_and(|q| q.contains("Merge conflict"))
+            })
+            .expect("conflict recovery card opened")
+            .clone();
+        let recovery_id = recovery["card_id"].as_str().expect("card id").to_string();
+        let (status, _) = h
+            .resolve(
+                &recovery_id,
+                json!({ "chosen_option_id": CARD_OPTION_ACCEPT_AND_TAG }),
+            )
+            .await;
         assert_eq!(status, StatusCode::OK);
+        let polled = h.poll().await;
+        assert!(
+            polled.iter().any(|cmd| matches!(
+                cmd,
+                HubCommand::FinalizeAcceptance(f)
+                    if f.brief_id == brief_b.brief_id && f.mode == FinalizeAcceptanceMode::TagArchive
+            )),
+            "resolving conflict recovery card with Accept & Tag enqueues TagArchive: {polled:?}"
+        );
+    }
+
+    /// ADR-0013: when `Tier2ApprovalRequested` carries `gate_id: Some(gid)`, the card stores
+    /// `ask_id: Some(gid)` and `tier2_approval.brief_id`, and resolving it sends BOTH a
+    /// `DecisionReply` addressed to that exact `gate_id` AND an Escalation Resume fallback.
+    #[tokio::test]
+    async fn blocking_tier2_gate_sends_decision_reply_by_gate_id_plus_resume_fallback() {
+        let h = harness().await;
+        h.approve_diamond(&h.brief).await;
+        let _ = h.poll().await;
+
+        h.publish(vec![
+            ticket_moved("T1", TicketStatus::Ready, TicketStatus::Running),
+            WorkerEvent::Tier2ApprovalRequested(Tier2ApprovalRequestedEvent {
+                brief_id: Some(h.brief.brief_id.clone()),
+                gate_id: Some("gate-blocking-42".to_string()),
+                session_id: "sess-T1".to_string(),
+                ticket_id: "T1".to_string(),
+                tool_name: "bash".to_string(),
+                target: "git push origin main".to_string(),
+                reason: "Tier 2 high-risk command".to_string(),
+            }),
+        ])
+        .await;
+
+        let card_id = h.open_card(&h.brief.brief_id, "tier2_approval_gate").await;
+        let inbox = h.inbox().await;
+        let card = inbox["cards"]
+            .as_array()
+            .expect("cards")
+            .iter()
+            .find(|c| c["card_id"] == json!(card_id))
+            .expect("card")
+            .clone();
+        assert_eq!(card["answer_to"]["session_id"], json!("sess-T1"));
+        assert_eq!(card["answer_to"]["ask_id"], json!("gate-blocking-42"));
+        assert_eq!(card["tier2_approval"]["brief_id"], json!(h.brief.brief_id));
+
+        h.resolve_option(&card_id, CARD_OPTION_TIER2_APPROVE).await;
+        let commands = h.poll().await;
+
+        let reply = commands
+            .iter()
+            .find_map(|c| match c {
+                HubCommand::DecisionReply(r) => r.resolutions.first(),
+                _ => None,
+            })
+            .expect("blocking Tier 2 gate sends DecisionReply addressed to gate_id");
+        assert_eq!(
+            reply.answer_to,
+            Some(HumanAskIdentity {
+                session_id: "sess-T1".to_string(),
+                ask_id: Some("gate-blocking-42".to_string()),
+            })
+        );
+        assert_eq!(
+            reply.tier2_approval,
+            Some(Tier2ApprovalTarget {
+                brief_id: Some(h.brief.brief_id.clone()),
+                ticket_id: "T1".to_string(),
+                tool_name: "bash".to_string(),
+                target: "git push origin main".to_string(),
+            })
+        );
+
+        let resumed = Harness::resumed(&commands);
+        assert_eq!(
+            resumed.len(),
+            1,
+            "late-approval Escalation Resume fallback is still enqueued: {commands:?}"
+        );
+        assert_eq!(
+            resumed[0].1.as_ref().and_then(|r| r.tier2_approval.clone()),
+            reply.tier2_approval
+        );
+    }
+
+    /// P1-6: in a diamond `T1 -> (T2, T3) -> T4`, if `T3` lands chronologically BEFORE `T2`,
+    /// `T4` must receive `T2`'s `integration_commit_sha` (not `T3`'s reverse-declaration-order SHA).
+    #[tokio::test]
+    async fn integration_head_sha_selects_latest_chronologically_landed_ticket() {
+        let h = harness().await;
+        h.approve_diamond(&h.brief).await;
+        let _ = h.poll().await;
+
+        h.run_ticket("T1", TicketStatus::Ready, "sha-t1").await;
+        let _ = h.poll().await;
+
+        // T3 lands FIRST.
+        h.run_ticket("T3", TicketStatus::Ready, "sha-t3-earlier")
+            .await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        // T2 lands SECOND (later timestamp, even though T2 precedes T3 in DAG declaration order).
+        h.run_ticket("T2", TicketStatus::Ready, "sha-t2-latest")
+            .await;
+
+        let dispatched = h.polled_tickets().await;
+        assert_eq!(
+            dispatched,
+            vec![("T4".to_string(), "sha-t2-latest".to_string())],
+            "T4 must start from the chronologically latest landed ticket (T2), not T3: {dispatched:?}"
+        );
+    }
+
+    /// P0-6 + P1-3: incomplete and stale Stage 4 `AcceptanceBundle`s are rejected AND dead-lettered
+    /// so they never poison or replay on subsequent heartbeats.
+    #[tokio::test]
+    async fn incomplete_and_stale_acceptance_bundles_are_rejected_and_dead_lettered() {
+        let h = harness().await;
+        h.approve_diamond(&h.brief).await;
+        let _ = h.poll().await;
+
+        for (ticket_id, commit) in [
+            ("T1", "land-t1"),
+            ("T2", "land-t2"),
+            ("T3", "land-t3"),
+            ("T4", "land-t4"),
+        ] {
+            h.run_ticket(ticket_id, TicketStatus::Ready, commit).await;
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        let _ = h.poll().await;
+
+        // 1) Incomplete bundle missing T4's verify report -> rejected & dead-lettered.
+        let mut incomplete = h.bundle(&h.brief, "land-t4");
+        incomplete
+            .ticket_reports
+            .retain(|r| r.ticket_id.as_deref() != Some("T4"));
+        h.publish(vec![WorkerEvent::AcceptanceBundleReady(
+            AcceptanceBundleReadyEvent { bundle: incomplete },
+        )])
+        .await;
+
+        // 2) Stale bundle naming an older integration head (`land-t3`) -> rejected & dead-lettered.
+        let stale = h.bundle(&h.brief, "land-t3");
+        h.publish(vec![WorkerEvent::AcceptanceBundleReady(
+            AcceptanceBundleReadyEvent { bundle: stale },
+        )])
+        .await;
+
+        let (_, directive) = h.reconcile().await;
         assert_eq!(
             directive["replayed_seq_ids"],
             json!([]),
-            "the replay applied the owed event: {directive}"
+            "incomplete and stale bundles must be dead-lettered, never replayed: {directive}"
         );
-
-        // The effect is visible on the wire: fast-track Stage 2.1 answers with the comparison.
-        let commands = h.poll().await;
         assert!(
-            commands.iter().any(|command| matches!(
-                command,
-                HubCommand::DispatchCompare(command)
-                    if command.brief.brief_id == "brief-late" && command.proposal_round == 1
-            )),
-            "the replayed explore-completed event dispatched Stage 2.3: {commands:?}"
+            !h.inbox().await["cards"]
+                .as_array()
+                .expect("cards")
+                .iter()
+                .any(|c| c["kind"] == "stage4_sign_off"),
+            "neither invalid bundle opens a sign-off card"
         );
 
-        let (status, brief_view) = h.get_json("/api/v1/briefs/brief-late").await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(
-            brief_view["round"]["has_worker_proposal"],
-            json!(true),
-            "the replayed event recorded the round's artifacts: {brief_view}"
+        // 3) Valid complete bundle matching `land-t4` succeeds cleanly afterwards.
+        h.publish(vec![WorkerEvent::AcceptanceBundleReady(
+            AcceptanceBundleReadyEvent {
+                bundle: h.bundle(&h.brief, "land-t4"),
+            },
+        )])
+        .await;
+        let card_id = h.open_card(&h.brief.brief_id, "stage4_sign_off").await;
+        assert!(!card_id.is_empty());
+    }
+
+    /// P0-12: verify all newly wired SSE frames (`project_created`, `project_synced`,
+    /// `baseline_scanned`, `brief_created`, `project_stage_changed` on `freeze_brief`,
+    /// `attention_card_resolved` on `freeze_spec`, `ticket_status_changed` with `retry_count`,
+    /// `worker_warning`), and verify `RejectAndReExplore` does NOT emit a duplicate
+    /// `attention_card_resolved` alongside `attention_card_superseded`.
+    #[tokio::test]
+    async fn sse_emits_all_lifecycle_frames_without_duplicate_resolve_on_supersede() {
+        let h = harness().await;
+        let response = h
+            .app
+            .clone()
+            .oneshot(with_session(
+                empty_request("GET", "/api/v1/events/stream"),
+                &h.cookie,
+            ))
+            .await
+            .expect("route");
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut stream = response.into_body();
+
+        // 1) Manual project creation -> `project_created` + enqueues `ScanBaseline`.
+        let new_project_id = h.bind_project("sse-proj").await;
+        let cmds = h.poll().await;
+        assert!(
+            cmds.iter().any(|c| matches!(
+                c,
+                HubCommand::ScanBaseline(s) if s.project_id == new_project_id
+            )),
+            "creating a bound project enqueues ScanBaseline: {cmds:?}"
         );
+
+        // 2) Worker `ProjectSync` -> `project_synced`.
+        h.publish(vec![WorkerEvent::ProjectSync(
+            panel_protocol::wire::ProjectSyncEvent {
+                projects: vec![panel_protocol::wire::WorkerProjectDescriptor {
+                    project_id: "proj_worker_declared".to_string(),
+                    name: "Worker Repo".to_string(),
+                    default_target_branch: "main".to_string(),
+                }],
+            },
+        )])
+        .await;
+
+        // 3) `BaselineScanned` -> `baseline_scanned`.
+        h.publish(vec![WorkerEvent::BaselineScanned(
+            panel_protocol::wire::BaselineScannedEvent {
+                facts: crate::mcp_client::fixtures::sample_baseline_facts("proj_worker_declared"),
+            },
+        )])
+        .await;
+
+        // 4) `WslMountWarning` -> `worker_warning`.
+        h.publish(vec![WorkerEvent::WslMountWarning(WslMountWarningEvent {
+            code: "wsl_mnt_9p_path".to_string(),
+            repo_path: "<REPO_ROOT>".to_string(),
+            mount_root: "/mnt/c".to_string(),
+            drive_letter: "c".to_string(),
+            wsl_kernel: true,
+            message: "Repository is on a Windows 9p mount".to_string(),
+            remediation: "Move repo inside WSL ext4".to_string(),
+            detected_at_ms: now_ms(),
+        })])
+        .await;
+
+        // 5) `freeze_brief` -> `brief_created` + `project_stage_changed` (`discuss -> specify`).
+        let mut b1 = sample_brief(true);
+        b1.brief_id = "brief-sse-1".to_string();
+        b1.project_id = new_project_id.clone();
+        let gate1 = h.reach_spec_gate(&b1).await;
+        let (status, _) = h
+            .resolve(
+                &gate1,
+                json!({
+                    "chosen_option_id": CARD_OPTION_APPROVE_AND_FREEZE,
+                    "open_question_answers": [{ "question_id": "q1", "answer": "yes" }],
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let _ = h.poll().await;
+
+        // 6) Repair edge carries `retry_count` on `ticket_status_changed`.
+        h.publish(vec![
+            ticket_moved("T1", TicketStatus::Ready, TicketStatus::Running),
+            ticket_moved("T1", TicketStatus::Running, TicketStatus::VerifyingTicket),
+            ticket_repaired(
+                "T1",
+                TicketStatus::VerifyingTicket,
+                TicketStatus::Running,
+                2,
+            ),
+        ])
+        .await;
+
+        // 7) `RejectAndReExplore` emits ONLY `attention_card_superseded` (NO `attention_card_resolved`).
+        let mut b2 = sample_brief(true);
+        b2.brief_id = "brief-sse-2".to_string();
+        b2.project_id = new_project_id.clone();
+        let gate2 = h.reach_spec_gate(&b2).await;
+        let (status, _) = h
+            .resolve(
+                &gate2,
+                json!({
+                    "chosen_option_id": crate::workflow_engine::CARD_OPTION_REJECT_AND_RE_EXPLORE,
+                    "note": "try again",
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let wanted = [
+            "project_created",
+            "project_synced",
+            "baseline_scanned",
+            "worker_warning",
+            "brief_created",
+            "project_stage_changed",
+            "attention_card_resolved",
+            "attention_card_superseded",
+            "ticket_status_changed",
+        ];
+        let frames = collect_frames(&mut stream, &wanted).await;
+
+        // `freeze_spec` emitted `attention_card_resolved` for `gate1`.
+        assert!(
+            frames.iter().any(|(name, payload)| {
+                name == "attention_card_resolved" && payload["data"]["card_id"] == json!(gate1)
+            }),
+            "freeze_spec must emit attention_card_resolved for gate1"
+        );
+        // `RejectAndReExplore` emitted `attention_card_superseded` for `gate2` and NOT `attention_card_resolved`.
+        assert!(
+            frames.iter().any(|(name, payload)| {
+                name == "attention_card_superseded" && payload["data"]["card_id"] == json!(gate2)
+            }),
+            "RejectAndReExplore must emit attention_card_superseded for gate2"
+        );
+        assert!(
+            !frames.iter().any(|(name, payload)| {
+                name == "attention_card_resolved" && payload["data"]["card_id"] == json!(gate2)
+            }),
+            "RejectAndReExplore must NOT emit duplicate attention_card_resolved for gate2"
+        );
+        // Repair edge emitted `retry_count: 2` on `ticket_status_changed`.
+        assert!(
+            frames.iter().any(|(name, payload)| {
+                name == "ticket_status_changed"
+                    && payload["data"]["ticket_id"] == json!("T1")
+                    && payload["data"]["retry_count"] == json!(2)
+            }),
+            "ticket_status_changed must carry retry_count on repair edge"
+        );
+    }
+
+    /// P1-5: Stage 2.2 boot recovery resumes persisted `mcp_task_id` drivers when `solution-mcp`
+    /// is available, and degrades cleanly when `solution-mcp` is unavailable.
+    #[tokio::test]
+    async fn boot_recovery_resumes_or_degrades_mcp_solving_briefs() {
+        // Case A: MCP available -> resumes background polling and emits `Stage2SubstateChanged`.
+        let dir_a = tempfile::tempdir().expect("temp dir");
+        let db_a = Db::open(dir_a.path().join("hub-a.sqlite3"))
+            .await
+            .expect("open db");
+        db_a.init().await.expect("init");
+        let worker_a = db_a
+            .insert_worker("w-boot-a", &crate::db::sha256_hex("tok-a"))
+            .await
+            .expect("worker");
+        let project_a = db_a
+            .insert_project("proj-a", &worker_a)
+            .await
+            .expect("project");
+        let mut brief_a = sample_brief(false);
+        brief_a.brief_id = "brief-boot-resume".to_string();
+        brief_a.project_id = project_a.clone();
+        db_a.insert_brief(&brief_a, &Stage2SubState::WorkerExploring, HEAD_COMMIT)
+            .await
+            .expect("brief");
+        db_a.claim_stage2_explore(crate::db::Stage2ExploreClaim {
+            brief_id: &brief_a.brief_id,
+            round: 1,
+            fast_track: false,
+            repo_facts: &sample_repo_facts(),
+            worker_proposal: &sample_worker_proposal(),
+        })
+        .await
+        .expect("claim");
+        db_a.record_mcp_task(&brief_a.brief_id, 1, "task_1")
+            .await
+            .expect("record task");
+
+        let server = crate::mcp_client::mock::MockSolutionMcp::start(
+            crate::mcp_client::mock::Script::Succeeds {
+                proposal: Box::new(crate::mcp_client::fixtures::sample_mcp_proposal()),
+                running_polls: 0,
+            },
+        )
+        .await;
+        let state_a = AppState::new(db_a.clone(), AuthConfig::default()).with_stage2_engine(
+            BlindMcpClient::new(server.endpoint(), "mcp_live_test_token")
+                .with_policy(crate::mcp_client::McpCallPolicy::with_short_budgets()),
+        );
+        let mut rx_a = state_a.events.subscribe();
+        let (resumed, degraded) = state_a.web.recover_stage2_drivers().await.expect("recover");
+        assert_eq!((resumed, degraded), (1, 0));
+        let frame = tokio::time::timeout(Duration::from_secs(5), rx_a.recv())
+            .await
+            .expect("frame arrives")
+            .expect("open");
+        assert!(matches!(
+            frame,
+            HubEvent::Stage2SubstateChanged {
+                from: Stage2SubState::McpSolving,
+                to: Stage2SubState::WorkerComparing,
+                ..
+            }
+        ));
+
+        // Case B: MCP unavailable -> degrades cleanly to `FailedDegraded` with recovery card.
+        let dir_b = tempfile::tempdir().expect("temp dir");
+        let db_b = Db::open(dir_b.path().join("hub-b.sqlite3"))
+            .await
+            .expect("open db");
+        db_b.init().await.expect("init");
+        let worker_b = db_b
+            .insert_worker("w-boot-b", &crate::db::sha256_hex("tok-b"))
+            .await
+            .expect("worker");
+        let project_b = db_b
+            .insert_project("proj-b", &worker_b)
+            .await
+            .expect("project");
+        let mut brief_b = sample_brief(false);
+        brief_b.brief_id = "brief-boot-degrade".to_string();
+        brief_b.project_id = project_b.clone();
+        db_b.insert_brief(&brief_b, &Stage2SubState::WorkerExploring, HEAD_COMMIT)
+            .await
+            .expect("brief");
+        db_b.claim_stage2_explore(crate::db::Stage2ExploreClaim {
+            brief_id: &brief_b.brief_id,
+            round: 1,
+            fast_track: false,
+            repo_facts: &sample_repo_facts(),
+            worker_proposal: &sample_worker_proposal(),
+        })
+        .await
+        .expect("claim");
+        db_b.record_mcp_task(&brief_b.brief_id, 1, "task_1")
+            .await
+            .expect("record task");
+
+        let state_b = AppState::new(db_b.clone(), AuthConfig::default());
+        let (resumed, degraded) = state_b.web.recover_stage2_drivers().await.expect("recover");
+        assert_eq!((resumed, degraded), (0, 1));
+        assert_eq!(
+            db_b.brief(&brief_b.brief_id)
+                .await
+                .expect("brief")
+                .expect("exists")
+                .stage2_substate,
+            Stage2SubState::FailedDegraded
+        );
+        assert_eq!(
+            db_b.open_attention_cards().await.expect("cards").len(),
+            1,
+            "boot degradation opens a DegradedRecovery card"
+        );
+    }
+
+    /// P1-9 + P2-3 + D-H8: Stage 1 (`BaselineScanned`) and `fast_track = true` work with no
+    /// `solution-mcp`; `WebError` returns honest 4xx codes; `GET /health`, `PATCH /api/v1/projects/{id}`,
+    /// `GET /api/v1/sessions`, `POST /api/v1/sessions/{id}/feedback`, and `/abort` all work.
+    #[tokio::test]
+    async fn decoupled_stage1_fast_track_honest_errors_and_fleet_routes() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db = Db::open(dir.path().join("panel-hub.sqlite3"))
+            .await
+            .expect("open db");
+        db.init().await.expect("init");
+        bootstrap_admin_user(&db, USERNAME, PASSWORD)
+            .await
+            .expect("admin");
+
+        // Deliberately NO `.with_stage2_engine(...)` attached!
+        let state = AppState::new(db, AuthConfig::default());
+        let app = router(state.clone());
+
+        // 1) Unauthenticated `GET /health` -> 200 ok.
+        let health_resp = app
+            .clone()
+            .oneshot(empty_request("GET", "/health"))
+            .await
+            .expect("health");
+        assert_eq!(health_resp.status(), StatusCode::OK);
+
+        let mut h = Harness {
+            _dir: dir,
+            app,
+            worker_id: String::new(),
+            node_token: String::new(),
+            project_id: String::new(),
+            brief: sample_brief(true),
+            cookie: String::new(),
+            csrf: String::new(),
+            seq: Cell::new(0),
+            unacked: RefCell::new(Vec::new()),
+        };
+        let (cookie, csrf) = h.login().await;
+        h.cookie = cookie;
+        h.csrf = csrf;
+        let (worker_id, node_token) = h.issue_worker_token().await;
+        h.worker_id = worker_id.clone();
+        h.node_token = node_token;
+        h.project_id = h.bind_project("no-mcp-project").await;
+        h.brief.project_id = h.project_id.clone();
+
+        // 2) `BaselineScanned` works with NO `solution-mcp`.
+        h.publish(vec![WorkerEvent::BaselineScanned(
+            panel_protocol::wire::BaselineScannedEvent {
+                facts: crate::mcp_client::fixtures::sample_baseline_facts(&h.project_id),
+            },
+        )])
+        .await;
+        let (status, proj) = h
+            .get_json(&format!("/api/v1/projects/{}", h.project_id))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(proj["project"]["baseline_commit_sha"], json!(HEAD_COMMIT));
+
+        // 3) `fast_track = true` brief creation & comparison work with NO `solution-mcp`.
+        let gate_id = h.reach_spec_gate(&h.brief).await;
+        assert!(!gate_id.is_empty());
+
+        // 4) Duplicate `brief_id` -> 409 Conflict (not 500!).
+        let (status, _) = h
+            .post_json(
+                &format!("/api/v1/projects/{}/briefs", h.project_id),
+                &json!({ "brief": h.brief, "head_commit_sha": HEAD_COMMIT }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+
+        // 5) Honest 4xx mappings: InvalidRequest -> 400, UnknownWorker -> 404, UnboundProject -> 409.
+        let (status, _) = h
+            .post_json("/api/v1/projects", &json!({ "name": "   " }))
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _) = h
+            .post_json(
+                "/api/v1/projects",
+                &json!({ "name": "p", "worker_id": "worker_missing" }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, unbound) = h
+            .post_json("/api/v1/projects", &json!({ "name": "unbound-proj" }))
+            .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let unbound_id = unbound["project_id"].as_str().expect("id").to_string();
+        let mut unbound_brief = sample_brief(true);
+        unbound_brief.brief_id = "brief-unbound".to_string();
+        unbound_brief.project_id = unbound_id.clone();
+        let (status, _) = h
+            .post_json(
+                &format!("/api/v1/projects/{unbound_id}/briefs"),
+                &json!({ "brief": unbound_brief, "head_commit_sha": HEAD_COMMIT }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+
+        // 6) `PATCH /api/v1/projects/{project_id}` rebinds to a live worker & rejects revoked worker with 409.
+        let req = with_csrf(
+            with_session(
+                json_request(
+                    "PATCH",
+                    &format!("/api/v1/projects/{unbound_id}"),
+                    &json!({ "worker_id": h.worker_id }),
+                ),
+                &h.cookie,
+            ),
+            &h.csrf,
+        );
+        let (status, _, rebound) = h.send(req).await;
+        assert_eq!(status, StatusCode::OK, "{rebound}");
+        assert_eq!(rebound["worker_id"], json!(h.worker_id));
+        let cmds = h.poll().await;
+        assert!(cmds.iter().any(|c| matches!(
+            c,
+            HubCommand::ScanBaseline(s) if s.project_id == unbound_id
+        )));
+
+        // Revoke a second worker and confirm binding/rebinding returns 409 (not 500).
+        let (status, w2_body) = h
+            .post_json(
+                "/api/v1/admin/worker-tokens",
+                &json!({ "name": "w-revoke" }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let w2_id = w2_body["worker_id"].as_str().expect("id").to_string();
+        let revoke_req = with_csrf(
+            with_session(
+                empty_request("DELETE", &format!("/api/v1/admin/worker-tokens/{w2_id}")),
+                &h.cookie,
+            ),
+            &h.csrf,
+        );
+        let (status, _, _) = h.send(revoke_req).await;
+        assert_eq!(status, StatusCode::OK);
+        let rebind_revoked = with_csrf(
+            with_session(
+                json_request(
+                    "PATCH",
+                    &format!("/api/v1/projects/{unbound_id}"),
+                    &json!({ "worker_id": w2_id }),
+                ),
+                &h.cookie,
+            ),
+            &h.csrf,
+        );
+        let (status, _, _) = h.send(rebind_revoked).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+
+        // 7) Fleet Monitor routes: `GET /api/v1/sessions`, `/feedback`, `/abort`.
+        h.publish(vec![
+            WorkerEvent::AgentHeartbeat(AgentHeartbeatEvent {
+                session_id: "sess-managed-1".to_string(),
+                managed: true,
+                state: AgentRunState::Running,
+                active_tool: Some("edit".to_string()),
+                cwd: Some("<REPO_ROOT>/crates/panel-hub".to_string()),
+                reported_at_ms: now_ms(),
+            }),
+            WorkerEvent::AgentHeartbeat(AgentHeartbeatEvent {
+                session_id: "sess-unmanaged-1".to_string(),
+                managed: false,
+                state: AgentRunState::Running,
+                active_tool: None,
+                cwd: Some("<REPO_ROOT>".to_string()),
+                reported_at_ms: now_ms(),
+            }),
+        ])
+        .await;
+
+        let (status, sessions_body) = h.get_json("/api/v1/sessions").await;
+        assert_eq!(status, StatusCode::OK, "{sessions_body}");
+        assert_eq!(
+            sessions_body["sessions"]
+                .as_array()
+                .expect("sessions")
+                .len(),
+            2
+        );
+
+        // Managed session feedback -> 200 + enqueues `HubCommand::InjectFeedback`.
+        let (status, fb_body) = h
+            .post_json(
+                "/api/v1/sessions/sess-managed-1/feedback",
+                &json!({ "message": "focus on the edge case" }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{fb_body}");
+        // Unmanaged session feedback -> 409 Conflict!
+        let (status, _) = h
+            .post_json(
+                "/api/v1/sessions/sess-unmanaged-1/feedback",
+                &json!({ "message": "steer terminal" }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+
+        // Managed session abort -> 200 + enqueues `HubCommand::AbortSession`.
+        let (status, abort_body) = h
+            .post_json(
+                "/api/v1/sessions/sess-managed-1/abort",
+                &json!({ "reason": "stop now" }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{abort_body}");
+        // Unmanaged session abort -> 409 Conflict!
+        let (status, _) = h
+            .post_json("/api/v1/sessions/sess-unmanaged-1/abort", &json!({}))
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+
+        let polled = h.poll().await;
+        assert!(polled.iter().any(|c| matches!(
+            c,
+            HubCommand::InjectFeedback(f)
+                if f.session_id == "sess-managed-1" && f.message == "focus on the edge case"
+        )));
+        assert!(polled.iter().any(|c| matches!(
+            c,
+            HubCommand::AbortSession(a)
+                if a.session_id == "sess-managed-1" && a.reason == "stop now"
+        )));
+
+        // SessionEnded removes it from `GET /api/v1/sessions`.
+        h.publish(vec![WorkerEvent::SessionEnded(SessionEndedEvent {
+            session_id: "sess-managed-1".to_string(),
+            managed: true,
+            final_state: AgentRunState::Aborted,
+        })])
+        .await;
+        let (status, sessions_after) = h.get_json("/api/v1/sessions").await;
+        assert_eq!(status, StatusCode::OK);
+        let ids: Vec<&str> = sessions_after["sessions"]
+            .as_array()
+            .expect("sessions")
+            .iter()
+            .filter_map(|s| s["session_id"].as_str())
+            .collect();
+        assert_eq!(ids, vec!["sess-unmanaged-1"]);
     }
 
     /// One SSE frame's event name and JSON payload; `None` for a keep-alive comment.

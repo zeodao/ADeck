@@ -75,14 +75,18 @@ use std::sync::Arc;
 
 use panel_protocol::domain::{
     AttentionCard, AttentionKind, AttentionOption, AttentionPriorityFactors, AttentionResolution,
-    AttentionStatus, AttentionTier, ComparisonReport, ProposalBody, RepoBaselineFacts,
-    RequirementBrief,
+    AttentionStatus, AttentionTier, ComparisonReport, ProposalBody, RealityVerdict,
+    RepoBaselineFacts, RequirementBrief,
 };
 use panel_protocol::state::{Stage2SubState, WorkflowStage};
 use panel_protocol::wire::{
-    DecisionReplyCommand, DispatchCompareCommand, DispatchExploreCommand, HubCommand,
-    HubCommandEnvelope, Stage2CompareCompletedEvent, Stage2ExploreCompletedEvent,
-    Stage2FailedEvent, WorkerEvent,
+    DispatchCompareCommand, DispatchExploreCommand, HubCommand, HubCommandEnvelope,
+    Stage2CompareCompletedEvent, Stage2ExploreCompletedEvent, Stage2FailedEvent, WorkerEvent,
+};
+pub use panel_protocol::{
+    CARD_OPTION_APPROVE_AND_FREEZE, CARD_OPTION_DEGRADE_TO_SINGLE_PROPOSAL,
+    CARD_OPTION_REFINE_MCP_SOLUTION, CARD_OPTION_REJECT_AND_RE_EXPLORE, CARD_OPTION_RETRY_MCP,
+    CARD_OPTION_RETRY_STAGE2_SESSION,
 };
 
 use crate::db::{
@@ -90,21 +94,9 @@ use crate::db::{
     Stage2RoundRow,
 };
 use crate::mcp_client::{BlindMcpClient, McpJobTicket};
+use crate::web_api::{EventBus, HubEvent};
 use crate::worker_gateway::WorkerGateway;
 use crate::{now_ms, random_hex, HubError};
-
-/// Card option: approve the decision package and freeze the spec (owned by `M2-T4`).
-pub const CARD_OPTION_APPROVE_AND_FREEZE: &str = "approve_and_freeze";
-/// Card option: send the round back for a fresh exploration (`round + 1`).
-pub const CARD_OPTION_REJECT_AND_RE_EXPLORE: &str = "reject_and_re_explore";
-/// Card option: keep the Worker's proposal and refresh only the blind external one (`round + 1`).
-pub const CARD_OPTION_REFINE_MCP_SOLUTION: &str = "refine_mcp_solution";
-/// Card option: retry `McpSolving`, keeping the round.
-pub const CARD_OPTION_RETRY_MCP: &str = "retry_mcp";
-/// Card option: drop the blind proposal and let the Worker synthesize from its own proposal.
-pub const CARD_OPTION_DEGRADE_TO_SINGLE_PROPOSAL: &str = "degrade_to_single_proposal";
-/// Card option: re-run the Stage 2.1/2.3 step a lost Worker session was supposed to deliver.
-pub const CARD_OPTION_RETRY_STAGE2_SESSION: &str = "retry_stage2_session";
 
 /// The Stage 2 decisions this engine accepts from an `AttentionCard` resolution.
 ///
@@ -231,7 +223,8 @@ impl Stage2Reply {
 pub struct WorkflowEngine {
     db: Db,
     gateway: Arc<WorkerGateway>,
-    mcp: Arc<BlindMcpClient>,
+    mcp: Option<Arc<BlindMcpClient>>,
+    events: Option<Arc<EventBus>>,
 }
 
 impl WorkflowEngine {
@@ -241,8 +234,40 @@ impl WorkflowEngine {
         Self {
             db,
             gateway,
-            mcp: Arc::new(mcp),
+            mcp: Some(Arc::new(mcp)),
+            events: None,
         }
+    }
+
+    /// Build an engine with no `solution-mcp` client attached.
+    ///
+    /// Stage 1 (`BaselineScanned`), `fast_track = true` briefs, and non-MCP Stage 2 steps
+    /// (`RejectAndReExplore`, `DegradeToSingleProposal`, `RetryStage2Session`, `Stage2Failed`)
+    /// all run without an external client; only steps that actually call `solution-mcp` answer
+    /// [`HubError::Stage2EngineUnavailable`].
+    pub fn without_mcp(db: Db, gateway: Arc<WorkerGateway>) -> Self {
+        Self {
+            db,
+            gateway,
+            mcp: None,
+            events: None,
+        }
+    }
+
+    /// Attach the SSE [`EventBus`] so background Stage 2.2 polling publishes
+    /// `Stage2SubstateChanged` / `AttentionCardCreated` when `solution-mcp` completes or degrades.
+    pub fn with_events(mut self, events: Arc<EventBus>) -> Self {
+        self.events = Some(events);
+        self
+    }
+
+    /// Whether a `solution-mcp` client is attached to this engine.
+    pub fn has_mcp(&self) -> bool {
+        self.mcp.is_some()
+    }
+
+    fn require_mcp(&self) -> Result<&BlindMcpClient, HubError> {
+        self.mcp.as_deref().ok_or(HubError::Stage2EngineUnavailable)
     }
 
     /// Bind a repository to a Worker and return its generated `project_id`.
@@ -287,6 +312,19 @@ impl WorkflowEngine {
         brief: &RequirementBrief,
         head_commit_sha: &str,
     ) -> Result<HubCommandEnvelope, HubError> {
+        if !brief.fast_track {
+            self.require_mcp()?;
+        }
+        if brief.brief_id.trim().is_empty() {
+            return Err(HubError::InvalidRequest(
+                "a brief needs a non-empty brief_id".to_string(),
+            ));
+        }
+        if head_commit_sha.trim().is_empty() {
+            return Err(HubError::InvalidRequest(
+                "a brief needs a non-empty head_commit_sha".to_string(),
+            ));
+        }
         let project = self
             .db
             .project(&brief.project_id)
@@ -296,10 +334,14 @@ impl WorkflowEngine {
             .worker_id
             .clone()
             .ok_or_else(|| HubError::UnboundProject(brief.project_id.clone()))?;
+        if self.db.brief(&brief.brief_id).await?.is_some() {
+            return Err(HubError::DuplicateBrief(brief.brief_id.clone()));
+        }
 
-        // `Discuss -> Specify` is the only edge decision D1 allows out of Stage 1. A project that
-        // already reached `Specify` is running another brief; freezing a second one must not
-        // rewind or replay the macro stage, so only the initial advance is recorded.
+        // `briefs.stage` starts at `Specify` inside `insert_brief` (ADR-0011). `projects.current_stage`
+        // is a derived overview field, so we advance it out of `Discuss` on the first brief and
+        // never block a second concurrent brief when the project is already in `Specify`,
+        // `Implement`, or `Accept`.
         if project.current_stage == WorkflowStage::Discuss {
             project
                 .current_stage
@@ -387,6 +429,11 @@ impl WorkflowEngine {
             // The round already left exploration, so this delivery carries nothing new.
             return Ok(Stage2Reply::idle());
         }
+        let mcp = if brief.fast_track {
+            None
+        } else {
+            Some(self.require_mcp()?)
+        };
 
         let claim = self
             .db
@@ -410,8 +457,8 @@ impl WorkflowEngine {
             return Ok(Stage2Reply::idle());
         }
 
-        match self
-            .mcp
+        match mcp
+            .expect("standard mode verified solution-mcp availability above")
             .submit_blind_solution(&brief.requirement, &event.repo_facts)
             .await
         {
@@ -447,21 +494,34 @@ impl WorkflowEngine {
         round: u32,
         ticket: &McpJobTicket,
     ) -> Result<Stage2Reply, HubError> {
+        let (reply, _) = self
+            .finish_blind_solution_inner(brief_id, round, ticket)
+            .await?;
+        Ok(reply)
+    }
+
+    async fn finish_blind_solution_inner(
+        &self,
+        brief_id: &str,
+        round: u32,
+        ticket: &McpJobTicket,
+    ) -> Result<(Stage2Reply, Option<(String, Stage2SubState)>), HubError> {
+        let mcp = self.require_mcp()?;
         let Some(brief) = self.db.brief(brief_id).await? else {
-            return Ok(Stage2Reply::idle());
+            return Ok((Stage2Reply::idle(), None));
         };
         if brief.active_round != round || brief.stage2_substate != Stage2SubState::McpSolving {
-            return Ok(Stage2Reply::idle());
+            return Ok((Stage2Reply::idle(), None));
         }
 
-        let outcome = self.mcp.await_blind_solution(ticket).await;
+        let outcome = mcp.await_blind_solution(ticket).await;
 
         // The wait can be minutes long, so the round may have been superseded meanwhile.
         let Some(brief) = self.db.brief(brief_id).await? else {
-            return Ok(Stage2Reply::idle());
+            return Ok((Stage2Reply::idle(), None));
         };
         if brief.active_round != round || brief.stage2_substate != Stage2SubState::McpSolving {
-            return Ok(Stage2Reply::idle());
+            return Ok((Stage2Reply::idle(), None));
         }
 
         match outcome {
@@ -476,18 +536,42 @@ impl WorkflowEngine {
                     .begin_stage2_comparison(brief_id, round, &mcp_proposal)
                     .await?
                 {
-                    return Ok(Stage2Reply::idle());
+                    return Ok((Stage2Reply::idle(), None));
                 }
-                Ok(Stage2Reply::idle())
+                Ok((
+                    Stage2Reply::idle(),
+                    Some((brief.project_id, Stage2SubState::WorkerComparing)),
+                ))
             }
-            Err(error) => self.degrade(brief_id, round, &error).await,
+            Err(error) => {
+                let project_id = brief.project_id.clone();
+                let reply = self.degrade(brief_id, round, &error).await?;
+                let transitioned = reply
+                    .card
+                    .as_ref()
+                    .map(|_| (project_id, Stage2SubState::FailedDegraded));
+                Ok((reply, transitioned))
+            }
         }
+    }
+
+    /// Degrade a brief left in `McpSolving` on Hub startup when `solution-mcp` is unavailable or
+    /// the job id was never recorded.
+    pub(crate) async fn degrade_on_boot(
+        &self,
+        brief_id: &str,
+        round: u32,
+        detail: &str,
+    ) -> Result<Option<AttentionCard>, HubError> {
+        let reply = self.degrade_with_detail(brief_id, round, detail).await?;
+        Ok(reply.card)
     }
 
     /// Drive a pending [`Stage2Step`] in the background, the way the Hub runtime does.
     ///
-    /// The task's failure needs no log line: whatever went wrong is recorded on the brief as
-    /// [`Stage2SubState::FailedDegraded`] plus the recovery card the Commander acts on.
+    /// When an [`EventBus`] is attached via [`Self::with_events`], completing or degrading the
+    /// external job publishes `Stage2SubstateChanged` and (on degradation) `AttentionCardCreated`
+    /// so `panel-web` advances without a page reload.
     pub fn spawn_driver(&self, step: Stage2Step) {
         let Stage2Step::AwaitingBlindSolution {
             brief_id,
@@ -499,9 +583,32 @@ impl WorkflowEngine {
         };
         let engine = self.clone();
         tokio::spawn(async move {
-            let _ = engine
-                .finish_blind_solution(&brief_id, proposal_round, &ticket)
-                .await;
+            match engine
+                .finish_blind_solution_inner(&brief_id, proposal_round, &ticket)
+                .await
+            {
+                Ok((reply, transitioned)) => {
+                    if let Some(events) = &engine.events {
+                        if let Some(card) = reply.card {
+                            events.publish(HubEvent::AttentionCardCreated { card });
+                        }
+                        if let Some((project_id, to)) = transitioned {
+                            events.publish(HubEvent::Stage2SubstateChanged {
+                                brief_id,
+                                project_id,
+                                proposal_round,
+                                from: Stage2SubState::McpSolving,
+                                to,
+                            });
+                        }
+                    }
+                }
+                Err(error) => {
+                    eprintln!(
+                        "panel-hub: background Stage 2.2 driver failed for `{brief_id}` round {proposal_round}: {error}"
+                    );
+                }
+            }
         });
     }
 
@@ -537,6 +644,22 @@ impl WorkflowEngine {
                 brief_id: brief.brief_id.clone(),
                 round: event.proposal_round,
             });
+        }
+        // A round that actually received a blind `McpProposal` cannot claim single-proposal
+        // degradation to skip steelman/reality checks.
+        if report.degraded_single_proposal {
+            let has_mcp = self
+                .db
+                .stage2_round(&brief.brief_id, event.proposal_round)
+                .await?
+                .and_then(|row| row.mcp_proposal)
+                .is_some();
+            if has_mcp {
+                return Err(HubError::ReportMismatch {
+                    brief_id: brief.brief_id.clone(),
+                    round: event.proposal_round,
+                });
+            }
         }
 
         // Order matters: the state machine decides first, then the bias invariants, then the
@@ -720,17 +843,18 @@ impl WorkflowEngine {
     }
 
     /// `round + 1` that re-runs only the blind external proposal, steered by the Commander's
-    /// feedback. The Worker's own proposal and the sanitized facts carry over.
+    /// feedback and Stage 2.3's code-backed constraints. The Worker's own proposal and the
+    /// sanitized facts carry over.
     ///
-    /// There is no `HubCommand` variant for a refinement — the round only reaches the Worker as
-    /// the later `DispatchCompare(proposal_round = round + 1)` — so the decision itself is handed
-    /// over as `HubCommand::DecisionReply`, which is how a parked Stage 2.3 session learns that its
-    /// gate was superseded and what the Commander asked for.
+    /// No `DecisionReply` is enqueued: Stage 2.3 has already completed and no Worker waiter is
+    /// parked on this gate. The Worker learns of round `+ 1` when Stage 2.2 finishes and enqueues
+    /// `DispatchCompare(proposal_round = round + 1)`.
     async fn refine_mcp_solution(
         &self,
         card: &AttentionCard,
         resolution: &AttentionResolution,
     ) -> Result<Stage2Reply, HubError> {
+        let mcp = self.require_mcp()?;
         let (brief, round, previous) = self.round_of(card).await?;
         let next_round = round + 1;
 
@@ -780,20 +904,17 @@ impl WorkflowEngine {
         if !advanced {
             return Err(self.stale(&brief, round));
         }
-        self.reply_decision(&brief, resolution).await?;
 
         // The refinement re-uses the previous job on the `solution-mcp` side, so the only things
         // that cross the boundary are an existing task id, the feedback, and the constraints the
-        // Worker established in Stage 2.3.
+        // Worker established in Stage 2.3 (`reality_checks` / `rejected_from_mcp`).
         let feedback = resolution.note.clone();
-        let conflict_constraints: Vec<String> = resolution
-            .open_question_answers
-            .iter()
-            .map(|answer| answer.answer.clone())
-            .collect();
+        let conflict_constraints = previous
+            .and_then(|previous| previous.comparison_report.as_ref())
+            .map(extract_conflict_constraints)
+            .unwrap_or_default();
 
-        match self
-            .mcp
+        match mcp
             .refine_blind_solution(
                 &McpJobTicket::new(previous_task_id),
                 &feedback,
@@ -821,6 +942,7 @@ impl WorkflowEngine {
         card: &AttentionCard,
         resolution: &AttentionResolution,
     ) -> Result<Stage2Reply, HubError> {
+        let mcp = self.require_mcp()?;
         let (brief, round, previous) = self.round_of(card).await?;
         let repo_facts = round_artifact(
             &brief,
@@ -850,8 +972,7 @@ impl WorkflowEngine {
             return Err(self.stale(&brief, round));
         }
 
-        match self
-            .mcp
+        match mcp
             .submit_blind_solution(&brief.requirement, &repo_facts)
             .await
         {
@@ -1024,30 +1145,6 @@ impl WorkflowEngine {
         Ok(())
     }
 
-    /// Tell the Worker about a Commander decision that dispatches no directive of its own.
-    ///
-    /// `Refine MCP Solution` has no `HubCommand` variant: the external proposal is regenerated
-    /// Hub-side, and the new round only reaches the Worker as the later `DispatchCompare`. The
-    /// `DecisionReply` is what tells a still-parked Stage 2.3 session that its gate was superseded
-    /// and what the Commander asked for.
-    async fn reply_decision(
-        &self,
-        brief: &BriefRow,
-        resolution: &AttentionResolution,
-    ) -> Result<(), HubError> {
-        let worker_id = self.project_worker(&brief.project_id).await?;
-        self.gateway
-            .enqueue_command(
-                &worker_id,
-                Some(&brief.project_id),
-                HubCommand::DecisionReply(DecisionReplyCommand {
-                    resolutions: vec![resolution.clone()],
-                }),
-            )
-            .await?;
-        Ok(())
-    }
-
     /// `FailedDegraded` plus the `DegradedRecovery` card that offers retry or degrade.
     ///
     /// A no-op when the round already left `McpSolving`: the failure of a stale job must not
@@ -1161,10 +1258,38 @@ fn status_name(status: AttentionStatus) -> &'static str {
     }
 }
 
+/// Extract code-backed conflict constraints from a Stage 2.3 `ComparisonReport` for
+/// `refine_solution`: non-verified `reality_checks` and all `rejected_from_mcp` entries.
+fn extract_conflict_constraints(report: &ComparisonReport) -> Vec<String> {
+    let mut constraints = Vec::new();
+    for check in &report.reality_checks {
+        if check.verdict != RealityVerdict::Verified {
+            let entry = if check.note.trim().is_empty() {
+                format!("{} ({})", check.assumption, check.code_reference)
+            } else {
+                format!(
+                    "{} ({}): {}",
+                    check.assumption, check.code_reference, check.note
+                )
+            };
+            constraints.push(entry);
+        }
+    }
+    for rejected in &report.rejected_from_mcp {
+        constraints.push(format!(
+            "Rejected `{}` ({}): {}",
+            rejected.idea, rejected.code_reference, rejected.reason
+        ));
+    }
+    constraints
+}
+
 /// The Stage 2 decision package card.
 ///
 /// `downstream_blocked_count` is the ticket count the decision unblocks, which is exactly what the
 /// ROI ranker (`M2-T4`) weighs; `priority_score` stays `0.0` here because the ranker owns it.
+/// `Refine MCP Solution` is omitted on `fast_track` or degraded single-proposal rounds because no
+/// external `solution-mcp` proposal exists to refine.
 fn stage2_spec_gate_card(brief: &BriefRow, round: u32, report: &ComparisonReport) -> AttentionCard {
     let ticket_count = report.execution_plan.tickets.len() as u32;
     let open_questions = report
@@ -1172,6 +1297,48 @@ fn stage2_spec_gate_card(brief: &BriefRow, round: u32, report: &ComparisonReport
         .iter()
         .filter(|question| question.mandatory && question.answer.is_none())
         .count();
+    let can_refine_mcp =
+        !brief.fast_track && !report.degraded_single_proposal && report.mcp_proposal.is_some();
+
+    let mut options = vec![
+        AttentionOption {
+            option_id: CARD_OPTION_APPROVE_AND_FREEZE.to_string(),
+            label: "Approve & Freeze Spec".to_string(),
+            description: "Freeze the synthesized spec and dispatch the root tickets (M2-T4)."
+                .to_string(),
+        },
+        AttentionOption {
+            option_id: CARD_OPTION_REJECT_AND_RE_EXPLORE.to_string(),
+            label: "Reject & Re-Explore".to_string(),
+            description: format!(
+                "Re-explore the requirement in round {} with the Commander's constraints.",
+                round + 1
+            ),
+        },
+    ];
+    if can_refine_mcp {
+        options.push(AttentionOption {
+            option_id: CARD_OPTION_REFINE_MCP_SOLUTION.to_string(),
+            label: "Refine MCP Solution".to_string(),
+            description: format!(
+                "Re-run only the blind external proposal for round {} with targeted feedback.",
+                round + 1
+            ),
+        });
+    }
+
+    let question = if can_refine_mcp {
+        format!(
+            "Approve the {ticket_count}-ticket DAG ({open_questions} mandatory open question(s) \
+             unanswered), send round {round} back for a fresh exploration, or refine the blind \
+             external proposal?"
+        )
+    } else {
+        format!(
+            "Approve the {ticket_count}-ticket DAG ({open_questions} mandatory open question(s) \
+             unanswered), or send round {round} back for a fresh exploration?"
+        )
+    };
 
     AttentionCard {
         card_id: format!("card_{}", random_hex(8)),
@@ -1185,35 +1352,8 @@ fn stage2_spec_gate_card(brief: &BriefRow, round: u32, report: &ComparisonReport
         tier: AttentionTier::TierTwo,
         status: AttentionStatus::Open,
         title: format!("Stage 2 spec gate: {}", brief.requirement.title),
-        question: format!(
-            "Approve the {ticket_count}-ticket DAG ({open_questions} mandatory open question(s) \
-             unanswered), send round {round} back for a fresh exploration, or refine the blind \
-             external proposal?"
-        ),
-        options: vec![
-            AttentionOption {
-                option_id: CARD_OPTION_APPROVE_AND_FREEZE.to_string(),
-                label: "Approve & Freeze Spec".to_string(),
-                description: "Freeze the synthesized spec and dispatch the root tickets (M2-T4)."
-                    .to_string(),
-            },
-            AttentionOption {
-                option_id: CARD_OPTION_REJECT_AND_RE_EXPLORE.to_string(),
-                label: "Reject & Re-Explore".to_string(),
-                description: format!(
-                    "Re-explore the requirement in round {} with the Commander's constraints.",
-                    round + 1
-                ),
-            },
-            AttentionOption {
-                option_id: CARD_OPTION_REFINE_MCP_SOLUTION.to_string(),
-                label: "Refine MCP Solution".to_string(),
-                description: format!(
-                    "Re-run only the blind external proposal for round {} with targeted feedback.",
-                    round + 1
-                ),
-            },
-        ],
+        question,
+        options,
         priority: AttentionPriorityFactors {
             downstream_blocked_count: ticket_count,
             stage_weight: 2.0,
@@ -1231,13 +1371,45 @@ fn stage2_spec_gate_card(brief: &BriefRow, round: u32, report: &ComparisonReport
 /// The card a lost Stage 2.1/2.3 session opens.
 ///
 /// `DegradedRecovery` is the only Stage 2 recovery kind the M1 contract offers, so the card names
-/// the failing step in its question and offers the two moves that are legal from `WorkerExploring`
-/// or `WorkerComparing`: re-dispatch the lost step, or open a fresh round.
+/// the failing step in its question and offers only the moves legal from the current sub-state:
+/// `WorkerExploring` permits both re-dispatching and starting `round + 1`, whereas
+/// `WorkerComparing` has no legal edge to `WorkerExploring` so it only offers
+/// `Retry Stage 2 Session`.
 fn stage2_session_failure_card(
     brief: &BriefRow,
     round: u32,
     event: &Stage2FailedEvent,
 ) -> AttentionCard {
+    let can_re_explore = brief.stage2_substate == Stage2SubState::WorkerExploring;
+    let mut options = vec![AttentionOption {
+        option_id: CARD_OPTION_RETRY_STAGE2_SESSION.to_string(),
+        label: "Retry Stage 2 Session".to_string(),
+        description: "Re-dispatch this round's exploration or comparison session.".to_string(),
+    }];
+    if can_re_explore {
+        options.push(AttentionOption {
+            option_id: CARD_OPTION_REJECT_AND_RE_EXPLORE.to_string(),
+            label: "Reject & Re-Explore".to_string(),
+            description: format!("Re-explore the requirement in round {}.", round + 1),
+        });
+    }
+    let question = if can_re_explore {
+        format!(
+            "The Stage 2 session for `{}` failed while `{}`: {}. Re-run that step, or re-explore \
+             the requirement in round {} with the Commander's constraints?",
+            brief.requirement.title,
+            event.substate.as_str(),
+            event.error,
+            round + 1
+        )
+    } else {
+        format!(
+            "The Stage 2 session for `{}` failed while `{}`: {}. Re-run the comparison session?",
+            brief.requirement.title,
+            event.substate.as_str(),
+            event.error,
+        )
+    };
     AttentionCard {
         card_id: format!("card_{}", random_hex(8)),
         answer_to: None,
@@ -1247,34 +1419,18 @@ fn stage2_session_failure_card(
         proposal_round: Some(round),
         ticket_id: None,
         kind: AttentionKind::DegradedRecovery,
-        // A two-way choice, so it is eligible for Quick Batch.
-        tier: AttentionTier::TierOne,
+        tier: if options.len() >= 2 {
+            AttentionTier::TierOne
+        } else {
+            AttentionTier::TierTwo
+        },
         status: AttentionStatus::Open,
         title: format!(
             "Stage 2 `{}` session failed on round {round}",
             event.substate.as_str()
         ),
-        question: format!(
-            "The Stage 2 session for `{}` failed while `{}`: {}. Re-run that step, or re-explore \
-             the requirement in round {} with the Commander's constraints?",
-            brief.requirement.title,
-            event.substate.as_str(),
-            event.error,
-            round + 1
-        ),
-        options: vec![
-            AttentionOption {
-                option_id: CARD_OPTION_RETRY_STAGE2_SESSION.to_string(),
-                label: "Retry Stage 2 Session".to_string(),
-                description: "Re-dispatch this round's exploration or comparison session."
-                    .to_string(),
-            },
-            AttentionOption {
-                option_id: CARD_OPTION_REJECT_AND_RE_EXPLORE.to_string(),
-                label: "Reject & Re-Explore".to_string(),
-                description: format!("Re-explore the requirement in round {}.", round + 1),
-            },
-        ],
+        question,
+        options,
         priority: AttentionPriorityFactors {
             downstream_blocked_count: 0,
             stage_weight: 2.0,
@@ -2716,21 +2872,33 @@ mod tests {
         );
     }
 
-    // ---------- Refine tells the Worker the round advanced ----------
+    // ---------- Refine uses Stage 2.3 constraints and sends no spurious DecisionReply ----------
 
     #[tokio::test]
-    async fn a_refinement_reply_tells_the_worker_the_round_advanced() {
+    async fn refining_sends_stage2_3_conflict_constraints_and_no_spurious_decision_reply() {
         let h = harness(Script::Succeeds {
             proposal: Box::new(sample_mcp_proposal()),
             running_polls: 0,
         })
         .await;
-        let card = h.reach_spec_gate().await;
-        let resolution = h.resolve(
+        h.reach_comparison().await;
+        let mut report = h.report(false, 1);
+        report.reality_checks = vec![panel_protocol::domain::RealityCheckItem {
+            assumption: "outbox lives in workflow_engine".to_string(),
+            verdict: RealityVerdict::Conflict,
+            code_reference: "<REPO_ROOT>/crates/panel-hub/src/worker_gateway.rs:1".to_string(),
+            note: "WorkerGateway owns the outbox".to_string(),
+        }];
+        let card = h.publish_report(report).await;
+        let mut resolution = h.resolve(
             &card,
             CARD_OPTION_REFINE_MCP_SOLUTION,
             "keep the gateway seam",
         );
+        resolution.open_question_answers = vec![panel_protocol::domain::QuestionAnswer {
+            question_id: "q1".to_string(),
+            answer: "UNRELATED-OPEN-QUESTION-ANSWER".to_string(),
+        }];
 
         h.engine.decide(&resolution).await.expect("refine");
 
@@ -2743,10 +2911,214 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(
-            replies,
-            vec![vec![resolution.clone()]],
-            "the refinement has no directive of its own, so the decision itself is handed over"
+        assert!(
+            replies.is_empty(),
+            "refine_mcp_solution must not enqueue a spurious DecisionReply: {replies:?}"
         );
+
+        let refine_req = h
+            .server
+            .requests()
+            .into_iter()
+            .find(|req| req.body.contains("\"refine_solution\""))
+            .expect("refine_solution call recorded");
+        let parsed: serde_json::Value = serde_json::from_str(&refine_req.body).expect("json");
+        let constraints = parsed["params"]["arguments"]["conflict_constraints"]
+            .as_array()
+            .expect("conflict_constraints array");
+        let joined: String = constraints
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            joined.contains("outbox lives in workflow_engine")
+                && joined.contains("<REPO_ROOT>/crates/panel-hub/src/worker_gateway.rs:1"),
+            "reality_checks conflicts must populate conflict_constraints: {joined}"
+        );
+        assert!(
+            joined.contains("move the outbox into the engine"),
+            "rejected_from_mcp must populate conflict_constraints: {joined}"
+        );
+        assert!(
+            !joined.contains("UNRELATED-OPEN-QUESTION-ANSWER"),
+            "open_question_answers must not be misrouted into conflict_constraints: {joined}"
+        );
+    }
+
+    #[tokio::test]
+    async fn degrade_to_single_proposal_completes_cleanly_and_omits_refine_mcp_option() {
+        let h = harness(Script::JobFails("backend unavailable".to_string())).await;
+        h.freeze().await;
+        h.publish_explore().await;
+        h.finish_round(1).await;
+        assert_eq!(
+            h.brief_row().await.stage2_substate,
+            Stage2SubState::FailedDegraded
+        );
+        let recovery_card = h.cards(1).await.remove(0);
+
+        h.engine
+            .decide(&h.resolve(
+                &recovery_card,
+                CARD_OPTION_DEGRADE_TO_SINGLE_PROPOSAL,
+                "proceed without mcp",
+            ))
+            .await
+            .expect("degrade to single proposal");
+        assert_eq!(
+            h.brief_row().await.stage2_substate,
+            Stage2SubState::WorkerComparing
+        );
+
+        // Worker returns a degraded single-proposal report on this standard (fast_track = false) brief.
+        let mut degraded_report = h.report(false, 1);
+        degraded_report.degraded_single_proposal = true;
+        degraded_report.mcp_proposal = None;
+        degraded_report.reality_checks.clear();
+        degraded_report.mcp_steelman_strengths.clear();
+        degraded_report.rejected_from_mcp.clear();
+
+        let gate_card = h.publish_report(degraded_report).await;
+        assert_eq!(
+            h.brief_row().await.stage2_substate,
+            Stage2SubState::WaitDecision
+        );
+        assert_eq!(gate_card.kind, AttentionKind::Stage2SpecGate);
+        let option_ids: Vec<&str> = gate_card
+            .options
+            .iter()
+            .map(|o| o.option_id.as_str())
+            .collect();
+        assert_eq!(
+            option_ids,
+            vec![
+                CARD_OPTION_APPROVE_AND_FREEZE,
+                CARD_OPTION_REJECT_AND_RE_EXPLORE,
+            ],
+            "degraded single-proposal spec gate must omit Refine MCP Solution: {option_ids:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn fast_track_spec_gate_omits_refine_mcp_solution_option() {
+        let h = harness_for(Script::NeverCompletes, true).await;
+        h.freeze().await;
+        h.publish_explore().await;
+
+        let card = h.publish_report(h.report(true, 1)).await;
+        let option_ids: Vec<&str> = card.options.iter().map(|o| o.option_id.as_str()).collect();
+        assert_eq!(
+            option_ids,
+            vec![
+                CARD_OPTION_APPROVE_AND_FREEZE,
+                CARD_OPTION_REJECT_AND_RE_EXPLORE,
+            ],
+            "fast_track spec gate must omit Refine MCP Solution: {option_ids:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn worker_comparing_failure_card_omits_illegal_reject_and_re_explore_option() {
+        let h = harness(Script::Succeeds {
+            proposal: Box::new(sample_mcp_proposal()),
+            running_polls: 0,
+        })
+        .await;
+        h.reach_comparison().await;
+
+        let reply = h
+            .engine
+            .apply_event(&WorkerEvent::Stage2Failed(Stage2FailedEvent {
+                brief_id: h.brief.brief_id.clone(),
+                proposal_round: 1,
+                substate: Stage2SubState::WorkerComparing,
+                error: "comparison agent timed out".to_string(),
+            }))
+            .await
+            .expect("stage2 failure handled");
+        let card = reply.card.expect("recovery card opened");
+        let option_ids: Vec<&str> = card.options.iter().map(|o| o.option_id.as_str()).collect();
+        assert_eq!(
+            option_ids,
+            vec![CARD_OPTION_RETRY_STAGE2_SESSION],
+            "WorkerComparing failure card must not offer illegal Reject & Re-Explore: {option_ids:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn spawn_driver_publishes_sse_frames_on_completion_and_degradation() {
+        // Success path -> Stage2SubstateChanged(McpSolving -> WorkerComparing)
+        let h_ok = harness(Script::Succeeds {
+            proposal: Box::new(sample_mcp_proposal()),
+            running_polls: 1,
+        })
+        .await;
+        let bus = Arc::new(EventBus::new());
+        let mut rx = bus.subscribe();
+        let engine = h_ok.engine.clone().with_events(Arc::clone(&bus));
+        h_ok.freeze().await;
+        let reply = engine
+            .apply_event(&WorkerEvent::Stage2ExploreCompleted(
+                h_ok.explore_event(1).await,
+            ))
+            .await
+            .expect("explore");
+        engine.spawn_driver(reply.step);
+
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .expect("frame arrives")
+            .expect("bus open");
+        assert!(
+            matches!(
+                frame,
+                HubEvent::Stage2SubstateChanged {
+                    from: Stage2SubState::McpSolving,
+                    to: Stage2SubState::WorkerComparing,
+                    ..
+                }
+            ),
+            "expected McpSolving -> WorkerComparing frame, got {frame:?}"
+        );
+
+        // Degradation path -> AttentionCardCreated + Stage2SubstateChanged(McpSolving -> FailedDegraded)
+        let h_fail = harness(Script::JobFails("upstream error".to_string())).await;
+        let bus = Arc::new(EventBus::new());
+        let mut rx = bus.subscribe();
+        let engine = h_fail.engine.clone().with_events(Arc::clone(&bus));
+        h_fail.freeze().await;
+        let reply = engine
+            .apply_event(&WorkerEvent::Stage2ExploreCompleted(
+                h_fail.explore_event(1).await,
+            ))
+            .await
+            .expect("explore");
+        engine.spawn_driver(reply.step);
+
+        let mut saw_card = false;
+        let mut saw_degraded = false;
+        for _ in 0..2 {
+            let frame = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+                .await
+                .expect("frame arrives")
+                .expect("bus open");
+            match frame {
+                HubEvent::AttentionCardCreated { card }
+                    if card.kind == AttentionKind::DegradedRecovery =>
+                {
+                    saw_card = true;
+                }
+                HubEvent::Stage2SubstateChanged {
+                    from: Stage2SubState::McpSolving,
+                    to: Stage2SubState::FailedDegraded,
+                    ..
+                } => {
+                    saw_degraded = true;
+                }
+                other => panic!("unexpected frame: {other:?}"),
+            }
+        }
+        assert!(saw_card && saw_degraded);
     }
 }

@@ -1417,6 +1417,7 @@ dependencies = [
  "argon2",
  "axum",
  "http-body-util",
+ "panel-process",
  "panel-protocol",
  "rand 0.9.5",
  "reqwest",
