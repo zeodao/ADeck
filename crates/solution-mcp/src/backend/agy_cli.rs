@@ -363,8 +363,34 @@ impl SolutionBackend for AgyCliBackend {
             )));
         }
 
-        Ok(proposal.to_string())
+        Ok(stamp_solution_mcp_source(proposal))
     }
+}
+
+/// Stamps `"source": "solution_mcp"` onto a bare JSON object that omitted the provenance tag.
+///
+/// `--json-schema` receives [`panel_protocol::proposal_body_schema_json`], which describes
+/// `ProposalBody` without a `source` property: a real `agy --print --json-schema` run with
+/// structured-output decoding therefore emits a bare `ProposalBody`. Stamping the server's own
+/// provenance here satisfies [`crate::backend::ValidatingBackendWrapper`] without contradicting
+/// `--json-schema`, while leaving malformed JSON and any explicit foreign `source` (such as
+/// `"worker"`) untouched so the wrapper still rejects them.
+fn stamp_solution_mcp_source(raw: &str) -> String {
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return raw.to_string();
+    };
+    if let Some(object) = value.as_object_mut() {
+        if !object.contains_key("source") {
+            object.insert(
+                "source".to_string(),
+                serde_json::Value::String("solution_mcp".to_string()),
+            );
+            if let Ok(stamped) = serde_json::to_string(&value) {
+                return stamped;
+            }
+        }
+    }
+    raw.to_string()
 }
 
 /// The role, the anti-anchoring rules and the blind-input framing of every prompt.
@@ -389,8 +415,8 @@ Rules:
 const OUTPUT_CONTRACT: &str = "\n\
 ## Output contract
 Reply with one JSON object and nothing else: no prose before or after it, and no markdown code \
-fence. The object must satisfy this JSON Schema (also passed to you as `--json-schema`) and must set \
-\"source\": \"solution_mcp\". Every required field is present; `assumptions` is never empty.
+fence. The object must satisfy the `ProposalBody` JSON Schema passed to you via `--json-schema`. \
+Every required field is present; `assumptions` is never empty.
 ";
 
 /// The `ProposalBody` schema string, rendered once and then shared by every invocation.
@@ -904,9 +930,8 @@ mod tests {
             "the prompt demands classified assumptions: {prompt}"
         );
         assert!(
-            prompt.contains("\"source\": \"solution_mcp\"")
-                || prompt.contains("source\": \"solution_mcp"),
-            "the prompt fixes the provenance tag: {prompt}"
+            prompt.contains("--json-schema") && prompt.contains("assumptions"),
+            "the prompt points the model at the ProposalBody schema and non-empty assumptions: {prompt}"
         );
         for forbidden in ["worker_proposal", "WorkerProposal", "synthesized_proposal"] {
             assert!(
@@ -964,6 +989,48 @@ mod tests {
 
         assert_eq!(raw, body, "the fence is stripped, the JSON is kept");
         validate_output(&raw).expect("a fenced reply is a formatting slip, not a schema failure");
+    }
+
+    #[tokio::test]
+    async fn a_bare_proposal_body_matching_json_schema_is_accepted_without_a_source_field() {
+        let _serial = serial().await;
+        // Real `agy --print --json-schema <ProposalBody>` emits a bare `ProposalBody` with no
+        // `source` property; `AgyCliBackend` must stamp `"source": "solution_mcp"` so
+        // `ValidatingBackendWrapper` accepts it on the first attempt.
+        let bare = serde_json::to_string(&sample_proposal()).expect("serializes");
+        assert!(!bare.contains("\"source\""));
+        let stub = Stub::new(&bare);
+        let wrapper = ValidatingBackendWrapper::new(stub.backend(Duration::from_secs(30)));
+
+        let raw = wrapper
+            .generate_proposal(&sample_input(), None)
+            .await
+            .expect("a bare ProposalBody conforming to --json-schema succeeds");
+
+        let body: ProposalBody = serde_json::from_str(&raw).expect("valid ProposalBody");
+        assert_eq!(body, sample_proposal());
+        assert_eq!(stub.calls(), 1, "accepted on the first attempt without retry");
+    }
+
+    #[tokio::test]
+    async fn an_explicit_foreign_source_tag_is_still_rejected() {
+        let _serial = serial().await;
+        let foreign = serde_json::to_string(&McpProposal {
+            source: ProposalSource::Worker,
+            body: sample_proposal(),
+        })
+        .expect("serializes");
+        let stub = Stub::new(&foreign);
+        let wrapper = ValidatingBackendWrapper::new(stub.backend(Duration::from_secs(30)));
+
+        let error = wrapper
+            .generate_proposal(&sample_input(), None)
+            .await
+            .expect_err("an explicit foreign source must not be overwritten");
+        assert!(
+            error.to_string().contains("proposal.source"),
+            "the wrapper still diagnoses the foreign provenance: {error}"
+        );
     }
 
     #[tokio::test]

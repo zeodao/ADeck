@@ -35,7 +35,7 @@ use panel_protocol::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::job_manager::JobManager;
+use crate::job_manager::{JobError, JobManager};
 use crate::token_auth::{AuthGrant, QuotaExceeded, TokenAuthError, TokenRegistry};
 
 /// JSON-RPC: the request body was not parsable.
@@ -212,7 +212,7 @@ fn call_tool(server: &McpServer, grant: &AuthGrant, id: &Value, params: Value) -
             };
             match server.jobs.status(&args.task_id, grant.token_id()) {
                 Ok(status) => result_response(id, json!(status)),
-                Err(error) => error_response(id, INVALID_PARAMS, error.to_string()),
+                Err(error) => error_response(id, INVALID_PARAMS, public_job_error(&error)),
             }
         }
         REFINE_SOLUTION_TOOL => {
@@ -238,7 +238,7 @@ fn call_tool(server: &McpServer, grant: &AuthGrant, id: &Value, params: Value) -
                 permit,
             ) {
                 Ok(result) => result_response(id, json!(result)),
-                Err(error) => error_response(id, INVALID_PARAMS, error.to_string()),
+                Err(error) => error_response(id, INVALID_PARAMS, public_job_error(&error)),
             }
         }
         other => error_response(id, INVALID_PARAMS, format!("unknown tool `{other}`")),
@@ -267,6 +267,19 @@ fn tools_list() -> Value {
             },
         ]
     })
+}
+
+/// The public shape of a job lookup refusal.
+///
+/// Foreign and unknown task ids share the exact same wire message so a caller probing a leaked
+/// `task_id` cannot distinguish "belongs to another token" from "does not exist".
+fn public_job_error(error: &JobError) -> String {
+    match error {
+        JobError::UnknownTask(task_id) | JobError::ForeignTask(task_id) => {
+            format!("unknown task_id `{task_id}`")
+        }
+        other => other.to_string(),
+    }
 }
 
 /// The public shape of an authentication refusal.
@@ -1010,8 +1023,8 @@ mod tests {
             body["error"]["message"]
                 .as_str()
                 .expect("a message string")
-                .contains("does not belong to this token"),
-            "the refusal names the tenancy rule: {body}"
+                .contains("unknown task_id"),
+            "the refusal hides whether the foreign task exists: {body}"
         );
         assert_eq!(
             backend.inputs().len(),

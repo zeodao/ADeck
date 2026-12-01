@@ -202,15 +202,31 @@ function unquotedWords(command: string): string[] {
   return unquoted.join("").split(WHITESPACE_RUN).filter((word) => word.length > 0);
 }
 
+/**
+ * The command word inside one token: the last path segment, with shell or interpreter wrapper
+ * punctuation (`(`, `)`, `;`, `&`, `|`, `` ` ``, quotes, brackets) stripped off.
+ *
+ * Mirrors `local_ipc::command_word`: when a high-risk command is wrapped in an interpreter call
+ * (`python3 -c 'os.system("rm -fr /")'`, `node -e 'execSync("git -C . push")'`), dropping quotes
+ * leaves `os.system(rm` or `execSync(git` as one token; extracting the innermost command word lets
+ * the `git` and `rm` normalizers recognise it instead of letting it slip past the L1 guard.
+ */
+function commandWord(token: string): string {
+  const segments = token.split(/[();&|`"'[\]{},:]+/).filter((segment) => segment.length > 0);
+  const innermost = segments.at(-1) ?? token;
+  return basename(innermost);
+}
+
 /** `words` with every `git <global options…>` prefix reduced to a bare `git`. */
 function foldGitGlobalOptions(words: readonly string[]): string[] {
   const folded: string[] = [];
   for (let index = 0; index < words.length; index += 1) {
     const word = words[index] as string;
-    folded.push(word);
-    if (basename(word) !== "git") {
+    if (commandWord(word) !== "git") {
+      folded.push(word);
       continue;
     }
+    folded.push("git");
     let cursor = index + 1;
     while (cursor < words.length) {
       const candidate = words[cursor] as string;
@@ -252,16 +268,20 @@ function canonicalizeRmFlags(words: readonly string[]): string[] {
   const canonical: string[] = [];
   for (let index = 0; index < words.length; index += 1) {
     const word = words[index] as string;
-    canonical.push(word);
-    if (basename(word) !== "rm") {
+    if (commandWord(word) !== "rm") {
+      canonical.push(word);
       continue;
     }
+    canonical.push("rm");
     let recursive = false;
     let force = false;
     const consumed: string[] = [];
     let cursor = index + 1;
     while (cursor < words.length) {
       const token = words[cursor] as string;
+      if (token === "--") {
+        break;
+      }
       if (RM_SHORT_FLAG_CLUSTER.test(token)) {
         recursive = recursive || token.includes("r") || token.includes("R");
         force = force || token.includes("f");

@@ -738,7 +738,7 @@ fn scan_rm_flags(tokens: &[&str], start: usize) -> (bool, bool, usize) {
     let mut index = start;
     while index < tokens.len() {
         let token = tokens[index];
-        if !token.starts_with('-') || token == "-" {
+        if !token.starts_with('-') || token == "-" || token == "--" {
             break;
         }
         if let Some(long) = token.strip_prefix("--") {
@@ -4295,6 +4295,13 @@ mod tests {
                 "{target} is the forbidden wipe"
             );
         }
+
+        // POSIX `--` terminates option parsing: deleting a file literally named `-rf` is not `rm -rf`.
+        assert_eq!(
+            check("bash", "rm -- -rf"),
+            Tier2Decision::Allow,
+            "tokens after `--` are operands, not flags"
+        );
 
         // git also accepts the value *attached* to a short global flag: `-C.`, `-C/tmp`,
         // `-cuser.name=x`. Those are the same operation and must not slip past the patterns.

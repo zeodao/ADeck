@@ -178,12 +178,30 @@ mod tests {
             std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
                 .expect("make the script executable");
         }
-        let mut child = Command::new(&script)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn the oddly named process");
+        let mut child = {
+            let mut attempts = 0;
+            loop {
+                match Command::new(&script)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                {
+                    Ok(child) => break child,
+                    // Under parallel `cargo test`, another test thread can `fork()` while
+                    // `std::fs::write` still holds the script's write fd, causing a brief
+                    // Linux `ETXTBSY` until that sibling `exec`s.
+                    Err(err)
+                        if err.kind() == std::io::ErrorKind::ExecutableFileBusy
+                            && attempts < 10 =>
+                    {
+                        attempts += 1;
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(err) => panic!("spawn the oddly named process: {err:?}"),
+                }
+            }
+        };
         let pid = child.id();
 
         let stat = wait_for_stat(pid, |stat| stat.contains("(x)Z)"));

@@ -227,7 +227,9 @@ const HARDENED_SPELLINGS = [
   "sh -c 'git push origin main'",
   'bash -c "rm -rf /"',
   "python3 -c 'import os; os.system(\"git push\")'",
+  "python3 -c 'import os; os.system(\"rm -fr /\")'",
   'node -e \'require("child_process").execSync("git push")\'',
+  'node -e \'require("child_process").execSync("git -C . push")\'',
   "eval 'git push'",
 ];
 
