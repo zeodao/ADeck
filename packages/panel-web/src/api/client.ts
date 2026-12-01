@@ -34,6 +34,7 @@ import type {
 } from "../../../../schemas/typescript/panel-protocol";
 import { isRecord } from "../lib/record";
 import type {
+  AbortSessionRequest,
   AcceptanceBundleResponse,
   AttentionInboxResponse,
   BatchResolveReply,
@@ -43,6 +44,7 @@ import type {
   CreateBriefReply,
   CreateBriefRequest,
   CreateProjectRequest,
+  InjectFeedbackRequest,
   IssueWorkerTokenRequest,
   IssueWorkerTokenResponse,
   LoginRequest,
@@ -52,7 +54,10 @@ import type {
   ResolveCardRequest,
   ResolveReply,
   RevokedWorkerToken,
+  SessionActionReply,
+  SessionListResponse,
   SessionResponse,
+  UpdateProjectRequest,
   WorkerTokenList,
 } from "./hub_rest";
 
@@ -77,12 +82,11 @@ export const LOGIN_PATH = "/api/v1/auth/login";
 /**
  * HTTP methods the console issues.
  *
- * `panel-hub`'s Web-session island registers `get`, `post` and `delete` routes and no `put`
- * (`crates/panel-hub/src/lib.rs`), so claiming `PUT` here would only advertise a route that answers
- * `405` in production. CSRF attachment keys off "not a `GET`", so a future `PUT` route would carry
- * the token with no change to this union.
+ * `panel-hub`'s Web-session island registers `get`, `post`, `patch` and `delete` routes
+ * (`crates/panel-hub/src/lib.rs`). CSRF attachment keys off "not a `GET`", so `POST`, `PATCH` and
+ * `DELETE` all automatically carry `X-CSRF-Token`.
  */
-export type HttpMethod = "GET" | "POST" | "DELETE";
+export type HttpMethod = "GET" | "POST" | "PATCH" | "DELETE";
 
 /** The `fetch` shape the client needs, so a test can hand it a scripted transport. */
 export type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
@@ -275,6 +279,16 @@ export class PanelClient {
     return this.request<ProjectResponse>("POST", "/api/v1/projects", { body });
   }
 
+  /** `PATCH /api/v1/projects/{project_id}`: rebind a project to another live Worker. */
+  rebindProjectWorker(projectId: string, workerId: string): Promise<ProjectResponse> {
+    const body: UpdateProjectRequest = { worker_id: workerId };
+    return this.request<ProjectResponse>(
+      "PATCH",
+      `/api/v1/projects/${encodeURIComponent(projectId)}`,
+      { body },
+    );
+  }
+
   /** `GET /api/v1/projects/{project_id}/briefs`. */
   briefs(projectId: string): Promise<BriefSummary[]> {
     return this.request<BriefSummary[]>(
@@ -336,6 +350,37 @@ export class PanelClient {
     return this.request<BatchResolveReply>("POST", "/api/v1/attention-inbox/batch-resolve", {
       body,
     });
+  }
+
+  // -------------------------------------------------------------------------
+  // Fleet Monitor sessions (ADR-0008 §4, D-H8)
+  // -------------------------------------------------------------------------
+
+  /** `GET /api/v1/sessions`: live agent sessions snapshot, optionally filtered by Worker. */
+  listSessions(workerId?: string): Promise<SessionListResponse> {
+    const query =
+      workerId === undefined ? "" : `?worker_id=${encodeURIComponent(workerId)}`;
+    return this.request<SessionListResponse>("GET", `/api/v1/sessions${query}`);
+  }
+
+  /** `POST /api/v1/sessions/{session_id}/abort`: abort a running managed session. */
+  abortSession(sessionId: string, reason?: string): Promise<SessionActionReply> {
+    const body: AbortSessionRequest = reason === undefined ? {} : { reason };
+    return this.request<SessionActionReply>(
+      "POST",
+      `/api/v1/sessions/${encodeURIComponent(sessionId)}/abort`,
+      { body },
+    );
+  }
+
+  /** `POST /api/v1/sessions/{session_id}/feedback`: steer a running managed session live. */
+  injectSessionFeedback(sessionId: string, message: string): Promise<SessionActionReply> {
+    const body: InjectFeedbackRequest = { message };
+    return this.request<SessionActionReply>(
+      "POST",
+      `/api/v1/sessions/${encodeURIComponent(sessionId)}/feedback`,
+      { body },
+    );
   }
 
   private async failure(path: string, response: Response): Promise<ApiError> {

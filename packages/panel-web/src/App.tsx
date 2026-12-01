@@ -41,8 +41,13 @@ import { useCallback, useEffect, useState } from "react";
 import type { ReactElement } from "react";
 
 import { ApiError, PanelClient } from "./api/client";
-import type { AcceptanceBundle } from "./api/client";
-import type { SessionResponse } from "./api/hub_rest";
+import type { AcceptanceBundle, AttentionCard } from "./api/client";
+import type { WorkerWarningEntry } from "./api/events";
+import {
+  CARD_OPTION_ACCEPT_AND_MERGE,
+  CARD_OPTION_ACCEPT_AND_TAG,
+  type SessionResponse,
+} from "./api/hub_rest";
 import { SseStore } from "./api/sse_store";
 import type { PanelState } from "./api/sse_store";
 import { selectOpenCards } from "./api/sse_store";
@@ -51,7 +56,7 @@ import { usePanelState } from "./lib/use_panel_state";
 import { AttentionInbox } from "./views/AttentionInbox";
 import { AuthAndTokens } from "./views/AuthAndTokens";
 import type { ClipboardWriter } from "./views/AuthAndTokens";
-import { FleetMonitor } from "./views/FleetMonitor";
+import { FleetMonitor, type FleetSessionTarget } from "./views/FleetMonitor";
 import { PipelineDagBoard } from "./views/PipelineDagBoard";
 import { SpecStudio } from "./views/SpecStudio";
 
@@ -66,6 +71,16 @@ export interface AppProps {
   /** Clipboard forwarded to the token console. */
   clipboard?: ClipboardWriter;
 }
+
+/** Sentinel option value in `RequirementPicker` for authoring Brief #2+ on an existing project. */
+export const NEW_BRIEF_SELECTION = "__new_brief__";
+
+/** Callback for cross-pane navigation from an AttentionCard to its detail pane. */
+export type InspectCardHandler = (
+  projectId: string,
+  briefId: string | null,
+  targetPane: PaneId,
+) => void;
 
 /**
  * Everything every view in this console is given, in one typed object.
@@ -90,10 +105,18 @@ export interface ViewProps {
   clipboard?: ClipboardWriter;
   /** The project the requirement views are scoped to; `null` until the Hub reports one. */
   projectId: string | null;
-  /** The brief the requirement views are scoped to; `null` when the project has none yet. */
+  /** The brief the requirement views are scoped to; `null` when authoring a new brief or none exists. */
   briefId: string | null;
   /** The Stage 4 bundle of `briefId`, as the Hub persisted it; `null` when it has none. */
   bundle: AcceptanceBundle | null;
+  /** Jump to a card's owning project, brief, and target pane (`spec-studio` / `pipeline-dag`). */
+  onInspectCard: InspectCardHandler;
+  /** Live feedback handler wired to `POST /api/v1/sessions/{session_id}/feedback`. */
+  onInjectFeedback: (target: FleetSessionTarget, feedback: string) => Promise<void>;
+  /** Live abort handler wired to `POST /api/v1/sessions/{session_id}/abort`. */
+  onAbortSession: (target: FleetSessionTarget) => Promise<void>;
+  /** Worker environment warnings streamed over SSE (`worker_warning`). */
+  warnings: readonly WorkerWarningEntry[];
 }
 
 /** The panes the nav bar offers, in reading order. */
@@ -106,7 +129,33 @@ const PANES = [
 ] as const;
 
 /** Which pane is on screen. */
-type PaneId = (typeof PANES)[number]["id"];
+export type PaneId = (typeof PANES)[number]["id"];
+
+/** Whether `card` carries a Stage 4 acceptance/recovery option (`accept_and_merge` / `accept_and_tag`). */
+function isStage4OfferCard(card: AttentionCard): boolean {
+  return (
+    card.kind === "stage4_sign_off" ||
+    card.options.some(
+      (option) =>
+        option.option_id === CARD_OPTION_ACCEPT_AND_MERGE ||
+        option.option_id === CARD_OPTION_ACCEPT_AND_TAG,
+    )
+  );
+}
+
+/** Which detail pane a card's "Inspect" action opens. */
+export function targetPaneForCard(card: AttentionCard): PaneId {
+  if (isStage4OfferCard(card)) return "pipeline-dag";
+  switch (card.kind) {
+    case "stage2_spec_gate":
+    case "degraded_recovery":
+      return "spec-studio";
+    case "stage3_blocked_question":
+    case "tier2_approval_gate":
+    case "stage4_sign_off":
+      return "pipeline-dag";
+  }
+}
 
 /**
  * The landing pane: the Attention Inbox.
@@ -129,6 +178,9 @@ export function App({ client, store, now, clipboard }: AppProps): ReactElement {
   // The Commander's own pick, when they made one; the snapshot's first project/brief otherwise.
   const [pickedProjectId, setPickedProjectId] = useState<string | null>(null);
   const [pickedBriefId, setPickedBriefId] = useState<string | null>(null);
+  const [knownBriefIdsBeforeNew, setKnownBriefIdsBeforeNew] = useState<ReadonlySet<string> | null>(
+    null,
+  );
   const [bundle, setBundle] = useState<AcceptanceBundle | null>(null);
 
   // Expiry is a shell concern: one handler, one transition, whoever hit the `401`.
@@ -138,6 +190,16 @@ export function App({ client, store, now, clipboard }: AppProps): ReactElement {
       client.onUnauthorized = undefined;
     };
   }, [client]);
+
+  // Clear local shell selections whenever a session ends so nothing leaks across logout/re-login.
+  useEffect(() => {
+    if (session !== null) return;
+    setPickedProjectId(null);
+    setPickedBriefId(null);
+    setKnownBriefIdsBeforeNew(null);
+    setBundle(null);
+    setPane(LANDING_PANE);
+  }, [session]);
 
   // A reloaded tab holds a cookie but no CSRF token: ask the Hub for it once (again on retry).
   useEffect(() => {
@@ -186,18 +248,32 @@ export function App({ client, store, now, clipboard }: AppProps): ReactElement {
   const briefs = (state === null ? [] : Object.values(state.briefsById))
     .filter((brief) => brief.project_id === projectId)
     .sort((a, b) => a.brief_id.localeCompare(b.brief_id));
-  const briefId =
-    briefs.find((brief) => brief.brief_id === pickedBriefId)?.brief_id ??
-    briefs[0]?.brief_id ??
-    null;
+  const creatingNewBrief = pickedBriefId === NEW_BRIEF_SELECTION;
+  const briefId = creatingNewBrief
+    ? null
+    : (briefs.find((brief) => brief.brief_id === pickedBriefId)?.brief_id ??
+      briefs[0]?.brief_id ??
+      null);
+
+  // When the Commander is in "+ New Brief" mode and a newly frozen brief arrives for this project,
+  // switch the picker straight to it so Stage 2 opens live without staying stuck on "+ New Brief".
+  useEffect(() => {
+    if (!creatingNewBrief || knownBriefIdsBeforeNew === null) return;
+    const added = briefs.find((brief) => !knownBriefIdsBeforeNew.has(brief.brief_id));
+    if (added !== undefined) {
+      setPickedBriefId(added.brief_id);
+      setKnownBriefIdsBeforeNew(null);
+    }
+  }, [creatingNewBrief, knownBriefIdsBeforeNew, briefs]);
 
   // The Stage 4 bundle is a REST read, not a frame (`panel_hub::web_api::acceptance_bundle_route`):
-  // it is fetched once for the requirement on screen, and only when a sign-off card is actually open.
-  // "Open" is `selectOpenCards`'s rule, the same one the inbox renders.
+  // it is fetched once for the requirement on screen, and only when a sign-off or Stage 4 recovery
+  // card is actually open. "Open" is `selectOpenCards`'s rule, the same one the inbox renders.
   const signOffOffered =
     state !== null &&
+    briefId !== null &&
     selectOpenCards(state).some(
-      (card) => card.kind === "stage4_sign_off" && card.brief_id === briefId,
+      (card) => card.brief_id === briefId && isStage4OfferCard(card),
     );
   useEffect(() => {
     setBundle(null);
@@ -228,6 +304,30 @@ export function App({ client, store, now, clipboard }: AppProps): ReactElement {
     }
   }, [client]);
 
+  const handleInspectCard = useCallback<InspectCardHandler>(
+    (targetProjectId, targetBriefId, targetPane) => {
+      setPickedProjectId(targetProjectId);
+      setPickedBriefId(targetBriefId);
+      setKnownBriefIdsBeforeNew(null);
+      setPane(targetPane);
+    },
+    [],
+  );
+
+  const handleInjectFeedback = useCallback(
+    async (target: FleetSessionTarget, feedback: string): Promise<void> => {
+      await client.injectSessionFeedback(target.session_id, feedback);
+    },
+    [client],
+  );
+
+  const handleAbortSession = useCallback(
+    async (target: FleetSessionTarget): Promise<void> => {
+      await client.abortSession(target.session_id);
+    },
+    [client],
+  );
+
   const viewProps: ViewProps = {
     client,
     session,
@@ -239,6 +339,10 @@ export function App({ client, store, now, clipboard }: AppProps): ReactElement {
     projectId,
     briefId,
     bundle,
+    onInspectCard: handleInspectCard,
+    onInjectFeedback: handleInjectFeedback,
+    onAbortSession: handleAbortSession,
+    warnings: state?.workerWarnings ?? [],
   };
 
   return (
@@ -296,12 +400,23 @@ export function App({ client, store, now, clipboard }: AppProps): ReactElement {
             }))}
             projectId={projectId}
             briefId={briefId}
+            creatingNewBrief={creatingNewBrief}
             onProjectChange={(nextProjectId) => {
               // A brief belongs to one project, so the pick is dropped with its project.
               setPickedProjectId(nextProjectId);
               setPickedBriefId(null);
+              setKnownBriefIdsBeforeNew(null);
             }}
-            onBriefChange={setPickedBriefId}
+            onBriefChange={(nextBriefId) => {
+              if (nextBriefId === NEW_BRIEF_SELECTION) {
+                setKnownBriefIdsBeforeNew(new Set(briefs.map((brief) => brief.brief_id)));
+                setPickedBriefId(NEW_BRIEF_SELECTION);
+                setPane("spec-studio");
+                return;
+              }
+              setKnownBriefIdsBeforeNew(null);
+              setPickedBriefId(nextBriefId);
+            }}
           />
           <div className="pane" data-testid={`pane-${pane}`}>
             <Pane pane={pane} view={viewProps} />
@@ -326,6 +441,7 @@ function RequirementPicker({
   briefs,
   projectId,
   briefId,
+  creatingNewBrief,
   onProjectChange,
   onBriefChange,
 }: {
@@ -333,6 +449,7 @@ function RequirementPicker({
   briefs: readonly { brief_id: string; title: string }[];
   projectId: string | null;
   briefId: string | null;
+  creatingNewBrief: boolean;
   onProjectChange: (projectId: string) => void;
   onBriefChange: (briefId: string) => void;
 }): ReactElement | null {
@@ -354,18 +471,21 @@ function RequirementPicker({
       <label htmlFor="requirement-brief">Requirement</label>
       <select
         id="requirement-brief"
-        value={briefId ?? ""}
+        value={creatingNewBrief ? NEW_BRIEF_SELECTION : (briefId ?? "")}
         disabled={briefs.length === 0}
         onChange={(event) => onBriefChange(event.target.value)}
       >
         {briefs.length === 0 ? (
           <option value="">No brief frozen yet</option>
         ) : (
-          briefs.map((brief) => (
-            <option key={brief.brief_id} value={brief.brief_id}>
-              {brief.title}
-            </option>
-          ))
+          <>
+            {briefs.map((brief) => (
+              <option key={brief.brief_id} value={brief.brief_id}>
+                {brief.title}
+              </option>
+            ))}
+            <option value={NEW_BRIEF_SELECTION}>+ New Brief</option>
+          </>
         )}
       </select>
     </div>
@@ -403,6 +523,7 @@ function Pane({ pane, view }: { pane: PaneId; view: ViewProps }): ReactElement {
         <p data-testid="no-project">The Hub reports no project yet, so there is no baseline to scope a brief from.</p>
       ) : (
         <SpecStudio
+          key={`${projectId}:${briefId ?? NEW_BRIEF_SELECTION}`}
           client={client}
           store={store}
           projectId={projectId}
@@ -420,6 +541,14 @@ function Pane({ pane, view }: { pane: PaneId; view: ViewProps }): ReactElement {
         />
       );
     case "fleet":
-      return <FleetMonitor state={state} {...(now === undefined ? {} : { now })} />;
+      return (
+        <FleetMonitor
+          state={state}
+          warnings={view.warnings}
+          onInjectFeedback={view.onInjectFeedback}
+          onAbortSession={view.onAbortSession}
+          {...(now === undefined ? {} : { now })}
+        />
+      );
   }
 }

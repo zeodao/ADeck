@@ -14,6 +14,7 @@ import type {
   RequirementBrief,
 } from "../../src/api/client";
 import type {
+  AgentSessionResponse,
   BriefSummary,
   CreateBriefRequest,
   IssueWorkerTokenRequest,
@@ -24,6 +25,7 @@ import type {
   RoundResponse,
   SessionResponse,
   TicketResponse,
+  UpdateProjectRequest,
   WorkerTokenSummary,
 } from "../../src/api/hub_rest";
 
@@ -51,6 +53,7 @@ export interface MockHubOptions {
   cards?: AttentionCard[];
   batches?: QuickBatch[];
   acceptanceBundles?: Record<string, AcceptanceBundle | null>;
+  sessions?: AgentSessionResponse[];
 }
 
 const DEFAULT_CSRF = "csrf-playwright-token";
@@ -77,8 +80,10 @@ export class MockHub {
   cards: AttentionCard[];
   batches: QuickBatch[];
   acceptanceBundles: Record<string, AcceptanceBundle | null>;
+  sessions: AgentSessionResponse[];
   readonly requests: RecordedRequest[] = [];
   private nextWorkerSeq = 100;
+  private nextCmdSeq = 1;
 
   private constructor(page: Page, options: MockHubOptions) {
     this.page = page;
@@ -102,6 +107,7 @@ export class MockHub {
     this.cards = [...(options.cards ?? [])];
     this.batches = [...(options.batches ?? [])];
     this.acceptanceBundles = { ...(options.acceptanceBundles ?? {}) };
+    this.sessions = [...(options.sessions ?? [])];
   }
 
   /** Install the SSE shim and `/api/v1/**` route interceptor on `page`. */
@@ -393,6 +399,18 @@ export class MockHub {
       return json(route, 200, { project, briefs });
     }
 
+    if (method === "PATCH" && projectDetailMatch !== null) {
+      const projectId = decodeURIComponent(projectDetailMatch[1] ?? "");
+      const req = body as UpdateProjectRequest;
+      const existing = this.projects.find((p) => p.project_id === projectId);
+      if (existing === undefined) {
+        return json(route, 404, { error: "project_not_found", message: "Project not found" });
+      }
+      const updated: ProjectResponse = { ...existing, worker_id: req.worker_id };
+      this.projects = this.projects.map((p) => (p.project_id === projectId ? updated : p));
+      return json(route, 200, updated);
+    }
+
     const createBriefMatch = /^\/api\/v1\/projects\/([^/]+)\/briefs$/.exec(path);
     if (method === "POST" && createBriefMatch !== null) {
       const projectId = decodeURIComponent(createBriefMatch[1] ?? "");
@@ -405,9 +423,56 @@ export class MockHub {
         fast_track: brief.fast_track,
         stage2_substate: "worker_exploring",
         active_round: 1,
+        stage: "specify",
       };
       this.briefs = [...this.briefs, summary];
       return json(route, 201, { brief: summary });
+    }
+
+    // --- Fleet Monitor sessions ---
+    if (method === "GET" && path === "/api/v1/sessions") {
+      const workerFilter = url.searchParams.get("worker_id");
+      const sessions =
+        workerFilter === null
+          ? this.sessions
+          : this.sessions.filter((s) => s.worker_id === workerFilter);
+      return json(route, 200, { sessions });
+    }
+
+    const sessionFeedbackMatch = /^\/api\/v1\/sessions\/([^/]+)\/feedback$/.exec(path);
+    if (method === "POST" && sessionFeedbackMatch !== null) {
+      const sessionId = decodeURIComponent(sessionFeedbackMatch[1] ?? "");
+      const existing = this.sessions.find((s) => s.session_id === sessionId);
+      if (existing !== undefined && !existing.managed) {
+        return json(route, 409, {
+          error: "unmanaged_session",
+          message: "Cannot inject feedback into an unmanaged session",
+        });
+      }
+      const cmdId = `cmd-${this.nextCmdSeq++}`;
+      return json(route, 200, {
+        session_id: sessionId,
+        worker_id: existing?.worker_id ?? "worker-1",
+        cmd_id: cmdId,
+      });
+    }
+
+    const sessionAbortMatch = /^\/api\/v1\/sessions\/([^/]+)\/abort$/.exec(path);
+    if (method === "POST" && sessionAbortMatch !== null) {
+      const sessionId = decodeURIComponent(sessionAbortMatch[1] ?? "");
+      const existing = this.sessions.find((s) => s.session_id === sessionId);
+      if (existing !== undefined && !existing.managed) {
+        return json(route, 409, {
+          error: "unmanaged_session",
+          message: "Cannot abort an unmanaged session",
+        });
+      }
+      const cmdId = `cmd-${this.nextCmdSeq++}`;
+      return json(route, 200, {
+        session_id: sessionId,
+        worker_id: existing?.worker_id ?? "worker-1",
+        cmd_id: cmdId,
+      });
     }
 
     const bundleMatch = /^\/api\/v1\/briefs\/([^/]+)\/acceptance-bundle$/.exec(path);

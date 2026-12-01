@@ -12,16 +12,24 @@ import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, test } from "vitest";
 
-import { App } from "../src/App";
-import { PanelClient } from "../src/api/client";
+import { App, NEW_BRIEF_SELECTION, targetPaneForCard } from "../src/App";
+import { CSRF_HEADER, PanelClient } from "../src/api/client";
+import {
+  CARD_OPTION_ACCEPT_AND_MERGE,
+  CARD_OPTION_ACCEPT_AND_TAG,
+  CARD_OPTION_RETRY_MCP,
+} from "../src/api/hub_rest";
 import { SseStore } from "../src/api/sse_store";
 import {
   acceptanceBundle,
+  agentSession,
   attentionCard,
   briefDetail,
   briefSummary,
   projectResponse,
+  requirementBrief,
   ticketResponse,
+  wslMountWarning,
 } from "./support/fixtures";
 import { FakeTimers, MockEventSourceFactory, MockHub } from "./support/mock_transport";
 
@@ -32,6 +40,7 @@ const INBOX_PATH = "/api/v1/attention-inbox";
 const PROJECTS_PATH = "/api/v1/projects";
 const PROJECT_PATH = "/api/v1/projects/project-1";
 const BRIEF_PATH = "/api/v1/briefs/brief-1";
+const SESSIONS_PATH = "/api/v1/sessions";
 const TOKENS_PATH = "/api/v1/admin/worker-tokens";
 
 /** A signed-in Hub with one project, one brief and no Worker registered yet. */
@@ -47,6 +56,7 @@ function scriptedHub(): MockHub {
     .reply("GET", PROJECTS_PATH, [projectResponse()])
     .reply("GET", PROJECT_PATH, { project: projectResponse(), briefs: [briefSummary()] })
     .reply("GET", BRIEF_PATH, briefDetail())
+    .reply("GET", SESSIONS_PATH, { sessions: [] })
     .reply("GET", TOKENS_PATH, { workers: [] });
 }
 
@@ -217,8 +227,8 @@ describe("App navigation", () => {
       title: "Stage 4 sign-off: panel/brief-1/integration",
       question: "2 ticket(s) verified: 2 changed file(s), 1 public contract change(s).",
       options: [
-        { option_id: "accept_and_merge", label: "Accept & Merge", description: "merge" },
-        { option_id: "accept_and_tag", label: "Accept & Tag", description: "archive" },
+        { option_id: CARD_OPTION_ACCEPT_AND_MERGE, label: "Accept & Merge", description: "merge" },
+        { option_id: CARD_OPTION_ACCEPT_AND_TAG, label: "Accept & Tag", description: "archive" },
       ],
     });
     const hub = scriptedHub()
@@ -252,5 +262,111 @@ describe("App navigation", () => {
 
     await user.click(screen.getByRole("button", { name: /fleet monitor/i }));
     expect(await screen.findByTestId("pane-fleet")).toHaveTextContent(/no agent session is reporting/i);
+  });
+
+  test("selecting '+ New Brief' in RequirementPicker opens Stage 1 on an existing project and auto-selects Brief #2", async () => {
+    const user = userEvent.setup();
+    const brief2 = briefSummary({
+      brief_id: "brief-2",
+      project_id: "project-1",
+      requirement: requirementBrief({ brief_id: "brief-2", title: "Second requirement" }),
+      stage2_substate: "worker_exploring",
+    });
+    const hub = scriptedHub().reply("GET", "/api/v1/briefs/brief-2", briefDetail({ brief: brief2 }));
+    const { streams } = await renderApp(hub);
+
+    const briefSelect = screen.getByLabelText(/^requirement$/i);
+    expect(briefSelect).toHaveValue("brief-1");
+
+    // Pick "+ New Brief" from the landing Inbox pane: shell switches to Spec Studio in Stage 1 mode.
+    await user.selectOptions(briefSelect, NEW_BRIEF_SELECTION);
+
+    expect(await screen.findByTestId("pane-spec-studio")).toHaveTextContent(
+      /Stage 1 · Requirement brief/i,
+    );
+    expect(briefSelect).toHaveValue(NEW_BRIEF_SELECTION);
+
+    // When Brief #2 is created and streamed via `brief_created`, the picker auto-selects it.
+    streams.latest?.emit("brief_created", { type: "brief_created", data: { brief: brief2 } });
+
+    await waitFor(() => expect(briefSelect).toHaveValue("brief-2"));
+    expect(await screen.findByTestId("pane-spec-studio")).toHaveTextContent(
+      /Stage 2 · Proposal review/i,
+    );
+  });
+
+  test("FleetMonitor receives live workerWarnings and wired Inject Feedback / Abort Session handlers", async () => {
+    const user = userEvent.setup();
+    const hub = scriptedHub()
+      .reply("GET", SESSIONS_PATH, {
+        sessions: [agentSession({ session_id: "sess-live-1", managed: true, state: "running" })],
+      })
+      .reply("POST", "/api/v1/sessions/sess-live-1/feedback", {
+        session_id: "sess-live-1",
+        worker_id: "worker-1",
+        cmd_id: "cmd-fb-1",
+      })
+      .reply("POST", "/api/v1/sessions/sess-live-1/abort", {
+        session_id: "sess-live-1",
+        worker_id: "worker-1",
+        cmd_id: "cmd-ab-1",
+      });
+    const { streams } = await renderApp(hub);
+
+    streams.latest?.emit("worker_warning", {
+      type: "worker_warning",
+      data: { worker_id: "worker-1", warning: wslMountWarning({ repo_path: "/mnt/c/repo" }) },
+    });
+
+    await user.click(screen.getByRole("button", { name: /fleet monitor/i }));
+    expect(await screen.findByTestId("wsl-warning")).toHaveTextContent("/mnt/c/repo");
+
+    const row = await screen.findByTestId("session-sess-live-1");
+    expect(row).toBeTruthy();
+
+    await user.click(screen.getByRole("button", { name: /inject feedback/i }));
+    await user.type(screen.getByLabelText(/feedback for sess-live-1/i), "run cargo test");
+    await user.click(screen.getByRole("button", { name: /send feedback/i }));
+
+    await waitFor(() =>
+      expect(hub.requestsTo("POST", "/api/v1/sessions/sess-live-1/feedback")).toHaveLength(1),
+    );
+    const [fbReq] = hub.requestsTo("POST", "/api/v1/sessions/sess-live-1/feedback");
+    expect(fbReq?.headers[CSRF_HEADER.toLowerCase()]).toBe("csrf-1");
+    expect(fbReq?.body).toEqual({ message: "run cargo test" });
+
+    await user.click(screen.getByRole("button", { name: /abort session/i }));
+    await waitFor(() =>
+      expect(hub.requestsTo("POST", "/api/v1/sessions/sess-live-1/abort")).toHaveLength(1),
+    );
+    const [abReq] = hub.requestsTo("POST", "/api/v1/sessions/sess-live-1/abort");
+    expect(abReq?.headers[CSRF_HEADER.toLowerCase()]).toBe("csrf-1");
+  });
+
+  test("targetPaneForCard routes Stage 2, Stage 3, and Stage 4 (including conflict recovery) cards", () => {
+    expect(targetPaneForCard(attentionCard({ kind: "stage2_spec_gate" }))).toBe("spec-studio");
+    expect(
+      targetPaneForCard(
+        attentionCard({
+          kind: "degraded_recovery",
+          options: [{ option_id: CARD_OPTION_RETRY_MCP, label: "Retry MCP", description: "retry" }],
+        }),
+      ),
+    ).toBe("spec-studio");
+    expect(
+      targetPaneForCard(
+        attentionCard({
+          kind: "degraded_recovery",
+          options: [
+            { option_id: CARD_OPTION_ACCEPT_AND_TAG, label: "Accept & Tag", description: "tag" },
+          ],
+        }),
+      ),
+    ).toBe("pipeline-dag");
+    expect(targetPaneForCard(attentionCard({ kind: "stage3_blocked_question" }))).toBe(
+      "pipeline-dag",
+    );
+    expect(targetPaneForCard(attentionCard({ kind: "tier2_approval_gate" }))).toBe("pipeline-dag");
+    expect(targetPaneForCard(attentionCard({ kind: "stage4_sign_off" }))).toBe("pipeline-dag");
   });
 });

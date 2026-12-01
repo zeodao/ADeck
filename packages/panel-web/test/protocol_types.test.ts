@@ -12,6 +12,8 @@ import { dirname, join, resolve } from "node:path";
 
 import { describe, expect, test } from "vitest";
 
+import * as hubRest from "../src/api/hub_rest";
+
 /** `packages/panel-web` — the package `pnpm --filter panel-web` runs in. */
 const PACKAGE_ROOT = process.cwd();
 
@@ -121,5 +123,21 @@ describe("the protocol types are imported, never redeclared", () => {
     const vendored = sourceFiles(join(PACKAGE_ROOT, "src")).filter((file) => file.endsWith(".d.ts"));
 
     expect(vendored).toEqual([]);
+  });
+
+  test("api/hub_rest.ts re-exports every M1-generated CARD_OPTION_* constant without drift", () => {
+    const generated = readFileSync(GENERATED_PATH, "utf8");
+    const constantPattern = /^export const (CARD_OPTION_[A-Z0-9_]+)\s*=\s*"([^"]+)";$/gm;
+    const expected: Record<string, string> = {};
+    for (let match = constantPattern.exec(generated); match !== null; match = constantPattern.exec(generated)) {
+      const name = match[1];
+      const value = match[2];
+      if (name !== undefined && value !== undefined) expected[name] = value;
+    }
+
+    expect(Object.keys(expected).length).toBeGreaterThanOrEqual(10);
+    for (const [name, value] of Object.entries(expected)) {
+      expect((hubRest as Record<string, unknown>)[name]).toBe(value);
+    }
   });
 });

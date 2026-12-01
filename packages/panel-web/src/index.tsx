@@ -7,6 +7,7 @@
  */
 import { createRoot } from "react-dom/client";
 
+import "./styles.css";
 import { App } from "./App";
 import { PanelClient } from "./api/client";
 import { SseStore } from "./api/sse_store";

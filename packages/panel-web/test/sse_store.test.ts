@@ -16,20 +16,25 @@ import {
   type MockEventSource,
 } from "./support/mock_transport";
 import {
+  agentSession,
   attentionCard,
   briefDetail,
   briefSummary,
   cardWith,
+  comparisonReport,
   projectResponse,
   quickBatch,
+  repoBaselineFacts,
   roundResponse,
   ticketResponse,
+  wslMountWarning,
 } from "./support/fixtures";
 
 const INBOX_PATH = "/api/v1/attention-inbox";
 const PROJECTS_PATH = "/api/v1/projects";
 const PROJECT_PATH = "/api/v1/projects/project-1";
 const BRIEF_PATH = "/api/v1/briefs/brief-1";
+const SESSIONS_PATH = "/api/v1/sessions";
 const STREAM_PATH = "/api/v1/events/stream";
 
 /** A Hub scripted with one Stage 1/Stage 2 project and one brief. */
@@ -49,7 +54,8 @@ function scriptedHub(): MockHub {
       "GET",
       BRIEF_PATH,
       briefDetail({ tickets: [ticketResponse({ status: "ready" })], round: roundResponse() }),
-    );
+    )
+    .reply("GET", SESSIONS_PATH, { sessions: [] });
 }
 
 /** A store wired to `hub` with a scriptable stream and clock. */
@@ -115,7 +121,7 @@ describe("SseStore", () => {
     await live(hub);
 
     const read = hub.requests.filter((request) => request.method === "GET").map((r) => r.path);
-    expect(read).toEqual([INBOX_PATH, PROJECTS_PATH, PROJECT_PATH, BRIEF_PATH]);
+    expect(read).toEqual([INBOX_PATH, PROJECTS_PATH, PROJECT_PATH, BRIEF_PATH, SESSIONS_PATH]);
   });
 
   test("a created card is applied at once and its Quick Batch arrives from the Hub", async () => {
@@ -519,5 +525,370 @@ describe("SseStore", () => {
     expect(selectOpenCards(state()).map((card) => card.card_id)).not.toContain("card-9");
     expect(isOpenCard(resolved)).toBe(false);
     expect(isOpenCard(attentionCard({ status: "open" }))).toBe(true);
+  });
+
+  test("live Stage 1 -> 2 -> 3 -> 4 transitions sync without reconnect or reload", async () => {
+    const hub = new MockHub()
+      .reply("GET", INBOX_PATH, { cards: [], batches: [], generated_at_ms: 1 })
+      .reply("GET", PROJECTS_PATH, [])
+      .reply("GET", SESSIONS_PATH, { sessions: [] });
+
+    const { streams, state } = await live(hub);
+    expect(Object.keys(state().projectsById)).toEqual([]);
+
+    // Stage 1: Worker auto-registers a project and uploads its baseline scan.
+    const proj = projectResponse({
+      project_id: "proj-live",
+      name: "live-repo",
+      baseline_commit_sha: null,
+      baseline_facts: null,
+    });
+    const scannedFacts = repoBaselineFacts({
+      project_id: "proj-live",
+      head_commit_sha: "deadbeef",
+    });
+    const projScanned = {
+      ...proj,
+      baseline_commit_sha: "deadbeef",
+      baseline_facts: scannedFacts,
+    };
+    hub.reply("GET", PROJECTS_PATH, [projScanned]);
+
+    stream(streams).emit("project_synced", { type: "project_synced", data: { project: proj } });
+    expect(state().projectsById["proj-live"]?.name).toBe("live-repo");
+
+    stream(streams).emit("baseline_scanned", {
+      type: "baseline_scanned",
+      data: { project_id: "proj-live", facts: scannedFacts },
+    });
+    await eventually(() =>
+      expect(state().projectsById["proj-live"]?.baseline_commit_sha).toBe("deadbeef"),
+    );
+
+    // Stage 1 -> Stage 2: brief_created refreshes brief detail.
+    const liveBrief = briefSummary({
+      brief_id: "brief-live",
+      project_id: "proj-live",
+      stage2_substate: "worker_exploring",
+      active_round: 1,
+      stage: "specify",
+    });
+    const liveBriefPath = "/api/v1/briefs/brief-live";
+    hub.reply("GET", liveBriefPath, briefDetail({ brief: liveBrief, round: roundResponse({ round: 1 }) }));
+
+    stream(streams).emit("brief_created", { type: "brief_created", data: { brief: liveBrief } });
+    await eventually(() => expect(state().roundsByBriefId["brief-live"]?.round).toBe(1));
+
+    // Stage 2 Round 1 wait_decision + stage2_spec_gate card loads Round 1 ComparisonReport live.
+    const r1Report = comparisonReport({ brief_id: "brief-live", project_id: "proj-live", proposal_round: 1 });
+    hub.reply(
+      "GET",
+      liveBriefPath,
+      briefDetail({
+        brief: { ...liveBrief, stage2_substate: "wait_decision", active_round: 1 },
+        round: roundResponse({ round: 1, comparison_report: r1Report }),
+      }),
+    );
+    const gateR1 = attentionCard({
+      card_id: "card-r1",
+      brief_id: "brief-live",
+      project_id: "proj-live",
+      kind: "stage2_spec_gate",
+      proposal_round: 1,
+    });
+    hub.reply("GET", INBOX_PATH, { cards: [gateR1], batches: [], generated_at_ms: 2 });
+
+    stream(streams).emit("stage2_substate_changed", {
+      type: "stage2_substate_changed",
+      data: {
+        brief_id: "brief-live",
+        project_id: "proj-live",
+        proposal_round: 1,
+        from: "worker_comparing",
+        to: "wait_decision",
+      },
+    });
+    stream(streams).emit("attention_card_created", {
+      type: "attention_card_created",
+      data: { card: gateR1 },
+    });
+    await eventually(() =>
+      expect(state().roundsByBriefId["brief-live"]?.comparison_report?.proposal_round).toBe(1),
+    );
+
+    // Stage 2 Round 2: advancing round immediately clears stale Round 1 report and loads Round 2 report.
+    const r2Report = comparisonReport({
+      brief_id: "brief-live",
+      project_id: "proj-live",
+      proposal_round: 2,
+      head_commit_sha: "cafebabe",
+    });
+    hub.reply(
+      "GET",
+      liveBriefPath,
+      briefDetail({
+        brief: { ...liveBrief, stage2_substate: "worker_exploring", active_round: 2 },
+        round: roundResponse({ round: 2, comparison_report: null }),
+      }),
+    );
+    stream(streams).emit("stage2_substate_changed", {
+      type: "stage2_substate_changed",
+      data: {
+        brief_id: "brief-live",
+        project_id: "proj-live",
+        proposal_round: 2,
+        from: "wait_decision",
+        to: "worker_exploring",
+      },
+    });
+    // Stale Round 1 report is cleared synchronously on round bump.
+    expect(state().roundsByBriefId["brief-live"]?.comparison_report).toBeNull();
+
+    hub.reply(
+      "GET",
+      liveBriefPath,
+      briefDetail({
+        brief: { ...liveBrief, stage2_substate: "wait_decision", active_round: 2 },
+        round: roundResponse({ round: 2, comparison_report: r2Report }),
+      }),
+    );
+    stream(streams).emit("stage2_substate_changed", {
+      type: "stage2_substate_changed",
+      data: {
+        brief_id: "brief-live",
+        project_id: "proj-live",
+        proposal_round: 2,
+        from: "worker_comparing",
+        to: "wait_decision",
+      },
+    });
+    await eventually(() =>
+      expect(state().roundsByBriefId["brief-live"]?.comparison_report?.proposal_round).toBe(2),
+    );
+
+    // Stage 2 -> Stage 3: project_stage_changed(implement) automatically fetches newly frozen TicketSpecs.
+    const t1 = ticketResponse({ ticket_id: "T1", status: "ready", retry_count: 0 });
+    hub.reply(
+      "GET",
+      liveBriefPath,
+      briefDetail({
+        brief: { ...liveBrief, stage2_substate: "spec_frozen", active_round: 2, stage: "implement" },
+        round: roundResponse({ round: 2, comparison_report: r2Report }),
+        tickets: [t1],
+      }),
+    );
+    stream(streams).emit("project_stage_changed", {
+      type: "project_stage_changed",
+      data: { project_id: "proj-live", brief_id: "brief-live", from: "specify", to: "implement" },
+    });
+    await eventually(() =>
+      expect(state().ticketsByBriefId["brief-live"]?.["T1"]?.status).toBe("ready"),
+    );
+    expect(state().briefsById["brief-live"]?.stage).toBe("implement");
+
+    // Stage 3 ticket_status_changed updates both status and retry_count live.
+    stream(streams).emit("ticket_status_changed", {
+      type: "ticket_status_changed",
+      data: {
+        brief_id: "brief-live",
+        ticket_id: "T1",
+        from: "verifying_ticket",
+        to: "running",
+        retry_count: 2,
+      },
+    });
+    expect(state().ticketsByBriefId["brief-live"]?.["T1"]?.status).toBe("running");
+    expect(state().ticketsByBriefId["brief-live"]?.["T1"]?.retry_count).toBe(2);
+
+    // Stage 4: project_stage_changed(accept) + stage4_sign_off card arrive on the same stream.
+    const signOff = attentionCard({
+      card_id: "card-s4",
+      brief_id: "brief-live",
+      project_id: "proj-live",
+      kind: "stage4_sign_off",
+    });
+    hub.reply("GET", INBOX_PATH, { cards: [signOff], batches: [], generated_at_ms: 3 });
+    stream(streams).emit("project_stage_changed", {
+      type: "project_stage_changed",
+      data: { project_id: "proj-live", brief_id: "brief-live", from: "implement", to: "accept" },
+    });
+    stream(streams).emit("attention_card_created", {
+      type: "attention_card_created",
+      data: { card: signOff },
+    });
+
+    expect(state().briefsById["brief-live"]?.stage).toBe("accept");
+    expect(state().attentionCardsById["card-s4"]?.kind).toBe("stage4_sign_off");
+    // Entire Stage 1 -> 4 loop ran on a single live stream with zero reconnects.
+    expect(streams.opened).toBe(1);
+  });
+
+  test("loadSnapshot heals agentFleetById from GET /api/v1/sessions on reconnect and tracks workerWarnings", async () => {
+    const hub = scriptedHub().reply("GET", SESSIONS_PATH, {
+      sessions: [
+        agentSession({ session_id: "sess-alive", managed: true, cwd: "<REPO_ROOT>/worktrees/T1" }),
+        agentSession({ session_id: "sess-phantom", managed: false, cwd: "/tmp/term" }),
+      ],
+    });
+    const { streams, timers, store, state } = await live(hub);
+
+    expect(Object.keys(state().agentFleetById).sort()).toEqual(["sess-alive", "sess-phantom"]);
+    expect(state().agentFleetById["sess-alive"]?.cwd).toBe("<REPO_ROOT>/worktrees/T1");
+
+    // Receive a worker_warning frame (and verify duplicate frames for same worker/code/path replace in place).
+    const warning = wslMountWarning({ repo_path: "/mnt/c/work/panel" });
+    stream(streams).emit("worker_warning", {
+      type: "worker_warning",
+      data: { worker_id: "worker-1", warning },
+    });
+    stream(streams).emit("worker_warning", {
+      type: "worker_warning",
+      data: { worker_id: "worker-1", warning: { ...warning, detected_at_ms: 9_999 } },
+    });
+    expect(state().workerWarnings).toHaveLength(1);
+    expect(state().workerWarnings[0]?.worker_id).toBe("worker-1");
+    expect(state().workerWarnings[0]?.detected_at_ms).toBe(9_999);
+
+    // While offline, sess-phantom ends (so session_ended is missed). Reconnect heals from GET /api/v1/sessions.
+    hub.reply("GET", SESSIONS_PATH, {
+      sessions: [agentSession({ session_id: "sess-alive", managed: true })],
+    });
+    stream(streams).fail();
+    await timers.runNext();
+    await eventually(() => expect(store.getState().connection).toBe("live"));
+
+    expect(Object.keys(state().agentFleetById)).toEqual(["sess-alive"]);
+  });
+
+  test("an onerror firing mid-loadSnapshot never leaves connection live on a closed socket (P1-11)", async () => {
+    const hub = scriptedHub();
+    let releaseInbox: (() => void) | undefined;
+    let firstInboxCall = true;
+    hub.route("GET", INBOX_PATH, async () => {
+      if (firstInboxCall) {
+        firstInboxCall = false;
+        await new Promise<void>((resolve) => {
+          releaseInbox = resolve;
+        });
+      }
+      return { body: { cards: [cardWith("card-1")], batches: [], generated_at_ms: 10 } };
+    });
+
+    const { store, streams, timers } = wired(hub);
+    const connecting = store.connect();
+    await Promise.resolve();
+
+    const firstSource = stream(streams);
+    // Socket fails while the snapshot is still in flight.
+    firstSource.fail();
+    expect(firstSource.closed).toBe(true);
+    expect(store.getState().connection).toBe("reconnecting");
+    expect(timers.scheduled).toHaveLength(1);
+
+    // The stale snapshot now resolves; establish() must NOT overwrite reconnecting with live!
+    releaseInbox?.();
+    await connecting;
+    expect(store.getState().connection).toBe("reconnecting");
+    expect(firstSource.closed).toBe(true);
+
+    // The scheduled retry timer opens a second socket and heals cleanly to live.
+    await timers.runNext();
+    await eventually(() => expect(store.getState().connection).toBe("live"));
+    expect(streams.opened).toBe(2);
+    expect(stream(streams).closed).toBe(false);
+  });
+
+  test("disconnect wipes all in-memory state and ignores in-flight refreshes that resolve afterward (P1-11)", async () => {
+    const hub = scriptedHub().reply("GET", SESSIONS_PATH, {
+      sessions: [agentSession({ session_id: "sess-1" })],
+    });
+    const { store, streams, state } = await live(hub);
+
+    stream(streams).emit("worker_warning", {
+      type: "worker_warning",
+      data: { worker_id: "worker-1", warning: wslMountWarning() },
+    });
+    expect(Object.keys(state().attentionCardsById).length).toBeGreaterThan(0);
+    expect(Object.keys(state().projectsById).length).toBeGreaterThan(0);
+    expect(Object.keys(state().briefsById).length).toBeGreaterThan(0);
+    expect(Object.keys(state().roundsByBriefId).length).toBeGreaterThan(0);
+    expect(Object.keys(state().ticketsByBriefId).length).toBeGreaterThan(0);
+    expect(Object.keys(state().agentFleetById).length).toBeGreaterThan(0);
+    expect(state().workerWarnings).toHaveLength(1);
+
+    // Gate in-flight inbox, brief, and project refreshes before disconnecting.
+    let releaseInbox: (() => void) | undefined;
+    let releaseBrief: (() => void) | undefined;
+    let releaseProjects: (() => void) | undefined;
+    hub.route("GET", INBOX_PATH, async () => {
+      await new Promise<void>((resolve) => {
+        releaseInbox = resolve;
+      });
+      return { body: { cards: [cardWith("leaked-card")], batches: [], generated_at_ms: 99 } };
+    });
+    hub.route("GET", BRIEF_PATH, async () => {
+      await new Promise<void>((resolve) => {
+        releaseBrief = resolve;
+      });
+      return {
+        body: briefDetail({
+          brief: briefSummary({ brief_id: "brief-1", active_round: 2 }),
+          round: roundResponse({ round: 2 }),
+          tickets: [ticketResponse({ ticket_id: "leaked-ticket" })],
+        }),
+      };
+    });
+    hub.route("GET", PROJECTS_PATH, async () => {
+      await new Promise<void>((resolve) => {
+        releaseProjects = resolve;
+      });
+      return { body: [projectResponse({ project_id: "leaked-project" })] };
+    });
+
+    stream(streams).emit("attention_card_created", {
+      type: "attention_card_created",
+      data: { card: cardWith("card-99") },
+    });
+    stream(streams).emit("stage2_substate_changed", {
+      type: "stage2_substate_changed",
+      data: {
+        brief_id: "brief-1",
+        project_id: "project-1",
+        proposal_round: 2,
+        from: "worker_exploring",
+        to: "wait_decision",
+      },
+    });
+    stream(streams).emit("project_synced", {
+      type: "project_synced",
+      data: { project: projectResponse() },
+    });
+
+    // Disconnect wipes every map immediately.
+    store.disconnect();
+    expect(state().connection).toBe("idle");
+    expect(state().snapshotAtMs).toBeNull();
+    expect(state().attentionCardsById).toEqual({});
+    expect(state().quickBatches).toEqual([]);
+    expect(state().projectsById).toEqual({});
+    expect(state().briefsById).toEqual({});
+    expect(state().roundsByBriefId).toEqual({});
+    expect(state().ticketsByBriefId).toEqual({});
+    expect(state().agentFleetById).toEqual({});
+    expect(state().workerWarnings).toEqual([]);
+
+    // In-flight refreshes resolve after logout and must all be discarded.
+    releaseInbox?.();
+    releaseBrief?.();
+    releaseProjects?.();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    expect(state().attentionCardsById).toEqual({});
+    expect(state().projectsById).toEqual({});
+    expect(state().briefsById).toEqual({});
+    expect(state().roundsByBriefId).toEqual({});
+    expect(state().ticketsByBriefId).toEqual({});
+    expect(state().agentFleetById).toEqual({});
+    expect(state().workerWarnings).toEqual([]);
   });
 });

@@ -8,6 +8,7 @@ import {
   projectResponse,
   ticketResponse,
   ticketSpec,
+  wslMountWarning,
 } from "../test/support/fixtures";
 import { MockHub } from "./support/mock_hub";
 
@@ -136,7 +137,14 @@ test.describe("Agent Fleet Monitor", () => {
     await page.getByRole("button", { name: "Fleet Monitor" }).click();
 
     await expect(page.getByText("No agent session is reporting.")).toBeVisible();
-    await expect(page.getByTestId("fleet-actions-unavailable")).toBeVisible();
+    await expect(page.getByTestId("fleet-actions-unavailable")).toBeHidden();
+
+    // Emit a WSL 9P warning frame and confirm the banner appears live.
+    await hub.emit("worker_warning", {
+      worker_id: "worker-1",
+      warning: wslMountWarning({ repo_path: "/mnt/c/work/panel" }),
+    });
+    await expect(page.getByTestId("wsl-warning")).toContainText("/mnt/c/work/panel");
 
     // Emit managed and unmanaged heartbeats.
     const now = Date.now();
@@ -163,8 +171,22 @@ test.describe("Agent Fleet Monitor", () => {
     await expect(managedRow).toBeVisible();
     await expect(managedRow.getByTestId("session-tag")).toHaveText("Managed · Worktree T1");
     await expect(managedRow.getByTestId("session-binding")).toHaveText("Ticket T1");
-    await expect(managedRow.getByRole("button", { name: "Inject Feedback" })).toBeDisabled();
-    await expect(managedRow.getByRole("button", { name: "Abort Session" })).toBeDisabled();
+    await expect(managedRow.getByRole("button", { name: "Inject Feedback" })).toBeEnabled();
+    await expect(managedRow.getByRole("button", { name: "Abort Session" })).toBeEnabled();
+
+    // Inject Feedback and Abort Session post with CSRF token to the Hub session routes.
+    await managedRow.getByRole("button", { name: "Inject Feedback" }).click();
+    await managedRow.getByLabel("Feedback for sess-managed-1").fill("Check edge cases");
+    await managedRow.getByRole("button", { name: "Send feedback" }).click();
+    await expect.poll(() => hub.recorded("POST", "/api/v1/sessions/sess-managed-1/feedback").length).toBe(1);
+    const fbReq = hub.recorded("POST", "/api/v1/sessions/sess-managed-1/feedback")[0];
+    expect(fbReq?.csrfHeader).toBe("csrf-playwright-token");
+    expect(fbReq?.body).toEqual({ message: "Check edge cases" });
+
+    await managedRow.getByRole("button", { name: "Abort Session" }).click();
+    await expect.poll(() => hub.recorded("POST", "/api/v1/sessions/sess-managed-1/abort").length).toBe(1);
+    const abortReq = hub.recorded("POST", "/api/v1/sessions/sess-managed-1/abort")[0];
+    expect(abortReq?.csrfHeader).toBe("csrf-playwright-token");
 
     const unmanagedRow = page.getByTestId("session-sess-unmanaged-1");
     await expect(unmanagedRow).toBeVisible();
@@ -176,8 +198,7 @@ test.describe("Agent Fleet Monitor", () => {
       event: {
         session_id: "sess-managed-1",
         managed: true,
-        ended_at_ms: Date.now(),
-        exit_reason: "completed",
+        final_state: "completed",
       },
     });
     await expect(managedRow).toBeHidden();

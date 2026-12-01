@@ -16,20 +16,10 @@
  *
  * # What this module refuses to invent
  *
- * The Hub emits the eight frames below and nothing else. `docs/specs/m5-panel-web.md` §"Centralized
- * SSE Store" names two more, `acceptance_bundle_ready` and `worker_warning`, and neither has a
- * `HubEvent` variant — but they are not in the same state:
- *
- * * The **`AcceptanceBundle`** has a channel, just not this one. The Hub persists it in
- *   `briefs.acceptance_bundle_json` when it opens the sign-off card, and the console reads it over
- *   REST (`GET /api/v1/briefs/{brief_id}/acceptance-bundle`, `api/client.ts`) while that card is on
- *   screen — see `docs/adr/0008-the-console-reads-persisted-stage-3-4-facts.md` §1.
- * * The **WSL `/mnt/*` warning** still has no channel at all: it exists only as a Worker-local struct
- *   and a daemon log line, so `FleetMonitor` renders no banner rather than a fabricated one
- *   (ADR 0008 §3).
- *
- * Guessing a frame shape here would make the console disagree with the Hub, so both stay absent;
- * the difference is only that the bundle is reachable by another route and the warning is not.
+ * The Hub persists the Stage 4 `AcceptanceBundle` in `briefs.acceptance_bundle_json` when it opens
+ * the sign-off card, and the console reads it over REST
+ * (`GET /api/v1/briefs/{brief_id}/acceptance-bundle`, `api/client.ts`) while that card is on screen
+ * (ADR 0008 §1), so `acceptance_bundle_ready` stays absent rather than guessed at.
  *
  * Frame names the spec spells differently are accepted as [`EVENT_ALIASES`], so a reader of the spec
  * still finds them; a frame naming nothing the Hub emits is ignored, never guessed at.
@@ -41,10 +31,12 @@ import type {
   AttentionCard,
   AttentionKind,
   AttentionResolution,
+  RepoBaselineFacts,
   SessionEndedEvent,
   Stage2SubState,
   TicketStatus,
   WorkflowStage,
+  WslMountWarningEvent,
 } from "../../../../schemas/typescript/panel-protocol";
 import type {
   BriefSummary,
@@ -54,6 +46,11 @@ import type {
   TicketResponse,
 } from "./hub_rest";
 import { isRecord } from "../lib/record";
+
+/** A Worker-reported environment warning, retaining its originating `worker_id` (ADR-0008 §3). */
+export interface WorkerWarningEntry extends WslMountWarningEvent {
+  worker_id: string;
+}
 
 /**
  * A validator and type declaration in one: it checks the fields the reducer dereferences and returns
@@ -130,6 +127,7 @@ const FRAMES = {
     ticket_id: string;
     from: TicketStatus;
     to: TicketStatus;
+    retry_count?: number;
   }>((data) => {
     if (
       typeof data["brief_id"] !== "string" ||
@@ -138,25 +136,69 @@ const FRAMES = {
     ) {
       return null;
     }
-    return {
+    const base = {
       brief_id: data["brief_id"],
       ticket_id: data["ticket_id"],
       from: data["from"] as TicketStatus,
       to: data["to"] as TicketStatus,
     };
+    return typeof data["retry_count"] === "number"
+      ? { ...base, retry_count: data["retry_count"] }
+      : base;
   }),
-  /** A project advanced to another macro stage. */
+  /** A project or brief advanced to another macro stage. */
   project_stage_changed: frame<{
     project_id: string;
+    brief_id?: string;
     from: WorkflowStage;
     to: WorkflowStage;
   }>((data) => {
     if (typeof data["project_id"] !== "string" || typeof data["to"] !== "string") return null;
-    return {
+    const base = {
       project_id: data["project_id"],
       from: data["from"] as WorkflowStage,
       to: data["to"] as WorkflowStage,
     };
+    return typeof data["brief_id"] === "string" ? { ...base, brief_id: data["brief_id"] } : base;
+  }),
+  /** A project was manually created through the Web console. */
+  project_created: frame<{ project: ProjectResponse }>((data) => {
+    const project = data["project"];
+    if (!isRecord(project) || typeof project["project_id"] !== "string") return null;
+    return { project: project as unknown as ProjectResponse };
+  }),
+  /** A Worker synchronized or rebound a project definition. */
+  project_synced: frame<{ project: ProjectResponse }>((data) => {
+    const project = data["project"];
+    if (!isRecord(project) || typeof project["project_id"] !== "string") return null;
+    return { project: project as unknown as ProjectResponse };
+  }),
+  /** A project's Stage 1 repository baseline was scanned by its Worker. */
+  baseline_scanned: frame<{ project_id: string; facts: RepoBaselineFacts }>((data) => {
+    const facts = data["facts"];
+    if (
+      typeof data["project_id"] !== "string" ||
+      !isRecord(facts) ||
+      typeof facts["head_commit_sha"] !== "string"
+    ) {
+      return null;
+    }
+    return {
+      project_id: data["project_id"],
+      facts: facts as unknown as RepoBaselineFacts,
+    };
+  }),
+  /** A Stage 1 `RequirementBrief` was frozen and entered Stage 2. */
+  brief_created: frame<{ brief: BriefSummary }>((data) => {
+    const brief = data["brief"];
+    if (
+      !isRecord(brief) ||
+      typeof brief["brief_id"] !== "string" ||
+      typeof brief["project_id"] !== "string"
+    ) {
+      return null;
+    }
+    return { brief: brief as unknown as BriefSummary };
   }),
   /** An agent session heartbeat, managed or unmanaged. */
   agent_telemetry: frame<{ heartbeat: AgentHeartbeatEvent }>((data) => {
@@ -169,6 +211,22 @@ const FRAMES = {
     const event = data["event"];
     if (!isRecord(event) || typeof event["session_id"] !== "string") return null;
     return { event: event as unknown as SessionEndedEvent };
+  }),
+  /** A Worker reported an environment warning (e.g. WSL `/mnt/<drive>` 9P mount, ADR-0008 §3). */
+  worker_warning: frame<{ worker_id: string; warning: WslMountWarningEvent }>((data) => {
+    const warning = data["warning"];
+    if (
+      typeof data["worker_id"] !== "string" ||
+      !isRecord(warning) ||
+      typeof warning["code"] !== "string" ||
+      typeof warning["repo_path"] !== "string"
+    ) {
+      return null;
+    }
+    return {
+      worker_id: data["worker_id"],
+      warning: warning as unknown as WslMountWarningEvent,
+    };
   }),
 };
 
@@ -217,6 +275,8 @@ export interface PanelData {
   ticketsByBriefId: Record<string, Record<string, TicketResponse>>;
   /** The agent fleet: managed worktree sessions and unmanaged terminal sessions alike. */
   agentFleetById: Record<string, AgentHeartbeatEvent>;
+  /** Worker-reported environment warnings (e.g. WSL `/mnt/<drive>` 9P mounts). */
+  workerWarnings: WorkerWarningEntry[];
 }
 
 /** A console with no Hub state yet. */
@@ -230,6 +290,7 @@ export function emptyPanelData(): PanelData {
     roundsByBriefId: {},
     ticketsByBriefId: {},
     agentFleetById: {},
+    workerWarnings: [],
   };
 }
 
@@ -240,6 +301,41 @@ export function changesQuickBatches(event: HubEvent): boolean {
     event.type === "attention_card_resolved" ||
     event.type === "attention_card_superseded"
   );
+}
+
+/**
+ * Whether `event` changes the project list or a project's Stage 1 baseline, so the store should
+ * re-read `GET /api/v1/projects`.
+ */
+export function refreshesProjects(event: HubEvent): boolean {
+  return (
+    event.type === "baseline_scanned" ||
+    event.type === "project_synced" ||
+    event.type === "project_created"
+  );
+}
+
+/**
+ * Which brief details (`GET /api/v1/briefs/{brief_id}`) `event` requires re-reading so
+ * `ComparisonReport` updates (including Round 2+) and newly frozen `TicketSpec`s land live.
+ */
+export function briefIdsToRefresh(event: HubEvent, data: PanelData): string[] {
+  switch (event.type) {
+    case "stage2_substate_changed":
+      return [event.data.brief_id];
+    case "brief_created":
+      return [event.data.brief.brief_id];
+    case "attention_card_created":
+      return event.data.card.kind === "stage2_spec_gate" ? [event.data.card.brief_id] : [];
+    case "project_stage_changed":
+      if (event.data.to !== "implement") return [];
+      if (event.data.brief_id !== undefined) return [event.data.brief_id];
+      return Object.values(data.briefsById)
+        .filter((brief) => brief.project_id === event.data.project_id)
+        .map((brief) => brief.brief_id);
+    default:
+      return [];
+  }
 }
 
 /**
@@ -267,6 +363,12 @@ export function applyEvent(data: PanelData, event: HubEvent): PanelData {
       const brief = data.briefsById[event.data.brief_id];
       if (brief === undefined) return data;
       const round = data.roundsByBriefId[event.data.brief_id];
+      const nextRound =
+        round === undefined
+          ? undefined
+          : round.round !== event.data.proposal_round
+            ? { ...round, round: event.data.proposal_round, comparison_report: null }
+            : round;
       return {
         ...data,
         briefsById: {
@@ -277,13 +379,14 @@ export function applyEvent(data: PanelData, event: HubEvent): PanelData {
             active_round: event.data.proposal_round,
           },
         },
-        // Keep the round's number with its report, so the Spec Studio reads one round, not a mix.
+        // Keep the round's number aligned with its report, clearing any prior round's stale report
+        // until the live brief refresh returns the new round's detail.
         roundsByBriefId:
-          round === undefined
+          nextRound === undefined
             ? data.roundsByBriefId
             : {
                 ...data.roundsByBriefId,
-                [brief.brief_id]: { ...round, round: event.data.proposal_round },
+                [brief.brief_id]: nextRound,
               },
       };
     }
@@ -291,26 +394,72 @@ export function applyEvent(data: PanelData, event: HubEvent): PanelData {
       const tickets = data.ticketsByBriefId[event.data.brief_id];
       const ticket = tickets?.[event.data.ticket_id];
       if (tickets === undefined || ticket === undefined) return data;
+      const updatedTicket: TicketResponse =
+        event.data.retry_count === undefined
+          ? { ...ticket, status: event.data.to }
+          : { ...ticket, status: event.data.to, retry_count: event.data.retry_count };
       return {
         ...data,
         ticketsByBriefId: {
           ...data.ticketsByBriefId,
           [event.data.brief_id]: {
             ...tickets,
-            [event.data.ticket_id]: { ...ticket, status: event.data.to },
+            [event.data.ticket_id]: updatedTicket,
           },
         },
       };
     }
     case "project_stage_changed": {
       const project = data.projectsById[event.data.project_id];
+      const brief =
+        event.data.brief_id === undefined ? undefined : data.briefsById[event.data.brief_id];
+      if (project === undefined && brief === undefined) return data;
+      return {
+        ...data,
+        projectsById:
+          project === undefined
+            ? data.projectsById
+            : {
+                ...data.projectsById,
+                [project.project_id]: { ...project, current_stage: event.data.to },
+              },
+        briefsById:
+          brief === undefined
+            ? data.briefsById
+            : {
+                ...data.briefsById,
+                [brief.brief_id]: { ...brief, stage: event.data.to },
+              },
+      };
+    }
+    case "project_created":
+    case "project_synced": {
+      const project = event.data.project;
+      return {
+        ...data,
+        projectsById: { ...data.projectsById, [project.project_id]: project },
+      };
+    }
+    case "baseline_scanned": {
+      const project = data.projectsById[event.data.project_id];
       if (project === undefined) return data;
       return {
         ...data,
         projectsById: {
           ...data.projectsById,
-          [project.project_id]: { ...project, current_stage: event.data.to },
+          [project.project_id]: {
+            ...project,
+            baseline_commit_sha: event.data.facts.head_commit_sha,
+            baseline_facts: event.data.facts,
+          },
         },
+      };
+    }
+    case "brief_created": {
+      const brief = event.data.brief;
+      return {
+        ...data,
+        briefsById: { ...data.briefsById, [brief.brief_id]: brief },
       };
     }
     case "agent_telemetry": {
@@ -326,6 +475,26 @@ export function applyEvent(data: PanelData, event: HubEvent): PanelData {
       const fleet = { ...data.agentFleetById };
       delete fleet[sessionId];
       return { ...data, agentFleetById: fleet };
+    }
+    case "worker_warning": {
+      const entry: WorkerWarningEntry = {
+        ...event.data.warning,
+        worker_id: event.data.worker_id,
+      };
+      const existingIndex = data.workerWarnings.findIndex(
+        (item) =>
+          item.worker_id === entry.worker_id &&
+          item.code === entry.code &&
+          item.repo_path === entry.repo_path,
+      );
+      const nextWarnings =
+        existingIndex === -1
+          ? [...data.workerWarnings, entry]
+          : data.workerWarnings.map((item, idx) => (idx === existingIndex ? entry : item));
+      return {
+        ...data,
+        workerWarnings: nextWarnings,
+      };
     }
   }
 }

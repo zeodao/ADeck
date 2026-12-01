@@ -18,6 +18,7 @@ const SESSION_PATH = "/api/v1/auth/session";
 const LOGOUT_PATH = "/api/v1/auth/logout";
 const INBOX_PATH = "/api/v1/attention-inbox";
 const PROJECTS_PATH = "/api/v1/projects";
+const SESSIONS_PATH = "/api/v1/sessions";
 const TOKENS_PATH = "/api/v1/admin/worker-tokens";
 
 const SESSION = {
@@ -33,6 +34,7 @@ function scriptedHub(): MockHub {
     .reply("GET", SESSION_PATH, SESSION)
     .reply("GET", INBOX_PATH, { cards: [], batches: [], generated_at_ms: 1 })
     .reply("GET", PROJECTS_PATH, [])
+    .reply("GET", SESSIONS_PATH, { sessions: [] })
     .reply("GET", TOKENS_PATH, { workers: [] })
     .reply("POST", LOGOUT_PATH, { status: "logged_out" });
 }
@@ -124,8 +126,13 @@ describe("App", () => {
     const [request] = hub.requestsTo("POST", LOGOUT_PATH);
     expect(request?.headers[CSRF_HEADER.toLowerCase()]).toBe("csrf-1");
     expect(request?.credentials).toBe("same-origin");
-    // The stream that belonged to the session is closed with it.
+    // The stream that belonged to the session is closed and all in-memory maps are wiped.
     expect(store.getState().connection).toBe("idle");
+    expect(store.getState().attentionCardsById).toEqual({});
+    expect(store.getState().projectsById).toEqual({});
+    expect(store.getState().briefsById).toEqual({});
+    expect(store.getState().agentFleetById).toEqual({});
+    expect(store.getState().workerWarnings).toEqual([]);
     expect(streams.latest?.closed).toBe(true);
   });
 

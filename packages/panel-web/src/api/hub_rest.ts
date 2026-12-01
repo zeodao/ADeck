@@ -19,6 +19,7 @@
  */
 import type {
   AcceptanceBundle,
+  AgentRunState,
   AttentionCard,
   AttentionKind,
   ComparisonReport,
@@ -31,6 +32,24 @@ import type {
   TicketSpec,
   TicketStatus,
   WorkflowStage,
+} from "../../../../schemas/typescript/panel-protocol";
+
+/**
+ * M1-generated `AttentionCard` wire option constants (`panel_protocol::CARD_OPTION_CONSTANTS`,
+ * ADR-0008 §7). Re-exported here so `App.tsx` and views consume the Rust-generated vocabulary
+ * directly instead of redeclaring raw option strings.
+ */
+export {
+  CARD_OPTION_ACCEPT_AND_MERGE,
+  CARD_OPTION_ACCEPT_AND_TAG,
+  CARD_OPTION_APPROVE_AND_FREEZE,
+  CARD_OPTION_DEGRADE_TO_SINGLE_PROPOSAL,
+  CARD_OPTION_REFINE_MCP_SOLUTION,
+  CARD_OPTION_REJECT_AND_RE_EXPLORE,
+  CARD_OPTION_RETRY_MCP,
+  CARD_OPTION_RETRY_STAGE2_SESSION,
+  CARD_OPTION_TIER2_APPROVE,
+  CARD_OPTION_TIER2_DENY,
 } from "../../../../schemas/typescript/panel-protocol";
 
 /**
@@ -73,6 +92,8 @@ export interface BriefSummary {
   stage2_substate: Stage2SubState;
   /** The 1-based round in flight. */
   active_round: number;
+  /** The macro `WorkflowStage` this brief owns (ADR-0011). */
+  stage?: WorkflowStage;
 }
 
 /** `GET /api/v1/projects/{project_id}`: one project plus the briefs frozen against it. */
@@ -129,6 +150,44 @@ export interface AcceptanceBundleResponse {
 export interface CreateProjectRequest {
   name: string;
   worker_id?: string | null;
+}
+
+/** `PATCH /api/v1/projects/{project_id}` request body: rebind a project to another live Worker. */
+export interface UpdateProjectRequest {
+  worker_id: string;
+}
+
+/** One live agent session from `GET /api/v1/sessions` (ADR-0008 §4). */
+export interface AgentSessionResponse {
+  session_id: string;
+  worker_id: string;
+  managed: boolean;
+  state: AgentRunState;
+  active_tool: string | null;
+  cwd: string | null;
+  reported_at_ms: number;
+}
+
+/** `GET /api/v1/sessions` reply: live fleet snapshot. */
+export interface SessionListResponse {
+  sessions: AgentSessionResponse[];
+}
+
+/** `POST /api/v1/sessions/{session_id}/abort` request body. */
+export interface AbortSessionRequest {
+  reason?: string | null;
+}
+
+/** `POST /api/v1/sessions/{session_id}/feedback` request body (D-H8). */
+export interface InjectFeedbackRequest {
+  message: string;
+}
+
+/** Reply for `POST /api/v1/sessions/{session_id}/abort` and `/feedback`. */
+export interface SessionActionReply {
+  session_id: string;
+  worker_id: string;
+  cmd_id: string;
 }
 
 /** `POST /api/v1/projects/{project_id}/briefs` request body. */

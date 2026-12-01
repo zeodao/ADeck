@@ -22,8 +22,10 @@ import type {
   TicketDraftItem,
   TicketSpec,
   TicketStatus,
+  WslMountWarningEvent,
 } from "../../../../schemas/typescript/panel-protocol";
 import type {
+  AgentSessionResponse,
   BriefDetailResponse,
   BriefSummary,
   ProjectResponse,
@@ -100,6 +102,7 @@ export function briefSummary(overrides: Partial<BriefSummary> = {}): BriefSummar
     fast_track: false,
     stage2_substate: "worker_exploring",
     active_round: 1,
+    stage: "specify",
     ...overrides,
   };
 }
@@ -249,6 +252,37 @@ export function agentHeartbeat(overrides: Partial<AgentHeartbeatEvent> = {}): Ag
     reported_at_ms: 5_000,
     session_id: "session-1",
     state: "running",
+    ...overrides,
+  };
+}
+
+/** One row from `GET /api/v1/sessions`. */
+export function agentSession(overrides: Partial<AgentSessionResponse> = {}): AgentSessionResponse {
+  return {
+    session_id: "session-1",
+    worker_id: "worker-1",
+    managed: true,
+    state: "running",
+    active_tool: "read",
+    cwd: "<REPO_ROOT>",
+    reported_at_ms: 5_000,
+    ...overrides,
+  };
+}
+
+/** A `WslMountWarningEvent`, as a Worker emits on a `/mnt/<drive>` repository. */
+export function wslMountWarning(
+  overrides: Partial<WslMountWarningEvent> = {},
+): WslMountWarningEvent {
+  return {
+    code: "wsl_mnt_9p_path",
+    detected_at_ms: 5_000,
+    drive_letter: "c",
+    message: "Repository is on a Windows 9P mount.",
+    mount_root: "/mnt/c",
+    remediation: "Clone the repository under the Linux filesystem (e.g. ~/src).",
+    repo_path: "/mnt/c/work/panel",
+    wsl_kernel: true,
     ...overrides,
   };
 }

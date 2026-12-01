@@ -243,4 +243,76 @@ describe("PanelClient", () => {
       new PanelClient({ fetch: new MockHub().fetch, baseUrl: "https://panel.example" }).eventStreamUrl(),
     ).toBe("https://panel.example/api/v1/events/stream");
   });
+
+  test("listSessions reads GET /api/v1/sessions with optional worker_id filter and no CSRF header", async () => {
+    const session = {
+      session_id: "sess-1",
+      worker_id: "worker-1",
+      managed: true,
+      state: "running",
+      active_tool: "bash",
+      cwd: "<REPO_ROOT>",
+      reported_at_ms: 42,
+    };
+    const hub = new MockHub()
+      .reply("GET", "/api/v1/sessions", { sessions: [session] })
+      .reply("GET", "/api/v1/sessions?worker_id=worker%2F1", { sessions: [session] });
+    const client = signedInClient(hub);
+
+    const all = await client.listSessions();
+    expect(all.sessions).toEqual([session]);
+    expect(hub.requestsTo("GET", "/api/v1/sessions")[0]?.headers[CSRF_HEADER.toLowerCase()]).toBeUndefined();
+
+    const filtered = await client.listSessions("worker/1");
+    expect(filtered.sessions).toEqual([session]);
+    expect(hub.requestsTo("GET", "/api/v1/sessions?worker_id=worker%2F1")).toHaveLength(1);
+  });
+
+  test("abortSession and injectSessionFeedback POST with CSRF token and path-encoded session id", async () => {
+    const hub = new MockHub()
+      .reply("POST", "/api/v1/sessions/sess%2F1/feedback", {
+        session_id: "sess/1",
+        worker_id: "worker-1",
+        cmd_id: "cmd-fb-1",
+      })
+      .reply("POST", "/api/v1/sessions/sess%2F1/abort", {
+        session_id: "sess/1",
+        worker_id: "worker-1",
+        cmd_id: "cmd-ab-1",
+      });
+    const client = signedInClient(hub);
+
+    const fb = await client.injectSessionFeedback("sess/1", "focus on unit tests");
+    expect(fb).toEqual({ session_id: "sess/1", worker_id: "worker-1", cmd_id: "cmd-fb-1" });
+    const [fbReq] = hub.requestsTo("POST", "/api/v1/sessions/sess%2F1/feedback");
+    expect(fbReq?.headers[CSRF_HEADER.toLowerCase()]).toBe("csrf-from-login");
+    expect(fbReq?.credentials).toBe("same-origin");
+    expect(fbReq?.body).toEqual({ message: "focus on unit tests" });
+
+    const ab = await client.abortSession("sess/1", "operator requested");
+    expect(ab).toEqual({ session_id: "sess/1", worker_id: "worker-1", cmd_id: "cmd-ab-1" });
+    const [abReq] = hub.requestsTo("POST", "/api/v1/sessions/sess%2F1/abort");
+    expect(abReq?.headers[CSRF_HEADER.toLowerCase()]).toBe("csrf-from-login");
+    expect(abReq?.body).toEqual({ reason: "operator requested" });
+  });
+
+  test("rebindProjectWorker PATCHes /api/v1/projects/{project_id} with CSRF token", async () => {
+    const hub = new MockHub().reply("PATCH", "/api/v1/projects/proj%2F1", {
+      project_id: "proj/1",
+      name: "panel",
+      worker_id: "worker-2",
+      current_stage: "discuss",
+      baseline_commit_sha: null,
+      baseline_facts: null,
+    });
+    const client = signedInClient(hub);
+
+    const updated = await client.rebindProjectWorker("proj/1", "worker-2");
+
+    expect(updated.worker_id).toBe("worker-2");
+    const [req] = hub.requestsTo("PATCH", "/api/v1/projects/proj%2F1");
+    expect(req?.headers[CSRF_HEADER.toLowerCase()]).toBe("csrf-from-login");
+    expect(req?.credentials).toBe("same-origin");
+    expect(req?.body).toEqual({ worker_id: "worker-2" });
+  });
 });

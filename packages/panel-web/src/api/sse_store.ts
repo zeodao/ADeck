@@ -6,52 +6,32 @@
  * `panel-hub` publishes *deltas* (`docs/specs/m5-panel-web.md` §"Centralized SSE Store"): a card was
  * created, a ticket moved to `MergingIntegration`, an agent heartbeat arrived. The console keeps
  * those in the normalized maps that section names — `attentionCardsById`, `projectsById`,
- * `briefsById`, `ticketsByBriefId` and `agentFleetById` — so an update is a map write and the views
- * re-read one record instead of re-fetching a page. `roundsByBriefId` holds the Stage 2 round
- * (`round` number, head commit, `comparison_report`) that the Spec Studio reads.
+ * `briefsById`, `ticketsByBriefId`, `agentFleetById` and `workerWarnings` — so an update is a map
+ * write and the views re-read one record instead of re-fetching a page. `roundsByBriefId` holds the
+ * Stage 2 round (`round` number, head commit, `comparison_report`) that the Spec Studio reads.
  *
- * # The one gap deltas cannot close, and how it is closed
+ * # Snapshot healing and live Stage 1 → 4 sync
  *
  * A browser's `EventSource` can drop a socket at any time, and the Hub drops frames for a subscriber
- * that has gone away rather than stalling a writer (`web_api::event_stream`). So the store re-reads
- * everything the Hub can be asked for on every (re)connect: `GET /api/v1/attention-inbox`,
- * `GET /api/v1/projects`, then the briefs, rounds and tickets behind each project. That is the
- * "re-fetches state on reconnect" guarantee — a missed `attention_card_superseded` still removes the
- * card.
+ * that has gone away rather than stalling a writer (`web_api::event_stream`). So on every
+ * (re)connect the store re-reads `GET /api/v1/attention-inbox`, `GET /api/v1/projects` (plus each
+ * project's briefs, rounds and tickets), and `GET /api/v1/sessions` (healing any `session_ended`
+ * missed while offline, ADR-0008 §4).
  *
- * `agentFleetById` is the one map this read does **not** rewrite, because there is nothing to read it
- * from: the Hub persists no session list and exposes no fleet route (`crates/panel-hub/src/lib.rs`
- * web island), and `session_ended` is the only frame that removes a fleet row. A `session_ended` that
- * was missed while offline therefore leaves a phantom entry until the page is reloaded. That gap is
- * the Hub's to close (a persisted live-session record plus a `GET` route); it is recorded as
- * `docs/adr/0008-the-console-reads-persisted-stage-3-4-facts.md` §4 rather than papered over here.
+ * Between reconnects, frames whose server-side transition creates richer persisted projections
+ * (`stage2_substate_changed`, `brief_created`, `project_stage_changed` to `implement`,
+ * `attention_card_created` for `stage2_spec_gate`, `baseline_scanned`, `project_synced`,
+ * `project_created`) trigger targeted REST refreshes (`GET /api/v1/briefs/{id}` or
+ * `GET /api/v1/projects`) so every Stage 1 → 2 → 3 → 4 transition updates live without reloads.
  *
- * The snapshot is an N+1 read (one project detail, then one brief detail per brief) and it runs
- * sequentially, deliberately: it only happens on (re)connect, and a deterministic request order is
- * what lets an operator read a Hub access log and see exactly which read failed.
- *
- * # Ordering
+ * # Ordering, reconnect races, and logout isolation
  *
  * The stream is opened *before* the snapshot is read, and frames that land while the snapshot is in
- * flight are buffered and replayed on top of it. Opening first is what guarantees no frame is lost;
- * replaying after is what guarantees a frame that raced an older snapshot still wins.
- *
- * # Quick Batches
- *
- * Quick Batch membership is the Hub's answer, not the console's guess. A group id is
- * `sha256(project_id + kind + ordered option ids)` — reproducible from the card — but membership
- * also requires that *every* option of the card is one the Hub may apply as a plain decision reply
- * (`web_api::is_batchable`, which owns the rule for which options advance a state machine). The
- * console therefore applies a card frame at once and then re-reads `GET /api/v1/attention-inbox`
- * rather than mirroring the router's ownership table and drifting from it; that read is one extra
- * round trip per card frame, and if it fails the state says so (`quickBatchesStale`) instead of
- * showing batches that may no longer exist.
- *
- * # Backoff
- *
- * A dropped stream retries with exponential backoff (`1 s, 2 s, 4 s, …` capped at `30 s`), and a
- * connection that reaches `live` resets the ladder. `setTimeout`/`clearTimeout` and the
- * `EventSource` factory are injected so a test can assert the ladder without waiting for it.
+ * flight are buffered and replayed on top of it. Every connection owns a monotonically increasing
+ * `generation` plus its `EventSourceLike` instance: if `onerror` fires mid-`loadSnapshot()`, or if
+ * `disconnect()` runs on logout, any in-flight snapshot or background refresh from an older
+ * generation is discarded and can never flip `connection` back to `"live"` or repopulate wiped
+ * state.
  *
  * @see docs/specs/m5-panel-web.md §"Implementation Decisions §1. Architecture & State Management"
  */
@@ -63,13 +43,15 @@ import {
 } from "./client";
 import {
   applyEvent,
+  briefIdsToRefresh,
   changesQuickBatches,
   emptyPanelData,
   parseFrame,
+  refreshesProjects,
   SSE_EVENT_NAMES,
   type PanelData,
 } from "./events";
-import type { BriefSummary, TicketResponse } from "./hub_rest";
+import type { AgentSessionResponse, BriefSummary, TicketResponse } from "./hub_rest";
 
 /** Where the subscription stands. */
 export type ConnectionState = "idle" | "connecting" | "live" | "reconnecting";
@@ -128,11 +110,16 @@ export class SseStore {
   private source: EventSourceLike | null = null;
   private connectPromise: Promise<void> | null = null;
   private disconnected = true;
+  private generation = 0;
   private attempts = 0;
   private retryTimer: number | null = null;
   private buffering: { name: string; raw: string }[] | null = null;
   private inboxRefresh: Promise<void> | null = null;
   private inboxRefreshQueued = false;
+  private projectsRefresh: Promise<void> | null = null;
+  private projectsRefreshQueued = false;
+  private readonly briefRefreshes = new Map<string, Promise<void>>();
+  private readonly briefRefreshQueued = new Set<string>();
 
   constructor(options: SseStoreOptions) {
     this.client = options.client;
@@ -165,21 +152,30 @@ export class SseStore {
   connect(): Promise<void> {
     if (this.source !== null) return this.connectPromise ?? Promise.resolve();
     if (this.connectPromise !== null) return this.connectPromise;
-    this.connectPromise = this.establish().finally(() => {
-      this.connectPromise = null;
+    const promise = this.establish().finally(() => {
+      if (this.connectPromise === promise) this.connectPromise = null;
     });
-    return this.connectPromise;
+    this.connectPromise = promise;
+    return promise;
   }
 
   private async establish(): Promise<void> {
+    const generation = ++this.generation;
     this.disconnected = false;
+    if (this.retryTimer !== null) {
+      this.cancel(this.retryTimer);
+      this.retryTimer = null;
+    }
     this.setConnection("connecting");
     this.buffering = [];
-    this.openStream();
+    const openedSource = this.openStream();
 
     try {
-      await this.loadSnapshot();
+      await this.loadSnapshot(generation, openedSource);
     } catch (error) {
+      if (this.disconnected || this.generation !== generation || this.source !== openedSource) {
+        return;
+      }
       if (error instanceof ApiError && error.isUnauthenticated) {
         // The session is gone; the client already told the shell. Retrying would just 401 again.
         this.disconnect();
@@ -188,44 +184,59 @@ export class SseStore {
       this.retry();
       return;
     }
-    if (this.disconnected) return;
+    if (this.disconnected || this.generation !== generation || this.source !== openedSource) {
+      return;
+    }
 
     const buffered = this.buffering ?? [];
     this.buffering = null;
     for (const frame of buffered) this.apply(frame.name, frame.raw);
+    if (this.disconnected || this.generation !== generation || this.source !== openedSource) {
+      return;
+    }
 
     this.attempts = 0;
     this.setConnection("live");
   }
 
-  /** Close the stream, cancel a pending retry and forget the retry ladder. */
+  /** Close the stream, cancel pending retries, ignore in-flight reads, and wipe all state. */
   disconnect(): void {
     this.disconnected = true;
+    this.generation += 1;
+    this.connectPromise = null;
     this.closeStream();
     this.buffering = null;
+    this.inboxRefreshQueued = false;
+    this.projectsRefreshQueued = false;
+    this.briefRefreshQueued.clear();
     if (this.retryTimer !== null) {
       this.cancel(this.retryTimer);
       this.retryTimer = null;
     }
     this.attempts = 0;
-    this.setConnection("idle");
+    this.state = { ...emptyPanelData(), connection: "idle", snapshotAtMs: null };
+    this.notify();
   }
 
   // -------------------------------------------------------------------------
   // Stream
   // -------------------------------------------------------------------------
 
-  private openStream(): void {
+  private openStream(): EventSourceLike {
     const source = this.createEventSource(this.client.eventStreamUrl());
     this.source = source;
     for (const name of SSE_EVENT_NAMES) {
-      source.addEventListener(name, (event) => this.onFrame(name, event.data));
+      source.addEventListener(name, (event) => {
+        if (this.source !== source) return;
+        this.onFrame(name, event.data);
+      });
     }
     source.onerror = () => {
       // A replaced or already-closed stream must not drive the retry loop.
       if (this.source !== source) return;
       this.retry();
     };
+    return source;
   }
 
   private closeStream(): void {
@@ -254,12 +265,25 @@ export class SseStore {
       this.notify();
     }
     if (changesQuickBatches(event)) this.refreshInboxSoon();
+    if (refreshesProjects(event)) this.refreshProjectsSoon();
+    for (const briefId of briefIdsToRefresh(event, this.state)) {
+      this.refreshBriefSoon(briefId);
+    }
   }
 
   private retry(): void {
     if (this.disconnected) return;
+    this.generation += 1;
+    this.connectPromise = null;
     this.closeStream();
     this.buffering = null;
+    this.inboxRefreshQueued = false;
+    this.projectsRefreshQueued = false;
+    this.briefRefreshQueued.clear();
+    if (this.retryTimer !== null) {
+      this.cancel(this.retryTimer);
+      this.retryTimer = null;
+    }
     this.setConnection("reconnecting");
     const delay = Math.min(this.backoffBaseMs * 2 ** this.attempts, this.backoffMaxMs);
     this.attempts += 1;
@@ -274,12 +298,10 @@ export class SseStore {
   // -------------------------------------------------------------------------
 
   /**
-   * Read every projection the Hub can serve, then replace the state that read owns.
-   *
-   * Cards, projects, briefs, rounds and tickets are all rewritten; `agentFleetById` is left alone
-   * because no route answers it (see this module's header and ADR 0008 §4).
+   * Read every projection the Hub serves, then replace the state that read owns — including
+   * `GET /api/v1/sessions` so reconnects heal missed `session_ended` events (ADR-0008 §4).
    */
-  private async loadSnapshot(): Promise<void> {
+  private async loadSnapshot(generation: number, openedSource: EventSourceLike): Promise<void> {
     const inbox = await this.client.inbox();
     const projects = await this.client.projects();
 
@@ -297,6 +319,23 @@ export class SseStore {
       }
     }
 
+    let agentFleetById: Record<string, AgentHeartbeatEvent>;
+    try {
+      const sessionList = await this.client.listSessions();
+      agentFleetById = keyById(
+        sessionList.sessions.map(sessionToHeartbeat),
+        (heartbeat) => heartbeat.session_id,
+      );
+    } catch (error) {
+      if (error instanceof ApiError && error.isUnauthenticated) throw error;
+      if (!(error instanceof ApiError && error.status === 404)) throw error;
+      agentFleetById = this.state.agentFleetById;
+    }
+
+    if (this.disconnected || this.generation !== generation || this.source !== openedSource) {
+      return;
+    }
+
     this.state = {
       ...this.state,
       attentionCardsById: keyById(inbox.cards, (card) => card.card_id),
@@ -306,6 +345,7 @@ export class SseStore {
       briefsById,
       roundsByBriefId,
       ticketsByBriefId,
+      agentFleetById,
       snapshotAtMs: this.clock(),
     };
     this.notify();
@@ -313,22 +353,25 @@ export class SseStore {
 
   /** Re-read the inbox, the only authority on which cards are open and how they batch. */
   private refreshInboxSoon(): void {
+    if (this.disconnected) return;
     if (this.inboxRefresh !== null) {
       this.inboxRefreshQueued = true;
       return;
     }
-    this.inboxRefresh = this.refreshInbox().finally(() => {
+    const generation = this.generation;
+    this.inboxRefresh = this.refreshInbox(generation).finally(() => {
       this.inboxRefresh = null;
-      if (this.inboxRefreshQueued) {
+      if (!this.disconnected && this.generation === generation && this.inboxRefreshQueued) {
         this.inboxRefreshQueued = false;
         this.refreshInboxSoon();
       }
     });
   }
 
-  private async refreshInbox(): Promise<void> {
+  private async refreshInbox(generation: number): Promise<void> {
     try {
       const inbox = await this.client.inbox();
+      if (this.disconnected || this.generation !== generation) return;
       this.state = {
         ...this.state,
         attentionCardsById: keyById(inbox.cards, (card) => card.card_id),
@@ -336,6 +379,7 @@ export class SseStore {
         quickBatchesStale: false,
       };
     } catch {
+      if (this.disconnected || this.generation !== generation) return;
       // The card itself is already applied; only the grouping is unconfirmed, and the state says so.
       // A `401` has already reached the shell through `onUnauthorized`, and the next reconnect
       // re-reads everything.
@@ -343,6 +387,98 @@ export class SseStore {
       this.state = { ...this.state, quickBatchesStale: true };
     }
     this.notify();
+  }
+
+  /** Re-read `GET /api/v1/projects` when a Worker registers/syncs a project or scans its baseline. */
+  private refreshProjectsSoon(): void {
+    if (this.disconnected) return;
+    if (this.projectsRefresh !== null) {
+      this.projectsRefreshQueued = true;
+      return;
+    }
+    const generation = this.generation;
+    this.projectsRefresh = this.refreshProjects(generation).finally(() => {
+      this.projectsRefresh = null;
+      if (!this.disconnected && this.generation === generation && this.projectsRefreshQueued) {
+        this.projectsRefreshQueued = false;
+        this.refreshProjectsSoon();
+      }
+    });
+  }
+
+  private async refreshProjects(generation: number): Promise<void> {
+    try {
+      const projects = await this.client.projects();
+      if (this.disconnected || this.generation !== generation) return;
+      this.state = {
+        ...this.state,
+        projectsById: keyById(projects, (project) => project.project_id),
+      };
+      this.notify();
+    } catch {
+      // Transient read errors heal on the next frame or reconnect; a `401` already reached the shell.
+    }
+  }
+
+  /**
+   * Re-read `GET /api/v1/briefs/{brief_id}` so `ComparisonReport` (including Round 2+ updates) and
+   * newly frozen `TicketSpec`s land live with zero manual reload.
+   */
+  private refreshBriefSoon(briefId: string): void {
+    if (this.disconnected || briefId === "") return;
+    if (this.briefRefreshes.has(briefId)) {
+      this.briefRefreshQueued.add(briefId);
+      return;
+    }
+    const generation = this.generation;
+    const task = this.refreshBrief(briefId, generation).finally(() => {
+      if (this.briefRefreshes.get(briefId) === task) {
+        this.briefRefreshes.delete(briefId);
+      }
+      if (
+        !this.disconnected &&
+        this.generation === generation &&
+        this.briefRefreshQueued.delete(briefId)
+      ) {
+        this.refreshBriefSoon(briefId);
+      }
+    });
+    this.briefRefreshes.set(briefId, task);
+  }
+
+  private async refreshBrief(briefId: string, generation: number): Promise<void> {
+    try {
+      const detail = await this.client.brief(briefId);
+      if (this.disconnected || this.generation !== generation) return;
+      const current = this.state.briefsById[briefId];
+      // Do not let an older-round HTTP response regress a brief that already advanced via SSE.
+      if (current !== undefined && detail.brief.active_round < current.active_round) {
+        return;
+      }
+
+      const nextRounds = { ...this.state.roundsByBriefId };
+      if (detail.round !== null) {
+        nextRounds[briefId] = detail.round;
+      } else {
+        delete nextRounds[briefId];
+      }
+
+      this.state = {
+        ...this.state,
+        briefsById: {
+          ...this.state.briefsById,
+          [briefId]: detail.brief,
+        },
+        roundsByBriefId: nextRounds,
+        ticketsByBriefId: {
+          ...this.state.ticketsByBriefId,
+          [briefId]: keyById(detail.tickets, (ticket) => ticket.ticket_id),
+        },
+      };
+      this.notify();
+    } catch {
+      // Transient read errors heal on the next frame or reconnect; a `401` already reached the shell.
+    }
   }
 
   private setConnection(connection: ConnectionState): void {
@@ -397,6 +533,17 @@ export function selectOpenCards(state: PanelState): AttentionCard[] {
 /** The live agent sessions — managed worktree sessions and unmanaged terminals — newest first. */
 export function selectAgentFleet(state: PanelState): AgentHeartbeatEvent[] {
   return Object.values(state.agentFleetById).sort((a, b) => b.reported_at_ms - a.reported_at_ms);
+}
+
+function sessionToHeartbeat(session: AgentSessionResponse): AgentHeartbeatEvent {
+  return {
+    session_id: session.session_id,
+    managed: session.managed,
+    state: session.state,
+    active_tool: session.active_tool,
+    cwd: session.cwd,
+    reported_at_ms: session.reported_at_ms,
+  };
 }
 
 function keyById<T>(items: readonly T[], key: (item: T) => string): Record<string, T> {

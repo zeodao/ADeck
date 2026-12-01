@@ -8,10 +8,16 @@
 import { describe, expect, test } from "vitest";
 
 import { EVENT_ALIASES, SSE_EVENT_NAMES, parseFrame } from "../src/api/events";
-import { attentionCard } from "./support/fixtures";
+import {
+  attentionCard,
+  briefSummary,
+  projectResponse,
+  repoBaselineFacts,
+  wslMountWarning,
+} from "./support/fixtures";
 
 /**
- * The eight frame names `panel-hub`'s `HubEvent` publishes, transcribed from
+ * The thirteen frame names `panel-hub`'s `HubEvent` publishes, transcribed from
  * `crates/panel-hub/src/web_api.rs` (`HubEvent::kind`). Deliberate duplication in the *test*: if the
  * Hub gains or renames a frame, this list is where the console notices.
  */
@@ -22,8 +28,13 @@ const HUB_FRAME_NAMES = [
   "stage2_substate_changed",
   "ticket_status_changed",
   "project_stage_changed",
+  "project_created",
+  "project_synced",
+  "baseline_scanned",
+  "brief_created",
   "agent_telemetry",
   "session_ended",
+  "worker_warning",
 ] as const;
 
 describe("the Hub's frame table", () => {
@@ -54,14 +65,93 @@ describe("the Hub's frame table", () => {
     expect(parsed?.data).toEqual({ card });
   });
 
-  test("the spec's frames the Hub never publishes are dropped, not invented", () => {
-    // `docs/specs/m5-panel-web.md` lists both; `panel-hub::web_api::HubEvent` has no variant for
-    // either (`acceptance_bundle_ready` and WSL warnings exist only as Worker events). Inventing a
-    // shape here would make the console disagree with the Hub, so M5-T4 needs a Hub-side frame.
+  test("frames the Hub does not publish (and malformed worker_warning) are dropped, not invented", () => {
+    // `AcceptanceBundle` is persisted by the Hub and read over REST (ADR-0008 §1), so
+    // `acceptance_bundle_ready` is never published as an SSE frame.
     expect(
       parseFrame("acceptance_bundle_ready", JSON.stringify({ type: "acceptance_bundle_ready", data: {} })),
     ).toBeNull();
+    // Truncated `worker_warning` frames are rejected by the validator.
     expect(parseFrame("worker_warning", JSON.stringify({ type: "worker_warning", data: {} }))).toBeNull();
+  });
+
+  test("parses Stage 1/2/3 lifecycle frames, retry_count, brief_id, and worker_warning", () => {
+    const project = projectResponse({ project_id: "proj-2", name: "auto-synced" });
+    expect(
+      parseFrame("project_created", JSON.stringify({ type: "project_created", data: { project } })),
+    ).toEqual({ type: "project_created", data: { project } });
+    expect(
+      parseFrame("project_synced", JSON.stringify({ type: "project_synced", data: { project } })),
+    ).toEqual({ type: "project_synced", data: { project } });
+
+    const facts = repoBaselineFacts({ project_id: "proj-2", head_commit_sha: "abc1234" });
+    expect(
+      parseFrame(
+        "baseline_scanned",
+        JSON.stringify({ type: "baseline_scanned", data: { project_id: "proj-2", facts } }),
+      ),
+    ).toEqual({ type: "baseline_scanned", data: { project_id: "proj-2", facts } });
+
+    const brief = briefSummary({ brief_id: "brief-2", project_id: "proj-2" });
+    expect(
+      parseFrame("brief_created", JSON.stringify({ type: "brief_created", data: { brief } })),
+    ).toEqual({ type: "brief_created", data: { brief } });
+
+    expect(
+      parseFrame(
+        "ticket_status_changed",
+        JSON.stringify({
+          type: "ticket_status_changed",
+          data: {
+            brief_id: "brief-2",
+            ticket_id: "T1",
+            from: "verifying_ticket",
+            to: "running",
+            retry_count: 2,
+          },
+        }),
+      ),
+    ).toEqual({
+      type: "ticket_status_changed",
+      data: {
+        brief_id: "brief-2",
+        ticket_id: "T1",
+        from: "verifying_ticket",
+        to: "running",
+        retry_count: 2,
+      },
+    });
+
+    expect(
+      parseFrame(
+        "project_stage_changed",
+        JSON.stringify({
+          type: "project_stage_changed",
+          data: {
+            project_id: "proj-2",
+            brief_id: "brief-2",
+            from: "specify",
+            to: "implement",
+          },
+        }),
+      ),
+    ).toEqual({
+      type: "project_stage_changed",
+      data: {
+        project_id: "proj-2",
+        brief_id: "brief-2",
+        from: "specify",
+        to: "implement",
+      },
+    });
+
+    const warning = wslMountWarning();
+    expect(
+      parseFrame(
+        "worker_warning",
+        JSON.stringify({ type: "worker_warning", data: { worker_id: "worker-1", warning } }),
+      ),
+    ).toEqual({ type: "worker_warning", data: { worker_id: "worker-1", warning } });
   });
 
   test("a frame whose payload is not an object is dropped", () => {
