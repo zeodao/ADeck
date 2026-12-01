@@ -1,0 +1,25 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "noImplicitOverride": true,
+    "noEmit": true,
+    // The L1 bridge (`packages/pi-panel-bridge`) is consumed as source, and that package imports
+    // with explicit `.ts` extensions (`allowImportingTsExtensions` in its own tsconfig).
+    "allowImportingTsExtensions": true,
+    "isolatedModules": true,
+    "verbatimModuleSyntax": true,
+    "skipLibCheck": true,
+    "forceConsistentCasingInFileNames": true,
+    "types": ["node"],
+    "paths": {
+      "panel-web-src/*": ["../../../packages/panel-web/src/*"]
+    }
+  },
+  "include": ["test/**/*.ts", "bridge/**/*.ts", "vitest.config.ts"]
+}

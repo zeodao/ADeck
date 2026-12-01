@@ -1,0 +1,15 @@
+# The panel workspace: Rust crates live in `crates/`, the TypeScript packages live under `packages/`.
+# This file lets `scripts/test-all.sh` run every TS package's `typecheck` and `test` after the
+# cargo suite (`pi-panel-bridge`, `panel-web`).
+packages:
+  - "packages/*"
+  # The workspace-wide end-to-end console leg (`tests/e2e/web`): it drives `panel-web`'s state store
+  # against a real `panel-hub` process, beside the Rust suite under `tests/e2e/`.
+  - "tests/e2e/web"
+
+# Native build scripts pnpm may run at install time (pnpm 12 key `allowBuilds`): esbuild is
+# vitest's transform engine, protobufjs arrives transitively. Keep this explicit so an install
+# never prompts for `pnpm approve-builds` and the lockfile stays reproducible.
+allowBuilds:
+  esbuild: true
+  protobufjs: true

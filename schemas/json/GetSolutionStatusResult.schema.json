@@ -1,0 +1,216 @@
+{
+  "$defs": {
+    "AssumptionProvenance": {
+      "description": "How a proposal premise was established.",
+      "oneOf": [
+        {
+          "const": "verified_in_repo",
+          "description": "Confirmed against `SanitizedRepoFacts`.",
+          "type": "string"
+        },
+        {
+          "const": "inferred",
+          "description": "Unconfirmed; the Worker must reality-check it in Stage 2.3.",
+          "type": "string"
+        }
+      ]
+    },
+    "EstimatedScope": {
+      "description": "The expected size of a proposed change.",
+      "properties": {
+        "complexity": {
+          "$ref": "#/$defs/ScopeComplexity",
+          "description": "Coarse complexity class."
+        },
+        "estimated_ticket_count": {
+          "description": "Rough number of Stage 3 tickets expected.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "modules_touched": {
+          "description": "`<REPO_ROOT>/…` modules the change would touch.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "complexity",
+        "modules_touched",
+        "estimated_ticket_count"
+      ],
+      "type": "object"
+    },
+    "McpJobStatus": {
+      "description": "The lifecycle of one `solution-mcp` job.",
+      "oneOf": [
+        {
+          "const": "queued",
+          "description": "Accepted and waiting for a backend slot.",
+          "type": "string"
+        },
+        {
+          "const": "running",
+          "description": "A backend is generating the proposal.",
+          "type": "string"
+        },
+        {
+          "const": "succeeded",
+          "description": "The proposal passed `ProposalBody` validation.",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "The job failed or timed out; `error` explains it.",
+          "type": "string"
+        }
+      ]
+    },
+    "ProposalAssumption": {
+      "description": "A single premise of a proposal, tagged with whether the repository proved it.",
+      "properties": {
+        "provenance": {
+          "$ref": "#/$defs/AssumptionProvenance",
+          "description": "How the premise was established."
+        },
+        "statement": {
+          "description": "The premise itself.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "statement",
+        "provenance"
+      ],
+      "type": "object"
+    },
+    "ProposalBody": {
+      "description": "The homogeneous proposal schema shared by `WorkerProposal`, `McpProposal`, and\n`SynthesizedProposal`.\n\n`solution-mcp` sees only `RequirementBrief` plus `SanitizedRepoFacts`, so every unverified\npremise it states must be tagged `AssumptionProvenance::Inferred`.",
+      "properties": {
+        "architecture_changes": {
+          "description": "Proposed architectural changes.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "assumptions": {
+          "description": "Explicit premises, each tagged with its provenance.",
+          "items": {
+            "$ref": "#/$defs/ProposalAssumption"
+          },
+          "type": "array"
+        },
+        "estimated_scope": {
+          "$ref": "#/$defs/EstimatedScope",
+          "description": "Expected size of the change."
+        },
+        "interface_and_data_flow": {
+          "description": "Interfaces and the data flow between them.",
+          "type": "string"
+        },
+        "risks_and_mitigations": {
+          "description": "Risks with their mitigations.",
+          "items": {
+            "$ref": "#/$defs/RiskMitigation"
+          },
+          "type": "array"
+        },
+        "understanding": {
+          "description": "The author's restatement of the requirement.",
+          "type": "string"
+        },
+        "ux_or_interaction_design": {
+          "description": "UX or interaction consequences of the change.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "understanding",
+        "architecture_changes",
+        "interface_and_data_flow",
+        "ux_or_interaction_design",
+        "assumptions",
+        "risks_and_mitigations",
+        "estimated_scope"
+      ],
+      "type": "object"
+    },
+    "RiskMitigation": {
+      "description": "A risk paired with the mitigation the proposal relies on.",
+      "properties": {
+        "mitigation": {
+          "description": "How the proposal mitigates it.",
+          "type": "string"
+        },
+        "risk": {
+          "description": "The risk.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "risk",
+        "mitigation"
+      ],
+      "type": "object"
+    },
+    "ScopeComplexity": {
+      "description": "Coarse complexity class of a proposed change.",
+      "oneOf": [
+        {
+          "const": "small",
+          "description": "A single small change.",
+          "type": "string"
+        },
+        {
+          "const": "medium",
+          "description": "A multi-file change within one module.",
+          "type": "string"
+        },
+        {
+          "const": "large",
+          "description": "A cross-module change.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Result of `get_solution_status`.",
+  "properties": {
+    "error": {
+      "description": "The structured diagnostic, when the job failed.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "proposal": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ProposalBody"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The validated proposal, once the job succeeded."
+    },
+    "status": {
+      "$ref": "#/$defs/McpJobStatus",
+      "description": "Its live state."
+    },
+    "task_id": {
+      "description": "The job being reported on.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "task_id",
+    "status"
+  ],
+  "title": "GetSolutionStatusResult",
+  "type": "object"
+}

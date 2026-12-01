@@ -1,0 +1,20 @@
+[package]
+name = "panel-protocol"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Zero-I/O contract crate: workflow state-machine guards and cross-module domain payloads for the panel control plane"
+publish = false
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+schemars = "1"
+serde_json = "1"
+thiserror = "2"
+
+[dev-dependencies]
+# Schema-conformance tests validate the committed `schemas/json/*.schema.json` artifacts with a
+# real Draft 2020-12 implementation. Default features are off on purpose: they pull in an HTTP
+# resolver (`reqwest`/`tokio`/`rustls`), which this zero-I/O crate must never link, even in tests.
+jsonschema = { version = "0.63.2", default-features = false }

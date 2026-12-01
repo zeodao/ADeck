@@ -1,0 +1,146 @@
+//! `panel-worker` — the Work PC daemon that talks to `panel-hub` and drives local agents.
+//!
+//! The crate is assembled ticket by ticket:
+//!
+//! * [`sanitizer`] — the three-layer deterministic [`Sanitizer`](sanitizer::Sanitizer) that
+//!   rewrites `<REPO_ROOT>`/`<HOME>` paths in place (L2 normalization), blocks credentials and
+//!   high-entropy tokens (L1), blocks private network fingerprints (L2 blocking), and blocks
+//!   `>15`-line control-flow implementation blocks while letting arbitrarily long public contract
+//!   signatures through (L3).
+//! * [`baseline_scanner`] — [`BaselineScanner`](baseline_scanner::BaselineScanner) builds a
+//!   sanitized `RepoBaselineFacts` for a bound repository.
+//! * [`hub_link`] — [`HubLink`](hub_link::HubLink) is the enterprise-proxy-friendly outbound link:
+//!   system/custom CA trust, `HTTPS_PROXY` routing, a local SQLite WAL event buffer with monotonic
+//!   `seq_id`, reconnect reconcile, and 25-second long-polling.
+//! * [`local_ipc`] — [`LocalIpcServer`](local_ipc::LocalIpcServer) is the `127.0.0.1`-only server
+//!   guarded by `~/.panel/ipc.token`, giving `pi-panel-bridge` synchronous in-turn validation
+//!   (`422` self-repair), Tier 2 gate checks, human decision forwarding, and unmanaged heartbeats.
+//! * [`drivers`] — the L2 managed agent driver layer: the generic
+//!   [`drivers::AgentDriver`] trait plus the `pi --mode rpc` implementation
+//!   [`drivers::PiDriver`]. A managed [`drivers::ManagedAgentSession`] is the single authoritative
+//!   lifecycle and telemetry channel for a session `panel-worker` spawned; its `stdin`/`stdout`
+//!   JSONL stream is the only lifecycle source for those sessions, so the L1 `pi-panel-bridge`
+//!   extension stays silent for them (see `docs/specs/m6-agent-plugins.md` §1 and `GLOSSARY.md`).
+//! * [`worktree_mgr`] — the Git worktree lifecycle: the WSL `/mnt/[a-z]` performance guard, the
+//!   detached `chmod -R a-w` read-only snapshot Stage 2 runs in, and Stage 3 ticket worktrees.
+//! * [`daemon`] — the composition root: [`DaemonConfig`](daemon::DaemonConfig) reads the Hub URL,
+//!   the `Node Token` and the project/repository binding from the environment, and
+//!   [`Daemon`](daemon::Daemon) assembles `hub_link`, `local_ipc`, `worktree_mgr`, the Stage 2 runner
+//!   and the Stage 3/4 `verify_loop` over one `Sanitizer` and dispatches every `HubCommand` variant.
+//! * [`explore_compare_runner`] — executes Stage 2.1 (`Stage2RoundKind::Explore`) and Stage 2.3
+//!   (`Stage2RoundKind::Compare`) inside such a snapshot and queues the scrubbed completion event.
+//! * [`verify_loop`] — Stage 3 and Stage 4: [`VerifyLoop`](verify_loop::VerifyLoop) opens
+//!   `panel/<brief_id>/integration`, implements each ticket in its own read-write worktree, runs
+//!   Phase A (`owned_paths` + `verify_cmds`) and Phase B (merge the integration head, re-run the
+//!   commands) under the [`IntegrationMergeLock`](verify_loop::IntegrationMergeLock) with automated
+//!   self-repair, and builds the sanitized Stage 4 `AcceptanceBundle`.
+//!
+//! The read-only-exploration profile is a *process-level* guarantee: `Stage2ReadOnly` spawns `pi`
+//! with `--tools read,grep,find,ls`, so `bash`, `edit`, and `write` do not exist inside the child
+//! at all rather than being denied by a prompt. Inside a Stage 2 snapshot the checkout is `chmod -R
+//! a-w` as well, so even a tool that does write hits the OS's `EACCES`.
+//!
+//! Vocabulary follows `GLOSSARY.md` §5: a payload leaving the workstation passes through
+//! `Sanitizer::scrub_and_validate`, and repository paths travel as `<REPO_ROOT>/…`.
+//!
+//! # Where the sequence number lives
+//!
+//! `docs/architecture.md` describes the L2 stream as carrying a monotonic `seq_id`. This crate's
+//! driver does not assign one: `panel-protocol`'s `WorkerEventEnvelope` owns `seq_id` (with
+//! `worker_id` and `emitted_at_ms`) at the Hub-upload boundary, which is the layer that
+//! deduplicates a retried batch. Adding a second counter here would give one event two competing
+//! sequences, so [`drivers::AgentTelemetryEvent`] stays unsequenced and is consumed in stream
+//! order.
+//!
+//! ```text
+//! drivers::AgentDriver        trait: spawn a managed session from a SpawnConfig
+//! drivers::PiDriver           `pi --mode rpc` command line, env, and supervision
+//! drivers::ManagedAgentSession trait: prompt, feedback, abort, subscribe to telemetry
+//! drivers::AgentTelemetryEvent typed stdout JSONL events broadcast to subscribers
+//!
+//! owned_paths::path_is_owned             the one `owned_paths` boundary check (L1 gate + Phase A)
+//! worktree_mgr::WorktreeManager          where worktrees live (``~/.panel/worktrees``)
+//! worktree_mgr::ReadOnlyWorktreeGuard    one Stage 2 snapshot: `chmod -R a-w`, restore, remove
+//! worktree_mgr::WslMountWarning          the structured `/mnt/<drive>` performance warning
+//! explore_compare_runner::ExploreCompareRunner  Stage 2.1/2.3 execution loop
+//! explore_compare_runner::Stage2RunRequest      one round: kind, brief, round, HEAD, prompt
+//!
+//! verify_loop::VerifyLoop                Stage 3 ticket execution + Stage 4 acceptance
+//! verify_loop::IntegrationMergeLock      the per-requirement Phase B serialisation point
+//! verify_loop::TicketRunRequest          one dispatched ticket: the frozen TicketSpec
+//! verify_loop::Stage4Request             global acceptance commands + the expected ticket set
+//! ```
+
+#![forbid(unsafe_code)]
+
+use std::ffi::OsString;
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub mod baseline_scanner;
+pub mod daemon;
+pub mod drivers;
+pub mod explore_compare_runner;
+pub mod hub_link;
+pub mod local_ipc;
+pub mod owned_paths;
+pub mod sanitizer;
+pub mod verify_loop;
+pub mod worktree_mgr;
+
+pub use baseline_scanner::{BaselineScanError, BaselineScanner};
+pub use daemon::{Daemon, DaemonConfig, DaemonError, SessionRegistry};
+pub use explore_compare_runner::{
+    ExploreCompareRunner, Stage2IpcEndpoint, Stage2RoundKind, Stage2RunError, Stage2RunOutcome,
+    Stage2RunRequest, DEFAULT_STAGE2_TIMEOUT,
+};
+pub use hub_link::{
+    backoff_delay, EmitOutcome, HubLink, HubLinkConfig, HubLinkError, HubLinkState,
+    OutboundEventQueue, OutboundEventSink, ProxyConfig, WorkerGatewayEndpoints,
+};
+pub use local_ipc::{
+    LocalIpcConfig, LocalIpcError, LocalIpcServer, RunningLocalIpc, Tier2Decision, Tier2Policy,
+};
+pub use owned_paths::path_is_owned;
+pub use sanitizer::{
+    Sanitizer, SanitizerConfig, SanitizerError, SanitizerViolation, DEFAULT_MAX_IMPL_LINES,
+    HOME_PLACEHOLDER, REPO_ROOT_PLACEHOLDER,
+};
+pub use verify_loop::{
+    acceptance_tag, retry_budget, stage3_prompt, AgentSpawnDefaults, FinalizeOutcome,
+    IntegrationMergeLock, Stage3Request, Stage3Start, Stage4Acceptance, Stage4Request,
+    TicketRunRequest, TicketVerification, VerifyLoop, VerifyLoopError, MAX_VERIFY_RETRIES,
+};
+pub use worktree_mgr::{
+    detect_wsl_mnt_path, is_wsl_mnt_path, ReadOnlyWorktreeGuard, TicketWorktreeGuard,
+    WorktreeError, WorktreeManager, WslMountWarning,
+};
+
+/// The `~/.panel` directory the daemon owns (state database, IPC token, worktrees).
+///
+/// Returns `None` when the process has no `HOME`: without it the daemon has nowhere private to
+/// keep the IPC token or the offline event buffer, so callers must treat that as fatal rather
+/// than silently falling back to the current directory.
+pub fn panel_home_dir() -> Option<PathBuf> {
+    panel_home_dir_from(std::env::var_os("HOME"))
+}
+
+/// The `~/.panel` directory, resolved from an explicit `HOME` value.
+pub fn panel_home_dir_from(home: Option<OsString>) -> Option<PathBuf> {
+    let home = home?;
+    if home.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(home).join(".panel"))
+}
+
+/// The current wall clock in Unix milliseconds; `0` if the clock is before the epoch.
+///
+/// Wire timestamps (`emitted_at_ms`, `reported_at_ms`) are Unix milliseconds throughout
+/// `panel-protocol`, so the daemon has exactly one place that reads the clock.
+pub fn now_unix_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as i64)
+        .unwrap_or(0)
+}

@@ -1,0 +1,126 @@
+// `pi-panel-bridge` — the L1 extension `pi` loads.
+//
+// The module's whole job is the split in `docs/specs/m6-agent-plugins.md` §Implementation Decisions
+// 1: inject the control-plane tools a profile is allowed to have, block what the profile may not do,
+// and stay *silent* whenever `panel-worker` is already watching the session.
+//
+// * `stage2_explore` → `git_ro_query` + `submit_stage2_explore`
+// * `stage2_compare` → `git_ro_query` + `submit_stage2_compare`
+// * `stage3_ticket`  → `ask_human_decision`, with the `tool_call` guard holding the ticket boundary
+// * no `PANEL_PROFILE` (a developer's own terminal) → no control-plane tools, and the
+//   `tool_call` hook is not even registered; only the unmanaged heartbeat probe runs.
+//
+// Tools are registered from the factory (they are static per profile), while the heartbeat probe
+// starts and stops from lifecycle events — `pi`'s docs are explicit that the factory must not open
+// timers or sockets because some invocations load extensions without starting a session.
+
+import type { BridgeConfig } from "./config.ts";
+import { loadBridgeConfig } from "./config.ts";
+import { PanelIpcClient, missingIpcTransport, type IpcTransport } from "./ipc-client.ts";
+import type { BridgeHost } from "./pi-api.ts";
+import { createToolCallGuard } from "./tool-call-guard.ts";
+import { createGitRoQueryTool } from "./tools/git-ro-query.ts";
+import { createHumanAskTool } from "./tools/human-ask.ts";
+import { createSubmitCompareTool, createSubmitExploreTool } from "./tools/stage2-submit.ts";
+import { UnmanagedHeartbeatProbe } from "./unmanaged-heartbeat.ts";
+
+export interface BridgeExtensionOptions {
+  /** The environment to read; `process.env` by default. */
+  readonly env?: NodeJS.ProcessEnv;
+  /** The working directory every path is resolved against; `process.cwd()` by default. */
+  readonly cwd?: string;
+  /** Overrides the IPC transport (tests inject one that talks to a fake Worker). */
+  readonly client?: IpcTransport;
+  /** Overrides `PANEL_HEARTBEAT_INTERVAL_MS`. */
+  readonly heartbeatIntervalMs?: number;
+  /** Clock for heartbeat timestamps. */
+  readonly now?: () => number;
+}
+
+/** The extension factory `pi` calls with its `ExtensionAPI`. */
+export default function piPanelBridge(host: BridgeHost, options: BridgeExtensionOptions = {}): void {
+  const config = loadBridgeConfig(options.env ?? process.env, { cwd: options.cwd });
+  const client = options.client ?? transportFor(config);
+  const probe = new UnmanagedHeartbeatProbe({
+    config,
+    client,
+    ...(options.heartbeatIntervalMs === undefined ? {} : { intervalMs: options.heartbeatIntervalMs }),
+    ...(options.now === undefined ? {} : { now: options.now }),
+  });
+
+  registerProfileTools(host, config, client, probe);
+  registerToolCallGuard(host, config, client);
+  registerLifecycle(host, probe);
+}
+
+/** Registers the tools the session's role profile is allowed to have. */
+function registerProfileTools(
+  host: BridgeHost,
+  config: BridgeConfig,
+  client: IpcTransport,
+  probe: UnmanagedHeartbeatProbe,
+): void {
+  const sessionId = config.sessionId ?? "";
+  switch (config.profile) {
+    case "stage2_explore":
+      host.registerTool(createGitRoQueryTool({ cwd: config.cwd }));
+      host.registerTool(createSubmitExploreTool({ client, sessionId }));
+      break;
+    case "stage2_compare":
+      host.registerTool(createGitRoQueryTool({ cwd: config.cwd }));
+      host.registerTool(createSubmitCompareTool({ client, sessionId }));
+      break;
+    case "stage3_ticket":
+      host.registerTool(
+        createHumanAskTool({
+          client,
+          sessionId,
+          ...(config.ticketId === undefined ? {} : { ticketId: config.ticketId }),
+          onAwaitingHuman: () => probe.reportAwaitingHuman(),
+          onAnswered: () => probe.reportAnswered(),
+        }),
+      );
+      break;
+    default:
+      // An unmanaged developer session gets no control-plane tools: there is no run to submit to and
+      // no ticket boundary to enforce.
+      break;
+  }
+}
+
+/** Registers the pre-execution hook, for managed sessions only. */
+function registerToolCallGuard(host: BridgeHost, config: BridgeConfig, client: IpcTransport): void {
+  if (config.profile === undefined) {
+    return;
+  }
+  host.on("tool_call", createToolCallGuard({ config, client }));
+}
+
+/** Wires the unmanaged probe to the lifecycle events. Inert in a managed session. */
+function registerLifecycle(host: BridgeHost, probe: UnmanagedHeartbeatProbe): void {
+  host.on("session_start", () => {
+    probe.start();
+  });
+  host.on("agent_start", () => {
+    probe.reportRunning();
+  });
+  host.on("tool_execution_start", (event) => {
+    probe.reportActiveTool(event.toolName);
+  });
+  host.on("tool_execution_end", () => {
+    probe.reportActiveTool(undefined);
+  });
+  host.on("session_shutdown", async () => {
+    await probe.stop("completed");
+  });
+}
+
+/** The IPC transport the environment describes. */
+function transportFor(config: BridgeConfig): IpcTransport {
+  if (config.ipcUrl === undefined || config.ipcToken === undefined) {
+    return missingIpcTransport(
+      "PANEL_IPC_URL/PANEL_IPC_TOKEN are not set, so this session has no panel-worker IPC endpoint",
+    );
+  }
+  return new PanelIpcClient({ baseUrl: config.ipcUrl, token: config.ipcToken });
+}

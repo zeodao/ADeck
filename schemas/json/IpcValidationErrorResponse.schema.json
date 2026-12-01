@@ -1,0 +1,93 @@
+{
+  "$defs": {
+    "ViolationEntry": {
+      "description": "One field-level violation, phrased so an agent can repair it in-turn.\n\n`field_path` is a JSON path into the submitted artifact (e.g.\n`execution_plan.tickets[0].owned_paths`), `code` is a stable machine-readable rule name, and\n`remediation_hint` states what to change. `pi-panel-bridge` renders\n`[source] field_path: message (Hint: remediation_hint)` into `isError: true`.",
+      "properties": {
+        "code": {
+          "description": "Stable machine-readable rule name, e.g. `dag.cycle_detected`.",
+          "type": "string"
+        },
+        "field_path": {
+          "description": "JSON path of the offending field in the submitted artifact.",
+          "type": "string"
+        },
+        "message": {
+          "description": "What is wrong, in one sentence.",
+          "type": "string"
+        },
+        "remediation_hint": {
+          "description": "What to change so the next submission passes.",
+          "type": "string"
+        },
+        "source": {
+          "$ref": "#/$defs/ViolationSource",
+          "description": "Which validator rejected the field."
+        }
+      },
+      "required": [
+        "source",
+        "field_path",
+        "code",
+        "message",
+        "remediation_hint"
+      ],
+      "type": "object"
+    },
+    "ViolationSource": {
+      "description": "Which validator produced a [`ViolationEntry`].",
+      "oneOf": [
+        {
+          "const": "schema",
+          "description": "Serde/JSON Schema shape violation.",
+          "type": "string"
+        },
+        {
+          "const": "dag",
+          "description": "`TicketDAGDraft::validate` violation.",
+          "type": "string"
+        },
+        {
+          "const": "report",
+          "description": "`ComparisonReport::validate` violation.",
+          "type": "string"
+        },
+        {
+          "const": "sanitizer",
+          "description": "Three-layer sanitizer violation.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "The `422 Unprocessable Entity` body: every reason the submission was rejected, at once, so a\nsingle repair round can fix them all instead of failing one rule at a time.",
+  "properties": {
+    "session_id": {
+      "description": "The session whose submission was rejected, when the request carried one.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "status": {
+      "description": "Always [`LocalIpcProtocol::UNPROCESSABLE_ENTITY`]; restated in the body so a client that\nonly logs payloads still records the status.",
+      "format": "uint16",
+      "maximum": 65535,
+      "minimum": 0,
+      "type": "integer"
+    },
+    "violations": {
+      "description": "The violations, ordered by validator then by field.",
+      "items": {
+        "$ref": "#/$defs/ViolationEntry"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "status",
+    "violations"
+  ],
+  "title": "IpcValidationErrorResponse",
+  "type": "object"
+}

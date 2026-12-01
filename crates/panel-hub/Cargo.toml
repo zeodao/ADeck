@@ -1,0 +1,40 @@
+[package]
+name = "panel-hub"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Internet-facing control plane hub: SQLite WAL storage, three-domain authentication, workflow orchestration and the Worker gateway"
+publish = false
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite"] }
+
+# M1 contract: the Hub ↔ Worker envelopes, reconcile frames and stage payloads.
+panel-protocol = { path = "../panel-protocol" }
+
+# Domain A (Web user): Argon2id password hashing + session/CSRF tokens.
+argon2 = "0.5"
+# Domain B (Worker node): Node Tokens are stored as bare SHA-256 digests.
+sha2 = "0.10"
+rand = "0.9"
+
+# Domain C (outbound `solution-mcp`): the blind-proposal HTTP client. `rustls` keeps the client
+# free of OpenSSL, so the Hub binary stays self-contained behind the enterprise TLS proxy.
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+
+# `GET /api/v1/events/stream`: `BroadcastStream` adapts the `tokio::sync::broadcast` SSE fan-out
+# into the `Stream<Item = Result<Event, _>>` that `axum::response::sse::Sse` renders.
+tokio-stream = { version = "0.1", features = ["sync"] }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+
+[dev-dependencies]
+tempfile = "3"
+tower = { version = "0.5", features = ["util"] }
+# Polling individual SSE frames off an `axum::body::Body` in the Web API tests.
+http-body-util = "0.1"

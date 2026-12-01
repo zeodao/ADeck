@@ -1,0 +1,181 @@
+//! The canonical `id` of every `AttentionCard` option the control plane routes.
+//!
+//! A card's option ids are wire vocabulary, not labels: `panel-hub` decides what a resolution
+//! *means* by matching `AttentionResolution::chosen_option_id`, and `panel-web` sends an id back
+//! when the Commander picks an option. Both sides currently carry **their own copies** of this
+//! vocabulary — `crates/panel-hub/src/workflow_engine.rs` (ticket 24's path) and
+//! `packages/panel-web/src/views/**`, i.e. `SpecStudio.tsx` and `PipelineDagBoard.tsx` (ticket 30's
+//! path) — and this module is where it is meant to come from (`docs/adr/0008` §7 asked M1 to
+//! generate it, which `export_schemas` now does). Until those two tickets switch their views and
+//! the Hub engine over, the values here are the transitional single source of truth: the Rust
+//! constants generate the TypeScript ones, and the copies that still exist are expected to be
+//! deleted, not extended.
+//!
+//! [`CARD_OPTION_CONSTANTS`] is the export list: the generated
+//! `schemas/typescript/panel-protocol.d.ts` declares one `export const` per entry, in this order.
+
+/// One exported card option: the TypeScript identifier to emit and the wire id it stands for.
+///
+/// The name is derived from the constant's own identifier by `stringify!`, so a rename cannot
+/// leave a stale string behind, and the named fields mean no reader has to remember which half of
+/// a tuple is which.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CardOptionConstant {
+    /// The exported TypeScript identifier, identical to the Rust constant's name.
+    pub name: &'static str,
+    /// The `AttentionOption::option_id` value the control plane routes.
+    pub option_id: &'static str,
+}
+
+/// Declares the card option constants once and derives the export list from them.
+macro_rules! card_options {
+    ($(
+        $(#[$meta:meta])*
+        $name:ident => $value:literal,
+    )*) => {
+        $(
+            $(#[$meta])*
+            pub const $name: &str = $value;
+        )*
+
+        /// Every card option id, in declaration order.
+        ///
+        /// This is the list `export_schemas` renders into
+        /// `schemas/typescript/panel-protocol.d.ts`, so a new option id cannot reach the console
+        /// without being declared here first.
+        pub const CARD_OPTION_CONSTANTS: &[CardOptionConstant] = &[
+            $(
+                CardOptionConstant {
+                    name: stringify!($name),
+                    option_id: $name,
+                },
+            )*
+        ];
+    };
+}
+
+card_options! {
+    /// Stage 2: approve the decision package and freeze the spec (`SpecFrozen`).
+    CARD_OPTION_APPROVE_AND_FREEZE => "approve_and_freeze",
+    /// Stage 2: send the round back for a fresh exploration (`round + 1`).
+    CARD_OPTION_REJECT_AND_RE_EXPLORE => "reject_and_re_explore",
+    /// Stage 2: keep the Worker's proposal and refresh only the blind external one (`round + 1`).
+    CARD_OPTION_REFINE_MCP_SOLUTION => "refine_mcp_solution",
+    /// Stage 2: retry `McpSolving`, keeping the round.
+    CARD_OPTION_RETRY_MCP => "retry_mcp",
+    /// Stage 2: drop the blind proposal and let the Worker synthesise from its own proposal alone.
+    CARD_OPTION_DEGRADE_TO_SINGLE_PROPOSAL => "degrade_to_single_proposal",
+    /// Stage 2: re-run the 2.1/2.3 step a lost Worker session was supposed to deliver.
+    CARD_OPTION_RETRY_STAGE2_SESSION => "retry_stage2_session",
+    /// Stage 4: merge the integration branch into the target branch.
+    CARD_OPTION_ACCEPT_AND_MERGE => "accept_and_merge",
+    /// Stage 4: archive the integration commit as a tag instead of merging it.
+    CARD_OPTION_ACCEPT_AND_TAG => "accept_and_tag",
+    /// Tier 2: allow the gated operation once.
+    CARD_OPTION_TIER2_APPROVE => "tier2_approve",
+    /// Tier 2: refuse the gated operation.
+    CARD_OPTION_TIER2_DENY => "tier2_deny",
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn exported() -> Vec<(&'static str, &'static str)> {
+        CARD_OPTION_CONSTANTS
+            .iter()
+            .map(|option| (option.name, option.option_id))
+            .collect()
+    }
+
+    /// The exported vocabulary is exactly the ten ids the Hub routes, with the values the console
+    /// already sends: a rename here is a wire change and must break this test.
+    #[test]
+    fn the_card_option_vocabulary_is_the_routed_set() {
+        assert_eq!(
+            exported(),
+            vec![
+                ("CARD_OPTION_APPROVE_AND_FREEZE", "approve_and_freeze"),
+                ("CARD_OPTION_REJECT_AND_RE_EXPLORE", "reject_and_re_explore"),
+                ("CARD_OPTION_REFINE_MCP_SOLUTION", "refine_mcp_solution"),
+                ("CARD_OPTION_RETRY_MCP", "retry_mcp"),
+                (
+                    "CARD_OPTION_DEGRADE_TO_SINGLE_PROPOSAL",
+                    "degrade_to_single_proposal"
+                ),
+                ("CARD_OPTION_RETRY_STAGE2_SESSION", "retry_stage2_session"),
+                ("CARD_OPTION_ACCEPT_AND_MERGE", "accept_and_merge"),
+                ("CARD_OPTION_ACCEPT_AND_TAG", "accept_and_tag"),
+                ("CARD_OPTION_TIER2_APPROVE", "tier2_approve"),
+                ("CARD_OPTION_TIER2_DENY", "tier2_deny"),
+            ]
+        );
+    }
+
+    /// Two options sharing an id would be indistinguishable to a resolution match, and a
+    /// duplicated constant name would not compile in TypeScript.
+    #[test]
+    fn every_card_option_id_and_constant_name_is_unique() {
+        let mut names: Vec<&str> = Vec::new();
+        let mut ids: Vec<&str> = Vec::new();
+
+        for option in CARD_OPTION_CONSTANTS {
+            assert!(
+                !names.contains(&option.name),
+                "{} is exported twice",
+                option.name
+            );
+            assert!(
+                !ids.contains(&option.option_id),
+                "{} is exported twice",
+                option.option_id
+            );
+            assert!(
+                option.name.starts_with("CARD_OPTION_"),
+                "{} follows the exported naming convention",
+                option.name
+            );
+            assert!(
+                option
+                    .option_id
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'),
+                "{} is a snake_case wire id",
+                option.option_id
+            );
+            names.push(option.name);
+            ids.push(option.option_id);
+        }
+
+        assert_eq!(names.len(), 10, "the Hub routes ten card options");
+    }
+
+    /// The exported name is the constant's own identifier, so the generated TypeScript cannot drift
+    /// from the Rust item it names.
+    #[test]
+    fn an_export_name_is_the_identifier_of_its_constant() {
+        for (option, constant) in CARD_OPTION_CONSTANTS.iter().zip([
+            CARD_OPTION_APPROVE_AND_FREEZE,
+            CARD_OPTION_REJECT_AND_RE_EXPLORE,
+            CARD_OPTION_REFINE_MCP_SOLUTION,
+            CARD_OPTION_RETRY_MCP,
+            CARD_OPTION_DEGRADE_TO_SINGLE_PROPOSAL,
+            CARD_OPTION_RETRY_STAGE2_SESSION,
+            CARD_OPTION_ACCEPT_AND_MERGE,
+            CARD_OPTION_ACCEPT_AND_TAG,
+            CARD_OPTION_TIER2_APPROVE,
+            CARD_OPTION_TIER2_DENY,
+        ]) {
+            assert_eq!(option.option_id, constant, "{}", option.name);
+        }
+
+        assert_eq!(
+            CARD_OPTION_CONSTANTS[0].name, "CARD_OPTION_APPROVE_AND_FREEZE",
+            "the exported identifier is stringified from the constant itself"
+        );
+        assert_eq!(
+            CARD_OPTION_CONSTANTS[9].name, "CARD_OPTION_TIER2_DENY",
+            "the list ends where the declaration ends"
+        );
+    }
+}

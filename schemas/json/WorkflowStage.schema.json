@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "The four macro phases of a requirement lifecycle.\n\n`Discuss` (Stage 1) → `Specify` (Stage 2) → `Implement` (Stage 3) → `Accept` (Stage 4).",
+  "oneOf": [
+    {
+      "const": "discuss",
+      "description": "Stage 1: requirement alignment.",
+      "type": "string"
+    },
+    {
+      "const": "specify",
+      "description": "Stage 2: architecture, blind dual proposal, and ticket DAG.",
+      "type": "string"
+    },
+    {
+      "const": "implement",
+      "description": "Stage 3: concurrent ticket execution with two-phase verification.",
+      "type": "string"
+    },
+    {
+      "const": "accept",
+      "description": "Stage 4: sanitized acceptance sign-off.",
+      "type": "string"
+    }
+  ],
+  "title": "WorkflowStage"
+}

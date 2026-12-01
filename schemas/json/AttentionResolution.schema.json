@@ -1,0 +1,161 @@
+{
+  "$defs": {
+    "AttentionResolutionKind": {
+      "description": "How an [`AttentionCard`] left the inbox; the kind of an [`AttentionResolution`].\n\nDistinct from [`AttentionStatus`]: the status is the card's own lifecycle field, while this\nrecords what the resolution did to it.",
+      "oneOf": [
+        {
+          "const": "resolved",
+          "description": "The Commander decided.",
+          "type": "string"
+        },
+        {
+          "const": "superseded",
+          "description": "A new Stage 2 round obsoleted the card.",
+          "type": "string"
+        }
+      ]
+    },
+    "HumanAskIdentity": {
+      "description": "The waiting agent ask an [`AttentionCard`] answers.\n\nA Stage 3 agent blocks inside `POST /ipc/v1/human/ask` until the Commander decides, and the\nWorker's `DecisionInbox` keys those waiters by an ask id that is meaningful only inside that\nprocess. Carrying both halves of the identity on the card — and echoing them back on the\n[`AttentionResolution`] — is what lets a `HubCommand::DecisionReply` be delivered to the ask\nthat is actually waiting, instead of the Worker guessing from a Hub-generated `card_id`.",
+      "properties": {
+        "ask_id": {
+          "default": null,
+          "description": "The Worker's local ask id for that session's `/ipc/v1/human/ask`.\n\nAbsent on a gate that blocks a tool call rather than a registered ask (a Tier 2 approval):\nsuch a card names its session, and the Worker delivers the decision to that session's oldest\nopen ask.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "session_id": {
+          "description": "The managed agent session that asked, as it appears in `PANEL_SESSION_ID`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id"
+      ],
+      "type": "object"
+    },
+    "QuestionAnswer": {
+      "description": "One answer to an [`OpenQuestion`] recorded by an [`AttentionResolution`].",
+      "properties": {
+        "answer": {
+          "description": "The Commander's answer.",
+          "type": "string"
+        },
+        "question_id": {
+          "description": "The question answered.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "question_id",
+        "answer"
+      ],
+      "type": "object"
+    },
+    "Tier2ApprovalTarget": {
+      "description": "The Tier 2 operation an [`AttentionCard`] gates, so an approval can be replayed.\n\nA Tier 2 gate blocks a `tool_call` rather than a registered ask, and\n`POST /ipc/v1/tier2/gate-check` answers synchronously: nothing on the Worker side remembers the\ncommand by the time the Commander decides. Carrying the operation on the card — and, only when\nthe Commander allowed it, on the [`AttentionResolution`] — is what lets the Worker turn the\ndecision into a one-shot approval for the resuming session instead of grading the identical\ncommand a second time and opening a second card\n(`docs/adr/0009-a-tier2-approval-is-a-one-shot-grant.md`).",
+      "properties": {
+        "brief_id": {
+          "description": "The requirement whose ticket asked, so two concurrent briefs declaring the same\n`ticket_id` never share a one-shot grant (`docs/adr/0011-…`).\n\n`#[serde(default, skip_serializing_if = \"Option::is_none\")]` for the deploy order: a\nresolution persisted before this field existed still deserialises, and its grant is then\nscoped by `ticket_id` alone, exactly as before.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "target": {
+          "description": "The command line or path the tool wants to act on, as the gate check reported it.",
+          "type": "string"
+        },
+        "ticket_id": {
+          "description": "The ticket whose gate asked.",
+          "type": "string"
+        },
+        "tool_name": {
+          "description": "The tool the operation belongs to, e.g. `bash` or `edit`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "ticket_id",
+        "tool_name",
+        "target"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "The Commander's decision on an [`AttentionCard`].",
+  "properties": {
+    "answer_to": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/HumanAskIdentity"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "The waiting agent ask the card carried, echoed back so the Worker can deliver the answer to\nexactly that ask ([`AttentionCard::answer_to`])."
+    },
+    "card_id": {
+      "description": "The card being resolved.",
+      "type": "string"
+    },
+    "chosen_option_id": {
+      "description": "The option the Commander chose, when the card offered options.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "note": {
+      "description": "Free-form note from the Commander.",
+      "type": "string"
+    },
+    "open_question_answers": {
+      "description": "Answers to the card's mandatory open questions.",
+      "items": {
+        "$ref": "#/$defs/QuestionAnswer"
+      },
+      "type": "array"
+    },
+    "resolution_kind": {
+      "$ref": "#/$defs/AttentionResolutionKind",
+      "description": "How the card left the inbox."
+    },
+    "resolved_at_ms": {
+      "description": "Resolution timestamp in Unix milliseconds.",
+      "format": "int64",
+      "type": "integer"
+    },
+    "resolved_by": {
+      "description": "Who resolved the card.",
+      "type": "string"
+    },
+    "tier2_approval": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Tier2ApprovalTarget"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "The Tier 2 operation the Commander **allowed**, when this resolution approves one.\n\n`Some` only on an approval of a [`AttentionKind::Tier2ApprovalGate`] card: the operation is\nreplayed verbatim from the card's [`AttentionCard::tier2_approval`], and the Worker turns it\ninto a one-shot approval for that ticket\n(`docs/adr/0009-a-tier2-approval-is-a-one-shot-grant.md`). `None` on a refusal, on a\nsuperseded card, and on every other card — a refusal grants nothing, so the command gates\nagain."
+    }
+  },
+  "required": [
+    "card_id",
+    "resolution_kind",
+    "open_question_answers",
+    "note",
+    "resolved_by",
+    "resolved_at_ms"
+  ],
+  "title": "AttentionResolution",
+  "type": "object"
+}

@@ -18,7 +18,7 @@
 ## Solution
 
 构建独立的 Rust MCP 服务 `solution-mcp`，配对轻量无状态的 Python Antigravity SDK Runner：
-1. **独立域 C Bearer Token 鉴权与并发配额（`token_auth`）**：维护独立于 `panel-hub` 的 MCP Token 校验器，支持每 Token 最大并发任务数限制（超出返回 `429 Too Many Requests`）与调用审计日志。
+1. **独立域 C Bearer Token 鉴权与并发配额（`token_auth`）**：维护独立于 `panel-hub` 的 MCP Token 校验器，支持每 Token 最大并发任务数限制（超出返回 `429 Too Many Requests`）。**逐次调用的持久化审计日志不随首发交付**：本服务刻意不持有数据库；可观测手段为进程级 `stderr` 诊断输出（鉴权失败、配额拒绝各一行，以及每次任务状态迁移一行，含 `token_id`、`task_id`、状态与耗时；实现见 `crates/solution-mcp/src/diagnostics.rs`）与 `JobManager` 的内存任务记录（见 `docs/adr/0004-mcp-invocation-audit-is-not-shipped.md`）。
 2. **异步 Job 状态机与超时进程组回收（`job_manager` & `mcp_server`）**：通过标准 JSON-RPC / Streamable HTTP 暴露三个 MCP 工具：
    * `submit_solution`：校验入参并立即创建异步任务返回 `{ task_id, status: "queued" }`；
    * `get_solution_status`：查询任务进度（`queued` / `running` / `succeeded` / `failed`）及最终通过 `ProposalBody` Schema 校验的 `McpProposal`；
@@ -33,7 +33,7 @@
 ## User Stories
 
 1. As a **`panel-hub` Client**, I want to authenticate to `solution-mcp` using a dedicated `Authorization: Bearer <mcp_token>` header that is completely separate from Web user cookies and Worker `Node Token` credentials, so that credential compromise in one domain never grants access to another.
-2. As a **System Administrator**, I want `solution-mcp` to enforce per-token concurrency and rate quotas (returning `429 Too Many Requests` when exceeded) and log every tool invocation with token ID, task ID, duration, and status, so that external reasoning compute cannot be abused.
+2. As a **System Administrator**, I want `solution-mcp` to enforce per-token concurrency and rate quotas (returning `429 Too Many Requests` when exceeded) and to emit a process-level diagnostic line for every job — token ID, task ID, state, and elapsed duration — plus one for each authentication and quota rejection, so that external reasoning compute cannot be abused and its use is reconstructable from the host's `stderr` log. The diagnostic line *is* the deliverable: a durable per-invocation audit log is deliberately not shipped (`docs/adr/0004-mcp-invocation-audit-is-not-shipped.md`).
 3. As a **`panel-hub` Client**, I want `submit_solution` to validate `RequirementBrief` and `SanitizedRepoFacts`, enqueue an asynchronous generation job, and return `{ task_id, status: "queued" }` in under 50ms, so that `panel-hub` never blocks on long-running LLM inference.
 4. As a **`panel-hub` Client**, I want `submit_solution` to reject any request payload containing unknown fields or any `worker_proposal` key with a JSON-RPC invalid params error (`-32602`), enforcing blind proposal isolation at the server ingress boundary.
 5. As a **`panel-hub` Client**, I want `get_solution_status` to return the live status (`queued`, `running`, `succeeded`, or `failed`) for a `task_id`, including the validated `ProposalBody` when `succeeded` or a structured diagnostic string when `failed`.

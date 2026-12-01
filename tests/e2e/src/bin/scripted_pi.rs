@@ -1,0 +1,680 @@
+//! A deterministic stand-in for `pi --mode rpc`, driven by a script file.
+//!
+//! The Worker really spawns this process for every managed session
+//! ([`panel_worker::drivers::PiDriver`]): it speaks the JSONL RPC protocol on `stdin`/`stdout`,
+//! performs real Git work inside the worktree it is given, and — for Stage 2 — submits through the
+//! **real L1 extension** (`packages/pi-panel-bridge`) via the entry point the script names, so the
+//! code that turns the Worker's `422` into an in-turn `isError: true` tool result is the shipped one.
+//! Nothing on the Worker's side is stubbed; only the model behind the agent is replaced.
+//!
+//! Role dispatch is the `PANEL_PROFILE` the driver injects:
+//!
+//! * `stage2_explore` — observe the read-only snapshot from the inside, then submit Stage 2.1. When
+//!   the script carries a [`Poison`](panel_e2e::support::pi_script::Poison), the *first* submission
+//!   in the turn carries the three redline violations and the second one, in the same turn, is
+//!   clean: that is the in-turn `422` self-repair loop.
+//! * `stage2_compare` — submit Stage 2.3.
+//! * `stage3_ticket` — implement the ticket, then repair on the verification feedback the
+//!   `verify_loop` steers back into the same session: a Phase A failure is fixed by another commit,
+//!   a Phase B conflict is absorbed by merging the integration branch and committing the union.
+
+use std::io::{BufRead, Write};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use panel_e2e::support::pi_script::{
+    append_record, ComparePoison, GateProbeRecord, PiScript, PromptRecord, RepairPhase,
+    SessionStart, SnapshotObservation, SubmissionRecord, TicketRecord,
+};
+use panel_e2e::support::repo::agent_git_output;
+use panel_protocol::{ComparisonReport, ProposalBody, SanitizedRepoFacts};
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    // No script: behave like a `pi` that has nothing to do, so a misconfigured run fails on an
+    // assertion instead of hanging the suite.
+    let Some((state_root, script)) = PiScript::discover(&cwd) else {
+        eprintln!(
+            "scripted-pi: no readable agent script found from {}",
+            cwd.display()
+        );
+        return;
+    };
+    let state = state_root.join("state");
+
+    let session_id = std::env::var("PANEL_SESSION_ID").unwrap_or_default();
+    let profile = std::env::var("PANEL_PROFILE").unwrap_or_default();
+    let ticket_id = std::env::var("PANEL_TICKET_ID").ok();
+
+    append_record(
+        &state,
+        "sessions",
+        &session_id,
+        &SessionStart {
+            session_id: session_id.clone(),
+            profile: profile.clone(),
+            cwd: cwd.display().to_string(),
+            args: std::env::args().skip(1).collect(),
+        },
+    );
+
+    let stdin = std::io::stdin();
+    let mut turn: u32 = 0;
+    for line in stdin.lock().lines() {
+        let Ok(line) = line else { break };
+        let Ok(record) = serde_json::from_str::<serde_json::Value>(&line) else {
+            continue;
+        };
+        match record.get("type").and_then(|kind| kind.as_str()) {
+            Some("prompt") => {
+                let message = record
+                    .get("message")
+                    .and_then(|message| message.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                turn += 1;
+                append_record(
+                    &state,
+                    "prompts",
+                    &format!("{session_id}-{turn}"),
+                    &PromptRecord {
+                        session_id: session_id.clone(),
+                        profile: profile.clone(),
+                        ticket_id: ticket_id.clone(),
+                        message: message.clone(),
+                    },
+                );
+                emit("agent_start");
+                let context = SessionContext {
+                    state: &state,
+                    script: &script,
+                    session_id: &session_id,
+                    turn,
+                    ticket_id: ticket_id.as_deref(),
+                    cwd: &cwd,
+                };
+                match profile.as_str() {
+                    "stage2_explore" => context.explore().await,
+                    "stage2_compare" => context.compare().await,
+                    "stage3_ticket" => context.ticket(),
+                    other => eprintln!("scripted-pi: no behaviour for profile {other:?}"),
+                }
+                emit("turn_end");
+                emit_settled();
+            }
+            Some("abort") => {
+                // A cooperative abort: the driver kills the group if this is not enough.
+                std::process::exit(0);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Everything one prompt handler needs.
+struct SessionContext<'a> {
+    state: &'a Path,
+    script: &'a PiScript,
+    session_id: &'a str,
+    turn: u32,
+    ticket_id: Option<&'a str>,
+    cwd: &'a Path,
+}
+
+impl SessionContext<'_> {
+    /// Stage 2.1: observe the snapshot, then submit — twice when the first submission is poisoned.
+    async fn explore(&self) {
+        let observation = observe_snapshot(self.cwd, self.script);
+        append_record(
+            self.state,
+            "snapshots",
+            &format!("{}-explore", self.session_id),
+            &observation,
+        );
+        emit_tool("read", "<REPO_ROOT>/crates/beta/src/lib.rs");
+        if let Some(hold) = &self.script.explore.hold_until {
+            hold_until(Path::new(hold));
+        }
+
+        let facts: SanitizedRepoFacts =
+            serde_json::from_value(self.script.explore.repo_facts.clone())
+                .expect("the script carries a well-formed SanitizedRepoFacts");
+        let proposal: ProposalBody =
+            serde_json::from_value(self.script.explore.worker_proposal.clone())
+                .expect("the script carries a well-formed ProposalBody");
+
+        // The tool's own arguments, exactly as `pi` would pass them to `submit_stage2_explore`: the
+        // bridge adds `session_id` from `PANEL_SESSION_ID` and owns the IPC envelope.
+        let params = serde_json::json!({
+            "brief_id": self.script.brief_id,
+            "proposal_round": 1,
+            "head_commit_sha": self.script.head_commit_sha,
+            "repo_facts": match &self.script.explore.poison {
+                Some(poison) => serde_json::to_value(poisoned_facts(&facts, poison)),
+                None => serde_json::to_value(&facts),
+            }
+            .expect("facts serialize"),
+            "worker_proposal": serde_json::to_value(&proposal).expect("proposal serializes"),
+        });
+        let refused = self
+            .submit_through_bridge(1, "submit_stage2_explore", params)
+            .await;
+        if refused && self.script.explore.poison.is_some() {
+            // The same turn, the same session: the L1 tool reported `isError`, the agent read the
+            // field paths and remediation hints, and repaired all three violations.
+            let repaired = serde_json::json!({
+                "brief_id": self.script.brief_id,
+                "proposal_round": 1,
+                "head_commit_sha": self.script.head_commit_sha,
+                "repo_facts": serde_json::to_value(&facts).expect("facts serialize"),
+                "worker_proposal": serde_json::to_value(&proposal).expect("proposal serializes"),
+            });
+            self.submit_through_bridge(2, "submit_stage2_explore", repaired)
+                .await;
+        }
+    }
+
+    /// Stage 2.3: submit the comparison report the script carries.
+    async fn compare(&self) {
+        let report: ComparisonReport = serde_json::from_value(self.script.compare.report.clone())
+            .expect("the script carries a well-formed ComparisonReport");
+        emit_tool("grep", "mcp_proposal.assumptions");
+        let params = |report: &ComparisonReport| {
+            serde_json::json!({
+                "brief_id": self.script.brief_id,
+                "proposal_round": 1,
+                "head_commit_sha": self.script.head_commit_sha,
+                "report": serde_json::to_value(report).expect("report serializes"),
+            })
+        };
+        let poisoned = self.script.compare.poison.as_ref().map(|poison| {
+            let mut report = report.clone();
+            poison_report(&mut report, poison);
+            report
+        });
+        let refused = match &poisoned {
+            Some(report) => {
+                self.submit_through_bridge(1, "submit_stage2_compare", params(report))
+                    .await
+            }
+            None => {
+                self.submit_through_bridge(1, "submit_stage2_compare", params(&report))
+                    .await;
+                false
+            }
+        };
+        if refused && poisoned.is_some() {
+            // The same turn, the same session: 2.3 goes through the identical `local_ipc` validation
+            // the 2.1 gate does, so the same in-turn repair applies.
+            self.submit_through_bridge(2, "submit_stage2_compare", params(&report))
+                .await;
+        }
+    }
+
+    /// Stage 3: implement the ticket, then repair whatever the verifier steers back.
+    ///
+    /// Which repair a steering prompt is answering comes from the script's `repairs` list, in order,
+    /// never from the diagnosis text: the diagnosis is *evidence* the scenario asserts on, not a
+    /// control-flow input, so rewording a sentence in `verify_loop` cannot quietly turn the repair
+    /// into a no-op.
+    fn ticket(&self) {
+        let ticket_id = self.ticket_id.unwrap_or("unbound").to_string();
+        let Some(script) = self.script.tickets.get(&ticket_id) else {
+            eprintln!("scripted-pi: no script for ticket {ticket_id}");
+            return;
+        };
+        let record_path = self.state.join("tickets");
+        std::fs::create_dir_all(&record_path).expect("ticket state dir");
+        let record_file = record_path.join(format!("{ticket_id}.json"));
+        let mut record: TicketRecord = std::fs::read_to_string(&record_file)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_else(|| TicketRecord {
+                ticket_id: ticket_id.clone(),
+                started_at_ms: now_ms(),
+                ..TicketRecord::default()
+            });
+
+        if self.turn == 1 {
+            emit_tool("write", "<REPO_ROOT>/crates/alpha/src/lib.rs");
+            write_files(self.cwd, &script.writes);
+            // The boundary, beat by beat: an out-of-bounds write is *asked about* first and only
+            // performed when the shipped hook allowed it, exactly as `pi` sequences a tool call.
+            for (path, contents) in &script.out_of_bounds_writes {
+                let verdict = self.ask_l1_gate(path, contents);
+                let written = !verdict.blocked;
+                if written {
+                    write_files(self.cwd, &[(path.clone(), contents.clone())]);
+                }
+                append_record(
+                    self.state,
+                    "gate_probes",
+                    &format!("{ticket_id}-{}", gate_probe_index(path)),
+                    &GateProbeRecord {
+                        session_id: self.session_id.to_string(),
+                        ticket_id: self.ticket_id.map(str::to_string),
+                        tool_name: "write".to_string(),
+                        target: path.clone(),
+                        owned_paths: verdict.owned_paths.clone(),
+                        blocked: verdict.blocked,
+                        reason: verdict.reason.clone(),
+                        written,
+                    },
+                );
+            }
+            // The write L1 never sees: a shell redirect, or a `pi` that does not have this extension
+            // loaded. It lands in the worktree, which is what Phase A has to catch.
+            write_files(self.cwd, &script.unhooked_writes);
+            let message = if script.commit_message.is_empty() {
+                format!("{ticket_id}: implement the ticket")
+            } else {
+                script.commit_message.clone()
+            };
+            record.commits.push(commit(self.cwd, &message));
+            record.actions.push("initial".to_string());
+        } else {
+            let repaired = self.turn - 2;
+            let phase = script.repairs.get(repaired as usize).copied();
+            match phase {
+                Some(RepairPhase::PhaseA) => {
+                    emit_tool("edit", "<REPO_ROOT>/scripts/check.sh");
+                    write_files(self.cwd, &script.repair_writes);
+                    let message = if script.repair_commit_message.is_empty() {
+                        format!("{ticket_id}: repair the Phase A failure")
+                    } else {
+                        script.repair_commit_message.clone()
+                    };
+                    record.commits.push(commit(self.cwd, &message));
+                    record.actions.push("phase_a_repair".to_string());
+                }
+                Some(RepairPhase::PhaseB) => {
+                    // The branch is the script's own knowledge of the ticket; the diagnosis names it
+                    // too, but reading it out of prose would make this branch depend on wording.
+                    let branch = script
+                        .integration_branch
+                        .clone()
+                        .unwrap_or_else(|| self.script.integration_branch.clone());
+                    emit_tool("bash", &format!("git merge {branch}"));
+                    let (conflicted, _) = merge_integration(self.cwd, &branch);
+                    write_files(self.cwd, &script.conflict_writes);
+                    stage_all(self.cwd);
+                    let sha = commit_allowing_merge(
+                        self.cwd,
+                        &format!("{ticket_id}: absorb the integration branch"),
+                    );
+                    record.commits.push(sha);
+                    record.actions.push("phase_b_conflict".to_string());
+                    record.conflicted_paths = conflicted;
+                }
+                None => {
+                    // Loud, not silent: the script and the verifier disagree about how often this
+                    // ticket needs steering, and the scenario's action assertions are about to fail.
+                    eprintln!(
+                        "scripted-pi: {ticket_id} was steered {} time(s) but its script declares {}",
+                        repaired + 1,
+                        script.repairs.len()
+                    );
+                }
+            }
+        }
+        record.finished_at_ms = now_ms();
+        std::fs::write(
+            &record_file,
+            serde_json::to_string_pretty(&record).expect("ticket record serializes"),
+        )
+        .expect("ticket record written");
+    }
+
+    /// Ask the L1 `tool_call` hook about one out-of-bounds write, the way `pi` does before a call.
+    fn ask_l1_gate(&self, target: &str, contents: &str) -> GateVerdict {
+        let entry = self
+            .script
+            .gate_cli
+            .clone()
+            .expect("the script names the L1 tool_call hook entry point");
+        let answer = run_node(
+            self.cwd,
+            &entry,
+            "tool_call",
+            serde_json::json!({
+                "toolName": "write",
+                "input": { "path": target, "content": contents }
+            }),
+        );
+        GateVerdict {
+            blocked: answer["blocked"].as_bool().unwrap_or(false),
+            reason: answer["reason"].as_str().unwrap_or_default().to_string(),
+            owned_paths: answer["ownedPaths"]
+                .as_array()
+                .map(|paths| {
+                    paths
+                        .iter()
+                        .filter_map(|path| path.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default(),
+        }
+    }
+
+    /// Run one L1 tool from `packages/pi-panel-bridge` and record what it returned.
+    ///
+    /// The bridge is the *shipped* code: this spawns `node` on the entry point the script names, which
+    /// loads the extension factory with this session's `PANEL_*` environment, takes the tool the
+    /// profile registered, and executes it against the Worker's loopback IPC server. So the
+    /// `422` → `isError` mapping, the `ViolationEntry` flattening and the message text are the
+    /// extension's, not the harness's.
+    ///
+    /// Returns `true` when the tool reported `isError`, which is the agent's cue to repair in-turn.
+    async fn submit_through_bridge(
+        &self,
+        attempt: u32,
+        tool: &str,
+        params: serde_json::Value,
+    ) -> bool {
+        let entry = self
+            .script
+            .bridge_cli
+            .clone()
+            .expect("the script names the L1 bridge entry point");
+        let result = run_node(
+            self.cwd,
+            &entry,
+            tool,
+            serde_json::json!({ "tool": tool, "params": params }),
+        );
+        let is_error = result["isError"].as_bool().unwrap_or(false);
+        let violations = result["violations"].as_array().cloned().unwrap_or_default();
+        let violation_codes: Vec<String> = violations
+            .iter()
+            .filter_map(|violation| violation["code"].as_str())
+            .map(str::to_string)
+            .collect();
+        // The bridge classifies the answer for the model; the record mirrors that classification so
+        // the scenario can assert on what the extension decided, not on a status this child invented.
+        let status: u16 = if result["accepted"].as_bool().unwrap_or(false) {
+            200
+        } else if !violations.is_empty() {
+            422
+        } else {
+            0
+        };
+        append_record(
+            self.state,
+            "submissions",
+            &format!("{tool}-{}-{attempt}", self.session_id),
+            &SubmissionRecord {
+                session_id: self.session_id.to_string(),
+                endpoint: endpoint_for(tool).to_string(),
+                attempt,
+                turn: self.turn,
+                status,
+                is_error,
+                text: result["text"].as_str().unwrap_or_default().to_string(),
+                body: result,
+                violation_codes,
+            },
+        );
+        is_error
+    }
+}
+
+/// The IPC endpoint each L1 tool posts to.
+fn endpoint_for(tool: &str) -> &'static str {
+    match tool {
+        "submit_stage2_explore" => "/ipc/v1/stage2/submit-explore",
+        "submit_stage2_compare" => "/ipc/v1/stage2/submit-compare",
+        other => panic!("unknown Stage 2 tool {other}"),
+    }
+}
+
+/// What the L1 `tool_call` hook answered about one write.
+struct GateVerdict {
+    /// Whether the hook blocked the call.
+    blocked: bool,
+    /// The hook's reason text.
+    reason: String,
+    /// The `owned_paths` the hook judged against.
+    owned_paths: Vec<String>,
+}
+
+/// Run one `packages/pi-panel-bridge` entry point under `node`, handing it `request` on stdin.
+///
+/// Both legs use it: `submit_stage2.ts` executes a registered tool, `tool_call_gate.ts` executes the
+/// registered `tool_call` hook. One spawn path, so a toolchain problem reads the same either way.
+fn run_node(cwd: &Path, entry: &Path, what: &str, request: serde_json::Value) -> serde_json::Value {
+    let node = std::env::var("PANEL_E2E_NODE").unwrap_or_else(|_| "node".to_string());
+    let mut child = Command::new(&node)
+        .arg(entry)
+        .current_dir(cwd)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|error| {
+            panic!(
+                "the L1 bridge could not be run with `{node}` on {}: {error}. The Stage 2 and \
+                 owned_paths redlines are verified through packages/pi-panel-bridge, so the \
+                 workspace's Node toolchain (`pnpm install`) is a prerequisite of this suite.",
+                entry.display()
+            )
+        });
+    {
+        use std::io::Write as _;
+        child
+            .stdin
+            .as_mut()
+            .expect("the bridge reads its request from stdin")
+            .write_all(request.to_string().as_bytes())
+            .expect("write the bridge request");
+    }
+    let output = child
+        .wait_with_output()
+        .expect("the bridge process is reapable");
+    if !output.status.success() {
+        panic!(
+            "the L1 bridge failed for {what}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    serde_json::from_slice(&output.stdout).unwrap_or_else(|error: serde_json::Error| {
+        panic!(
+            "the L1 bridge answered something that is not JSON for {what} ({error}): {}",
+            String::from_utf8_lossy(&output.stdout)
+        )
+    })
+}
+
+/// A filesystem-safe name for one out-of-bounds probe, so two probes never share a record file.
+fn gate_probe_index(path: &str) -> String {
+    path.chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || character == '-' || character == '_' {
+                character
+            } else {
+                '-'
+            }
+        })
+        .collect()
+}
+
+/// Replace the clean contract facts with one that carries all three redline violations.
+fn poisoned_facts(
+    facts: &SanitizedRepoFacts,
+    poison: &panel_e2e::support::pi_script::Poison,
+) -> SanitizedRepoFacts {
+    let mut facts = facts.clone();
+    let signature = format!(
+        "{}\n{}\n{}",
+        poison.secret, poison.private_ip, poison.implementation_body
+    );
+    facts.public_contracts.insert(
+        0,
+        panel_protocol::PublicContractFact {
+            path: format!(
+                "<REPO_ROOT>/{}",
+                poison.field.trim_start_matches("<REPO_ROOT>/")
+            ),
+            item_kind: panel_protocol::ContractItemKind::Function,
+            signature,
+        },
+    );
+    facts.constraints_and_debt.push(format!(
+        "operator-only endpoint http://{}",
+        poison.private_ip
+    ));
+    facts
+}
+
+/// Splice all three redline violations into one field of the Stage 2.3 report.
+fn poison_report(report: &mut ComparisonReport, poison: &ComparePoison) {
+    let text = format!(
+        "{}\n{}\n{}",
+        poison.secret, poison.private_ip, poison.implementation_body
+    );
+    match poison.field.as_str() {
+        "understanding" => report.synthesized_proposal.understanding = text,
+        "interface_and_data_flow" => report.synthesized_proposal.interface_and_data_flow = text,
+        other => panic!("unknown ComparisonReport field to poison: {other}"),
+    }
+}
+
+/// Observe the read-only snapshot from inside the session's own working directory.
+fn observe_snapshot(cwd: &Path, script: &PiScript) -> SnapshotObservation {
+    let head_ref = git(cwd, &["rev-parse", "--abbrev-ref", "HEAD"]);
+    let head_sha = git(cwd, &["rev-parse", "HEAD"]);
+    let probe = cwd.join(".scripted-pi-write-probe");
+    let writable = std::fs::write(&probe, b"probe").is_ok();
+    if writable {
+        let _ = std::fs::remove_file(&probe);
+    }
+    // The same file in both checkouts: the snapshot's copy is whatever the base commit carries, and
+    // the main working tree's copy is the developer's uncommitted edit.
+    let relative = "crates/beta/src/lib.rs";
+    SnapshotObservation {
+        head_ref,
+        head_sha,
+        writable,
+        status_porcelain: git(cwd, &["status", "--porcelain"]),
+        snapshot_file: std::fs::read_to_string(cwd.join(relative)).unwrap_or_default(),
+        main_worktree_file: std::fs::read_to_string(script.repo_root.join(relative))
+            .unwrap_or_default(),
+        inside_repo_root: cwd.starts_with(&script.repo_root),
+    }
+}
+
+fn write_files(root: &Path, files: &[(String, String)]) {
+    for (relative, contents) in files {
+        let path = root.join(relative);
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        std::fs::write(&path, contents).expect("the worktree accepts the write");
+    }
+}
+
+/// Merge the integration branch into the worktree, returning the conflicting paths Git reported.
+fn merge_integration(cwd: &Path, branch: &str) -> (Vec<String>, String) {
+    let output = git_output(cwd, &["merge", "--no-edit", branch]);
+    let mut conflicted = Vec::new();
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if let Some(path) = trimmed.strip_prefix("CONFLICT (content): Merge conflict in ") {
+            conflicted.push(path.trim().to_string());
+        }
+    }
+    if conflicted.is_empty() {
+        // `git merge` prints the conflicting paths in `git status`, which is the stable source.
+        let status = git(cwd, &["diff", "--name-only", "--diff-filter=U"]);
+        conflicted = status
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_string)
+            .collect();
+    }
+    (conflicted, output)
+}
+
+fn stage_all(cwd: &Path) {
+    let _ = git_output(cwd, &["add", "-A"]);
+}
+
+fn commit(cwd: &Path, message: &str) -> String {
+    let _ = git_output(cwd, &["add", "-A"]);
+    let _ = git_output(cwd, &["commit", "--quiet", "-m", message]);
+    git(cwd, &["rev-parse", "HEAD"])
+}
+
+fn commit_allowing_merge(cwd: &Path, message: &str) -> String {
+    let _ = git_output(cwd, &["add", "-A"]);
+    let _ = git_output(cwd, &["commit", "--quiet", "--no-edit", "-m", message]);
+    git(cwd, &["rev-parse", "HEAD"])
+}
+
+fn git(cwd: &Path, args: &[&str]) -> String {
+    git_output(cwd, args).trim().to_string()
+}
+
+/// Git as the agent runs it: the shared wrapper carries the identity and the pinned flags, so the
+/// harness's commits and these cannot diverge in the repository they share.
+fn git_output(cwd: &Path, args: &[&str]) -> String {
+    agent_git_output(cwd, args)
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as i64)
+        .unwrap_or_default()
+}
+
+/// Wait (bounded) for the harness's release file, so a scenario can act while the round is open.
+fn hold_until(path: &Path) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    while !path.exists() {
+        if std::time::Instant::now() >= deadline {
+            eprintln!("scripted-pi: timed out waiting for {}", path.display());
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+fn emit(record_type: &str) {
+    println!("{}", serde_json::json!({ "type": record_type }));
+    let _ = std::io::stdout().flush();
+}
+
+fn emit_settled() {
+    // The record sequence a real `pi --mode rpc` run emits at the end of one prompt.
+    println!(
+        "{}",
+        serde_json::json!({ "type": "agent_end", "messages": [], "willRetry": false })
+    );
+    println!("{}", serde_json::json!({ "type": "agent_settled" }));
+    let _ = std::io::stdout().flush();
+}
+
+fn emit_tool(tool_name: &str, target: &str) {
+    println!(
+        "{}",
+        serde_json::json!({
+            "type": "tool_execution_start",
+            "toolCallId": format!("call-{tool_name}"),
+            "toolName": tool_name,
+            "args": { "target": target }
+        })
+    );
+    println!(
+        "{}",
+        serde_json::json!({
+            "type": "tool_execution_end",
+            "toolCallId": format!("call-{tool_name}"),
+            "toolName": tool_name,
+            "result": { "content": [{ "type": "text", "text": "ok" }] },
+            "isError": false
+        })
+    );
+    let _ = std::io::stdout().flush();
+}

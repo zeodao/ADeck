@@ -1,0 +1,88 @@
+{
+  "$defs": {
+    "TicketDraftItem": {
+      "description": "One draft ticket in the Stage 2 ticket graph.",
+      "properties": {
+        "acceptance_criteria": {
+          "description": "Observable criteria the ticket must satisfy.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "depends_on": {
+          "description": "Ticket identifiers this ticket waits on.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "objective": {
+          "description": "What the ticket must accomplish.",
+          "type": "string"
+        },
+        "owned_paths": {
+          "description": "Glob patterns this ticket exclusively owns.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "shared_readonly_paths": {
+          "description": "Paths the ticket may read but not write.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "ticket_id": {
+          "description": "Ticket identifier, unique within the draft.",
+          "type": "string"
+        },
+        "title": {
+          "description": "Short human-facing title.",
+          "type": "string"
+        },
+        "verify_cmds": {
+          "description": "Commands that must pass before the ticket may reach `Succeeded`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "ticket_id",
+        "title",
+        "objective",
+        "depends_on",
+        "owned_paths",
+        "shared_readonly_paths",
+        "verify_cmds",
+        "acceptance_criteria"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "The executable ticket graph produced in Stage 2 and frozen at `SpecFrozen`.",
+  "properties": {
+    "brief_id": {
+      "description": "The requirement this graph implements.",
+      "type": "string"
+    },
+    "tickets": {
+      "description": "The draft tickets.",
+      "items": {
+        "$ref": "#/$defs/TicketDraftItem"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "brief_id",
+    "tickets"
+  ],
+  "title": "TicketDAGDraft",
+  "type": "object"
+}

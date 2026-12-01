@@ -1,0 +1,1763 @@
+{
+  "$defs": {
+    "AcceptanceBundle": {
+      "description": "The sanitized Stage 4 sign-off package.",
+      "properties": {
+        "brief_id": {
+          "description": "The requirement being accepted.",
+          "type": "string"
+        },
+        "contract_diffs": {
+          "description": "Public contract signature diffs.",
+          "items": {
+            "$ref": "#/$defs/ContractDiffSummary"
+          },
+          "type": "array"
+        },
+        "file_diffs": {
+          "description": "Per-file diff statistics against the target branch.",
+          "items": {
+            "$ref": "#/$defs/FileDiffSummary"
+          },
+          "type": "array"
+        },
+        "generated_at_ms": {
+          "description": "Generation timestamp in Unix milliseconds.",
+          "format": "int64",
+          "type": "integer"
+        },
+        "global_verify_report": {
+          "$ref": "#/$defs/VerifyReport",
+          "description": "The Stage 4 `global_acceptance_cmds` evidence."
+        },
+        "head_commit_sha": {
+          "description": "The commit the integration branch reached.",
+          "type": "string"
+        },
+        "integration_branch": {
+          "description": "`panel/<brief_id>/integration`.",
+          "type": "string"
+        },
+        "project_id": {
+          "description": "Owning project identifier.",
+          "type": "string"
+        },
+        "ticket_reports": {
+          "description": "The Phase A/Phase B evidence for every ticket in the brief.",
+          "items": {
+            "$ref": "#/$defs/VerifyReport"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "project_id",
+        "brief_id",
+        "head_commit_sha",
+        "integration_branch",
+        "file_diffs",
+        "contract_diffs",
+        "ticket_reports",
+        "global_verify_report",
+        "generated_at_ms"
+      ],
+      "type": "object"
+    },
+    "AcceptanceBundleReadyEvent": {
+      "description": "Stage 4 evidence is ready; a `Stage4SignOff` card is created from it.",
+      "properties": {
+        "bundle": {
+          "$ref": "#/$defs/AcceptanceBundle",
+          "description": "The sanitized sign-off package."
+        }
+      },
+      "required": [
+        "bundle"
+      ],
+      "type": "object"
+    },
+    "AcceptanceFinalizeFailedEvent": {
+      "description": "Stage 4 could not land the accepted requirement, so nothing was changed.\n\nThe Worker fails closed when landing the integration commit would conflict with the target\nbranch: an already-signed-off branch is never rewritten or silently overwritten\n(`docs/adr/0011-…`). The Hub opens a recovery card from this diagnostic and lets the Commander\nchoose `accept_and_tag` or resolve locally and retry.",
+      "properties": {
+        "brief_id": {
+          "description": "The requirement that could not be finished.",
+          "type": "string"
+        },
+        "head_commit_sha": {
+          "description": "The integration commit that could not be landed, unchanged.",
+          "type": "string"
+        },
+        "reason": {
+          "description": "Sanitized conflict diagnostic, naming the paths that conflicted.",
+          "type": "string"
+        },
+        "target_branch": {
+          "description": "The branch the integration commit was to land on.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "brief_id",
+        "target_branch",
+        "head_commit_sha",
+        "reason"
+      ],
+      "type": "object"
+    },
+    "AdoptedIdea": {
+      "description": "A high-value `McpProposal` design point the Worker adopted into the synthesis.",
+      "properties": {
+        "idea": {
+          "description": "The adopted idea.",
+          "type": "string"
+        },
+        "rationale": {
+          "description": "Why it improves the synthesized proposal.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "idea",
+        "rationale"
+      ],
+      "type": "object"
+    },
+    "AgentHeartbeatEvent": {
+      "description": "Periodic agent-session telemetry, for managed and unmanaged sessions alike.",
+      "properties": {
+        "active_tool": {
+          "description": "The tool the agent is currently executing, when it is inside one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "cwd": {
+          "description": "The `<REPO_ROOT>`-normalized directory the session runs in, when the Worker knows it.\n\nThis is what lets the Fleet Monitor spell `Unmanaged · Terminal <cwd>` (`docs/adr/0008`\n§5). Absent for a managed session, whose worktree is already implied by its ticket, and for\na Worker built before the field existed.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "managed": {
+          "description": "True when the session was spawned by `panel-worker`, false for a manual terminal run.",
+          "type": "boolean"
+        },
+        "reported_at_ms": {
+          "description": "Observation timestamp in Unix milliseconds.",
+          "format": "int64",
+          "type": "integer"
+        },
+        "session_id": {
+          "description": "The session reporting.",
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/$defs/AgentRunState",
+          "description": "The session's run state."
+        }
+      },
+      "required": [
+        "session_id",
+        "managed",
+        "state",
+        "reported_at_ms"
+      ],
+      "type": "object"
+    },
+    "AgentRunState": {
+      "description": "The lifecycle of one agent run (managed session, or observed unmanaged session).",
+      "oneOf": [
+        {
+          "const": "starting",
+          "description": "The process is being spawned and its profile injected.",
+          "type": "string"
+        },
+        {
+          "const": "running",
+          "description": "The agent is actively working on its turn.",
+          "type": "string"
+        },
+        {
+          "const": "awaiting_human",
+          "description": "A human decision (`AttentionCard`) is required before the run may continue.",
+          "type": "string"
+        },
+        {
+          "const": "completed",
+          "description": "The run finished successfully.",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "The run ended with an unrecoverable error.",
+          "type": "string"
+        },
+        {
+          "const": "aborted",
+          "description": "The run was aborted (orphan reconcile, superseded round, or explicit abort).",
+          "type": "string"
+        }
+      ]
+    },
+    "AssumptionProvenance": {
+      "description": "How a proposal premise was established.",
+      "oneOf": [
+        {
+          "const": "verified_in_repo",
+          "description": "Confirmed against `SanitizedRepoFacts`.",
+          "type": "string"
+        },
+        {
+          "const": "inferred",
+          "description": "Unconfirmed; the Worker must reality-check it in Stage 2.3.",
+          "type": "string"
+        }
+      ]
+    },
+    "BaselineScannedEvent": {
+      "description": "A baseline scan finished; the facts are ready for Stage 1 and Stage 2 reuse.",
+      "properties": {
+        "facts": {
+          "$ref": "#/$defs/RepoBaselineFacts",
+          "description": "The `<REPO_ROOT>`-normalized baseline facts."
+        }
+      },
+      "required": [
+        "facts"
+      ],
+      "type": "object"
+    },
+    "ComparisonReport": {
+      "description": "The complete Stage 2 decision package submitted by the Worker.",
+      "properties": {
+        "adopted_from_mcp": {
+          "description": "External ideas adopted into the synthesis.",
+          "items": {
+            "$ref": "#/$defs/AdoptedIdea"
+          },
+          "type": "array"
+        },
+        "brief_id": {
+          "description": "The requirement this round belongs to.",
+          "type": "string"
+        },
+        "degraded_single_proposal": {
+          "default": false,
+          "description": "Set when Stage 2 fell back to the Worker's proposal alone because the external proposal\nnever arrived.\n\nThis is **not** fast-track mode: the Commander asked for a comparison and the external half\nfailed, so the round is degraded rather than exempt by design. It is what lets\n[`ComparisonReport::validate`](crate::validation::ComparisonReport::validate) accept a\nreport with no `mcp_proposal` and therefore no external evidence lists (P0-8).",
+          "type": "boolean"
+        },
+        "execution_plan": {
+          "$ref": "#/$defs/TicketDAGDraft",
+          "description": "The executable ticket graph proposed alongside the synthesis."
+        },
+        "fast_track": {
+          "description": "Mirrors `RequirementBrief::fast_track`.",
+          "type": "boolean"
+        },
+        "head_commit_sha": {
+          "description": "Commit the round explored.",
+          "type": "string"
+        },
+        "mcp_proposal": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProposalBody"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The blind external proposal; absent in fast-track mode."
+        },
+        "mcp_steelman_strengths": {
+          "description": "Genuine strengths of the external proposal, stated before any criticism.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "open_questions": {
+          "description": "Questions the Commander must answer before approval.",
+          "items": {
+            "$ref": "#/$defs/OpenQuestion"
+          },
+          "type": "array"
+        },
+        "parent_round": {
+          "description": "The round this one supersedes, when the Commander asked for another pass.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "project_id": {
+          "description": "Owning project identifier.",
+          "type": "string"
+        },
+        "proposal_round": {
+          "description": "1-based Stage 2 round this report was produced in.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "reality_checks": {
+          "description": "Reality checks of the external proposal's assumptions.",
+          "items": {
+            "$ref": "#/$defs/RealityCheckItem"
+          },
+          "type": "array"
+        },
+        "rejected_from_mcp": {
+          "description": "External ideas rejected with code evidence.",
+          "items": {
+            "$ref": "#/$defs/RejectedIdea"
+          },
+          "type": "array"
+        },
+        "schema_version": {
+          "description": "Always [`STAGE2_SCHEMA_VERSION`].",
+          "type": "string"
+        },
+        "synthesized_proposal": {
+          "$ref": "#/$defs/ProposalBody",
+          "description": "The unified design combining both proposals."
+        },
+        "worker_proposal": {
+          "$ref": "#/$defs/ProposalBody",
+          "description": "The Worker's own proposal, authored with full access to the source tree."
+        }
+      },
+      "required": [
+        "schema_version",
+        "project_id",
+        "brief_id",
+        "proposal_round",
+        "head_commit_sha",
+        "fast_track",
+        "worker_proposal",
+        "reality_checks",
+        "mcp_steelman_strengths",
+        "adopted_from_mcp",
+        "rejected_from_mcp",
+        "synthesized_proposal",
+        "execution_plan",
+        "open_questions"
+      ],
+      "type": "object"
+    },
+    "ContractChange": {
+      "description": "How a public contract item changed between the target branch and the integration branch.",
+      "oneOf": [
+        {
+          "const": "added",
+          "description": "The item is new.",
+          "type": "string"
+        },
+        {
+          "const": "removed",
+          "description": "The item is gone.",
+          "type": "string"
+        },
+        {
+          "const": "signature_changed",
+          "description": "The item exists on both sides with a different signature.",
+          "type": "string"
+        }
+      ]
+    },
+    "ContractDiffSummary": {
+      "description": "A signature-level change to one public contract item.\n\nSignatures are bodiless, so Stage 4 can be rendered on the public console without leaking\nprivate implementation code.",
+      "properties": {
+        "after_signature": {
+          "description": "The signature after the change, when it exists.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "before_signature": {
+          "description": "The signature before the change, when it existed.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "change": {
+          "$ref": "#/$defs/ContractChange",
+          "description": "What kind of change happened."
+        },
+        "item_path": {
+          "description": "Fully qualified item path, e.g. `panel_protocol::state::TicketStatus`.",
+          "type": "string"
+        },
+        "path": {
+          "description": "`<REPO_ROOT>/…` path of the declaring file.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "item_path",
+        "change"
+      ],
+      "type": "object"
+    },
+    "ContractItemKind": {
+      "description": "Kinds of public contract items carried by `SanitizedRepoFacts`.",
+      "oneOf": [
+        {
+          "const": "struct",
+          "description": "A struct definition.",
+          "type": "string"
+        },
+        {
+          "const": "enum",
+          "description": "An enum definition.",
+          "type": "string"
+        },
+        {
+          "const": "trait",
+          "description": "A trait definition.",
+          "type": "string"
+        },
+        {
+          "const": "function",
+          "description": "A function signature.",
+          "type": "string"
+        },
+        {
+          "const": "type_alias",
+          "description": "A type alias.",
+          "type": "string"
+        }
+      ]
+    },
+    "EstimatedScope": {
+      "description": "The expected size of a proposed change.",
+      "properties": {
+        "complexity": {
+          "$ref": "#/$defs/ScopeComplexity",
+          "description": "Coarse complexity class."
+        },
+        "estimated_ticket_count": {
+          "description": "Rough number of Stage 3 tickets expected.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "modules_touched": {
+          "description": "`<REPO_ROOT>/…` modules the change would touch.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "complexity",
+        "modules_touched",
+        "estimated_ticket_count"
+      ],
+      "type": "object"
+    },
+    "FileDiffSummary": {
+      "description": "Sanitized statistics for one changed file, taken from `git diff --stat`.",
+      "properties": {
+        "additions": {
+          "description": "Added line count.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "deletions": {
+          "description": "Deleted line count.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "path": {
+          "description": "`<REPO_ROOT>/…` path of the changed file.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "additions",
+        "deletions"
+      ],
+      "type": "object"
+    },
+    "HumanDecisionRequestedEvent": {
+      "description": "A Stage 3 agent asks a structured question that only the Commander can answer.",
+      "properties": {
+        "ask_id": {
+          "default": "",
+          "description": "The Worker's local ask id for that session's `/ipc/v1/human/ask`, echoed back in the\n`AttentionResolution` so the answer reaches the ask that is waiting.\n\n`#[serde(default)]` for the deploy order: a Worker built before this field existed omits it,\nand one missing correlation key must not make the whole `WorkerEventBatch` undeserialisable\n(its WAL queue would retry a poison batch forever). An absent id deserialises as `\"\"`, which\nthe Hub reads as \"no ask id\" — the same session-only identity a `Tier2ApprovalGate` carries\n(`docs/adr/0006-decisions-are-delivered-by-the-ask-identity.md`).",
+          "type": "string"
+        },
+        "brief_id": {
+          "description": "The requirement that owns this ticket, so the answer is addressed to the right brief\n(`docs/adr/0011-…`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "context": {
+          "description": "Repository context the Commander needs to decide.",
+          "type": "string"
+        },
+        "options": {
+          "description": "The answers offered.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "question": {
+          "description": "The question.",
+          "type": "string"
+        },
+        "recommended_option": {
+          "description": "The answer the agent recommends.",
+          "type": "string"
+        },
+        "session_id": {
+          "description": "The session asking.",
+          "type": "string"
+        },
+        "ticket_id": {
+          "description": "The ticket the session is implementing.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id",
+        "ticket_id",
+        "question",
+        "options",
+        "recommended_option",
+        "context"
+      ],
+      "type": "object"
+    },
+    "ModuleTopologyEntry": {
+      "description": "One `<REPO_ROOT>`-normalized module in the baseline topology.",
+      "properties": {
+        "depends_on": {
+          "description": "`<REPO_ROOT>/…` paths this module depends on.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "path": {
+          "description": "`<REPO_ROOT>/…` path of the module root.",
+          "type": "string"
+        },
+        "summary": {
+          "description": "One-line responsibility summary.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "summary",
+        "depends_on"
+      ],
+      "type": "object"
+    },
+    "OpenQuestion": {
+      "description": "A question the Commander must answer before the spec can be frozen.",
+      "properties": {
+        "answer": {
+          "description": "The Commander's answer, once given.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "mandatory": {
+          "description": "When true, `Approve & Freeze Spec` stays blocked until answered.",
+          "type": "boolean"
+        },
+        "options": {
+          "description": "The answers offered to the Commander.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "question": {
+          "description": "The question text.",
+          "type": "string"
+        },
+        "question_id": {
+          "description": "Question identifier, stable across rounds for the same brief.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "question_id",
+        "question",
+        "options",
+        "mandatory"
+      ],
+      "type": "object"
+    },
+    "ProjectSyncEvent": {
+      "description": "The projects a Worker runs, reported on startup and whenever its configuration changes.\n\nThis is the auto-registration half of multi-project support: a Worker started against a\n`worker.toml` declares every project in it, so the Hub needs no manual binding step and no\nknowledge of the Worker's disk layout.",
+      "properties": {
+        "projects": {
+          "description": "Every project the Worker currently runs, in configuration order.",
+          "items": {
+            "$ref": "#/$defs/WorkerProjectDescriptor"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "projects"
+      ],
+      "type": "object"
+    },
+    "ProposalAssumption": {
+      "description": "A single premise of a proposal, tagged with whether the repository proved it.",
+      "properties": {
+        "provenance": {
+          "$ref": "#/$defs/AssumptionProvenance",
+          "description": "How the premise was established."
+        },
+        "statement": {
+          "description": "The premise itself.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "statement",
+        "provenance"
+      ],
+      "type": "object"
+    },
+    "ProposalBody": {
+      "description": "The homogeneous proposal schema shared by `WorkerProposal`, `McpProposal`, and\n`SynthesizedProposal`.\n\n`solution-mcp` sees only `RequirementBrief` plus `SanitizedRepoFacts`, so every unverified\npremise it states must be tagged `AssumptionProvenance::Inferred`.",
+      "properties": {
+        "architecture_changes": {
+          "description": "Proposed architectural changes.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "assumptions": {
+          "description": "Explicit premises, each tagged with its provenance.",
+          "items": {
+            "$ref": "#/$defs/ProposalAssumption"
+          },
+          "type": "array"
+        },
+        "estimated_scope": {
+          "$ref": "#/$defs/EstimatedScope",
+          "description": "Expected size of the change."
+        },
+        "interface_and_data_flow": {
+          "description": "Interfaces and the data flow between them.",
+          "type": "string"
+        },
+        "risks_and_mitigations": {
+          "description": "Risks with their mitigations.",
+          "items": {
+            "$ref": "#/$defs/RiskMitigation"
+          },
+          "type": "array"
+        },
+        "understanding": {
+          "description": "The author's restatement of the requirement.",
+          "type": "string"
+        },
+        "ux_or_interaction_design": {
+          "description": "UX or interaction consequences of the change.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "understanding",
+        "architecture_changes",
+        "interface_and_data_flow",
+        "ux_or_interaction_design",
+        "assumptions",
+        "risks_and_mitigations",
+        "estimated_scope"
+      ],
+      "type": "object"
+    },
+    "PublicContractFact": {
+      "description": "A single public contract signature in the sanitized facts.",
+      "properties": {
+        "item_kind": {
+          "$ref": "#/$defs/ContractItemKind",
+          "description": "Kind of the declared item."
+        },
+        "path": {
+          "description": "`<REPO_ROOT>/…` path of the declaring file.",
+          "type": "string"
+        },
+        "signature": {
+          "description": "The signature, without any body.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "item_kind",
+        "signature"
+      ],
+      "type": "object"
+    },
+    "RealityCheckItem": {
+      "description": "One Stage 2.3 verification of an `McpProposal` assumption against real source code.",
+      "properties": {
+        "assumption": {
+          "description": "The external assumption being checked.",
+          "type": "string"
+        },
+        "code_reference": {
+          "description": "`<REPO_ROOT>/path:line` evidence for the verdict.",
+          "type": "string"
+        },
+        "note": {
+          "description": "Optional explanation.",
+          "type": "string"
+        },
+        "verdict": {
+          "$ref": "#/$defs/RealityVerdict",
+          "description": "The verdict the Worker reached."
+        }
+      },
+      "required": [
+        "assumption",
+        "verdict",
+        "code_reference",
+        "note"
+      ],
+      "type": "object"
+    },
+    "RealityVerdict": {
+      "description": "The verdict of a Stage 2.3 reality check.",
+      "oneOf": [
+        {
+          "const": "verified",
+          "description": "The assumption holds in the real repository.",
+          "type": "string"
+        },
+        {
+          "const": "conflict",
+          "description": "The assumption contradicts existing code.",
+          "type": "string"
+        },
+        {
+          "const": "infeasible",
+          "description": "The assumption cannot be implemented in this repository.",
+          "type": "string"
+        },
+        {
+          "const": "missing_dep",
+          "description": "A dependency the assumption relies on is absent.",
+          "type": "string"
+        }
+      ]
+    },
+    "RejectedIdea": {
+      "description": "An `McpProposal` idea the Worker rejected on the evidence of real code.\n\n`code_reference` must be a `<REPO_ROOT>/path:line` citation, so a rejection can never be a\nbare opinion.",
+      "properties": {
+        "code_reference": {
+          "description": "`<REPO_ROOT>/path:line` evidence of the conflict.",
+          "type": "string"
+        },
+        "idea": {
+          "description": "The rejected idea.",
+          "type": "string"
+        },
+        "reason": {
+          "description": "Why the evidence defeats the idea.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "idea",
+        "code_reference",
+        "reason"
+      ],
+      "type": "object"
+    },
+    "RepoBaselineFacts": {
+      "description": "Project-level sanitized metadata, scanned when a project is bound or `HEAD` advances.\n\nAvailable in Stage 1 so the Commander can pick the modules a requirement touches.",
+      "properties": {
+        "build_and_test_cmds": {
+          "description": "The project's build and test commands.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "head_commit_sha": {
+          "description": "Commit the facts were scanned at.",
+          "type": "string"
+        },
+        "module_topology": {
+          "description": "`<REPO_ROOT>`-normalized module topology.",
+          "items": {
+            "$ref": "#/$defs/ModuleTopologyEntry"
+          },
+          "type": "array"
+        },
+        "project_id": {
+          "description": "Owning project identifier.",
+          "type": "string"
+        },
+        "scanned_at_ms": {
+          "description": "Scan timestamp in Unix milliseconds.",
+          "format": "int64",
+          "type": "integer"
+        },
+        "tech_stack": {
+          "description": "Detected languages and frameworks.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "project_id",
+        "head_commit_sha",
+        "tech_stack",
+        "module_topology",
+        "build_and_test_cmds",
+        "scanned_at_ms"
+      ],
+      "type": "object"
+    },
+    "RiskMitigation": {
+      "description": "A risk paired with the mitigation the proposal relies on.",
+      "properties": {
+        "mitigation": {
+          "description": "How the proposal mitigates it.",
+          "type": "string"
+        },
+        "risk": {
+          "description": "The risk.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "risk",
+        "mitigation"
+      ],
+      "type": "object"
+    },
+    "SanitizedRepoFacts": {
+      "description": "Requirement-specific objective facts extracted during Stage 2.1, capped at 24 KB.\n\n`public_contracts` carries bodiless type/trait/interface signatures only: the sanitizer\nblocks implementation bodies before these facts leave the work PC.",
+      "properties": {
+        "brief_id": {
+          "description": "The requirement these facts were extracted for.",
+          "type": "string"
+        },
+        "constraints_and_debt": {
+          "description": "Architectural constraints and known debt the solution must accommodate.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "head_commit_sha": {
+          "description": "Commit the facts were extracted at.",
+          "type": "string"
+        },
+        "public_contracts": {
+          "description": "Public contract facts for the targeted modules.",
+          "items": {
+            "$ref": "#/$defs/PublicContractFact"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "brief_id",
+        "head_commit_sha",
+        "public_contracts",
+        "constraints_and_debt"
+      ],
+      "type": "object"
+    },
+    "ScopeComplexity": {
+      "description": "Coarse complexity class of a proposed change.",
+      "oneOf": [
+        {
+          "const": "small",
+          "description": "A single small change.",
+          "type": "string"
+        },
+        {
+          "const": "medium",
+          "description": "A multi-file change within one module.",
+          "type": "string"
+        },
+        {
+          "const": "large",
+          "description": "A cross-module change.",
+          "type": "string"
+        }
+      ]
+    },
+    "SessionEndedEvent": {
+      "description": "A session ended, so the Fleet Monitor can drop it.",
+      "properties": {
+        "final_state": {
+          "$ref": "#/$defs/AgentRunState",
+          "description": "The state it ended in."
+        },
+        "managed": {
+          "description": "True when the session was spawned by `panel-worker`.",
+          "type": "boolean"
+        },
+        "session_id": {
+          "description": "The session that ended.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id",
+        "managed",
+        "final_state"
+      ],
+      "type": "object"
+    },
+    "Stage2CompareCompletedEvent": {
+      "description": "Stage 2.3 output: the complete, bias-checked decision package.",
+      "properties": {
+        "brief_id": {
+          "description": "The requirement compared.",
+          "type": "string"
+        },
+        "proposal_round": {
+          "description": "1-based Stage 2 round compared.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "report": {
+          "$ref": "#/$defs/ComparisonReport",
+          "description": "The report the Hub validates before moving to `WaitDecision`."
+        }
+      },
+      "required": [
+        "brief_id",
+        "proposal_round",
+        "report"
+      ],
+      "type": "object"
+    },
+    "Stage2ExploreCompletedEvent": {
+      "description": "Stage 2.1 output: the requirement-specific facts and the Worker's own proposal.",
+      "properties": {
+        "brief_id": {
+          "description": "The requirement explored.",
+          "type": "string"
+        },
+        "proposal_round": {
+          "description": "1-based Stage 2 round explored.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "repo_facts": {
+          "$ref": "#/$defs/SanitizedRepoFacts",
+          "description": "The sanitized facts Stage 2.2 sends to `solution-mcp`."
+        },
+        "worker_proposal": {
+          "$ref": "#/$defs/ProposalBody",
+          "description": "The Worker's own proposal, authored with full access to the source tree."
+        }
+      },
+      "required": [
+        "brief_id",
+        "proposal_round",
+        "repo_facts",
+        "worker_proposal"
+      ],
+      "type": "object"
+    },
+    "Stage2FailedEvent": {
+      "description": "A Stage 2 session could not finish; the Commander must choose retry or degrade.",
+      "properties": {
+        "brief_id": {
+          "description": "The requirement that failed.",
+          "type": "string"
+        },
+        "error": {
+          "description": "Sanitized failure summary.",
+          "type": "string"
+        },
+        "proposal_round": {
+          "description": "1-based Stage 2 round that failed.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "substate": {
+          "$ref": "#/$defs/Stage2SubState",
+          "description": "The sub-state the round is left in."
+        }
+      },
+      "required": [
+        "brief_id",
+        "proposal_round",
+        "substate",
+        "error"
+      ],
+      "type": "object"
+    },
+    "Stage2SubState": {
+      "description": "The state machine inside Stage 2 (`Specify`), tracked per `(brief_id, proposal_round)`.\n\nStandard mode walks `WorkerExploring` → `McpSolving` → `WorkerComparing` → `WaitDecision`\n→ `SpecFrozen`; fast-track mode skips the blind external proposal.",
+      "oneOf": [
+        {
+          "const": "worker_exploring",
+          "description": "Stage 2.1: read-only exploration and `WorkerProposal` authoring.",
+          "type": "string"
+        },
+        {
+          "const": "mcp_solving",
+          "description": "Stage 2.2: blind external `McpProposal` generation (skipped when `fast_track`).",
+          "type": "string"
+        },
+        {
+          "const": "worker_comparing",
+          "description": "Stage 2.3: evidence-based reality checks and synthesis.",
+          "type": "string"
+        },
+        {
+          "const": "wait_decision",
+          "description": "The `Stage2SpecGate` decision package waits for the Commander.",
+          "type": "string"
+        },
+        {
+          "const": "spec_frozen",
+          "description": "The approved spec and ticket DAG are frozen; Stage 3 may dispatch.",
+          "type": "string"
+        },
+        {
+          "const": "failed_degraded",
+          "description": "The external `solution-mcp` failed; the Commander chooses retry or degrade.",
+          "type": "string"
+        }
+      ]
+    },
+    "TicketDAGDraft": {
+      "description": "The executable ticket graph produced in Stage 2 and frozen at `SpecFrozen`.",
+      "properties": {
+        "brief_id": {
+          "description": "The requirement this graph implements.",
+          "type": "string"
+        },
+        "tickets": {
+          "description": "The draft tickets.",
+          "items": {
+            "$ref": "#/$defs/TicketDraftItem"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "brief_id",
+        "tickets"
+      ],
+      "type": "object"
+    },
+    "TicketDraftItem": {
+      "description": "One draft ticket in the Stage 2 ticket graph.",
+      "properties": {
+        "acceptance_criteria": {
+          "description": "Observable criteria the ticket must satisfy.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "depends_on": {
+          "description": "Ticket identifiers this ticket waits on.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "objective": {
+          "description": "What the ticket must accomplish.",
+          "type": "string"
+        },
+        "owned_paths": {
+          "description": "Glob patterns this ticket exclusively owns.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "shared_readonly_paths": {
+          "description": "Paths the ticket may read but not write.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "ticket_id": {
+          "description": "Ticket identifier, unique within the draft.",
+          "type": "string"
+        },
+        "title": {
+          "description": "Short human-facing title.",
+          "type": "string"
+        },
+        "verify_cmds": {
+          "description": "Commands that must pass before the ticket may reach `Succeeded`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "ticket_id",
+        "title",
+        "objective",
+        "depends_on",
+        "owned_paths",
+        "shared_readonly_paths",
+        "verify_cmds",
+        "acceptance_criteria"
+      ],
+      "type": "object"
+    },
+    "TicketFailedEvent": {
+      "description": "A ticket cannot proceed: the retry budget is exhausted or the work was rejected.",
+      "properties": {
+        "brief_id": {
+          "description": "The requirement that owns this ticket (`docs/adr/0011-…`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reason": {
+          "description": "Sanitized failure summary.",
+          "type": "string"
+        },
+        "ticket_id": {
+          "description": "The ticket that failed.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "ticket_id",
+        "reason"
+      ],
+      "type": "object"
+    },
+    "TicketStatus": {
+      "description": "The lifecycle state of a Stage 3 ticket.\n\n`Succeeded` is only reachable through both verification phases: `VerifyingTicket`\n(Phase A, ticket worktree) and `MergingIntegration` (Phase B, integration branch).",
+      "oneOf": [
+        {
+          "const": "pending",
+          "description": "Waiting for an upstream `depends_on` ticket.",
+          "type": "string"
+        },
+        {
+          "const": "ready",
+          "description": "All dependencies reached `Succeeded`; dispatchable to a worker worktree.",
+          "type": "string"
+        },
+        {
+          "const": "running",
+          "description": "A managed agent session is implementing the ticket.",
+          "type": "string"
+        },
+        {
+          "const": "verifying_ticket",
+          "description": "Phase A: `owned_paths` diff check plus `verify_cmds` in the ticket worktree.",
+          "type": "string"
+        },
+        {
+          "const": "merging_integration",
+          "description": "Phase B: merge into `panel/<brief_id>/integration` under `IntegrationMergeLock`.",
+          "type": "string"
+        },
+        {
+          "const": "succeeded",
+          "description": "Phase A and Phase B are both green and the integration pointer advanced.",
+          "type": "string"
+        },
+        {
+          "const": "blocked",
+          "description": "A blocking `AttentionCard` (Tier 2 gate or `ask_human_decision`) is open.",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "Unrecoverable failure, or the retry budget is exhausted.",
+          "type": "string"
+        }
+      ]
+    },
+    "TicketStatusChangedEvent": {
+      "description": "A ticket changed lifecycle state.",
+      "properties": {
+        "brief_id": {
+          "description": "The requirement that owns this ticket, so two concurrent briefs declaring the same\n`ticket_id` never share a row (`docs/adr/0011-…`). Absent from a Worker built before the\nfield existed.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "from": {
+          "$ref": "#/$defs/TicketStatus",
+          "description": "The state it left."
+        },
+        "repair_count": {
+          "default": null,
+          "description": "How many Phase A/B repair rounds the Worker has spent on this ticket so far.\n\nPresent on a repair edge (`VerifyingTicket → Running`, `MergingIntegration → Running`), which\nis the only moment a repair actually happens; absent elsewhere, so a report that carries no\nrepair can never reset the count the Hub already records (`tickets.retry_count`).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "ticket_id": {
+          "description": "The ticket that moved.",
+          "type": "string"
+        },
+        "to": {
+          "$ref": "#/$defs/TicketStatus",
+          "description": "The state it entered."
+        },
+        "verify_report": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/VerifyReport"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Verification evidence, when the transition ran a verification phase."
+        }
+      },
+      "required": [
+        "ticket_id",
+        "from",
+        "to"
+      ],
+      "type": "object"
+    },
+    "TicketSucceededEvent": {
+      "description": "Phase B is green: the integration branch advanced past this ticket.",
+      "properties": {
+        "brief_id": {
+          "description": "The requirement that owns this ticket (`docs/adr/0011-…`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "integration_commit_sha": {
+          "description": "The integration commit the ticket landed as.",
+          "type": "string"
+        },
+        "ticket_id": {
+          "description": "The ticket that succeeded.",
+          "type": "string"
+        },
+        "verify_report": {
+          "$ref": "#/$defs/VerifyReport",
+          "description": "The Phase B evidence the sign-off package will carry."
+        }
+      },
+      "required": [
+        "ticket_id",
+        "integration_commit_sha",
+        "verify_report"
+      ],
+      "type": "object"
+    },
+    "Tier2ApprovalRequestedEvent": {
+      "description": "A Tier 2 gate check needs the Commander before the operation may run.",
+      "properties": {
+        "brief_id": {
+          "description": "The requirement that owns this ticket, which scopes the one-shot grant\n(`docs/adr/0011-…`, `docs/adr/0009-…`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "gate_id": {
+          "description": "The waiting `POST /ipc/v1/tier2/gate-check` this approval answers, when the gate is\nblocking in place.\n\n`panel-hub` addresses the `HubCommand::DecisionReply` back to this id, which wakes exactly\nthat request and lets the live `tool_call` proceed (`docs/adr/0013-…`). `None` on the\nnon-blocking path, where the decision travels as an Escalation Resume instead.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reason": {
+          "description": "Why the local policy classified it as Tier 2.",
+          "type": "string"
+        },
+        "session_id": {
+          "description": "The session that wants to run the operation.",
+          "type": "string"
+        },
+        "target": {
+          "description": "The path or command the tool wants to act on.",
+          "type": "string"
+        },
+        "ticket_id": {
+          "description": "The ticket the session is implementing.",
+          "type": "string"
+        },
+        "tool_name": {
+          "description": "The tool the operation belongs to, e.g. `bash` or `edit`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id",
+        "ticket_id",
+        "tool_name",
+        "target",
+        "reason"
+      ],
+      "type": "object"
+    },
+    "VerifyCmdResult": {
+      "description": "The outcome of one verification command.",
+      "properties": {
+        "command": {
+          "description": "The command that ran.",
+          "type": "string"
+        },
+        "duration_ms": {
+          "description": "Wall-clock duration in milliseconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "exit_code": {
+          "description": "Its process exit code.",
+          "format": "int32",
+          "type": "integer"
+        },
+        "log_tail": {
+          "description": "Sanitized tail of the command's output.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "command",
+        "exit_code",
+        "duration_ms",
+        "log_tail"
+      ],
+      "type": "object"
+    },
+    "VerifyPhase": {
+      "description": "Which verification pass produced a [`VerifyReport`].",
+      "oneOf": [
+        {
+          "const": "phase_a",
+          "description": "Phase A: the ticket's own worktree.",
+          "type": "string"
+        },
+        {
+          "const": "phase_b",
+          "description": "Phase B: the integration branch under `IntegrationMergeLock`.",
+          "type": "string"
+        },
+        {
+          "const": "global_acceptance",
+          "description": "The Stage 4 `global_acceptance_cmds` run.",
+          "type": "string"
+        }
+      ]
+    },
+    "VerifyReport": {
+      "description": "The verification evidence for one ticket phase or for the Stage 4 acceptance run.",
+      "properties": {
+        "passed": {
+          "description": "Whether every command exited `0`.",
+          "type": "boolean"
+        },
+        "phase": {
+          "$ref": "#/$defs/VerifyPhase",
+          "description": "Which pass produced this report."
+        },
+        "ran_at_ms": {
+          "description": "Timestamp of the run in Unix milliseconds.",
+          "format": "int64",
+          "type": "integer"
+        },
+        "results": {
+          "description": "Per-command results, in the order the commands ran.",
+          "items": {
+            "$ref": "#/$defs/VerifyCmdResult"
+          },
+          "type": "array"
+        },
+        "ticket_id": {
+          "description": "The ticket verified; absent for the Stage 4 global acceptance run.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "phase",
+        "results",
+        "passed",
+        "ran_at_ms"
+      ],
+      "type": "object"
+    },
+    "WorkerProjectDescriptor": {
+      "description": "One project a multi-project Worker runs, as it declares itself to the Hub.\n\nThe descriptor is sanitized **by construction**: it carries the Hub's own `project_id`, a\ndisplay name and the branch acceptance lands on. There is deliberately no field able to\ntransport the Worker's local `repo_root` or any other filesystem path — the Hub learns which\nprojects exist without ever learning where they live.",
+      "properties": {
+        "default_target_branch": {
+          "description": "The local branch Stage 4 lands on unless the Commander says otherwise.",
+          "type": "string"
+        },
+        "name": {
+          "description": "Human-facing project name, as the Commander configured it.",
+          "type": "string"
+        },
+        "project_id": {
+          "description": "The Hub's project identifier the Worker is bound to.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "project_id",
+        "name",
+        "default_target_branch"
+      ],
+      "type": "object"
+    },
+    "WslMountWarningEvent": {
+      "description": "The Worker's repository sits on a WSL `/mnt/<drive>` 9p mount, where Git cannot lock reliably.\n\nThe fields are the ones `panel-worker`'s local detector already produces, plus the detection\ntimestamp the Hub and the console need; the console renders this as its banner\n(`docs/adr/0008` §3).",
+      "properties": {
+        "code": {
+          "description": "Stable warning code, e.g. `wsl_mnt_9p_path`.",
+          "type": "string"
+        },
+        "detected_at_ms": {
+          "description": "When the Worker detected the mount, in Unix milliseconds.",
+          "format": "int64",
+          "type": "integer"
+        },
+        "drive_letter": {
+          "description": "The single-letter Windows drive the mount root names.",
+          "type": "string"
+        },
+        "message": {
+          "description": "Human-readable description of the performance and locking risk.",
+          "type": "string"
+        },
+        "mount_root": {
+          "description": "The mount root the path lives under, e.g. `/mnt/c`.",
+          "type": "string"
+        },
+        "remediation": {
+          "description": "What the Commander should do about it.",
+          "type": "string"
+        },
+        "repo_path": {
+          "description": "The `<REPO_ROOT>`-normalized path that triggered the warning.",
+          "type": "string"
+        },
+        "wsl_kernel": {
+          "description": "True when `/proc/version` identifies a WSL kernel, i.e. this really is the 9p path.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "code",
+        "repo_path",
+        "mount_root",
+        "drive_letter",
+        "wsl_kernel",
+        "message",
+        "remediation",
+        "detected_at_ms"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "One event `panel-worker` reports to `panel-hub`, carrying the stage artifacts it produced.\n\nWire shape: `{\"type\": \"<snake_case>\", \"data\": {...}}`, matching [`HubCommand`].\n\nAs with [`HubCommand`], the payloads stay inline: an event is emitted once and consumed once.",
+  "oneOf": [
+    {
+      "description": "A repository baseline scan finished.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/BaselineScannedEvent"
+        },
+        "type": {
+          "const": "baseline_scanned",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Stage 2.1 finished: sanitized facts plus the Worker's own proposal.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/Stage2ExploreCompletedEvent"
+        },
+        "type": {
+          "const": "stage2_explore_completed",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Stage 2.3 finished: the bias-checked decision package.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/Stage2CompareCompletedEvent"
+        },
+        "type": {
+          "const": "stage2_compare_completed",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "A Stage 2 session failed and needs a Commander decision.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/Stage2FailedEvent"
+        },
+        "type": {
+          "const": "stage2_failed",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "A ticket moved between lifecycle states.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/TicketStatusChangedEvent"
+        },
+        "type": {
+          "const": "ticket_status_changed",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Phase B is green and the integration pointer advanced.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/TicketSucceededEvent"
+        },
+        "type": {
+          "const": "ticket_succeeded",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "A ticket can no longer proceed.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/TicketFailedEvent"
+        },
+        "type": {
+          "const": "ticket_failed",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "A Tier 2 high-risk operation needs approval.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/Tier2ApprovalRequestedEvent"
+        },
+        "type": {
+          "const": "tier2_approval_requested",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "A Stage 3 agent asks the Commander a structured question.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/HumanDecisionRequestedEvent"
+        },
+        "type": {
+          "const": "human_decision_requested",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Stage 4 evidence is ready for sign-off.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/AcceptanceBundleReadyEvent"
+        },
+        "type": {
+          "const": "acceptance_bundle_ready",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "An agent session heartbeat, managed or unmanaged.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/AgentHeartbeatEvent"
+        },
+        "type": {
+          "const": "agent_heartbeat",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "A session ended, for whatever reason.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/SessionEndedEvent"
+        },
+        "type": {
+          "const": "session_ended",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "The Worker declared the projects it runs from its own configuration.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/ProjectSyncEvent"
+        },
+        "type": {
+          "const": "project_sync",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Stage 4 could not finish: landing the integration commit would have rewritten or clobbered\nthe target branch, so nothing was changed and the Commander must choose a recovery.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/AcceptanceFinalizeFailedEvent"
+        },
+        "type": {
+          "const": "acceptance_finalize_failed",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "The Worker's repository lives on a WSL `/mnt/<drive>` 9p mount, which cannot lock files.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/WslMountWarningEvent"
+        },
+        "type": {
+          "const": "wsl_mount_warning",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "type": "object"
+    }
+  ],
+  "title": "WorkerEvent"
+}

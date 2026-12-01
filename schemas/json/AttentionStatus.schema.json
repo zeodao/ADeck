@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "The lifecycle state of an [`AttentionCard`].",
+  "oneOf": [
+    {
+      "const": "open",
+      "description": "Waiting for the Commander.",
+      "type": "string"
+    },
+    {
+      "const": "resolved",
+      "description": "Decided by the Commander.",
+      "type": "string"
+    },
+    {
+      "const": "superseded",
+      "description": "Obsoleted by a new Stage 2 round.",
+      "type": "string"
+    }
+  ],
+  "title": "AttentionStatus"
+}

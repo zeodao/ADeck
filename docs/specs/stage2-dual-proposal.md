@@ -69,8 +69,8 @@
 
 ### 3. Read-Only Snapshot Worktree & Process-Level Tool Unloading
 * Before spawning `pi` for `DispatchExplore` or `DispatchCompare`, `panel-worker::worktree_mgr` runs `git worktree add --detach ~/.panel/worktrees/<project_id>/stage2-ro-r<round> <head_commit_sha>` and recursively applies read-only permissions (`chmod -R a-w`).
-* `PiDriver` spawns `pi --mode rpc --tools read,grep,find,ls` with environment variables `PANEL_SESSION_ID`, `PANEL_PROFILE=stage2_ro`, `PANEL_IPC_URL`, and `PANEL_IPC_TOKEN`.
-* `pi-panel-bridge` detects `PANEL_PROFILE=stage2_ro` and registers only `git_ro_query` (`status`, `log`, `show`, `diff`, `ls-files` via `execFile("git", ...)` without shell interpolation) plus the termination tool (`submit_stage2_explore` or `submit_stage2_compare`).
+* `PiDriver` spawns `pi --mode rpc --tools read,grep,find,ls` with environment variables `PANEL_SESSION_ID`, `PANEL_PROFILE`, `PANEL_IPC_URL`, and `PANEL_IPC_TOKEN`. `PANEL_PROFILE` is `stage2_explore` for Stage 2.1 and `stage2_compare` for Stage 2.3 — the two values `docs/specs/m6-agent-plugins.md` §"L2 Environment Injection" and `drivers/profile.rs` use; there is no single `stage2_ro` value.
+* `pi-panel-bridge` detects either `PANEL_PROFILE=stage2_explore` or `stage2_compare` and registers only `git_ro_query` (`status`, `log`, `show`, `diff`, `ls-files` via `execFile("git", ...)` without shell interpolation) plus the matching termination tool (`submit_stage2_explore` under `stage2_explore`, `submit_stage2_compare` under `stage2_compare`).
 
 ### 4. In-Turn Self-Repair via L1 Tool + Local IPC (`422 Unprocessable Entity`)
 * `pi` cannot finish Stage 2.1 or Stage 2.3 merely by printing text; it must invoke `submit_stage2_explore` or `submit_stage2_compare`.

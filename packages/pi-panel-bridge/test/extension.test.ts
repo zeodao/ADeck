@@ -1,0 +1,353 @@
+// The extension seam: what `pi` actually gets when it loads `pi-panel-bridge`.
+//
+// This harness is the extension *host* — it implements the two `ExtensionAPI` methods the bridge
+// uses (`on`, `registerTool`), records what was registered, and can dispatch an event the way `pi`
+// does. So these tests answer the questions a reviewer of the module spec would ask: is the right
+// tool set present for each profile, does the hook exist where it must, and does a managed session
+// really send zero heartbeats while an unmanaged one reports its life?
+
+import assert from "node:assert/strict";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, before, test } from "node:test";
+
+import piPanelBridge from "../src/index.ts";
+import { PanelIpcClient } from "../src/ipc-client.ts";
+import type { BridgeHost, ToolCallEvent, ToolCallEventResult, ToolDefinition } from "../src/pi-api.ts";
+import type { TSchema } from "typebox";
+import { FakeIpcServer } from "./support/ipc-server.ts";
+
+/** The extension host `pi` would provide, narrowed to what the bridge registers on. */
+class FakeExtensionHost {
+  readonly tools = new Map<string, ToolDefinition<TSchema>>();
+  readonly handlers = new Map<string, ((event: never, context: never) => unknown)[]>();
+
+  on(event: string, handler: (event: never, context: never) => unknown): () => void {
+    const existing = this.handlers.get(event) ?? [];
+    existing.push(handler);
+    this.handlers.set(event, existing);
+    return () => {
+      this.handlers.set(
+        event,
+        (this.handlers.get(event) ?? []).filter((candidate) => candidate !== handler),
+      );
+    };
+  }
+
+  registerTool(tool: ToolDefinition<TSchema>): void {
+    this.tools.set(tool.name, tool);
+  }
+
+  toolNames(): string[] {
+    return [...this.tools.keys()].sort();
+  }
+
+  hasHook(event: string): boolean {
+    return (this.handlers.get(event) ?? []).length > 0;
+  }
+
+  async emit(event: string, payload: unknown): Promise<void> {
+    for (const handler of this.handlers.get(event) ?? []) {
+      await (handler as (event: unknown, context: unknown) => unknown)(payload, {});
+    }
+  }
+
+  async dispatchToolCall(event: ToolCallEvent): Promise<ToolCallEventResult | undefined> {
+    let verdict: ToolCallEventResult | undefined;
+    for (const handler of this.handlers.get("tool_call") ?? []) {
+      const result = (await (handler as (event: unknown, context: unknown) => Promise<ToolCallEventResult | undefined>)(
+        event,
+        {},
+      )) as ToolCallEventResult | undefined;
+      if (result?.block === true) {
+        verdict = result;
+        break;
+      }
+    }
+    return verdict;
+  }
+}
+
+/** The `ExtensionToolContext` a tool gets; the bridge's tools only need `cwd`. */
+function toolContext(cwd: string): never {
+  return { cwd } as never;
+}
+
+/** The host, cast to the exact type the bridge factory accepts. */
+function asHost(host: FakeExtensionHost): BridgeHost {
+  return host as unknown as BridgeHost;
+}
+
+let worktree: string;
+before(async () => {
+  worktree = await mkdtemp(join(tmpdir(), "pi-panel-bridge-ext-"));
+});
+after(async () => {
+  await rm(worktree, { recursive: true, force: true });
+});
+
+function env(overrides: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  return {
+    // A temporary home, so `~/.panel` discovery never depends on the machine running the tests.
+    HOME: worktree,
+    PANEL_IPC_TOKEN: "tok-abc",
+    PANEL_OWNED_PATHS: '["crates/panel-protocol/**"]',
+    PANEL_TICKET_ID: "15",
+    ...overrides,
+  };
+}
+
+test("an unmanaged terminal with no PANEL_* endpoint discovers the Worker under ~/.panel", async () => {
+  // Zero-config (P1-8): `local_ipc` publishes `~/.panel/ipc.addr` and `~/.panel/ipc.token`, and a
+  // developer's own `pi` reports to it with nothing configured.
+  const home = await mkdtemp(join(tmpdir(), "pi-panel-bridge-home-"));
+  const server = await FakeIpcServer.start(() => ({
+    status: 200,
+    body: { type: "heartbeat_acknowledged", data: { session_id: "unmanaged-x", acknowledged_seq_id: 1 } },
+  }));
+  try {
+    const { panelIpcPaths } = await import("../src/config.ts");
+    const paths = panelIpcPaths(home);
+    await mkdir(paths.panelDir, { recursive: true });
+    await writeFile(paths.addrFile, `${server.baseUrl}\n`, "utf8");
+    await writeFile(paths.tokenFile, "tok-published\n", "utf8");
+
+    const host = new FakeExtensionHost();
+    piPanelBridge(asHost(host), {
+      env: { HOME: home },
+      cwd: worktree,
+      heartbeatIntervalMs: 1000,
+    });
+    assert.deepEqual(host.toolNames(), [], "an unmanaged terminal declares no profile, so it gets no tools");
+
+    await host.emit("session_start", { type: "session_start", reason: "startup" });
+    await host.emit("session_shutdown", { type: "session_shutdown" });
+
+    const heartbeats = server.requestsTo("/ipc/v1/unmanaged/heartbeat");
+    assert.ok(heartbeats.length >= 2, `expected a start and a completed heartbeat, saw ${heartbeats.length}`);
+    assert.equal(heartbeats[0]?.token, "tok-published", "the token comes from ~/.panel/ipc.token");
+    assert.equal(
+      (heartbeats.at(-1)?.body as { data?: { state?: string; cwd?: string } }).data?.state,
+      "completed",
+      "the final heartbeat must be flushed before the session is forgotten",
+    );
+    assert.equal((heartbeats.at(-1)?.body as { data?: { cwd?: string } }).data?.cwd, worktree);
+  } finally {
+    await server.stop();
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test("a stage2_explore session gets git_ro_query and submit_stage2_explore, and nothing else", async () => {
+  const server = await FakeIpcServer.start(() => ({ status: 200, body: {} }));
+  try {
+    const host = new FakeExtensionHost();
+    piPanelBridge(asHost(host), {
+      env: env({ PANEL_SESSION_ID: "sess-1", PANEL_PROFILE: "stage2_explore", PANEL_IPC_URL: server.baseUrl }),
+      cwd: worktree,
+    });
+
+    assert.deepEqual(host.toolNames(), ["git_ro_query", "submit_stage2_explore"]);
+    assert.equal(host.hasHook("tool_call"), true, "the guard is registered for a managed session");
+  } finally {
+    await server.stop();
+  }
+});
+
+test("a stage2_compare session gets git_ro_query and submit_stage2_compare", async () => {
+  const host = new FakeExtensionHost();
+  piPanelBridge(asHost(host), {
+    env: env({ PANEL_SESSION_ID: "sess-2", PANEL_PROFILE: "stage2_compare", PANEL_IPC_URL: "http://127.0.0.1:1" }),
+    cwd: worktree,
+  });
+
+  assert.deepEqual(host.toolNames(), ["git_ro_query", "submit_stage2_compare"]);
+});
+
+test("a stage3_ticket session gets ask_human_decision and the boundary hook", async () => {
+  const host = new FakeExtensionHost();
+  piPanelBridge(asHost(host), {
+    env: env({ PANEL_SESSION_ID: "sess-3", PANEL_PROFILE: "stage3_ticket", PANEL_IPC_URL: "http://127.0.0.1:1" }),
+    cwd: worktree,
+  });
+
+  assert.deepEqual(host.toolNames(), ["ask_human_decision"]);
+  assert.equal(host.hasHook("tool_call"), true);
+
+  const verdict = await host.dispatchToolCall({
+    type: "tool_call",
+    toolCallId: "call-1",
+    toolName: "edit",
+    input: { path: "crates/panel-hub/src/lib.rs", edits: [] },
+  } as ToolCallEvent);
+  assert.equal(verdict?.block, true, "the registered hook is the boundary the ticket asks for");
+});
+
+test("an unmanaged terminal gets no control-plane tools and no boundary hook", async () => {
+  const host = new FakeExtensionHost();
+  piPanelBridge(asHost(host), { env: env({}), cwd: worktree });
+
+  assert.deepEqual(host.toolNames(), []);
+  assert.equal(host.hasHook("tool_call"), false);
+  assert.equal(host.hasHook("session_start"), true, "the heartbeat probe still listens");
+});
+
+test("managed: a full session emits 0 heartbeats, unmanaged: it emits the session's life", async () => {
+  const server = await FakeIpcServer.start(() => ({
+    status: 200,
+    body: { type: "heartbeat_acknowledged", data: { session_id: "unmanaged-x", acknowledged_seq_id: 1 } },
+  }));
+  try {
+    const managedHost = new FakeExtensionHost();
+    piPanelBridge(asHost(managedHost), {
+      env: env({ PANEL_SESSION_ID: "sess-4", PANEL_PROFILE: "stage3_ticket", PANEL_IPC_URL: server.baseUrl }),
+      cwd: worktree,
+      client: new PanelIpcClient({ baseUrl: server.baseUrl, token: "tok-abc" }),
+      heartbeatIntervalMs: 30,
+    });
+    await managedHost.emit("session_start", { type: "session_start", reason: "startup" });
+    await managedHost.emit("agent_start", { type: "agent_start" });
+    await managedHost.emit("tool_execution_start", { type: "tool_execution_start", toolCallId: "c", toolName: "read", args: {} });
+    await managedHost.emit("session_shutdown", { type: "session_shutdown" });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.equal(
+      server.requests.length,
+      0,
+      `a managed session must not report unmanaged heartbeats: ${JSON.stringify(server.requests.map((request) => request.path))}`,
+    );
+
+    const unmanagedHost = new FakeExtensionHost();
+    piPanelBridge(asHost(unmanagedHost), {
+      env: env({ PANEL_IPC_URL: server.baseUrl }),
+      cwd: worktree,
+      client: new PanelIpcClient({ baseUrl: server.baseUrl, token: "tok-abc" }),
+      heartbeatIntervalMs: 1000,
+    });
+    await unmanagedHost.emit("session_start", { type: "session_start", reason: "startup" });
+    await unmanagedHost.emit("tool_execution_start", { type: "tool_execution_start", toolCallId: "c", toolName: "read", args: {} });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+
+    const heartbeats = server.requestsTo("/ipc/v1/unmanaged/heartbeat");
+    assert.ok(heartbeats.length >= 2, `expected start + tool status, saw ${heartbeats.length}`);
+    assert.ok(
+      heartbeats.some((request) => (request.body as { data?: { state?: string } }).data?.state === "starting"),
+      "session start is reported",
+    );
+    assert.ok(
+      heartbeats.some(
+        (request) => (request.body as { data?: { active_tool?: string | null } }).data?.active_tool === "read",
+      ),
+      "the active tool is reported",
+    );
+    await unmanagedHost.emit("session_shutdown", { type: "session_shutdown" });
+  } finally {
+    await server.stop();
+  }
+});
+
+test("PANEL_TICKET_ID reaches the Worker on the ask, which is how the Hub finds the blocked ticket", async () => {
+  // The Worker injects `PANEL_TICKET_ID` (`panel-worker::drivers::pi::panel_environment`); the bridge
+  // stamps it on every ask, and the Hub resolves the ticket through it. Without the middle link the
+  // ask arrives as `unbound` and no card reaches the Attention Inbox.
+  const server = await FakeIpcServer.start(() => ({
+    status: 200,
+    body: {
+      type: "human_answered",
+      data: {
+        resolution: {
+          card_id: "card-1",
+          answer_to: { session_id: "sess-7", ask_id: "ask-1" },
+          resolution_kind: "option_selected",
+          chosen_option_id: "keep the helper",
+          open_question_answers: [],
+          resolved_by: "commander",
+          resolved_at_ms: 1,
+        },
+      },
+    },
+  }));
+  try {
+    const host = new FakeExtensionHost();
+    piPanelBridge(asHost(host), {
+      env: env({
+        PANEL_SESSION_ID: "sess-7",
+        PANEL_PROFILE: "stage3_ticket",
+        PANEL_IPC_URL: server.baseUrl,
+      }),
+      cwd: worktree,
+    });
+    const tool = host.tools.get("ask_human_decision");
+    assert.ok(tool !== undefined);
+
+    await tool.execute(
+      "call-1",
+      {
+        question: "Reuse the existing glob helper for this ticket?",
+        options: ["keep the helper", "write a second one"],
+        recommended_option: "keep the helper",
+        context: "the helper already normalises both patterns",
+      },
+      undefined,
+      undefined,
+      toolContext(worktree),
+    );
+
+    const [ask] = server.requestsTo("/ipc/v1/human/ask");
+    assert.equal(
+      (ask?.body as { data?: { ticket_id?: string } }).data?.ticket_id,
+      "15",
+      `the ask must carry the ticket the session is implementing: ${JSON.stringify(ask?.body)}`,
+    );
+  } finally {
+    await server.stop();
+  }
+});
+
+test("a stage2 profile without PANEL_SESSION_ID cannot reach the Worker", async () => {
+  const host = new FakeExtensionHost();
+  piPanelBridge(asHost(host), {
+    env: env({ PANEL_PROFILE: "stage2_explore", PANEL_IPC_URL: "http://127.0.0.1:1" }),
+    cwd: worktree,
+  });
+  const tool = host.tools.get("submit_stage2_explore");
+  assert.ok(tool !== undefined);
+
+  const result = (await tool.execute(
+    "call-1",
+    {
+      brief_id: "brief-1",
+      proposal_round: 1,
+      head_commit_sha: "958c7b4",
+      repo_facts: {},
+      worker_proposal: {},
+    },
+    undefined,
+    undefined,
+    toolContext(worktree),
+  )) as { isError?: boolean; content: { type: string; text?: string }[] };
+
+  assert.equal(result.isError, true);
+  assert.match(result.content.map((part) => part.text ?? "").join("\n"), /PANEL_SESSION_ID/);
+});
+
+test("a managed session with no IPC endpoint still reports the misconfiguration", async () => {
+  const host = new FakeExtensionHost();
+  piPanelBridge(asHost(host), {
+    env: env({ PANEL_SESSION_ID: "sess-6", PANEL_PROFILE: "stage2_compare" }),
+    cwd: worktree,
+  });
+  const tool = host.tools.get("submit_stage2_compare");
+  assert.ok(tool !== undefined);
+
+  const result = (await tool.execute(
+    "call-1",
+    { brief_id: "brief-1", proposal_round: 1, head_commit_sha: "958c7b4", report: {} },
+    undefined,
+    undefined,
+    toolContext(worktree),
+  )) as { isError?: boolean; content: { type: string; text?: string }[] };
+
+  assert.equal(result.isError, true);
+  assert.match(result.content.map((part) => part.text ?? "").join("\n"), /PANEL_IPC_URL|did not answer/);
+});

@@ -1,0 +1,27 @@
+[package]
+name = "panel-worker"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Work PC daemon: three-layer outbound sanitizer, project baseline scanner, enterprise-proxy hub link, loopback IPC, the L2 managed agent driver layer, and the git worktree / Stage 2 execution layer"
+publish = false
+
+[dependencies]
+axum = "0.8"
+getrandom = "0.4"
+panel-protocol = { path = "../panel-protocol" }
+panel-process = { path = "../panel-process" }
+async-trait = "0.1"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "process", "time", "sync", "io-util", "signal"] }
+
+[dev-dependencies]
+axum-server = { version = "0.9", features = ["tls-rustls"] }
+rcgen = "0.14"
+tempfile = "3"

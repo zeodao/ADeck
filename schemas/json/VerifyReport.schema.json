@@ -1,0 +1,94 @@
+{
+  "$defs": {
+    "VerifyCmdResult": {
+      "description": "The outcome of one verification command.",
+      "properties": {
+        "command": {
+          "description": "The command that ran.",
+          "type": "string"
+        },
+        "duration_ms": {
+          "description": "Wall-clock duration in milliseconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "exit_code": {
+          "description": "Its process exit code.",
+          "format": "int32",
+          "type": "integer"
+        },
+        "log_tail": {
+          "description": "Sanitized tail of the command's output.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "command",
+        "exit_code",
+        "duration_ms",
+        "log_tail"
+      ],
+      "type": "object"
+    },
+    "VerifyPhase": {
+      "description": "Which verification pass produced a [`VerifyReport`].",
+      "oneOf": [
+        {
+          "const": "phase_a",
+          "description": "Phase A: the ticket's own worktree.",
+          "type": "string"
+        },
+        {
+          "const": "phase_b",
+          "description": "Phase B: the integration branch under `IntegrationMergeLock`.",
+          "type": "string"
+        },
+        {
+          "const": "global_acceptance",
+          "description": "The Stage 4 `global_acceptance_cmds` run.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "The verification evidence for one ticket phase or for the Stage 4 acceptance run.",
+  "properties": {
+    "passed": {
+      "description": "Whether every command exited `0`.",
+      "type": "boolean"
+    },
+    "phase": {
+      "$ref": "#/$defs/VerifyPhase",
+      "description": "Which pass produced this report."
+    },
+    "ran_at_ms": {
+      "description": "Timestamp of the run in Unix milliseconds.",
+      "format": "int64",
+      "type": "integer"
+    },
+    "results": {
+      "description": "Per-command results, in the order the commands ran.",
+      "items": {
+        "$ref": "#/$defs/VerifyCmdResult"
+      },
+      "type": "array"
+    },
+    "ticket_id": {
+      "description": "The ticket verified; absent for the Stage 4 global acceptance run.",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "phase",
+    "results",
+    "passed",
+    "ran_at_ms"
+  ],
+  "title": "VerifyReport",
+  "type": "object"
+}

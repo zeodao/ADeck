@@ -1,0 +1,82 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "A frozen Stage 3 work item, instantiated from [`TicketDraftItem`] at `SpecFrozen`.",
+  "properties": {
+    "acceptance_criteria": {
+      "description": "Observable criteria the ticket must satisfy.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "brief_id": {
+      "description": "The requirement this ticket implements.",
+      "type": "string"
+    },
+    "depends_on": {
+      "description": "Ticket identifiers this ticket waits on.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "integration_branch": {
+      "description": "`panel/<brief_id>/integration`, the branch this ticket merges into.",
+      "type": "string"
+    },
+    "max_verify_retries": {
+      "description": "Phase A/Phase B self-repair budget before the ticket escalates.",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "objective": {
+      "description": "What the ticket must accomplish.",
+      "type": "string"
+    },
+    "owned_paths": {
+      "description": "Glob patterns this ticket exclusively owns.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "shared_readonly_paths": {
+      "description": "Paths the ticket may read but not write.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "ticket_id": {
+      "description": "Ticket identifier inherited from the draft.",
+      "type": "string"
+    },
+    "title": {
+      "description": "Short human-facing title.",
+      "type": "string"
+    },
+    "verify_cmds": {
+      "description": "Commands Phase A and Phase B must run.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "brief_id",
+    "ticket_id",
+    "title",
+    "objective",
+    "depends_on",
+    "owned_paths",
+    "shared_readonly_paths",
+    "verify_cmds",
+    "acceptance_criteria",
+    "integration_branch",
+    "max_verify_retries"
+  ],
+  "title": "TicketSpec",
+  "type": "object"
+}

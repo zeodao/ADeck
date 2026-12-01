@@ -1,0 +1,38 @@
+[package]
+name = "solution-mcp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "External Domain C MCP server: Bearer-token auth, per-token concurrency quota, async job manager, pluggable reasoning backends, and the submit/get/refine solution JSON-RPC tools"
+publish = false
+
+[dependencies]
+async-trait = "0.1"
+axum = "0.8"
+# Unpredictable `task_<32 hex>` job ids: a restart must not re-issue an id, and a client must not be
+# able to enumerate another tenant's jobs. `getrandom` wraps the OS CSPRNG and adds no unsafe code.
+getrandom = "0.4"
+panel-protocol = { path = "../panel-protocol" }
+panel-process = { path = "../panel-process" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+# `AgyCliBackend` runs every `agy` invocation inside a fresh empty directory, so a runaway model
+# cannot read the host workspace; the crate now ships this in the binary, not only in tests.
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = [
+    "io-util",
+    "macros",
+    "net",
+    "process",
+    "rt-multi-thread",
+    "signal",
+    "sync",
+    "time",
+] }
+
+[dev-dependencies]
+http-body-util = "0.1"
+tower = { version = "0.5", features = ["util"] }

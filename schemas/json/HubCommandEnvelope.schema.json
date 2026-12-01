@@ -1,0 +1,845 @@
+{
+  "$defs": {
+    "AbortSessionCommand": {
+      "description": "Abort a managed agent session.",
+      "properties": {
+        "reason": {
+          "description": "Why it is being aborted, for the Worker log.",
+          "type": "string"
+        },
+        "session_id": {
+          "description": "The session to terminate.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id",
+        "reason"
+      ],
+      "type": "object"
+    },
+    "AssumptionProvenance": {
+      "description": "How a proposal premise was established.",
+      "oneOf": [
+        {
+          "const": "verified_in_repo",
+          "description": "Confirmed against `SanitizedRepoFacts`.",
+          "type": "string"
+        },
+        {
+          "const": "inferred",
+          "description": "Unconfirmed; the Worker must reality-check it in Stage 2.3.",
+          "type": "string"
+        }
+      ]
+    },
+    "AttentionResolution": {
+      "description": "The Commander's decision on an [`AttentionCard`].",
+      "properties": {
+        "answer_to": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HumanAskIdentity"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The waiting agent ask the card carried, echoed back so the Worker can deliver the answer to\nexactly that ask ([`AttentionCard::answer_to`])."
+        },
+        "card_id": {
+          "description": "The card being resolved.",
+          "type": "string"
+        },
+        "chosen_option_id": {
+          "description": "The option the Commander chose, when the card offered options.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "note": {
+          "description": "Free-form note from the Commander.",
+          "type": "string"
+        },
+        "open_question_answers": {
+          "description": "Answers to the card's mandatory open questions.",
+          "items": {
+            "$ref": "#/$defs/QuestionAnswer"
+          },
+          "type": "array"
+        },
+        "resolution_kind": {
+          "$ref": "#/$defs/AttentionResolutionKind",
+          "description": "How the card left the inbox."
+        },
+        "resolved_at_ms": {
+          "description": "Resolution timestamp in Unix milliseconds.",
+          "format": "int64",
+          "type": "integer"
+        },
+        "resolved_by": {
+          "description": "Who resolved the card.",
+          "type": "string"
+        },
+        "tier2_approval": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Tier2ApprovalTarget"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The Tier 2 operation the Commander **allowed**, when this resolution approves one.\n\n`Some` only on an approval of a [`AttentionKind::Tier2ApprovalGate`] card: the operation is\nreplayed verbatim from the card's [`AttentionCard::tier2_approval`], and the Worker turns it\ninto a one-shot approval for that ticket\n(`docs/adr/0009-a-tier2-approval-is-a-one-shot-grant.md`). `None` on a refusal, on a\nsuperseded card, and on every other card — a refusal grants nothing, so the command gates\nagain."
+        }
+      },
+      "required": [
+        "card_id",
+        "resolution_kind",
+        "open_question_answers",
+        "note",
+        "resolved_by",
+        "resolved_at_ms"
+      ],
+      "type": "object"
+    },
+    "AttentionResolutionKind": {
+      "description": "How an [`AttentionCard`] left the inbox; the kind of an [`AttentionResolution`].\n\nDistinct from [`AttentionStatus`]: the status is the card's own lifecycle field, while this\nrecords what the resolution did to it.",
+      "oneOf": [
+        {
+          "const": "resolved",
+          "description": "The Commander decided.",
+          "type": "string"
+        },
+        {
+          "const": "superseded",
+          "description": "A new Stage 2 round obsoleted the card.",
+          "type": "string"
+        }
+      ]
+    },
+    "DecisionReplyCommand": {
+      "description": "Hand Commander decisions to the Worker so it can unblock waiting sessions.",
+      "properties": {
+        "resolutions": {
+          "description": "The resolutions, in the order the Commander made them.",
+          "items": {
+            "$ref": "#/$defs/AttentionResolution"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "resolutions"
+      ],
+      "type": "object"
+    },
+    "DispatchCompareCommand": {
+      "description": "Stage 2.3: compare and synthesise, given both proposals.\n\nIn fast-track mode `mcp_proposal` is `None` and the Worker synthesises from its own proposal\nalone, which is exactly what `fast_track == true` means.",
+      "properties": {
+        "brief": {
+          "$ref": "#/$defs/RequirementBrief",
+          "description": "The frozen Stage 1 output driving the comparison."
+        },
+        "head_commit_sha": {
+          "description": "Commit the read-only snapshot worktree is detached at.",
+          "type": "string"
+        },
+        "mcp_proposal": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProposalBody"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The blind external proposal; absent in fast-track mode."
+        },
+        "proposal_round": {
+          "description": "1-based Stage 2 round being compared.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "worker_proposal": {
+          "$ref": "#/$defs/ProposalBody",
+          "description": "The Worker's own proposal, from Stage 2.1."
+        }
+      },
+      "required": [
+        "brief",
+        "proposal_round",
+        "head_commit_sha",
+        "worker_proposal"
+      ],
+      "type": "object"
+    },
+    "DispatchExploreCommand": {
+      "description": "Stage 2.1: explore the requirement in a read-only snapshot worktree.",
+      "properties": {
+        "brief": {
+          "$ref": "#/$defs/RequirementBrief",
+          "description": "The frozen Stage 1 output driving the exploration."
+        },
+        "head_commit_sha": {
+          "description": "Commit the read-only snapshot worktree is detached at.",
+          "type": "string"
+        },
+        "proposal_round": {
+          "description": "1-based Stage 2 round being explored.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "brief",
+        "proposal_round",
+        "head_commit_sha"
+      ],
+      "type": "object"
+    },
+    "DispatchTicketCommand": {
+      "description": "Stage 3: implement one frozen ticket in its own worktree.",
+      "properties": {
+        "all_ticket_ids": {
+          "description": "Every ticket id the frozen brief declares, so a Worker can record the complete expected set\non the first dispatch instead of inferring it from the directives it happens to receive\n(`docs/adr/0007-…`, addendum).\n\nNothing reads this field yet: the directive is declared here, the Hub sends an empty list,\nand no Worker consumes it — the daemon's destructuring skips it. Writing `expected/` from it\nis ticket 28's work; until then the field carries no behaviour, only the wire slot.\n\n`#[serde(default, skip_serializing_if = \"Vec::is_empty\")]` keeps the deploy order: a Hub\nbuilt before this field existed dispatches an empty list, which is meant to read as \"this\nbrief declares only the ticket in `ticket`\" once the Worker side lands.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "integration_head_sha": {
+          "description": "Current head of `panel/<brief_id>/integration`, the worktree's base commit.",
+          "type": "string"
+        },
+        "resume": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AttentionResolution"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The Commander's answer when this directive is an **Escalation Resume**\n(`GLOSSARY.md` §4), and `None` on a first dispatch.\n\nThe Hub cannot tell whether the session that asked is still alive, so it always\nre-dispatches; this field is what a **fresh** session needs in order not to re-ask the\nquestion the Commander already answered. A live session gets the answer as\n`HubCommand::DecisionReply` through its ask identity and ignores this field, exactly as it\nignores the duplicate directive itself (`docs/adr/0006-…`)."
+        },
+        "ticket": {
+          "$ref": "#/$defs/TicketSpec",
+          "description": "The instantiated, frozen work item."
+        }
+      },
+      "required": [
+        "ticket",
+        "integration_head_sha"
+      ],
+      "type": "object"
+    },
+    "EstimatedScope": {
+      "description": "The expected size of a proposed change.",
+      "properties": {
+        "complexity": {
+          "$ref": "#/$defs/ScopeComplexity",
+          "description": "Coarse complexity class."
+        },
+        "estimated_ticket_count": {
+          "description": "Rough number of Stage 3 tickets expected.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "modules_touched": {
+          "description": "`<REPO_ROOT>/…` modules the change would touch.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "complexity",
+        "modules_touched",
+        "estimated_ticket_count"
+      ],
+      "type": "object"
+    },
+    "FinalizeAcceptanceCommand": {
+      "description": "Stage 4: finish the accepted requirement.",
+      "properties": {
+        "brief_id": {
+          "description": "The accepted requirement.",
+          "type": "string"
+        },
+        "integration_branch": {
+          "description": "`panel/<brief_id>/integration`, the branch to land.",
+          "type": "string"
+        },
+        "integration_commit_sha": {
+          "description": "The integration commit the Commander signed off.",
+          "type": "string"
+        },
+        "mode": {
+          "$ref": "#/$defs/FinalizeAcceptanceMode",
+          "description": "How to finish: merge into `target_branch`, or archive a tag."
+        },
+        "project_id": {
+          "description": "The project being finished.",
+          "type": "string"
+        },
+        "target_branch": {
+          "description": "The local branch the integration branch lands on.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "project_id",
+        "brief_id",
+        "integration_branch",
+        "integration_commit_sha",
+        "target_branch",
+        "mode"
+      ],
+      "type": "object"
+    },
+    "FinalizeAcceptanceMode": {
+      "description": "How a [`FinalizeAcceptanceCommand`] finishes the requirement locally.",
+      "oneOf": [
+        {
+          "const": "local_merge",
+          "description": "Merge the integration branch into the target branch.",
+          "type": "string"
+        },
+        {
+          "const": "tag_archive",
+          "description": "Archive the integration commit as a tag instead of merging.",
+          "type": "string"
+        }
+      ]
+    },
+    "HubCommand": {
+      "description": "A control-plane directive `panel-hub` hands to a Worker on the 25-second long poll.\n\nWire shape: `{\"type\": \"<snake_case>\", \"data\": {...}}`, so a TypeScript consumer can\ndiscriminate the union exhaustively instead of probing for fields.\n\nThe payloads are carried inline rather than boxed: a directive is built once per long-poll\nanswer and consumed once by the Worker, so a heap hop per variant would buy nothing and would\nforce every downstream `match` arm to dereference.",
+      "oneOf": [
+        {
+          "description": "Re-scan the bound repository and report fresh [`RepoBaselineFacts`].",
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/ScanBaselineCommand"
+            },
+            "type": {
+              "const": "scan_baseline",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Stage 2.1: explore the requirement in a read-only snapshot worktree.",
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/DispatchExploreCommand"
+            },
+            "type": {
+              "const": "dispatch_explore",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Stage 2.3: compare the Worker proposal against the blind external proposal.",
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/DispatchCompareCommand"
+            },
+            "type": {
+              "const": "dispatch_compare",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Stage 3: implement one frozen ticket in its own worktree.",
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/DispatchTicketCommand"
+            },
+            "type": {
+              "const": "dispatch_ticket",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Hand one or more Commander decisions to the Worker.",
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/DecisionReplyCommand"
+            },
+            "type": {
+              "const": "decision_reply",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Abort a managed agent session, including reconcile-discovered orphans.",
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/AbortSessionCommand"
+            },
+            "type": {
+              "const": "abort_session",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Stage 4: finish the acceptance — local merge or tag archival.",
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/FinalizeAcceptanceCommand"
+            },
+            "type": {
+              "const": "finalize_acceptance",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Fleet Monitor: inject live steering feedback into one running managed session.",
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/InjectFeedbackCommand"
+            },
+            "type": {
+              "const": "inject_feedback",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "HumanAskIdentity": {
+      "description": "The waiting agent ask an [`AttentionCard`] answers.\n\nA Stage 3 agent blocks inside `POST /ipc/v1/human/ask` until the Commander decides, and the\nWorker's `DecisionInbox` keys those waiters by an ask id that is meaningful only inside that\nprocess. Carrying both halves of the identity on the card — and echoing them back on the\n[`AttentionResolution`] — is what lets a `HubCommand::DecisionReply` be delivered to the ask\nthat is actually waiting, instead of the Worker guessing from a Hub-generated `card_id`.",
+      "properties": {
+        "ask_id": {
+          "default": null,
+          "description": "The Worker's local ask id for that session's `/ipc/v1/human/ask`.\n\nAbsent on a gate that blocks a tool call rather than a registered ask (a Tier 2 approval):\nsuch a card names its session, and the Worker delivers the decision to that session's oldest\nopen ask.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "session_id": {
+          "description": "The managed agent session that asked, as it appears in `PANEL_SESSION_ID`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id"
+      ],
+      "type": "object"
+    },
+    "InjectFeedbackCommand": {
+      "description": "Live steering feedback for one running managed session (`docs/adr/0008` §4).\n\nThe Worker hands `message` to the live `pi` session as a `steer` feedback turn, so the\nCommander can correct course without aborting and restarting the session. Only a managed\nsession can be steered: an unmanaged terminal session is observed, never driven.",
+      "properties": {
+        "message": {
+          "description": "What the Commander wants different, delivered mid-turn.",
+          "type": "string"
+        },
+        "session_id": {
+          "description": "The managed session to steer, from `PANEL_SESSION_ID`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id",
+        "message"
+      ],
+      "type": "object"
+    },
+    "ProposalAssumption": {
+      "description": "A single premise of a proposal, tagged with whether the repository proved it.",
+      "properties": {
+        "provenance": {
+          "$ref": "#/$defs/AssumptionProvenance",
+          "description": "How the premise was established."
+        },
+        "statement": {
+          "description": "The premise itself.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "statement",
+        "provenance"
+      ],
+      "type": "object"
+    },
+    "ProposalBody": {
+      "description": "The homogeneous proposal schema shared by `WorkerProposal`, `McpProposal`, and\n`SynthesizedProposal`.\n\n`solution-mcp` sees only `RequirementBrief` plus `SanitizedRepoFacts`, so every unverified\npremise it states must be tagged `AssumptionProvenance::Inferred`.",
+      "properties": {
+        "architecture_changes": {
+          "description": "Proposed architectural changes.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "assumptions": {
+          "description": "Explicit premises, each tagged with its provenance.",
+          "items": {
+            "$ref": "#/$defs/ProposalAssumption"
+          },
+          "type": "array"
+        },
+        "estimated_scope": {
+          "$ref": "#/$defs/EstimatedScope",
+          "description": "Expected size of the change."
+        },
+        "interface_and_data_flow": {
+          "description": "Interfaces and the data flow between them.",
+          "type": "string"
+        },
+        "risks_and_mitigations": {
+          "description": "Risks with their mitigations.",
+          "items": {
+            "$ref": "#/$defs/RiskMitigation"
+          },
+          "type": "array"
+        },
+        "understanding": {
+          "description": "The author's restatement of the requirement.",
+          "type": "string"
+        },
+        "ux_or_interaction_design": {
+          "description": "UX or interaction consequences of the change.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "understanding",
+        "architecture_changes",
+        "interface_and_data_flow",
+        "ux_or_interaction_design",
+        "assumptions",
+        "risks_and_mitigations",
+        "estimated_scope"
+      ],
+      "type": "object"
+    },
+    "QuestionAnswer": {
+      "description": "One answer to an [`OpenQuestion`] recorded by an [`AttentionResolution`].",
+      "properties": {
+        "answer": {
+          "description": "The Commander's answer.",
+          "type": "string"
+        },
+        "question_id": {
+          "description": "The question answered.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "question_id",
+        "answer"
+      ],
+      "type": "object"
+    },
+    "RequirementBrief": {
+      "description": "The frozen Stage 1 output: goal, target modules, constraints, and `fast_track` mode.",
+      "properties": {
+        "brief_id": {
+          "description": "Requirement identifier; the integration branch is derived from it.",
+          "type": "string"
+        },
+        "constraints": {
+          "description": "Hard constraints the solution must respect.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "created_at_ms": {
+          "description": "Creation timestamp in Unix milliseconds.",
+          "format": "int64",
+          "type": "integer"
+        },
+        "fast_track": {
+          "description": "When true, Stage 2 skips the blind external proposal.",
+          "type": "boolean"
+        },
+        "goal": {
+          "description": "The user's stated goal.",
+          "type": "string"
+        },
+        "project_id": {
+          "description": "Owning project identifier.",
+          "type": "string"
+        },
+        "target_modules": {
+          "description": "Modules the requirement targets, as `<REPO_ROOT>/…` paths.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "title": {
+          "description": "Short human-facing title.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "project_id",
+        "brief_id",
+        "title",
+        "goal",
+        "target_modules",
+        "constraints",
+        "fast_track",
+        "created_at_ms"
+      ],
+      "type": "object"
+    },
+    "RiskMitigation": {
+      "description": "A risk paired with the mitigation the proposal relies on.",
+      "properties": {
+        "mitigation": {
+          "description": "How the proposal mitigates it.",
+          "type": "string"
+        },
+        "risk": {
+          "description": "The risk.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "risk",
+        "mitigation"
+      ],
+      "type": "object"
+    },
+    "ScanBaselineCommand": {
+      "description": "Re-scan the bound repository baseline (project binding, or `HEAD` advanced).",
+      "properties": {
+        "project_id": {
+          "description": "The project whose repository should be scanned.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "project_id"
+      ],
+      "type": "object"
+    },
+    "ScopeComplexity": {
+      "description": "Coarse complexity class of a proposed change.",
+      "oneOf": [
+        {
+          "const": "small",
+          "description": "A single small change.",
+          "type": "string"
+        },
+        {
+          "const": "medium",
+          "description": "A multi-file change within one module.",
+          "type": "string"
+        },
+        {
+          "const": "large",
+          "description": "A cross-module change.",
+          "type": "string"
+        }
+      ]
+    },
+    "TicketSpec": {
+      "description": "A frozen Stage 3 work item, instantiated from [`TicketDraftItem`] at `SpecFrozen`.",
+      "properties": {
+        "acceptance_criteria": {
+          "description": "Observable criteria the ticket must satisfy.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "brief_id": {
+          "description": "The requirement this ticket implements.",
+          "type": "string"
+        },
+        "depends_on": {
+          "description": "Ticket identifiers this ticket waits on.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "integration_branch": {
+          "description": "`panel/<brief_id>/integration`, the branch this ticket merges into.",
+          "type": "string"
+        },
+        "max_verify_retries": {
+          "description": "Phase A/Phase B self-repair budget before the ticket escalates.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "objective": {
+          "description": "What the ticket must accomplish.",
+          "type": "string"
+        },
+        "owned_paths": {
+          "description": "Glob patterns this ticket exclusively owns.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "shared_readonly_paths": {
+          "description": "Paths the ticket may read but not write.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "ticket_id": {
+          "description": "Ticket identifier inherited from the draft.",
+          "type": "string"
+        },
+        "title": {
+          "description": "Short human-facing title.",
+          "type": "string"
+        },
+        "verify_cmds": {
+          "description": "Commands Phase A and Phase B must run.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "brief_id",
+        "ticket_id",
+        "title",
+        "objective",
+        "depends_on",
+        "owned_paths",
+        "shared_readonly_paths",
+        "verify_cmds",
+        "acceptance_criteria",
+        "integration_branch",
+        "max_verify_retries"
+      ],
+      "type": "object"
+    },
+    "Tier2ApprovalTarget": {
+      "description": "The Tier 2 operation an [`AttentionCard`] gates, so an approval can be replayed.\n\nA Tier 2 gate blocks a `tool_call` rather than a registered ask, and\n`POST /ipc/v1/tier2/gate-check` answers synchronously: nothing on the Worker side remembers the\ncommand by the time the Commander decides. Carrying the operation on the card — and, only when\nthe Commander allowed it, on the [`AttentionResolution`] — is what lets the Worker turn the\ndecision into a one-shot approval for the resuming session instead of grading the identical\ncommand a second time and opening a second card\n(`docs/adr/0009-a-tier2-approval-is-a-one-shot-grant.md`).",
+      "properties": {
+        "brief_id": {
+          "description": "The requirement whose ticket asked, so two concurrent briefs declaring the same\n`ticket_id` never share a one-shot grant (`docs/adr/0011-…`).\n\n`#[serde(default, skip_serializing_if = \"Option::is_none\")]` for the deploy order: a\nresolution persisted before this field existed still deserialises, and its grant is then\nscoped by `ticket_id` alone, exactly as before.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "target": {
+          "description": "The command line or path the tool wants to act on, as the gate check reported it.",
+          "type": "string"
+        },
+        "ticket_id": {
+          "description": "The ticket whose gate asked.",
+          "type": "string"
+        },
+        "tool_name": {
+          "description": "The tool the operation belongs to, e.g. `bash` or `edit`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "ticket_id",
+        "tool_name",
+        "target"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "One outbox-directive envelope: the unit `panel-hub` retires with `ack_cmd_ids`.\n\n`seq_id` is the per-Worker dispatch sequence the Hub assigns; `cmd_id` is the stable identity\nthe Worker echoes back in [`WorkerEventBatch::ack_cmd_ids`].",
+  "properties": {
+    "cmd_id": {
+      "description": "Stable command identity, acknowledged by `cmd_id` on the next event batch.",
+      "type": "string"
+    },
+    "command": {
+      "$ref": "#/$defs/HubCommand",
+      "description": "The directive itself."
+    },
+    "issued_at_ms": {
+      "description": "When the Hub enqueued the directive, in Unix milliseconds.",
+      "format": "int64",
+      "type": "integer"
+    },
+    "seq_id": {
+      "description": "Per-Worker dispatch sequence, monotonic from the Hub outbox.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "worker_id": {
+      "description": "The Worker the directive is addressed to.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "cmd_id",
+    "worker_id",
+    "seq_id",
+    "issued_at_ms",
+    "command"
+  ],
+  "title": "HubCommandEnvelope",
+  "type": "object"
+}

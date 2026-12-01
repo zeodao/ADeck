@@ -49,11 +49,12 @@
 ### 1. Module Architecture & Zero-I/O Invariant
 * `panel-protocol` is organized into five cohesive internal domains:
   * **State Machine Domain (`state`)**: Defines `WorkflowStage`, `Stage2SubState`, `TicketStatus`, `AgentRunState`, and their pure transition guard methods (`can_transition_to`).
-  * **Core Business Domain (`domain`)**: Defines `RepoBaselineFacts`, `RequirementBrief`, `SanitizedRepoFacts`, `ProposalBody` (`WorkerProposal` / `McpProposal` / `SynthesizedProposal`), `RealityCheckItem`, `ComparisonReport`, `TicketSpec`, `VerifyCmdResult`, `VerifyReport`, `ContractDiffSummary`, `AcceptanceBundle`, `AttentionCard`, `AttentionKind`, `AttentionTier`, `AttentionPriorityFactors`, and `AttentionResolution`.
+  * **Core Business Domain (`domain`)**: Defines `RepoBaselineFacts`, `RequirementBrief`, `SanitizedRepoFacts`, `ProposalBody` (`WorkerProposal` / `McpProposal` / `SynthesizedProposal`), `RealityCheckItem`, `ComparisonReport`, `TicketSpec`, `VerifyCmdResult`, `VerifyReport`, `ContractDiffSummary`, `AcceptanceBundle`, `AttentionCard`, `AttentionKind`, `AttentionTier`, `AttentionPriorityFactors`, `AttentionResolution`, `HumanAskIdentity` and `Tier2ApprovalTarget`. The first two carry the `{ session_id, ask_id }` pair a card and its resolution need so a `DecisionReply` reaches the `/ipc/v1/human/ask` that is waiting (`docs/adr/0006-decisions-are-delivered-by-the-ask-identity.md`); `Tier2ApprovalTarget { ticket_id, tool_name, target }` is the operation a `Tier2ApprovalGate` card gates, echoed onto the resolution **only when the Commander allowed it** so the Worker can hold it as a one-shot approval for the resumed session (`docs/adr/0009-a-tier2-approval-is-a-one-shot-grant.md`).
   * **DAG & Report Validation Domain (`dag` & `validation`)**: Implements topological sorting (Kahn's algorithm + DFS cycle path reconstruction), transitive reachability matrix calculation for parallel `owned_paths` glob overlap detection, and `ComparisonReport` anti-bias invariant checks.
-  * **Wire & IPC Envelopes Domain (`wire` & `ipc`)**: Defines `HubCommandEnvelope`, `HubCommand`, `WorkerEventEnvelope`, `WorkerEvent`, `WorkerEventBatch`, `ReconcileSnapshot`, `ReconcileDirective`, `McpToolSchemas` (`SubmitSolutionArgs`, `GetSolutionStatusArgs`, `RefineSolutionArgs`), and `LocalIpcProtocol` (`Stage2ExploreSubmitRequest`, `Stage2CompareSubmitRequest`, `Tier2GateCheckRequest`, `HumanAskRequest`, `UnmanagedHeartbeatRequest`, `IpcValidationErrorResponse`).
+  * **Wire & IPC Envelopes Domain (`wire` & `ipc`)**: Defines `HubCommandEnvelope`, `HubCommand`, `WorkerEventEnvelope`, `WorkerEvent`, `WorkerEventBatch`, `EventsAccepted` (the reply to an upload: the new `last_accepted_seq_id`, plus the applied, ignored and outbox-acknowledged ids — one definition, deserialised by both `panel-hub` and `panel-worker`), `ReconcileSnapshot`, `ReconcileDirective`, `McpToolSchemas` (`SubmitSolutionArgs`, `GetSolutionStatusArgs`, `RefineSolutionArgs`), and `LocalIpcProtocol` (`Stage2ExploreSubmitRequest`, `Stage2CompareSubmitRequest`, `Tier2GateCheckRequest`, `HumanAskRequest`, `UnmanagedHeartbeatRequest`, `IpcValidationErrorResponse`).
   * **Schema & TypeScript Exporter (`export_schemas`)**: Binary target generating JSON Schema Draft 2020-12 files and TypeScript declaration files, supporting `--write` (generate) and `--check` (verify zero diff).
 * **Dependency Rule**: Only `serde`, `serde_json`, `schemars`, `ts-rs` (or equivalent pure-Rust TS generator), `thiserror`, and `globset` (or pure glob AST intersection helper) are permitted. No `tokio`, `reqwest`, `sqlx`, or `std::fs` (except inside the standalone `export_schemas` CLI binary).
+* **Test-Only Dependency Rule** (decision D2): a `[dev-dependencies]` entry may sit outside the list above when it carries no async runtime, network stack, or database driver into `Cargo.lock` — `jsonschema` with `default-features = false` is the sanctioned example, because schema-conformance tests must validate the committed artifacts with a real Draft 2020-12 implementation. A dev-dependency that pulls in `tokio`, `reqwest`, `rustls`, or `sqlx` (e.g. `jsonschema` with default features) remains forbidden, and dev-dependencies never reach the compiled library or its consumers.
 
 ### 2. State Machine Transition Matrix Decisions
 
@@ -99,6 +100,14 @@ impl Stage2SubState {
 impl TicketStatus {
     pub fn can_transition_to(self, next: TicketStatus) -> Result<(), ProtocolError>;
 }
+
+impl WorkflowStage {
+    pub fn can_transition_to(self, next: WorkflowStage) -> Result<(), ProtocolError>;
+}
+
+impl AgentRunState {
+    pub fn can_transition_to(self, next: AgentRunState) -> Result<(), ProtocolError>;
+}
 ```
 
 * **`Stage2SubState` Allowed Transitions**:
@@ -129,13 +138,24 @@ impl TicketStatus {
   * `MergingIntegration → Failed` (Phase B exhausts retry budget).
   * `MergingIntegration → Succeeded` (Phase B all green and integration branch fast-forwarded).
   * **Forbidden shortcuts**: `Running → Succeeded`, `VerifyingTicket → Succeeded`, `Pending → Running` are strictly rejected.
+* **`WorkflowStage` Allowed Transitions** (decision D1):
+  * `Discuss → Specify` (the `RequirementBrief` is frozen and Stage 2 opens).
+  * `Specify → Implement` (the spec and ticket DAG are `SpecFrozen`).
+  * `Implement → Accept` (every ticket reached `Succeeded` and the integration branch is green).
+  * `Accept` is terminal; no stage may be skipped, replayed, or walked backwards, and there are no self-transitions (replay idempotency belongs to `(worker_id, seq_id)` dedup, not to the stage machine).
+* **`AgentRunState` Allowed Transitions** (decision D1):
+  * `Starting → Running`, `Starting → Failed`, `Starting → Aborted` (spawn succeeded, spawn failed, spawn cancelled).
+  * `Running → AwaitingHuman` (a blocking `AttentionCard` is open), `Running → Completed`, `Running → Failed`, `Running → Aborted`.
+  * `AwaitingHuman → Running` (the human resolved the card), `AwaitingHuman → Failed`, `AwaitingHuman → Aborted`.
+  * `Completed`, `Failed`, and `Aborted` are terminal; no state replays itself, so `Aborted → Running` reconnect recovery is a `ReconcileSnapshot` decision, not a run transition.
+* **Forbidden in every matrix**: any pair not enumerated above returns `Err(ProtocolError::InvalidStateTransition)`.
 
 ### 3. `TicketDAGDraft` & `ComparisonReport` Validation Decisions
 * **`TicketDAGDraft::validate(&self) -> Result<Vec<String>, DagValidationError>`**:
   1. Rejects empty `tickets` list (`DagValidationError::EmptyTickets`) or duplicate `ticket_id` (`DagValidationError::DuplicateTicketId`).
   2. Rejects any ticket referencing an unknown `depends_on` ID (`DagValidationError::UnknownDependency`).
   3. Runs topological sort; if visited count < total tickets, reconstructs and returns the exact cycle path (`DagValidationError::CycleDetected { cycle_path }`).
-  4. Rejects any ticket with empty `verify_cmds` or blank command strings (`DagValidationError::EmptyVerifyCommands`), or empty `owned_paths` (`DagValidationError::EmptyOwnedPaths`).
+  4. Rejects any ticket with empty `verify_cmds` or blank command strings (`DagValidationError::EmptyVerifyCommands`), or empty `owned_paths` or blank glob patterns (`DagValidationError::EmptyOwnedPaths`).
   5. Computes transitive reachability (`A` reaches `B` or `B` reaches `A`). For every unordered pair of tickets `(Ti, Tj)` that are **unreachable from each other** (i.e. can execute concurrently), checks whether any glob pattern in `Ti.owned_paths` overlaps with `Tj.owned_paths` (via normalized prefix/glob intersection). If an overlap exists, returns `DagValidationError::ParallelOwnedPathOverlap { ticket_a, ticket_b, pattern }`.
   6. Returns the deterministic topological order `Vec<String>` on success.
 * **`ComparisonReport::validate(&self) -> Result<(), ReportValidationError>`**:
@@ -148,7 +168,7 @@ impl TicketStatus {
 
 ### 4. Wire & Local IPC Contract Decisions
 * Every `HubCommandEnvelope` and `WorkerEventEnvelope` uses `#[serde(tag = "type", content = "data", rename_all = "snake_case")]` for inner enum variants so TypeScript discriminated unions work idiomatically.
-* `LocalIpcErrorResponse` returns HTTP `422 Unprocessable Entity` with a structured vector of `ViolationEntry { source: "schema" | "dag" | "report" | "sanitizer", field_path: String, code: String, message: String, remediation_hint: String }` so L1 `pi-panel-bridge` can format actionable self-repair prompts for `pi`.
+* `IpcValidationErrorResponse` returns HTTP `422 Unprocessable Entity` with a structured vector of `ViolationEntry { source: "schema" | "dag" | "report" | "sanitizer", field_path: String, code: String, message: String, remediation_hint: String }` so L1 `pi-panel-bridge` can format actionable self-repair prompts for `pi`.
 
 ---
 

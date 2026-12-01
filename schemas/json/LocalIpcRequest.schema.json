@@ -1,0 +1,911 @@
+{
+  "$defs": {
+    "AdoptedIdea": {
+      "description": "A high-value `McpProposal` design point the Worker adopted into the synthesis.",
+      "properties": {
+        "idea": {
+          "description": "The adopted idea.",
+          "type": "string"
+        },
+        "rationale": {
+          "description": "Why it improves the synthesized proposal.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "idea",
+        "rationale"
+      ],
+      "type": "object"
+    },
+    "AgentRunState": {
+      "description": "The lifecycle of one agent run (managed session, or observed unmanaged session).",
+      "oneOf": [
+        {
+          "const": "starting",
+          "description": "The process is being spawned and its profile injected.",
+          "type": "string"
+        },
+        {
+          "const": "running",
+          "description": "The agent is actively working on its turn.",
+          "type": "string"
+        },
+        {
+          "const": "awaiting_human",
+          "description": "A human decision (`AttentionCard`) is required before the run may continue.",
+          "type": "string"
+        },
+        {
+          "const": "completed",
+          "description": "The run finished successfully.",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "The run ended with an unrecoverable error.",
+          "type": "string"
+        },
+        {
+          "const": "aborted",
+          "description": "The run was aborted (orphan reconcile, superseded round, or explicit abort).",
+          "type": "string"
+        }
+      ]
+    },
+    "AssumptionProvenance": {
+      "description": "How a proposal premise was established.",
+      "oneOf": [
+        {
+          "const": "verified_in_repo",
+          "description": "Confirmed against `SanitizedRepoFacts`.",
+          "type": "string"
+        },
+        {
+          "const": "inferred",
+          "description": "Unconfirmed; the Worker must reality-check it in Stage 2.3.",
+          "type": "string"
+        }
+      ]
+    },
+    "ComparisonReport": {
+      "description": "The complete Stage 2 decision package submitted by the Worker.",
+      "properties": {
+        "adopted_from_mcp": {
+          "description": "External ideas adopted into the synthesis.",
+          "items": {
+            "$ref": "#/$defs/AdoptedIdea"
+          },
+          "type": "array"
+        },
+        "brief_id": {
+          "description": "The requirement this round belongs to.",
+          "type": "string"
+        },
+        "degraded_single_proposal": {
+          "default": false,
+          "description": "Set when Stage 2 fell back to the Worker's proposal alone because the external proposal\nnever arrived.\n\nThis is **not** fast-track mode: the Commander asked for a comparison and the external half\nfailed, so the round is degraded rather than exempt by design. It is what lets\n[`ComparisonReport::validate`](crate::validation::ComparisonReport::validate) accept a\nreport with no `mcp_proposal` and therefore no external evidence lists (P0-8).",
+          "type": "boolean"
+        },
+        "execution_plan": {
+          "$ref": "#/$defs/TicketDAGDraft",
+          "description": "The executable ticket graph proposed alongside the synthesis."
+        },
+        "fast_track": {
+          "description": "Mirrors `RequirementBrief::fast_track`.",
+          "type": "boolean"
+        },
+        "head_commit_sha": {
+          "description": "Commit the round explored.",
+          "type": "string"
+        },
+        "mcp_proposal": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProposalBody"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The blind external proposal; absent in fast-track mode."
+        },
+        "mcp_steelman_strengths": {
+          "description": "Genuine strengths of the external proposal, stated before any criticism.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "open_questions": {
+          "description": "Questions the Commander must answer before approval.",
+          "items": {
+            "$ref": "#/$defs/OpenQuestion"
+          },
+          "type": "array"
+        },
+        "parent_round": {
+          "description": "The round this one supersedes, when the Commander asked for another pass.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "project_id": {
+          "description": "Owning project identifier.",
+          "type": "string"
+        },
+        "proposal_round": {
+          "description": "1-based Stage 2 round this report was produced in.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "reality_checks": {
+          "description": "Reality checks of the external proposal's assumptions.",
+          "items": {
+            "$ref": "#/$defs/RealityCheckItem"
+          },
+          "type": "array"
+        },
+        "rejected_from_mcp": {
+          "description": "External ideas rejected with code evidence.",
+          "items": {
+            "$ref": "#/$defs/RejectedIdea"
+          },
+          "type": "array"
+        },
+        "schema_version": {
+          "description": "Always [`STAGE2_SCHEMA_VERSION`].",
+          "type": "string"
+        },
+        "synthesized_proposal": {
+          "$ref": "#/$defs/ProposalBody",
+          "description": "The unified design combining both proposals."
+        },
+        "worker_proposal": {
+          "$ref": "#/$defs/ProposalBody",
+          "description": "The Worker's own proposal, authored with full access to the source tree."
+        }
+      },
+      "required": [
+        "schema_version",
+        "project_id",
+        "brief_id",
+        "proposal_round",
+        "head_commit_sha",
+        "fast_track",
+        "worker_proposal",
+        "reality_checks",
+        "mcp_steelman_strengths",
+        "adopted_from_mcp",
+        "rejected_from_mcp",
+        "synthesized_proposal",
+        "execution_plan",
+        "open_questions"
+      ],
+      "type": "object"
+    },
+    "ContractItemKind": {
+      "description": "Kinds of public contract items carried by `SanitizedRepoFacts`.",
+      "oneOf": [
+        {
+          "const": "struct",
+          "description": "A struct definition.",
+          "type": "string"
+        },
+        {
+          "const": "enum",
+          "description": "An enum definition.",
+          "type": "string"
+        },
+        {
+          "const": "trait",
+          "description": "A trait definition.",
+          "type": "string"
+        },
+        {
+          "const": "function",
+          "description": "A function signature.",
+          "type": "string"
+        },
+        {
+          "const": "type_alias",
+          "description": "A type alias.",
+          "type": "string"
+        }
+      ]
+    },
+    "EstimatedScope": {
+      "description": "The expected size of a proposed change.",
+      "properties": {
+        "complexity": {
+          "$ref": "#/$defs/ScopeComplexity",
+          "description": "Coarse complexity class."
+        },
+        "estimated_ticket_count": {
+          "description": "Rough number of Stage 3 tickets expected.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "modules_touched": {
+          "description": "`<REPO_ROOT>/…` modules the change would touch.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "complexity",
+        "modules_touched",
+        "estimated_ticket_count"
+      ],
+      "type": "object"
+    },
+    "HumanAskRequest": {
+      "description": "A Stage 3 agent's structured question for the Commander.",
+      "properties": {
+        "context": {
+          "description": "Repository context the Commander needs to decide.",
+          "type": "string"
+        },
+        "options": {
+          "description": "The answers offered to the Commander.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "question": {
+          "description": "The question.",
+          "type": "string"
+        },
+        "recommended_option": {
+          "description": "The answer the agent recommends.",
+          "type": "string"
+        },
+        "session_id": {
+          "description": "The managed session asking.",
+          "type": "string"
+        },
+        "ticket_id": {
+          "description": "The ticket the session is implementing, when it is ticket-scoped.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "session_id",
+        "question",
+        "options",
+        "recommended_option",
+        "context"
+      ],
+      "type": "object"
+    },
+    "OpenQuestion": {
+      "description": "A question the Commander must answer before the spec can be frozen.",
+      "properties": {
+        "answer": {
+          "description": "The Commander's answer, once given.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "mandatory": {
+          "description": "When true, `Approve & Freeze Spec` stays blocked until answered.",
+          "type": "boolean"
+        },
+        "options": {
+          "description": "The answers offered to the Commander.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "question": {
+          "description": "The question text.",
+          "type": "string"
+        },
+        "question_id": {
+          "description": "Question identifier, stable across rounds for the same brief.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "question_id",
+        "question",
+        "options",
+        "mandatory"
+      ],
+      "type": "object"
+    },
+    "ProposalAssumption": {
+      "description": "A single premise of a proposal, tagged with whether the repository proved it.",
+      "properties": {
+        "provenance": {
+          "$ref": "#/$defs/AssumptionProvenance",
+          "description": "How the premise was established."
+        },
+        "statement": {
+          "description": "The premise itself.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "statement",
+        "provenance"
+      ],
+      "type": "object"
+    },
+    "ProposalBody": {
+      "description": "The homogeneous proposal schema shared by `WorkerProposal`, `McpProposal`, and\n`SynthesizedProposal`.\n\n`solution-mcp` sees only `RequirementBrief` plus `SanitizedRepoFacts`, so every unverified\npremise it states must be tagged `AssumptionProvenance::Inferred`.",
+      "properties": {
+        "architecture_changes": {
+          "description": "Proposed architectural changes.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "assumptions": {
+          "description": "Explicit premises, each tagged with its provenance.",
+          "items": {
+            "$ref": "#/$defs/ProposalAssumption"
+          },
+          "type": "array"
+        },
+        "estimated_scope": {
+          "$ref": "#/$defs/EstimatedScope",
+          "description": "Expected size of the change."
+        },
+        "interface_and_data_flow": {
+          "description": "Interfaces and the data flow between them.",
+          "type": "string"
+        },
+        "risks_and_mitigations": {
+          "description": "Risks with their mitigations.",
+          "items": {
+            "$ref": "#/$defs/RiskMitigation"
+          },
+          "type": "array"
+        },
+        "understanding": {
+          "description": "The author's restatement of the requirement.",
+          "type": "string"
+        },
+        "ux_or_interaction_design": {
+          "description": "UX or interaction consequences of the change.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "understanding",
+        "architecture_changes",
+        "interface_and_data_flow",
+        "ux_or_interaction_design",
+        "assumptions",
+        "risks_and_mitigations",
+        "estimated_scope"
+      ],
+      "type": "object"
+    },
+    "PublicContractFact": {
+      "description": "A single public contract signature in the sanitized facts.",
+      "properties": {
+        "item_kind": {
+          "$ref": "#/$defs/ContractItemKind",
+          "description": "Kind of the declared item."
+        },
+        "path": {
+          "description": "`<REPO_ROOT>/…` path of the declaring file.",
+          "type": "string"
+        },
+        "signature": {
+          "description": "The signature, without any body.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "item_kind",
+        "signature"
+      ],
+      "type": "object"
+    },
+    "RealityCheckItem": {
+      "description": "One Stage 2.3 verification of an `McpProposal` assumption against real source code.",
+      "properties": {
+        "assumption": {
+          "description": "The external assumption being checked.",
+          "type": "string"
+        },
+        "code_reference": {
+          "description": "`<REPO_ROOT>/path:line` evidence for the verdict.",
+          "type": "string"
+        },
+        "note": {
+          "description": "Optional explanation.",
+          "type": "string"
+        },
+        "verdict": {
+          "$ref": "#/$defs/RealityVerdict",
+          "description": "The verdict the Worker reached."
+        }
+      },
+      "required": [
+        "assumption",
+        "verdict",
+        "code_reference",
+        "note"
+      ],
+      "type": "object"
+    },
+    "RealityVerdict": {
+      "description": "The verdict of a Stage 2.3 reality check.",
+      "oneOf": [
+        {
+          "const": "verified",
+          "description": "The assumption holds in the real repository.",
+          "type": "string"
+        },
+        {
+          "const": "conflict",
+          "description": "The assumption contradicts existing code.",
+          "type": "string"
+        },
+        {
+          "const": "infeasible",
+          "description": "The assumption cannot be implemented in this repository.",
+          "type": "string"
+        },
+        {
+          "const": "missing_dep",
+          "description": "A dependency the assumption relies on is absent.",
+          "type": "string"
+        }
+      ]
+    },
+    "RejectedIdea": {
+      "description": "An `McpProposal` idea the Worker rejected on the evidence of real code.\n\n`code_reference` must be a `<REPO_ROOT>/path:line` citation, so a rejection can never be a\nbare opinion.",
+      "properties": {
+        "code_reference": {
+          "description": "`<REPO_ROOT>/path:line` evidence of the conflict.",
+          "type": "string"
+        },
+        "idea": {
+          "description": "The rejected idea.",
+          "type": "string"
+        },
+        "reason": {
+          "description": "Why the evidence defeats the idea.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "idea",
+        "code_reference",
+        "reason"
+      ],
+      "type": "object"
+    },
+    "RiskMitigation": {
+      "description": "A risk paired with the mitigation the proposal relies on.",
+      "properties": {
+        "mitigation": {
+          "description": "How the proposal mitigates it.",
+          "type": "string"
+        },
+        "risk": {
+          "description": "The risk.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "risk",
+        "mitigation"
+      ],
+      "type": "object"
+    },
+    "SanitizedRepoFacts": {
+      "description": "Requirement-specific objective facts extracted during Stage 2.1, capped at 24 KB.\n\n`public_contracts` carries bodiless type/trait/interface signatures only: the sanitizer\nblocks implementation bodies before these facts leave the work PC.",
+      "properties": {
+        "brief_id": {
+          "description": "The requirement these facts were extracted for.",
+          "type": "string"
+        },
+        "constraints_and_debt": {
+          "description": "Architectural constraints and known debt the solution must accommodate.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "head_commit_sha": {
+          "description": "Commit the facts were extracted at.",
+          "type": "string"
+        },
+        "public_contracts": {
+          "description": "Public contract facts for the targeted modules.",
+          "items": {
+            "$ref": "#/$defs/PublicContractFact"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "brief_id",
+        "head_commit_sha",
+        "public_contracts",
+        "constraints_and_debt"
+      ],
+      "type": "object"
+    },
+    "ScopeComplexity": {
+      "description": "Coarse complexity class of a proposed change.",
+      "oneOf": [
+        {
+          "const": "small",
+          "description": "A single small change.",
+          "type": "string"
+        },
+        {
+          "const": "medium",
+          "description": "A multi-file change within one module.",
+          "type": "string"
+        },
+        {
+          "const": "large",
+          "description": "A cross-module change.",
+          "type": "string"
+        }
+      ]
+    },
+    "Stage2CompareSubmitRequest": {
+      "description": "Stage 2.3 submission: the comparison report carrying the synthesized spec and ticket DAG.",
+      "properties": {
+        "brief_id": {
+          "description": "The requirement being compared.",
+          "type": "string"
+        },
+        "head_commit_sha": {
+          "description": "Commit the read-only snapshot worktree is detached at.",
+          "type": "string"
+        },
+        "proposal_round": {
+          "description": "1-based Stage 2 round being compared.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "report": {
+          "$ref": "#/$defs/ComparisonReport",
+          "description": "The report the Worker validates before forwarding."
+        },
+        "session_id": {
+          "description": "The managed session submitting, from `PANEL_SESSION_ID`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id",
+        "brief_id",
+        "proposal_round",
+        "head_commit_sha",
+        "report"
+      ],
+      "type": "object"
+    },
+    "Stage2ExploreSubmitRequest": {
+      "description": "Stage 2.1 submission: the sanitized facts and the Worker's own proposal.\n\nThe Worker validates these with `SanitizedRepoFacts` rules and the three-layer sanitizer\nbefore it forwards anything to the Hub.",
+      "properties": {
+        "brief_id": {
+          "description": "The requirement being explored.",
+          "type": "string"
+        },
+        "head_commit_sha": {
+          "description": "Commit the read-only snapshot worktree is detached at.",
+          "type": "string"
+        },
+        "proposal_round": {
+          "description": "1-based Stage 2 round being explored.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "repo_facts": {
+          "$ref": "#/$defs/SanitizedRepoFacts",
+          "description": "The requirement-specific sanitized facts."
+        },
+        "session_id": {
+          "description": "The managed session submitting, from `PANEL_SESSION_ID`.",
+          "type": "string"
+        },
+        "worker_proposal": {
+          "$ref": "#/$defs/ProposalBody",
+          "description": "The Worker's own proposal."
+        }
+      },
+      "required": [
+        "session_id",
+        "brief_id",
+        "proposal_round",
+        "head_commit_sha",
+        "repo_facts",
+        "worker_proposal"
+      ],
+      "type": "object"
+    },
+    "TicketDAGDraft": {
+      "description": "The executable ticket graph produced in Stage 2 and frozen at `SpecFrozen`.",
+      "properties": {
+        "brief_id": {
+          "description": "The requirement this graph implements.",
+          "type": "string"
+        },
+        "tickets": {
+          "description": "The draft tickets.",
+          "items": {
+            "$ref": "#/$defs/TicketDraftItem"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "brief_id",
+        "tickets"
+      ],
+      "type": "object"
+    },
+    "TicketDraftItem": {
+      "description": "One draft ticket in the Stage 2 ticket graph.",
+      "properties": {
+        "acceptance_criteria": {
+          "description": "Observable criteria the ticket must satisfy.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "depends_on": {
+          "description": "Ticket identifiers this ticket waits on.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "objective": {
+          "description": "What the ticket must accomplish.",
+          "type": "string"
+        },
+        "owned_paths": {
+          "description": "Glob patterns this ticket exclusively owns.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "shared_readonly_paths": {
+          "description": "Paths the ticket may read but not write.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "ticket_id": {
+          "description": "Ticket identifier, unique within the draft.",
+          "type": "string"
+        },
+        "title": {
+          "description": "Short human-facing title.",
+          "type": "string"
+        },
+        "verify_cmds": {
+          "description": "Commands that must pass before the ticket may reach `Succeeded`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "ticket_id",
+        "title",
+        "objective",
+        "depends_on",
+        "owned_paths",
+        "shared_readonly_paths",
+        "verify_cmds",
+        "acceptance_criteria"
+      ],
+      "type": "object"
+    },
+    "Tier2GateCheckRequest": {
+      "description": "A `tool_call` hook's pre-execution policy question.",
+      "properties": {
+        "brief_id": {
+          "description": "The requirement that owns the ticket being implemented, when the session is ticket-scoped.\n\nThe gate scopes its blocking waiter and the one-shot grant by `(brief_id, ticket_id)`, so\ntwo concurrent briefs declaring the same `ticket_id` never share an approval\n(`docs/adr/0011-…`, `docs/adr/0013-…`). Absent from a bridge built before the field existed.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "owned_paths": {
+          "description": "The globs this ticket may modify, from `PANEL_OWNED_PATHS`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "session_id": {
+          "description": "The managed session about to act.",
+          "type": "string"
+        },
+        "target": {
+          "description": "The command or path the tool wants to act on.",
+          "type": "string"
+        },
+        "ticket_id": {
+          "description": "The ticket the session is implementing, when it is ticket-scoped.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tool_name": {
+          "description": "The tool being invoked, e.g. `bash` or `edit`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id",
+        "tool_name",
+        "target",
+        "owned_paths"
+      ],
+      "type": "object"
+    },
+    "UnmanagedHeartbeatRequest": {
+      "description": "One heartbeat from a `pi` session the developer started in their own terminal.",
+      "properties": {
+        "active_tool": {
+          "description": "The tool it is currently executing, when it is inside one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "cwd": {
+          "description": "The `<REPO_ROOT>`-normalized working directory it runs in, when the bridge knows it.\n\n`None` means *unknown*, not *invalid*: a bridge that cannot resolve its directory still\nreports the session, and the Fleet Monitor renders it without the `cwd` suffix. A bridge that\ndoes send the field must send something in it — an explicitly empty or blank `cwd` is still\nrejected by the Worker (`heartbeat.empty_cwd`), because an unmanaged session that claims a\ndirectory has to name one. The `panel-hub`-side counterpart is\n[`AgentHeartbeatEvent::cwd`](crate::wire::AgentHeartbeatEvent::cwd), which carries the same\nvalue onward to the Fleet Monitor (`docs/adr/0008` §5).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reported_at_ms": {
+          "description": "Observation timestamp in Unix milliseconds.",
+          "format": "int64",
+          "type": "integer"
+        },
+        "seq_id": {
+          "description": "Monotonic per-session heartbeat sequence, so reordered requests cannot move it backwards.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "session_id": {
+          "description": "The unmanaged session reporting.",
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/$defs/AgentRunState",
+          "description": "The session's run state."
+        }
+      },
+      "required": [
+        "session_id",
+        "state",
+        "seq_id",
+        "reported_at_ms"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "One L1 → Worker IPC request.\n\nWire shape: `{\"type\": \"<snake_case>\", \"data\": {...}}`, matching the Hub/Worker envelopes.\n\nPayloads stay inline rather than boxed: an IPC request is synchronous and short-lived, so the\nallocation would only move work onto the agent's critical path.",
+  "oneOf": [
+    {
+      "description": "Stage 2.1: submit sanitized facts plus the Worker's own proposal.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/Stage2ExploreSubmitRequest"
+        },
+        "type": {
+          "const": "stage2_submit_explore",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Stage 2.3: submit the comparison report and its ticket DAG.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/Stage2CompareSubmitRequest"
+        },
+        "type": {
+          "const": "stage2_submit_compare",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Consult the Tier 2 policy before a high-risk tool call runs.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/Tier2GateCheckRequest"
+        },
+        "type": {
+          "const": "tier2_gate_check",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Ask the Commander a structured question and wait for the answer.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/HumanAskRequest"
+        },
+        "type": {
+          "const": "human_ask",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Report an unmanaged terminal session's life.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/UnmanagedHeartbeatRequest"
+        },
+        "type": {
+          "const": "unmanaged_heartbeat",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "type": "object"
+    }
+  ],
+  "title": "LocalIpcRequest"
+}
