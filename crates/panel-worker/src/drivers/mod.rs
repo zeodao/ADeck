@@ -43,6 +43,21 @@ pub use pi::PiDriver;
 pub use profile::AgentSessionProfile;
 pub use telemetry::AgentTelemetryEvent;
 
+/// One `pi` `stderr` line, forwarded instead of discarded.
+///
+/// `stderr` is diagnostics rather than protocol, but silently dropping it hides exactly the failures
+/// (a rejected prompt, a missing extension, an authentication error) a supervisor needs to see. Every
+/// line is echoed to this process's `stderr` — that half is always reachable, with or without a
+/// subscriber — and broadcast on [`ManagedAgentSession::subscribe_diagnostics`] for the daemon log and
+/// the Fleet Monitor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentDiagnostic {
+    /// The session whose child wrote the line.
+    pub session_id: String,
+    /// The line, verbatim, without its trailing newline.
+    pub line: String,
+}
+
 /// Everything a driver needs to spawn one managed session.
 ///
 /// The IPC coordinates are handed to the child through `PANEL_IPC_URL` / `PANEL_IPC_TOKEN`, which
@@ -62,6 +77,19 @@ pub struct SpawnConfig {
     /// The agent executable to spawn. A `PathBuf` rather than a name so a test can point at a
     /// deterministic stand-in and so production never depends on `PATH` lookups.
     pub pi_binary_path: PathBuf,
+    /// The L1 extension manifests to load, emitted as `--extension <path>` per entry.
+    ///
+    /// A `pi` process only knows the tools its extensions register, so the Worker that spawns it
+    /// decides which L1 surface exists inside the session: `pi-panel-bridge` (the `tool_call` guard
+    /// and the `submit_stage2_*` seam) is loaded here, not by the operator's own `pi` config.
+    pub extension_paths: Vec<PathBuf>,
+    /// The requirement brief this session works for, when it is scoped to one.
+    ///
+    /// Injected as `PANEL_BRIEF_ID`; the L1 bridge stamps it on every ask and Tier 2 gate check, which
+    /// is how `panel-hub` scopes a card, a one-shot approval, and a session to the brief that owns
+    /// them (`docs/adr/0011-…`). A Stage 2 session is scoped to the brief it explores, so this is not
+    /// the same thing as a ticket id.
+    pub brief_id: Option<String>,
 }
 
 /// A driver failure: the child could not be started or driven.
@@ -110,4 +138,15 @@ pub trait ManagedAgentSession: Send + Sync {
     /// Subscribe to the session's typed telemetry. Each subscriber gets every event broadcast
     /// after the call, which is why callers subscribe before sending a prompt.
     fn subscribe_events(&self) -> broadcast::Receiver<AgentTelemetryEvent>;
+
+    /// Subscribe to the child's `stderr` diagnostics.
+    ///
+    /// The seam a supervisor uses to attribute a diagnostic to a session; the `eprintln!` echo in
+    /// [`pi`] is the reachable half when nobody subscribes. A driver with no `stderr` channel of its
+    /// own returns a closed receiver, so a caller can subscribe unconditionally rather than
+    /// downcasting to the concrete session type.
+    fn subscribe_diagnostics(&self) -> broadcast::Receiver<AgentDiagnostic> {
+        let (_sender, receiver) = broadcast::channel(1);
+        receiver
+    }
 }

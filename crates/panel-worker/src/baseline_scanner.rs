@@ -320,14 +320,21 @@ fn discover_modules(
     Ok(modules)
 }
 
+/// True when the repository root only aggregates members, so it is not itself a module.
+///
+/// Only a **root** `pnpm-workspace.yaml` counts. A nested one (`apps/web/pnpm-workspace.yaml`)
+/// declares that subdirectory as an aggregator of its own packages and says nothing about the root
+/// manifest, so it must not hide a root `[package]`.
 fn is_workspace_only_root(
     root: &Path,
     manifests: &BTreeMap<ManifestKind, PathBuf>,
     files: &[PathBuf],
 ) -> bool {
     if files.iter().any(|file| {
-        file.file_name()
-            .is_some_and(|name| name == "pnpm-workspace.yaml")
+        file.components().count() == 1
+            && file
+                .file_name()
+                .is_some_and(|name| name == "pnpm-workspace.yaml")
     }) {
         return true;
     }
@@ -469,6 +476,11 @@ fn cargo_path_dependencies(text: &str) -> Vec<String> {
 }
 
 /// Reads `key = "value"` inside one of `sections` (a deliberately small TOML subset).
+///
+/// A manifest description is free text, so both TOML string forms are read whole: a basic string
+/// (`"…"`, with `\"`, `\\`, `\n`, `\t`, `\uXXXX` escapes) and a literal string (`'…'`, where a
+/// backslash is just a backslash). Splitting on the first `"` would report a fragment of
+/// `description = "the \"panel\" shell"`.
 fn toml_string_value(text: &str, sections: &[&str], key: &str) -> Option<String> {
     let mut section = String::new();
     for line in text.lines() {
@@ -488,14 +500,74 @@ fn toml_string_value(text: &str, sections: &[&str], key: &str) -> Option<String>
             .and_then(|rest| rest.strip_prefix('='))
             .map(str::trim);
         if let Some(value) = value {
-            if let Some(inner) = value.strip_prefix('"').and_then(|v| v.split('"').next()) {
-                if !inner.is_empty() {
-                    return Some(inner.to_string());
+            if let Some(parsed) = toml_string_literal(value) {
+                if !parsed.is_empty() {
+                    return Some(parsed);
                 }
             }
         }
     }
     None
+}
+
+/// One TOML string value (basic or literal form) at the start of `value`.
+///
+/// Basic strings decode the escape set that appears in a real manifest — `\"`, `\\`, `\n`, `\t`, `\r`,
+/// `\uXXXX` — and the literal form (`'…'`) keeps every character as written.
+fn toml_string_literal(value: &str) -> Option<String> {
+    let chars: Vec<char> = value.chars().collect();
+    match chars.first()? {
+        '"' => {
+            let mut out = String::new();
+            let mut index = 1usize;
+            while index < chars.len() {
+                match chars[index] {
+                    '"' => return Some(out),
+                    '\\' => {
+                        let escaped = *chars.get(index + 1)?;
+                        index += 2;
+                        match escaped {
+                            'n' => out.push('\n'),
+                            't' => out.push('\t'),
+                            'r' => out.push('\r'),
+                            '"' => out.push('"'),
+                            '\\' => out.push('\\'),
+                            // `\uXXXX` is one scalar: four hex digits, per the TOML basic string.
+                            'u' => {
+                                let digits: String = chars.get(index..index + 4)?.iter().collect();
+                                let scalar = u32::from_str_radix(&digits, 16)
+                                    .ok()
+                                    .and_then(char::from_u32);
+                                match scalar {
+                                    Some(character) => {
+                                        out.push(character);
+                                        index += 4;
+                                    }
+                                    // Not an escape this parser understands: keep it verbatim rather
+                                    // than dropping the text.
+                                    None => {
+                                        out.push('u');
+                                    }
+                                }
+                            }
+                            other => out.push(other),
+                        }
+                    }
+                    other => {
+                        out.push(other);
+                        index += 1;
+                    }
+                }
+            }
+            None
+        }
+        '\'' => {
+            let rest: String = chars[1..].iter().collect();
+            let end = rest.find('\'')?;
+            Some(rest[..end].to_string())
+        }
+        _ => None,
+    }
 }
 
 fn go_module_name(text: &str) -> Option<String> {
@@ -957,6 +1029,18 @@ mod tests {
         );
     }
 
+    /// P0-4: `panel-hub` mints `project_<16 hex>`, and `RepoBaselineFacts` carries it back — so the
+    /// L1 secret sweep must let it through, or no real project can ever report a baseline.
+    #[test]
+    fn scan_accepts_a_hub_minted_project_id() {
+        let fixture = workspace_fixture();
+        let facts = BaselineScanner::new("project_0c79b19a95a84841")
+            .with_home_dir(HOME)
+            .scan(&fixture.root)
+            .expect("a Hub-minted project id is an identifier, not a credential");
+        assert_eq!(facts.project_id, "project_0c79b19a95a84841");
+    }
+
     #[test]
     fn scan_rejects_a_directory_that_is_not_a_git_repository() {
         let temp = tempfile::tempdir().expect("temp dir");
@@ -972,5 +1056,98 @@ mod tests {
         BaselineScanner::new(PROJECT_ID)
             .scan(root)
             .expect_err("a plain directory is not a bound repository")
+    }
+
+    // -- workspace root detection & manifest string parsing -------------------
+
+    /// Only a *root* `pnpm-workspace.yaml` makes the repository root an aggregator. A nested one
+    /// belongs to that subdirectory's pnpm project and says nothing about the root manifest.
+    #[test]
+    fn a_nested_pnpm_workspace_file_does_not_hide_the_root_module() {
+        let fixture = Fixture::new();
+        fixture.write(
+            "Cargo.toml",
+            "[package]\nname = \"panel\"\nversion = \"0.1.0\"\ndescription = \"the workspace root\"\n",
+        );
+        fixture.write("src/lib.rs", "pub fn root() {}\n");
+        fixture.write("apps/web/pnpm-workspace.yaml", "packages:\n  - \".\"\n");
+        fixture.write(
+            "apps/web/package.json",
+            "{\"name\": \"web\", \"version\": \"0.1.0\"}\n",
+        );
+        fixture.commit();
+
+        let facts = fixture.scanner().scan(&fixture.root).expect("clean scan");
+        let paths: Vec<&str> = facts
+            .module_topology
+            .iter()
+            .map(|entry| entry.path.as_str())
+            .collect();
+        assert!(
+            paths.contains(&"<REPO_ROOT>"),
+            "a nested pnpm workspace must not hide the root package: {paths:?}"
+        );
+        assert!(
+            paths.contains(&"<REPO_ROOT>/apps/web"),
+            "the nested package is still a module: {paths:?}"
+        );
+    }
+
+    /// A manifest description is free text: it may carry JSON-escaped quotes or a TOML single-
+    /// quoted string, and the scan must report the text rather than a fragment up to the first `"`.
+    #[test]
+    fn scan_reads_escaped_and_single_quoted_manifest_strings() {
+        let fixture = Fixture::new();
+        fixture.write(
+            "Cargo.toml",
+            "[package]\nname = \"root\"\nversion = \"0.1.0\"\ndescription = 'a literal \"quoted\" name'\n",
+        );
+        fixture.write(
+            "crates/app/Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\ndescription = \"the \\\"panel\\\" shell\"\n",
+        );
+        fixture.write(
+            "apps/web/package.json",
+            "{\"name\": \"web\", \"version\": \"0.1.0\", \"description\": \"the \\\"panel\\\" console\"}\n",
+        );
+        fixture.commit();
+
+        let facts = fixture.scanner().scan(&fixture.root).expect("clean scan");
+        let summary = |path: &str| {
+            facts
+                .module_topology
+                .iter()
+                .find(|entry| entry.path == path)
+                .map(|entry| entry.summary.clone())
+                .unwrap_or_else(|| panic!("module {path} missing: {:?}", facts.module_topology))
+        };
+        assert_eq!(
+            summary("<REPO_ROOT>"),
+            "a literal \"quoted\" name",
+            "a TOML single-quoted string is read whole"
+        );
+        assert_eq!(summary("<REPO_ROOT>/crates/app"), "the \"panel\" shell");
+        assert_eq!(summary("<REPO_ROOT>/apps/web"), "the \"panel\" console");
+    }
+
+    /// The basic-string escape set the doc promises is really decoded: a `\uXXXX` scalar is one
+    /// character, not the literal `u00e9` a partial parser would emit.
+    #[test]
+    fn a_manifest_description_decodes_toml_unicode_escapes() {
+        let fixture = Fixture::new();
+        fixture.write(
+            "crates/app/Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\ndescription = \"caf\\u00e9 \\u4e16\"\n",
+        );
+        fixture.commit();
+
+        let facts = fixture.scanner().scan(&fixture.root).expect("clean scan");
+        let summary = facts
+            .module_topology
+            .iter()
+            .find(|entry| entry.path == "<REPO_ROOT>/crates/app")
+            .map(|entry| entry.summary.clone())
+            .expect("crates/app module");
+        assert_eq!(summary, "café 世");
     }
 }

@@ -29,6 +29,15 @@
 /// read-only Git access Stage 2 needs comes from the L1 `git_ro_query` tool, not from a shell.
 pub const STAGE2_READ_ONLY_TOOLS: [&str; 4] = ["read", "grep", "find", "ls"];
 
+/// The L1 extension tool that gives Stage 2 its read-only view of the repository.
+pub const STAGE2_GIT_QUERY_TOOL: &str = "git_ro_query";
+
+/// The L1 extension tool the Stage 2.1 exploration round submits its artifact through.
+pub const STAGE2_EXPLORE_SUBMIT_TOOL: &str = "submit_stage2_explore";
+
+/// The L1 extension tool the Stage 2.3 comparison round submits its artifact through.
+pub const STAGE2_COMPARE_SUBMIT_TOOL: &str = "submit_stage2_compare";
+
 /// The role a managed session plays.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgentSessionProfile {
@@ -68,9 +77,24 @@ impl AgentSessionProfile {
     /// `Stage3Ticket` returns `None` deliberately: `pi --tools` replaces the whole selection, and
     /// a Stage 3 session needs the L1 extension tools (`ask_human_decision`, …) as well as the
     /// built-ins, so narrowing the list here would silently disable them.
+    ///
+    /// `Stage2ReadOnly` must name its L1 tools explicitly for the same reason: `--tools` replaces
+    /// the whole selection, so a list of the four built-ins alone strips `git_ro_query` and
+    /// `submit_stage2_*` from a real `pi@1.7.0` — leaving the session with no way to read Git and no
+    /// way to submit, which is exactly the Stage 2 dead end this list exists to prevent.
     pub fn tool_allowlist(&self) -> Option<String> {
         match self {
-            AgentSessionProfile::Stage2ReadOnly { .. } => Some(STAGE2_READ_ONLY_TOOLS.join(",")),
+            AgentSessionProfile::Stage2ReadOnly { is_compare, .. } => {
+                let submit = if *is_compare {
+                    STAGE2_COMPARE_SUBMIT_TOOL
+                } else {
+                    STAGE2_EXPLORE_SUBMIT_TOOL
+                };
+                Some(format!(
+                    "{},{STAGE2_GIT_QUERY_TOOL},{submit}",
+                    STAGE2_READ_ONLY_TOOLS.join(",")
+                ))
+            }
             AgentSessionProfile::Stage3Ticket { .. } => None,
         }
     }
