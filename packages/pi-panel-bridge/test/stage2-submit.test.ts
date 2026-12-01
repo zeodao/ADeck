@@ -112,6 +112,42 @@ test("a 422 is repaired in the same turn: violations come back as an error, the 
   }
 });
 
+test("an accepted exploration submission tells the agent to conclude Stage 2.1, not to keep exploring", async () => {
+  // The old success text said "Continue the Stage 2.1 work.", which reads as *keep going* to a model
+  // that has just finished: it kept exploring, spent the turn budget, and re-submitted. The accepted
+  // submission is terminal for the round, so the text has to say so.
+  const server = await FakeIpcServer.start(() => ({
+    status: 200,
+    body: { type: "stage2_explore_accepted", data: { session_id: SESSION_ID, scrubbed_repo_facts: REPO_FACTS } },
+  }));
+  try {
+    const client = new PanelIpcClient({ baseUrl: server.baseUrl, token: "tok-abc" });
+    const tool = createSubmitExploreTool({ client, sessionId: SESSION_ID });
+    const result = await tool.execute(
+      "call-1",
+      {
+        brief_id: "brief-1",
+        proposal_round: 1,
+        head_commit_sha: "958c7b4",
+        repo_facts: REPO_FACTS,
+        worker_proposal: PROPOSAL,
+      },
+      undefined,
+      undefined,
+      undefined as never,
+    );
+
+    assert.notEqual(result.isError, true, text(result));
+    const accepted = text(result);
+    assert.match(accepted, /accepted/i);
+    assert.match(accepted, /Stage 2\.1/);
+    assert.match(accepted, /conclud/i, `the agent must be told the round is over: ${accepted}`);
+    assert.doesNotMatch(accepted, /Continue the Stage 2\.1 work/);
+  } finally {
+    await server.stop();
+  }
+});
+
 test("submit_stage2_compare posts the report to its own endpoint", async () => {
   const report = { schema_version: "1.0.0", brief_id: "brief-1" };
   const server = await FakeIpcServer.start(() => ({
