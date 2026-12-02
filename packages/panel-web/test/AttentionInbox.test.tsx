@@ -833,5 +833,127 @@ describe("AttentionInbox", () => {
       expect(groups[0]?.batchGroupId).toBe("bg-1");
       expect(groups[0]?.cards.map((card) => card.card_id)).toEqual(["card-a"]);
     });
+
+    test("renders inline backtick code spans as <code> elements in card questions", () => {
+      render(
+        <AttentionInbox
+          state={stateWith([
+            attentionCard({
+              card_id: "card-code",
+              question: "Run `cargo test --workspace` before `git push`?",
+            }),
+          ])}
+          client={new PanelClient({ fetch: new MockHub().fetch })}
+          now={() => NOW}
+        />,
+      );
+
+      const card = cardElement("card-code");
+      const codes = Array.from(card.querySelectorAll("code")).map((el) => el.textContent);
+      expect(codes).toEqual(["cargo test --workspace", "git push"]);
+    });
+
+    test("keyboard flow: j/k navigates, 1 resolves Tier 1, Tier 2 opens native <dialog> guard, Enter inspects, and input focus suppresses shortcuts", async () => {
+      const user = userEvent.setup();
+      const onInspectCard = vi.fn();
+      const tier2 = attentionCard({
+        card_id: "card-t2",
+        tier: "tier_2",
+        kind: "tier2_approval_gate",
+        priority_score: 90,
+        title: "Dangerous git push",
+        project_id: "proj-1",
+        brief_id: "brief-1",
+        options: [
+          { option_id: "tier2_approve", label: "Approve command", description: "allow" },
+          { option_id: "tier2_deny", label: "Deny", description: "deny" },
+        ],
+      });
+      const tier1 = attentionCard({
+        card_id: "card-t1",
+        tier: "tier_1",
+        kind: "stage3_blocked_question",
+        priority_score: 50,
+        title: "Pick cache mode",
+        project_id: "proj-1",
+        brief_id: "brief-1",
+        options: [
+          { option_id: "lru", label: "LRU", description: "local" },
+          { option_id: "none", label: "None", description: "disabled" },
+        ],
+      });
+      const hub = new MockHub()
+        .reply("POST", resolvePath("card-t2"), {
+          card_id: "card-t2",
+          chosen_option_id: "tier2_approve",
+          resolved_card_ids: ["card-t2"],
+          dispatched_ticket_ids: [],
+        })
+        .reply("POST", resolvePath("card-t1"), {
+          card_id: "card-t1",
+          chosen_option_id: "lru",
+          resolved_card_ids: ["card-t1"],
+          dispatched_ticket_ids: [],
+        });
+
+      render(
+        <div>
+          <input aria-label="Search filter" />
+          <AttentionInbox
+            state={stateWith([tier2, tier1])}
+            client={new PanelClient({ fetch: hub.fetch })}
+            now={() => NOW}
+            onInspectCard={onInspectCard}
+          />
+        </div>,
+      );
+
+      // Focus inside <input> must suppress j/k/? shortcuts.
+      const input = screen.getByLabelText("Search filter");
+      input.focus();
+      await user.keyboard("j");
+      expect(cardElement("card-t2")).toHaveAttribute("data-keyboard-active", "false");
+
+      // Blur input and press j -> activates first card (card-t2).
+      input.blur();
+      await user.keyboard("j");
+      expect(cardElement("card-t2")).toHaveAttribute("data-keyboard-active", "true");
+
+      // Enter triggers Inspect on active card.
+      await user.keyboard("{Enter}");
+      expect(onInspectCard).toHaveBeenCalledWith("proj-1", "brief-1", "pipeline-dag");
+
+      // Pressing "1" on Tier 2 NEVER submits silently; opens native <dialog> confirmation.
+      await user.keyboard("1");
+      expect(hub.requestsTo("POST", resolvePath("card-t2"))).toHaveLength(0);
+      const confirmDialog = screen.getByTestId("tier2-keyboard-confirm");
+      expect(confirmDialog.tagName).toBe("DIALOG");
+      expect(confirmDialog.hasAttribute("open")).toBe(true);
+
+      // Cancel does not POST.
+      await user.click(within(confirmDialog).getByRole("button", { name: /^cancel$/i }));
+      expect(hub.requestsTo("POST", resolvePath("card-t2"))).toHaveLength(0);
+
+      // Re-trigger "1" and confirm -> POSTs resolve.
+      await user.keyboard("1");
+      await user.click(
+        within(screen.getByTestId("tier2-keyboard-confirm")).getByRole("button", {
+          name: /confirm approve command/i,
+        }),
+      );
+      await waitFor(() => expect(hub.requestsTo("POST", resolvePath("card-t2"))).toHaveLength(1));
+
+      // Move down with j to Tier 1 card and press "1" -> resolves immediately without modal.
+      await user.keyboard("j");
+      expect(cardElement("card-t1")).toHaveAttribute("data-keyboard-active", "true");
+      await user.keyboard("1");
+      await waitFor(() => expect(hub.requestsTo("POST", resolvePath("card-t1"))).toHaveLength(1));
+
+      // Pressing "?" toggles the shortcut cheat-sheet popover.
+      await user.keyboard("?");
+      expect(screen.getByTestId("inbox-shortcuts-popover")).toBeVisible();
+      await user.keyboard("?");
+      expect(screen.getByTestId("inbox-shortcuts-popover")).not.toBeVisible();
+    });
   });
 });

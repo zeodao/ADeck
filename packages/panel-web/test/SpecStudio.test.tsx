@@ -8,7 +8,7 @@
  * (`docs/specs/m5-panel-web.md` §Testing Decisions §1). Assertions therefore cover both the DOM and
  * the requests `panel-hub` actually received.
  */
-import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, test } from "vitest";
 
@@ -798,5 +798,22 @@ describe("SpecStudio helpers", () => {
     expect(stage2SubstateLabel("wait_decision")).toBe("Waiting for your decision");
     expect(stage2SubstateLabel("spec_frozen")).toBe("Spec frozen");
     expect(stage2SubstateLabel("failed_degraded")).toBe("Degraded — external MCP unavailable");
+  });
+
+  test("Stage 2 renders the Sticky Decision Bar and supports zh-CN localization", async () => {
+    const { setLocale } = await import("../src/i18n");
+    try {
+      await mountStudio({ substate: "wait_decision", activeRound: 1 });
+
+      expect(screen.getByTestId("sticky-decision-bar")).toBeInTheDocument();
+
+      act(() => {
+        setLocale("zh-CN");
+      });
+      expect(screen.getByRole("button", { name: "批准并冻结规格" })).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "展开原始提案" })).toBeInTheDocument();
+    } finally {
+      setLocale("en");
+    }
   });
 });

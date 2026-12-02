@@ -265,4 +265,99 @@ test.describe("Attention Inbox", () => {
     await expect(page.getByLabel("Requirement")).toHaveValue("brief-b");
     await expect(page.getByTestId("ticket-node-T5")).toBeVisible();
   });
+
+  test("visual snapshots: inbox-dark-desktop, inbox-light-desktop, inbox-zh-desktop, and inbox-dark-mobile", async ({
+    page,
+  }) => {
+    const fixedNow = Date.parse("2026-12-01T12:00:00.000Z");
+    await page.clock.install({ time: fixedNow });
+    await page.clock.pauseAt(fixedNow);
+
+    const cardBatch1 = attentionCard({
+      card_id: "card-b1",
+      title: "Approve helper read-only query",
+      question: "Allow `git_ro_query` on `crates/panel-protocol`?",
+      created_at_ms: fixedNow - 120_000,
+      priority_score: 72,
+      priority: {
+        business_priority: 2,
+        downstream_blocked_count: 2,
+        quick_win_speed: 2,
+        stage_weight: 2,
+        wait_age_ms: 120_000,
+      },
+    });
+    const cardBatch2 = attentionCard({
+      card_id: "card-b2",
+      title: "Approve helper schema check",
+      question: "Allow `schema_diff` verification?",
+      created_at_ms: fixedNow - 90_000,
+      priority_score: 64,
+      priority: {
+        business_priority: 2,
+        downstream_blocked_count: 1,
+        quick_win_speed: 2,
+        stage_weight: 2,
+        wait_age_ms: 90_000,
+      },
+    });
+    const cardTier2 = attentionCard({
+      card_id: "card-t2",
+      title: "Tier 2 blocking gate: git push",
+      tier: "tier_2",
+      kind: "tier2_approval_gate",
+      created_at_ms: fixedNow - 300_000,
+      priority_score: 98,
+      priority: {
+        business_priority: 3,
+        downstream_blocked_count: 5,
+        quick_win_speed: 1,
+        stage_weight: 3,
+        wait_age_ms: 300_000,
+      },
+      question: "Allow `git push origin panel/brief-1/integration`?",
+      options: [
+        { option_id: "tier2_approve", label: "Approve command", description: "Allow once" },
+        { option_id: "tier2_deny", label: "Deny", description: "Block command" },
+      ],
+    });
+    const batch = quickBatch({
+      batch_group_id: "batch-1",
+      card_ids: ["card-b1", "card-b2"],
+    });
+
+    await MockHub.install(page, {
+      projects: [projectResponse({ project_id: "proj-1", name: "Panel" })],
+      briefs: [briefSummary({ brief_id: "brief-1", project_id: "proj-1" })],
+      cards: [cardTier2, cardBatch1, cardBatch2],
+      batches: [batch],
+    });
+
+    await page.goto("/");
+    await expect(page.getByTestId("connection")).toHaveText("live");
+    await expect(page).toHaveScreenshot("inbox-dark-desktop.png");
+
+    // Light mode desktop
+    await page.getByTestId("workbench-sidebar").getByRole("button", { name: "Light" }).click();
+    await expect(page.locator('meta[name="color-scheme"]')).toHaveAttribute("content", "light");
+    await expect(page).toHaveScreenshot("inbox-light-desktop.png");
+
+    // Back to Dark + Chinese zh-CN desktop
+    await page.getByTestId("workbench-sidebar").getByRole("button", { name: "Dark" }).click();
+    await page.getByTestId("workbench-sidebar").getByRole("button", { name: "中文" }).click();
+    await expect(page.locator("html")).toHaveAttribute("lang", "zh-CN");
+    await expect(page).toHaveScreenshot("inbox-zh-desktop.png");
+
+    // Back to EN + Dark Mobile 390x844
+    await page
+      .getByTestId("workbench-sidebar")
+      .getByRole("button", { name: "EN", exact: true })
+      .click();
+    await page.setViewportSize({ width: 390, height: 844 });
+    const overflow = await page.evaluate(
+      () => document.documentElement.scrollWidth > window.innerWidth,
+    );
+    expect(overflow).toBe(false);
+    await expect(page).toHaveScreenshot("inbox-dark-mobile.png");
+  });
 });

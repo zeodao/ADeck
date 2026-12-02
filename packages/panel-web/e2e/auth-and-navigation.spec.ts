@@ -250,4 +250,89 @@ test.describe("Auth, shell navigation, and Worker Tokens", () => {
     expect(patchReqs[0]?.csrfHeader).toBe("csrf-playwright-token");
     expect(patchReqs[0]?.body).toEqual({ worker_id: "worker-2" });
   });
+
+  test("supports Dark/Light toggle with reload persistence, EN/中文 switch, sidebar collapse, and 390x844 mobile zero overflow", async ({
+    page,
+  }) => {
+    await MockHub.install(page, {
+      projects: [projectResponse({ project_id: "proj-1", name: "Panel" })],
+      briefs: [
+        briefSummary({
+          brief_id: "brief-1",
+          project_id: "proj-1",
+          requirement: requirementBrief({ brief_id: "brief-1", project_id: "proj-1", title: "Console UI" }),
+        }),
+      ],
+    });
+
+    await page.goto("/");
+    await expect(page.getByTestId("connection")).toHaveText("live");
+
+    // Default theme is Dark-first.
+    await expect(page.locator('meta[name="color-scheme"]')).toHaveAttribute("content", "dark");
+
+    // Switch to Light and reload to verify persistence.
+    const sidebar = page.getByTestId("workbench-sidebar");
+    await sidebar.getByRole("button", { name: "Light" }).click();
+    await expect(page.locator('meta[name="color-scheme"]')).toHaveAttribute("content", "light");
+    await page.reload();
+    await expect(page.locator('meta[name="color-scheme"]')).toHaveAttribute("content", "light");
+
+    // Switch locale to zh-CN and verify <html lang> and translated nav before collapsing.
+    await page.getByTestId("workbench-sidebar").getByRole("button", { name: "中文" }).click();
+    await expect(page.locator("html")).toHaveAttribute("lang", "zh-CN");
+    await expect(page.getByRole("button", { name: "决策收件箱" })).toBeVisible();
+    await page
+      .getByTestId("workbench-sidebar")
+      .getByRole("button", { name: "EN", exact: true })
+      .click();
+    await expect(page.locator("html")).toHaveAttribute("lang", "en");
+
+    // Collapse sidebar and verify attribute persists across reload.
+    await page.getByTestId("sidebar-collapse-toggle").click();
+    await expect(sidebar).toHaveAttribute("data-collapsed", "true");
+    await page.reload();
+    await expect(page.getByTestId("workbench-sidebar")).toHaveAttribute("data-collapsed", "true");
+
+    // Verify mobile 390x844 has zero horizontal overflow.
+    await page.setViewportSize({ width: 390, height: 844 });
+    const overflow = await page.evaluate(
+      () => document.documentElement.scrollWidth > window.innerWidth,
+    );
+    expect(overflow).toBe(false);
+  });
+
+  test("visual snapshots: login-dark-desktop and tokens-issued-dark-desktop", async ({ page }) => {
+    const fixedNow = Date.parse("2026-12-01T12:00:00.000Z");
+    await page.clock.install({ time: fixedNow });
+    await page.clock.pauseAt(fixedNow);
+
+    await MockHub.install(page, { session: null });
+    await page.goto("/");
+    await expect(page.getByRole("heading", { name: "Administrator login" })).toBeVisible();
+    await expect(page).toHaveScreenshot("login-dark-desktop.png");
+
+    // Sign in and issue a Worker Node Token for tokens-issued-dark-desktop.png
+    const hub = await MockHub.install(page, {
+      workers: [
+        {
+          worker_id: "worker-1",
+          name: "work-wsl-01",
+          status: "active",
+          last_seen_at_ms: fixedNow - 15_000,
+          last_ack_seq_id: 42,
+          revoked_at_ms: null,
+        },
+      ],
+      projects: [projectResponse({ project_id: "proj-1", name: "Panel", worker_id: "worker-1" })],
+    });
+    await page.goto("/");
+    await expect(page.getByTestId("connection")).toHaveText("live");
+    await page.getByRole("button", { name: "Worker Tokens" }).click();
+    await page.getByLabel("Worker name").fill("work-linux-02");
+    await page.getByRole("button", { name: "Issue Node Token" }).click();
+    await expect(page.getByRole("status")).toContainText("pnt_live_secret_");
+    expect(hub.recorded("POST", "/api/v1/admin/worker-tokens")).toHaveLength(1);
+    await expect(page).toHaveScreenshot("tokens-issued-dark-desktop.png");
+  });
 });

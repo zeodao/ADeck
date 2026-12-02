@@ -1,63 +1,46 @@
 /**
- * The Agent Fleet Monitor: every agent running on the Work PC, and the live controls that steer or
- * stop managed sessions.
+ * The Agent Fleet Monitor: live telemetry across `ManagedAgentSession` and `UnmanagedAgentSession`
+ * populations, WSL `/mnt/*` 9P alerts, inline feedback steering, and `<dialog>`-confirmed abort.
  *
- * `docs/specs/m5-panel-web.md` §Solution §5 and `GLOSSARY.md` §1 name the two populations this view
- * must never blur:
- *
- * * **`ManagedAgentSession`** — a process `panel-worker` spawned with `PANEL_SESSION_ID` injected,
- *   confined to one role profile and one Git worktree. It is the Worker's to abort, and it is where a
- *   Commander's mid-flight feedback belongs. Its heartbeats arrive as `agent_telemetry` frames
- *   (`AgentHeartbeatEvent.managed == true`).
- * * **`UnmanagedAgentSession`** — an interactive `pi` the developer started by hand, observed
- *   passively through the L1 `pi-panel-bridge` reporting to `/ipc/v1/unmanaged/heartbeat`
- *   (`managed == false`). The console shows it (including its `<cwd>` when reported) and offers no
- *   controls: it is the developer's own shell.
- *
- * # The binding, and where it comes from
- *
- * A heartbeat carries a `session_id` and nothing else about its work, so the view binds a session to
- * its ticket or its Stage 2 round through the *open* `AttentionCard` that names it
- * (`AttentionCard.answer_to.session_id` — the Agent Ask Identity, `GLOSSARY.md` §5). That is the
- * Hub's own record of which session is waiting on the Commander, and it is enough to label a row
- * `Managed · Worktree T1` or `Managed · Stage 2 round 2`. A session with no open ask is simply
- * `Managed`: nothing claims a binding it cannot prove.
- *
- * # Live controls & environment warnings (ADR-0008 §3–5)
- *
- * * **Feedback and abort.** Managed rows wire `Inject Feedback` (`POST /api/v1/sessions/{id}/feedback`)
- *   and two-step confirmed `Abort Session` (`POST /api/v1/sessions/{id}/abort`) via `onInjectFeedback`
- *   / `onAbortSession` (or `client`), surfacing explicit status/error feedback.
- * * **WSL `/mnt/*` warnings.** Rendered prominently whenever `state.workerWarnings` (streamed over
- *   `worker_warning` SSE frames) or the `warnings` prop carries a `wsl_mnt_9p_path` warning for a
- *   `/mnt/<drive>` path.
+ * @see docs/specs/m5-panel-web.md §Solution §5
+ * @see docs/specs/panel-web-ui-redesign.md §6.5
  */
+import "../i18n";
+import {
+  Activity,
+  MessageSquarePlus,
+  OctagonX,
+  Shield,
+  Terminal,
+} from "lucide-react";
 import { useState } from "react";
 import type { ReactElement } from "react";
+import { useTranslation } from "react-i18next";
 
 import type { AgentHeartbeatEvent, PanelClient } from "../api/client";
 import type { PanelState } from "../api/sse_store";
 import { selectAgentFleet, selectOpenCards } from "../api/sse_store";
+import {
+  AlertBanner,
+  Badge,
+  Button,
+  Card,
+  ConfirmDialog,
+  EmptyState,
+  StatusDot,
+  type StatusDotTone,
+} from "../components/ui";
 import { formatHeartbeatAge, messageOf } from "../lib/format";
 import { useAgeTick } from "../lib/use_age_tick";
 
-/**
- * A local environment warning reported by the Work PC daemon (`WslMountWarningEvent`).
- */
+/** A local environment warning reported by the Work PC daemon (`WslMountWarningEvent`). */
 export interface EnvWarning {
-  /** Stable warning code ([`WSL_MNT_WARNING_CODE`]). */
   code: string;
-  /** The path that triggered the warning. */
   repo_path: string;
-  /** The mount root the path lives under, e.g. `/mnt/c`. */
   mount_root: string;
-  /** The single-letter Windows drive the mount root names. */
   drive_letter: string;
-  /** True when `/proc/version` identifies a WSL kernel, i.e. this really is the 9P path. */
   wsl_kernel: boolean;
-  /** Human-readable description of the performance and locking risk. */
   message: string;
-  /** What the Commander should do about it. */
   remediation: string;
 }
 
@@ -83,6 +66,13 @@ export interface FleetMonitorProps {
   warnings?: readonly EnvWarning[];
 }
 
+function heartbeatDotVisual(state: string): { tone: StatusDotTone; pulse: boolean } {
+  if (state === "running") return { tone: "success", pulse: true };
+  if (state === "awaiting_human") return { tone: "warning", pulse: true };
+  if (state === "failed" || state === "aborted") return { tone: "danger", pulse: false };
+  return { tone: "neutral", pulse: false };
+}
+
 /** The fleet monitor. */
 export function FleetMonitor({
   state,
@@ -92,6 +82,7 @@ export function FleetMonitor({
   onAbortSession,
   warnings = [],
 }: FleetMonitorProps): ReactElement {
+  const { t } = useTranslation();
   useAgeTick();
 
   const nowMs = now();
@@ -119,83 +110,193 @@ export function FleetMonitor({
   const allWarnings = mergeWarnings(state.workerWarnings, warnings);
 
   return (
-    <section className="fleet-monitor" aria-labelledby="fleet-title">
-      <h2 id="fleet-title">Agent fleet</h2>
+    <section className="space-y-5" aria-labelledby="fleet-title">
+      <header className="space-y-1">
+        <div className="flex items-center gap-2">
+          <Activity className="size-5 text-accent" strokeWidth={1.75} aria-hidden="true" />
+          <h2 id="fleet-title" className="text-xl font-semibold tracking-tight text-ink m-0">
+            {t("fleet.title")}
+          </h2>
+          {fleet.length > 0 && (
+            <Badge tone="accent" mono>
+              {fleet.length}
+            </Badge>
+          )}
+        </div>
+        <p className="text-sm text-ink-secondary m-0">{t("fleet.subtitle")}</p>
+      </header>
 
       <WslWarnings warnings={allWarnings} />
 
       {fleet.length === 0 ? (
-        <p>No agent session is reporting.</p>
+        <EmptyState
+          icon={<Activity className="size-5" strokeWidth={1.75} aria-hidden="true" />}
+          description={t("fleet.empty")}
+        />
       ) : (
-        <>
-          <h3>Managed sessions</h3>
-          <table data-testid="managed-sessions">
-            <thead>
-              <tr>
-                <th scope="col">PANEL_SESSION_ID</th>
-                <th scope="col">Work</th>
-                <th scope="col">State</th>
-                <th scope="col">Tool</th>
-                <th scope="col">Last heartbeat</th>
-                <th scope="col">Actions</th>
-              </tr>
-            </thead>
-            <tbody>
-              {managed.map((session) => (
-                <ManagedSessionRow
-                  key={session.session_id}
-                  session={session}
-                  binding={bindings[session.session_id]}
-                  nowMs={nowMs}
-                  {...(injectHandler === undefined ? {} : { onInjectFeedback: injectHandler })}
-                  {...(abortHandler === undefined ? {} : { onAbortSession: abortHandler })}
-                />
-              ))}
-            </tbody>
-          </table>
-          {managed.length === 0 && <p>No managed session is running.</p>}
+        <div className="space-y-5">
+          {/* Managed Sessions */}
+          <Card className="p-0 overflow-hidden border-accent-border/70">
+            <div className="flex items-center justify-between gap-2 border-b border-border-subtle bg-elevated/70 px-4 py-3">
+              <div className="flex items-center gap-2">
+                <Shield className="size-4 text-accent" strokeWidth={1.75} aria-hidden="true" />
+                <h3 className="text-sm font-semibold text-ink m-0">{t("fleet.managedHeading")}</h3>
+              </div>
+              <Badge tone="accent" mono>
+                {managed.length}
+              </Badge>
+            </div>
 
-          <h3>Unmanaged terminal sessions</h3>
-          <p className="fleet-hint">
-            Manual terminal sessions are reported by the L1 bridge through{" "}
-            <code>/ipc/v1/unmanaged/heartbeat</code>; the console observes them and never controls
-            them.
-          </p>
-          <table data-testid="unmanaged-sessions">
-            <thead>
-              <tr>
-                <th scope="col">Session</th>
-                <th scope="col">State</th>
-                <th scope="col">Tool</th>
-                <th scope="col">Last heartbeat</th>
-              </tr>
-            </thead>
-            <tbody>
-              {unmanaged.map((session) => (
-                <tr key={session.session_id} data-testid={`session-${session.session_id}`}>
-                  <td>
-                    <code>{session.session_id}</code>{" "}
-                    <span className="session-tag" data-testid="session-tag">
-                      {unmanagedSessionTag(session.cwd)}
-                    </span>
-                  </td>
-                  <td>{session.state}</td>
-                  <td>{session.active_tool ?? "—"}</td>
-                  <td data-testid={`session-age-${session.session_id}`}>
-                    {formatHeartbeatAge(session.reported_at_ms, nowMs)}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-          {unmanaged.length === 0 && <p>No manual terminal session is running.</p>}
-        </>
+            <div className="overflow-x-auto">
+              <table
+                className="w-full border-collapse text-left text-sm"
+                data-testid="managed-sessions"
+              >
+                <thead>
+                  <tr className="border-b border-border-subtle bg-subtle/60 text-xs font-semibold text-ink-secondary">
+                    <th scope="col" className="px-4 py-2.5">
+                      {t("fleet.colSessionId")}
+                    </th>
+                    <th scope="col" className="px-4 py-2.5">
+                      {t("fleet.colWork")}
+                    </th>
+                    <th scope="col" className="px-4 py-2.5">
+                      {t("fleet.colState")}
+                    </th>
+                    <th scope="col" className="px-4 py-2.5">
+                      {t("fleet.colTool")}
+                    </th>
+                    <th scope="col" className="px-4 py-2.5">
+                      {t("fleet.colLastHeartbeat")}
+                    </th>
+                    <th scope="col" className="px-4 py-2.5 text-right">
+                      {t("fleet.colActions")}
+                    </th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-border-subtle">
+                  {managed.map((session) => (
+                    <ManagedSessionRow
+                      key={session.session_id}
+                      session={session}
+                      binding={bindings[session.session_id]}
+                      nowMs={nowMs}
+                      {...(injectHandler === undefined ? {} : { onInjectFeedback: injectHandler })}
+                      {...(abortHandler === undefined ? {} : { onAbortSession: abortHandler })}
+                    />
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            {managed.length === 0 && (
+              <p className="px-4 py-5 text-center text-xs text-ink-muted m-0">
+                {t("fleet.noManaged")}
+              </p>
+            )}
+          </Card>
+
+          {/* Unmanaged Terminal Sessions */}
+          <Card className="p-0 overflow-hidden">
+            <div className="space-y-1 border-b border-border-subtle bg-elevated/60 px-4 py-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Terminal
+                    className="size-4 text-ink-secondary"
+                    strokeWidth={1.75}
+                    aria-hidden="true"
+                  />
+                  <h3 className="text-sm font-semibold text-ink m-0">
+                    {t("fleet.unmanagedHeading")}
+                  </h3>
+                </div>
+                <Badge tone="neutral" mono>
+                  {unmanaged.length}
+                </Badge>
+              </div>
+              <p className="text-xs text-ink-secondary m-0">
+                {t("fleet.unmanagedHintPrefix")}{" "}
+                <code className="font-mono-tabular text-ink">/ipc/v1/unmanaged/heartbeat</code>
+                {t("fleet.unmanagedHintSuffix")}
+              </p>
+            </div>
+
+            <div className="overflow-x-auto">
+              <table
+                className="w-full border-collapse text-left text-sm"
+                data-testid="unmanaged-sessions"
+              >
+                <thead>
+                  <tr className="border-b border-border-subtle bg-subtle/60 text-xs font-semibold text-ink-secondary">
+                    <th scope="col" className="px-4 py-2.5">
+                      {t("fleet.colSession")}
+                    </th>
+                    <th scope="col" className="px-4 py-2.5">
+                      {t("fleet.colState")}
+                    </th>
+                    <th scope="col" className="px-4 py-2.5">
+                      {t("fleet.colTool")}
+                    </th>
+                    <th scope="col" className="px-4 py-2.5">
+                      {t("fleet.colLastHeartbeat")}
+                    </th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-border-subtle">
+                  {unmanaged.map((session) => {
+                    const dot = heartbeatDotVisual(session.state);
+                    return (
+                      <tr
+                        key={session.session_id}
+                        data-testid={`session-${session.session_id}`}
+                        className="hover:bg-subtle/60"
+                      >
+                        <td className="px-4 py-3">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <code className="font-mono-tabular rounded border border-border-subtle bg-subtle px-1.5 py-0.5 text-xs text-ink">
+                              {session.session_id}
+                            </code>
+                            <Badge tone="neutral" data-testid="session-tag">
+                              <Terminal className="size-3" strokeWidth={1.75} aria-hidden="true" />
+                              <span>{unmanagedSessionTag(session.cwd)}</span>
+                            </Badge>
+                          </div>
+                        </td>
+                        <td className="px-4 py-3">
+                          <span className="inline-flex items-center gap-1.5 text-xs text-ink">
+                            <StatusDot tone={dot.tone} pulse={dot.pulse} />
+                            <span className="font-mono-tabular">{session.state}</span>
+                          </span>
+                        </td>
+                        <td className="font-mono-tabular px-4 py-3 text-xs text-ink-secondary">
+                          {session.active_tool ?? "—"}
+                        </td>
+                        <td
+                          className="font-mono-tabular px-4 py-3 text-xs text-ink-secondary whitespace-nowrap"
+                          data-testid={`session-age-${session.session_id}`}
+                        >
+                          {formatHeartbeatAge(session.reported_at_ms, nowMs)}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+            {unmanaged.length === 0 && (
+              <p className="px-4 py-5 text-center text-xs text-ink-muted m-0">
+                {t("fleet.noUnmanaged")}
+              </p>
+            )}
+          </Card>
+        </div>
       )}
 
       {!actionable && (
-        <p className="fleet-actions-unavailable" data-testid="fleet-actions-unavailable">
-          Feedback and abort controls are unavailable until the console is connected to a Hub
-          session route.
+        <p
+          className="text-xs text-ink-muted m-0"
+          data-testid="fleet-actions-unavailable"
+        >
+          {t("fleet.actionsUnavailable")}
         </p>
       )}
     </section>
@@ -210,7 +311,6 @@ export function unmanagedSessionTag(cwd: string | null | undefined): string {
     : "Unmanaged · Terminal";
 }
 
-/** Deduplicate warnings from the live store and any explicit prop override. */
 function mergeWarnings(
   fromState: readonly EnvWarning[],
   fromProp: readonly EnvWarning[],
@@ -240,6 +340,7 @@ function ManagedSessionRow({
   onInjectFeedback?: (target: FleetSessionTarget, feedback: string) => void | Promise<void>;
   onAbortSession?: (target: FleetSessionTarget) => void | Promise<void>;
 }): ReactElement {
+  const { t } = useTranslation();
   const [composing, setComposing] = useState(false);
   const [feedback, setFeedback] = useState("");
   const [sendingFeedback, setSendingFeedback] = useState(false);
@@ -248,6 +349,7 @@ function ManagedSessionRow({
   const [status, setStatus] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const target: FleetSessionTarget = { session_id: session.session_id, managed: true };
+  const dot = heartbeatDotVisual(session.state);
 
   async function send(): Promise<void> {
     if (onInjectFeedback === undefined) return;
@@ -260,7 +362,7 @@ function ManagedSessionRow({
       await onInjectFeedback(target, message);
       setFeedback("");
       setComposing(false);
-      setStatus(`Feedback sent to ${session.session_id}.`);
+      setStatus(t("fleet.feedbackSent", { sessionId: session.session_id }));
     } catch (failure) {
       setError(messageOf(failure));
     } finally {
@@ -276,8 +378,9 @@ function ManagedSessionRow({
     try {
       await onAbortSession(target);
       setConfirmingAbort(false);
-      setStatus(`Abort requested for ${session.session_id}.`);
+      setStatus(t("fleet.abortRequested", { sessionId: session.session_id }));
     } catch (failure) {
+      setConfirmingAbort(false);
       setError(messageOf(failure));
     } finally {
       setAborting(false);
@@ -285,98 +388,141 @@ function ManagedSessionRow({
   }
 
   return (
-    <tr data-testid={`session-${session.session_id}`}>
-      <td data-testid="panel-session-id">
-        <code>{session.session_id}</code>{" "}
-        <span className="session-tag" data-testid="session-tag">
-          {binding === undefined ? "Managed" : `Managed · ${binding.tag}`}
+    <tr data-testid={`session-${session.session_id}`} className="hover:bg-subtle/60 align-top">
+      <td className="px-4 py-3" data-testid="panel-session-id">
+        <div className="flex flex-wrap items-center gap-2">
+          <code className="font-mono-tabular rounded border border-border-subtle bg-subtle px-1.5 py-0.5 text-xs text-ink">
+            {session.session_id}
+          </code>
+          <Badge tone="accent" data-testid="session-tag">
+            <Shield className="size-3" strokeWidth={1.75} aria-hidden="true" />
+            <span>
+              {binding === undefined
+                ? t("fleet.managedTag")
+                : t("fleet.managedWithBinding", { tag: binding.tag })}
+            </span>
+          </Badge>
+        </div>
+      </td>
+      <td className="px-4 py-3 text-xs font-medium text-ink" data-testid="session-binding">
+        {binding?.work ?? "—"}
+      </td>
+      <td className="px-4 py-3">
+        <span className="inline-flex items-center gap-1.5 text-xs text-ink">
+          <StatusDot tone={dot.tone} pulse={dot.pulse} />
+          <span className="font-mono-tabular">{session.state}</span>
         </span>
       </td>
-      <td data-testid="session-binding">{binding?.work ?? "—"}</td>
-      <td>{session.state}</td>
-      <td>{session.active_tool ?? "—"}</td>
-      <td data-testid={`session-age-${session.session_id}`}>
+      <td className="font-mono-tabular px-4 py-3 text-xs text-ink-secondary">
+        {session.active_tool ?? "—"}
+      </td>
+      <td
+        className="font-mono-tabular px-4 py-3 text-xs text-ink-secondary whitespace-nowrap"
+        data-testid={`session-age-${session.session_id}`}
+      >
         {formatHeartbeatAge(session.reported_at_ms, nowMs)}
       </td>
-      <td>
-        <div className="fleet-row-actions">
-          <button
-            type="button"
+      <td className="px-4 py-3 text-right space-y-2">
+        <div className="flex flex-wrap items-center justify-end gap-2">
+          <Button
+            variant="secondary"
+            size="sm"
             disabled={onInjectFeedback === undefined || sendingFeedback || aborting}
             onClick={() => {
               setComposing((open) => !open);
               setError(null);
             }}
           >
-            Inject Feedback
-          </button>
-          {confirmingAbort ? (
-            <span className="confirm" data-testid={`abort-confirm-${session.session_id}`}>
-              Abort <code>{session.session_id}</code>?
-              <button
-                type="button"
-                disabled={aborting}
-                onClick={() => void confirmAbort()}
-              >
-                {aborting ? "Aborting…" : "Confirm abort"}
-              </button>
-              <button
-                type="button"
-                disabled={aborting}
-                onClick={() => setConfirmingAbort(false)}
-              >
-                Cancel
-              </button>
-            </span>
-          ) : (
-            <button
-              type="button"
-              disabled={onAbortSession === undefined || sendingFeedback || aborting}
-              onClick={() => {
-                setConfirmingAbort(true);
-                setError(null);
-              }}
-            >
-              Abort Session
-            </button>
-          )}
+            <MessageSquarePlus className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+            <span>{t("fleet.injectFeedback")}</span>
+          </Button>
+          <Button
+            variant="danger"
+            size="sm"
+            disabled={onAbortSession === undefined || sendingFeedback || aborting}
+            onClick={() => {
+              setConfirmingAbort(true);
+              setError(null);
+            }}
+          >
+            <OctagonX className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+            <span>{t("fleet.abortSession")}</span>
+          </Button>
         </div>
+
+        {confirmingAbort && (
+          <ConfirmDialog
+            open
+            title={t("fleet.abortConfirmTitle")}
+            description={
+              <span>
+                {t("fleet.abortConfirmPrompt", { sessionId: session.session_id })}
+              </span>
+            }
+            confirmLabel={aborting ? t("fleet.aborting") : t("fleet.confirmAbort")}
+            cancelLabel={t("common.cancel")}
+            destructive
+            busy={aborting}
+            testId={`abort-confirm-${session.session_id}`}
+            onConfirm={() => void confirmAbort()}
+            onCancel={() => setConfirmingAbort(false)}
+          />
+        )}
+
         {composing && (
-          <div className="feedback">
-            <label htmlFor={`feedback-${session.session_id}`}>
-              Feedback for {session.session_id}
+          <div className="rounded-[8px] border border-border-subtle bg-subtle/80 p-3 text-left space-y-2">
+            <label
+              htmlFor={`feedback-${session.session_id}`}
+              className="block text-xs font-medium text-ink-secondary"
+            >
+              {t("fleet.feedbackFor", { sessionId: session.session_id })}
             </label>
             <textarea
               id={`feedback-${session.session_id}`}
+              rows={2}
               value={feedback}
               disabled={sendingFeedback}
               onChange={(event) => setFeedback(event.target.value)}
+              className="w-full rounded-[8px] border border-border-subtle bg-canvas px-2.5 py-1.5 text-xs text-ink focus-visible:border-accent"
             />
-            <div className="feedback-actions">
-              <button
-                type="button"
-                disabled={onInjectFeedback === undefined || sendingFeedback || feedback.trim() === ""}
-                onClick={() => void send()}
-              >
-                {sendingFeedback ? "Sending…" : "Send feedback"}
-              </button>
-              <button
-                type="button"
+            <div className="flex items-center justify-end gap-2">
+              <Button
+                variant="secondary"
+                size="sm"
                 disabled={sendingFeedback}
                 onClick={() => setComposing(false)}
               >
-                Cancel
-              </button>
+                {t("common.cancel")}
+              </Button>
+              <Button
+                variant="primary"
+                size="sm"
+                disabled={
+                  onInjectFeedback === undefined || sendingFeedback || feedback.trim() === ""
+                }
+                onClick={() => void send()}
+              >
+                {sendingFeedback ? t("fleet.sendingFeedback") : t("fleet.sendFeedback")}
+              </Button>
             </div>
           </div>
         )}
+
         {status !== null && (
-          <p role="status" className="fleet-row-status" data-testid={`session-status-${session.session_id}`}>
+          <p
+            role="status"
+            className="text-xs font-medium text-success m-0"
+            data-testid={`session-status-${session.session_id}`}
+          >
             {status}
           </p>
         )}
         {error !== null && (
-          <p role="alert" data-testid={`session-error-${session.session_id}`}>
+          <p
+            role="alert"
+            className="text-xs font-medium text-danger m-0"
+            data-testid={`session-error-${session.session_id}`}
+          >
             {error}
           </p>
         )}
@@ -387,55 +533,57 @@ function ManagedSessionRow({
 
 /**
  * The banner that matters: a repository sitting on a WSL 9P mount.
- *
- * A warning is rendered when the daemon labelled it with its own code *and* the path has the
- * `/mnt/<drive>` shape the daemon's guard checks (`worktree_mgr::is_wsl_mnt_path`): a `worker_warning`
- * carrying some future code for a native path must not light this banner. The daemon's `message` and
- * `remediation` are shown verbatim — the console does not paraphrase a diagnosis it did not make.
  */
 function WslWarnings({ warnings }: { warnings: readonly EnvWarning[] }): ReactElement | null {
+  const { t } = useTranslation();
   const mounts = warnings.filter(
     (warning) => warning.code === WSL_MNT_WARNING_CODE && isWslMntPath(warning.repo_path),
   );
   if (mounts.length === 0) return null;
 
   return (
-    <div role="alert" className="wsl-warning" data-testid="wsl-warning">
-      <strong>Slow WSL mount detected.</strong>
-      {mounts.map((warning) => (
-        <p key={`${warning.code}-${warning.repo_path}`} data-testid={`wsl-warning-${warning.repo_path}`}>
-          <code>{warning.repo_path}</code> is on the Windows volume mounted at{" "}
-          <code>{warning.mount_root}</code> ({warning.drive_letter}:) — a 9P filesystem.{" "}
-          {warning.message} {warning.remediation}
-        </p>
-      ))}
-    </div>
+    <AlertBanner
+      tone="warning"
+      liveRole="alert"
+      data-testid="wsl-warning"
+      title={t("fleet.wslBannerTitle")}
+    >
+      <div className="space-y-1.5 text-xs text-ink-secondary">
+        {mounts.map((warning) => (
+          <p
+            key={`${warning.code}-${warning.repo_path}`}
+            data-testid={`wsl-warning-${warning.repo_path}`}
+            className="m-0 leading-relaxed"
+          >
+            <code className="font-mono-tabular rounded border border-warning-border bg-canvas px-1.5 py-0.5 text-ink">
+              {warning.repo_path}
+            </code>{" "}
+            {t("fleet.wslMountDetail")}{" "}
+            <code className="font-mono-tabular rounded border border-warning-border bg-canvas px-1.5 py-0.5 text-ink">
+              {warning.mount_root}
+            </code>{" "}
+            ({warning.drive_letter}:) {t("fleet.wsl9pSuffix")} {warning.message}{" "}
+            {warning.remediation}
+          </p>
+        ))}
+      </div>
+    </AlertBanner>
   );
 }
 
 /** The daemon's code for a repository on a `/mnt/<drive>` mount. */
 export const WSL_MNT_WARNING_CODE = "wsl_mnt_9p_path";
 
-/**
- * Whether `path` lives on a WSL drive mount: exactly one ASCII lowercase drive letter after `/mnt`,
- * the only shape WSL drive mounts take (`panel-worker::worktree_mgr::is_wsl_mnt_path`).
- */
+/** Whether `path` lives on a WSL drive mount (`/mnt/<drive>`). */
 export function isWslMntPath(path: string): boolean {
   return mountRootOf(path) !== null;
 }
 
-/** The `/mnt/<letter>` root `path` lives under, or `null`. */
 function mountRootOf(path: string): string | null {
   const match = /^\/mnt\/([a-z])(\/|$)/.exec(path);
   return match === null ? null : `/mnt/${match[1]}`;
 }
 
-/**
- * The label a managed session's row shows, and the work it names.
- *
- * `tag` is the glossary's vocabulary (`Managed · Worktree T1` / `Managed · Stage 2 round 2`); `work`
- * is the same binding in the Work column, so the row reads without the legend.
- */
 export interface SessionBinding {
   tag: string;
   work: string;
@@ -443,12 +591,6 @@ export interface SessionBinding {
 
 /**
  * Bind each reporting session to the work it is waiting on, through the open card that names it.
- *
- * `AttentionCard.answer_to` is the Agent Ask Identity (`GLOSSARY.md` §5): the Hub stores which
- * session asked, so an open card is proof of the ticket or the Stage 2 round the session is on. When
- * a session has several open asks the oldest wins, and a session with none is left unbound rather
- * than guessed at. The cards are `selectOpenCards(state)`'s, so "open" means here exactly what it
- * means in the Attention Inbox rather than a second definition kept in step by hand.
  */
 export function sessionBindings(state: PanelState): Record<string, SessionBinding> {
   const bindings: Record<string, SessionBinding> = {};

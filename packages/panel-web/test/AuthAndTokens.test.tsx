@@ -306,6 +306,28 @@ describe("AuthAndTokens", () => {
       expect(hub.requestsTo("DELETE", `${TOKENS_PATH}/worker-1`)).toHaveLength(0);
       expect(screen.getByText("active")).toBeTruthy();
     });
+
+    test("destructive revoke dialog focuses the safe Cancel button by default and dismisses on cancel event", async () => {
+      const user = userEvent.setup();
+      const hub = scriptedHub();
+      renderConsole(hub);
+      await screen.findByText("work-wsl-01");
+
+      await user.click(screen.getByRole("button", { name: /^revoke$/i }));
+      const dialog = screen.getByTestId("revoke-dialog-worker-1");
+      expect(dialog.tagName).toBe("DIALOG");
+      expect(dialog.hasAttribute("open")).toBe(true);
+      expect(dialog.getAttribute("role")).toBeNull();
+      expect(dialog.getAttribute("aria-modal")).toBeNull();
+
+      const cancelBtn = within(dialog).getByRole("button", { name: /cancel/i });
+      expect(document.activeElement).toBe(cancelBtn);
+
+      act(() => {
+        dialog.dispatchEvent(new Event("cancel", { cancelable: true }));
+      });
+      expect(dialog.hasAttribute("open")).toBe(false);
+    });
   });
 
   describe("formatLastSeen", () => {

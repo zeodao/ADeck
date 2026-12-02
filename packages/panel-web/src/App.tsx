@@ -1,52 +1,26 @@
 /**
- * The console shell: session bootstrap, the signed-in frame, the pane navigation, the requirement
- * every view is scoped to, and the one place a `401` is turned into the login screen.
- *
- * Five things live here and nowhere else:
- *
- * 1. **Session bootstrap.** A reload has a cookie but no CSRF token in memory, so the shell calls
- *    `GET /api/v1/auth/session` once on mount. Its `401` is not an error to render — it means "not
- *    signed in", and the shell goes straight to the login form. Every *other* failure (a Hub `5xx`, a
- *    dead network) is an error the operator must see and can retry: rendering the login form there
- *    would tell an administrator their session expired when it did not.
- * 2. **Expiry.** Any later `401` reaches this file through `api/client.ts` → `onUnauthorized` and
- *    drops the shell to the same login form, disconnecting the live store on the way out. No view
- *    has to know how a session ends.
- * 3. **Wiring.** The signed-in shell connects [`SseStore`] to the Hub's event stream and disconnects
- *    it on logout/unmount, so the console never holds a stream it is not showing.
- * 4. **Identity.** "Signed in as …" is rendered here and only here; the views say nothing about who
- *    is signed in, so that fact cannot drift between shell and view.
- * 5. **The requirement on screen.** The Hub is the authority on projects and briefs, so the shell
- *    selects one from the live snapshot (`projectsById` / `briefsById`) and passes the pair down to
- *    the views that are scoped by it — the Spec Studio is scoped by a project *and* a brief, the DAG
- *    board by a brief. Defaulting to the first project and its first brief is what makes a
- *    signed-in reload land on a working screen instead of an empty one.
- *
- * Navigation is one nav bar: the Attention Inbox (M5-T2), the Spec Studio (M5-T3), the Pipeline DAG
- * Board and the Fleet Monitor (M5-T4) beside the Worker token console (M5-T1).
- *
- * # Why the views are imported, not resolved
- *
- * Every M5 view is in the tree, so they are imported statically and each one is given *its own*
- * exported props interface. That matters more than it looks: this file used to resolve
- * `views/*.tsx` through a build-time glob and hand the component
- * `ComponentType<Record<string, unknown>>`, which turned every required prop into an
- * unchecked wish — a missing `SpecStudio.projectId` compiled and shipped. `docs/specs/m5-panel-web.md`
- * US15 asks for the opposite ("any contract mismatch fails `pnpm --filter panel-web typecheck`"), and
- * a static import with the real prop type is the only way to get it.
+ * The console shell: session bootstrap, the Precision Mission Control workbench frame,
+ * single semantic pane navigation (collapsible desktop sidebar / mobile bottom tabs),
+ * the requirement every view is scoped to, and the one place a `401` turns into the login screen.
  *
  * @see docs/specs/m5-panel-web.md §Solution §2 (the Attention Inbox is the landing view)
+ * @see docs/specs/panel-web-ui-redesign.md §6.1
  */
+import "./i18n";
+import { AlertCircle, Command, FolderGit2, Loader2 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import type { ReactElement } from "react";
+import { useTranslation } from "react-i18next";
 
 import { ApiError, PanelClient } from "./api/client";
 import type { AcceptanceBundle } from "./api/client";
 import type { WorkerWarningEntry } from "./api/events";
 import type { ProjectResponse, SessionResponse } from "./api/hub_rest";
-import { SseStore } from "./api/sse_store";
+import { SseStore, selectAgentFleet, selectOpenCards } from "./api/sse_store";
 import type { PanelState } from "./api/sse_store";
-import { selectOpenCards } from "./api/sse_store";
+import { CommandPalette } from "./components/command";
+import { RequirementPicker, Sidebar, Topbar } from "./components/layout";
+import { Button, Card } from "./components/ui";
 import { messageOf } from "./lib/format";
 import { usePanelState } from "./lib/use_panel_state";
 import {
@@ -76,6 +50,16 @@ export interface AppProps {
 
 /** Sentinel option value in `RequirementPicker` for authoring Brief #2+ on an existing project. */
 export const NEW_BRIEF_SELECTION = "__new_brief__";
+
+const SIDEBAR_COLLAPSED_KEY = "panel-sidebar-collapsed";
+
+function readSidebarCollapsed(): boolean {
+  try {
+    return globalThis.localStorage?.getItem(SIDEBAR_COLLAPSED_KEY) === "true";
+  } catch {
+    return false;
+  }
+}
 
 /** Callback for cross-pane navigation from an AttentionCard to its detail pane. */
 export type InspectCardHandler = (
@@ -125,36 +109,23 @@ export interface ViewProps {
   onProjectSaved: (project: ProjectResponse, options?: { select?: boolean }) => void;
 }
 
-/** The panes the nav bar offers, in reading order. */
-const PANES = [
-  { id: "inbox", label: "Attention Inbox" },
-  { id: "spec-studio", label: "Spec Studio" },
-  { id: "pipeline-dag", label: "Pipeline DAG" },
-  { id: "fleet", label: "Fleet Monitor" },
-  { id: "tokens", label: "Worker Tokens" },
-] as const;
-
 /** Which pane is on screen. */
-export type PaneId = (typeof PANES)[number]["id"];
+export type PaneId = "inbox" | "spec-studio" | "pipeline-dag" | "fleet" | "tokens";
 
-/**
- * The landing pane: the Attention Inbox.
- *
- * `docs/specs/m5-panel-web.md` User Story 1 asks the console to "land directly on the Attention
- * Inbox", `GLOSSARY.md` §5 calls it "the default landing view of `panel-web`", and
- * `docs/architecture.md` says the same. The console's whole premise is that the top card is the
- * decision blocking the most work, so that is what a signed-in reload opens on.
- */
+/** The landing pane: the Attention Inbox (`GLOSSARY.md` §5). */
 const LANDING_PANE: PaneId = "inbox";
 
 /** The console shell. */
 export function App({ client, store, now, clipboard }: AppProps): ReactElement {
+  const { t } = useTranslation();
   const [session, setSession] = useState<SessionResponse | null>(null);
   const [bootstrapping, setBootstrapping] = useState(true);
   const [bootstrapError, setBootstrapError] = useState<string | null>(null);
   // Bumped by the retry button to re-run the bootstrap effect.
   const [bootstrapAttempt, setBootstrapAttempt] = useState(0);
   const [pane, setPane] = useState<PaneId>(LANDING_PANE);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => readSidebarCollapsed());
+  const [paletteOpen, setPaletteOpen] = useState(false);
   // The Commander's own pick, when they made one; the snapshot's first project/brief otherwise.
   const [pickedProjectId, setPickedProjectId] = useState<string | null>(null);
   const [pickedBriefId, setPickedBriefId] = useState<string | null>(null);
@@ -163,6 +134,18 @@ export function App({ client, store, now, clipboard }: AppProps): ReactElement {
   );
   const [localProjects, setLocalProjects] = useState<Record<string, ProjectResponse>>({});
   const [bundle, setBundle] = useState<AcceptanceBundle | null>(null);
+
+  const toggleSidebar = useCallback(() => {
+    setSidebarCollapsed((current) => {
+      const next = !current;
+      try {
+        globalThis.localStorage?.setItem(SIDEBAR_COLLAPSED_KEY, String(next));
+      } catch {
+        // Ignore storage write failure.
+      }
+      return next;
+    });
+  }, []);
 
   // Expiry is a shell concern: one handler, one transition, whoever hit the `401`.
   useEffect(() => {
@@ -180,7 +163,21 @@ export function App({ client, store, now, clipboard }: AppProps): ReactElement {
     setKnownBriefIdsBeforeNew(null);
     setLocalProjects({});
     setBundle(null);
+    setPaletteOpen(false);
     setPane(LANDING_PANE);
+  }, [session]);
+
+  // Global Cmd+K / Ctrl+K command palette shortcut (disabled while unauthenticated).
+  useEffect(() => {
+    if (session === null) return;
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        setPaletteOpen((open) => !open);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, { capture: true });
+    return () => window.removeEventListener("keydown", onKeyDown, { capture: true });
   }, [session]);
 
   // A reloaded tab holds a cookie but no CSRF token: ask the Hub for it once (again on retry).
@@ -274,13 +271,16 @@ export function App({ client, store, now, clipboard }: AppProps): ReactElement {
 
   // The Stage 4 bundle is a REST read, not a frame (`panel_hub::web_api::acceptance_bundle_route`):
   // it is fetched once for the requirement on screen, and only when a sign-off or Stage 4 recovery
-  // card is actually open. "Open" is `selectOpenCards`'s rule, the same one the inbox renders.
+  // card is actually open.
+  const openCards = state === null ? [] : selectOpenCards(state);
+  const openCardCount = openCards.length;
+  const hasTier2Open = openCards.some((card) => card.tier === "tier_2");
+  const activeSessionCount = state === null ? 0 : selectAgentFleet(state).length;
+
   const signOffOffered =
-    state !== null &&
     briefId !== null &&
-    selectOpenCards(state).some(
-      (card) => card.brief_id === briefId && isStage4OfferCard(card),
-    );
+    openCards.some((card) => card.brief_id === briefId && isStage4OfferCard(card));
+
   useEffect(() => {
     setBundle(null);
     if (!signOffOffered || briefId === null) return;
@@ -290,8 +290,6 @@ export function App({ client, store, now, clipboard }: AppProps): ReactElement {
         const reply = await client.acceptanceBundle(briefId);
         if (!cancelled) setBundle(reply.bundle);
       } catch {
-        // A failed read is not a failure of the board: it renders the sign-off card's own summary
-        // and says the bundle detail is not on screen. The next resolve re-reads it.
         if (!cancelled) setBundle(null);
       }
     })();
@@ -365,155 +363,167 @@ export function App({ client, store, now, clipboard }: AppProps): ReactElement {
     onProjectSaved: handleProjectSaved,
   };
 
-  return (
-    <main className="app">
-      <header className="app-header">
-        <h1>Panel</h1>
-        {session !== null && (
-          <>
-            <p>
-              Signed in as <strong>{session.username}</strong>
-            </p>
-            {state !== null && (
-              <p>
-                Live updates: <span data-testid="connection">{state.connection}</span>
-              </p>
-            )}
-            <button type="button" onClick={() => void logout()}>
-              Log out
-            </button>
-          </>
-        )}
-      </header>
-      {bootstrapping ? (
-        <p>Loading…</p>
-      ) : bootstrapError !== null ? (
-        <section className="bootstrap-error" role="alert" data-testid="bootstrap-error">
-          <h2>The Hub could not be reached</h2>
-          <p>{bootstrapError}</p>
-          <button type="button" onClick={() => setBootstrapAttempt((attempt) => attempt + 1)}>
-            Try again
-          </button>
-        </section>
-      ) : session !== null ? (
-        <>
-          <nav aria-label="Views">
-            {PANES.map((candidate) => (
-              <button
-                key={candidate.id}
-                type="button"
-                aria-pressed={pane === candidate.id}
-                onClick={() => setPane(candidate.id)}
-              >
-                {candidate.label}
-              </button>
-            ))}
-          </nav>
-          <RequirementPicker
-            projects={projects.map((project) => ({
-              project_id: project.project_id,
-              name: project.name,
-            }))}
-            briefs={briefs.map((brief) => ({
-              brief_id: brief.brief_id,
-              title: brief.requirement.title,
-            }))}
-            projectId={projectId}
-            briefId={briefId}
-            creatingNewBrief={creatingNewBrief}
-            onProjectChange={(nextProjectId) => {
-              // A brief belongs to one project, so the pick is dropped with its project.
-              setPickedProjectId(nextProjectId);
-              setPickedBriefId(null);
-              setKnownBriefIdsBeforeNew(null);
-            }}
-            onBriefChange={(nextBriefId) => {
-              if (nextBriefId === NEW_BRIEF_SELECTION) {
-                setKnownBriefIdsBeforeNew(new Set(briefs.map((brief) => brief.brief_id)));
-                setPickedBriefId(NEW_BRIEF_SELECTION);
-                setPane("spec-studio");
-                return;
-              }
-              setKnownBriefIdsBeforeNew(null);
-              setPickedBriefId(nextBriefId);
-            }}
-          />
-          <div className="pane" data-testid={`pane-${pane}`}>
-            <Pane pane={pane} view={viewProps} />
+  if (bootstrapping) {
+    return (
+      <main className="min-h-dvh flex items-center justify-center bg-canvas px-4 text-ink">
+        <Card className="w-full max-w-sm text-center py-8 space-y-3">
+          <div className="mx-auto flex size-10 items-center justify-center rounded-full bg-accent-soft text-accent border border-accent-border">
+            <Loader2
+              className="size-5 motion-safe:animate-spin"
+              strokeWidth={1.75}
+              aria-hidden="true"
+            />
           </div>
-        </>
-      ) : (
-        <AuthAndTokens {...viewProps} />
-      )}
-    </main>
-  );
-}
+          <p className="text-sm font-medium text-ink-secondary">{t("common.loading")}</p>
+        </Card>
+      </main>
+    );
+  }
 
-/**
- * The requirement every scoped view renders: one project, one of its briefs.
- *
- * The Hub's records are the options — nothing here invents a project or a brief — and the select is
- * only rendered once the snapshot carries one, so an empty Hub shows no picker rather than an empty
- * dropdown claiming a choice exists.
- */
-function RequirementPicker({
-  projects,
-  briefs,
-  projectId,
-  briefId,
-  creatingNewBrief,
-  onProjectChange,
-  onBriefChange,
-}: {
-  projects: readonly { project_id: string; name: string }[];
-  briefs: readonly { brief_id: string; title: string }[];
-  projectId: string | null;
-  briefId: string | null;
-  creatingNewBrief: boolean;
-  onProjectChange: (projectId: string) => void;
-  onBriefChange: (briefId: string) => void;
-}): ReactElement | null {
-  if (projectId === null) return null;
+  if (bootstrapError !== null) {
+    return (
+      <main className="min-h-dvh flex items-center justify-center bg-canvas px-4 text-ink">
+        <Card
+          className="w-full max-w-md border-danger-border border-l-4 border-l-danger space-y-4"
+          role="alert"
+          data-testid="bootstrap-error"
+        >
+          <div className="flex items-start gap-3">
+            <AlertCircle
+              className="mt-0.5 size-5 shrink-0 text-danger"
+              strokeWidth={1.75}
+              aria-hidden="true"
+            />
+            <div className="space-y-1">
+              <h2 className="text-base font-semibold text-ink">{t("shell.bootstrapErrorTitle")}</h2>
+              <p className="text-sm text-ink-secondary">{bootstrapError}</p>
+            </div>
+          </div>
+          <div className="flex justify-end">
+            <Button
+              variant="primary"
+              onClick={() => setBootstrapAttempt((attempt) => attempt + 1)}
+            >
+              {t("common.retry")}
+            </Button>
+          </div>
+        </Card>
+      </main>
+    );
+  }
+
+  if (session === null) {
+    return (
+      <main className="min-h-dvh bg-canvas text-ink">
+        <AuthAndTokens {...viewProps} />
+      </main>
+    );
+  }
+
   return (
-    <div className="requirement-picker" data-testid="requirement-picker">
-      <label htmlFor="requirement-project">Project</label>
-      <select
-        id="requirement-project"
-        value={projectId}
-        onChange={(event) => onProjectChange(event.target.value)}
-      >
-        {projects.map((project) => (
-          <option key={project.project_id} value={project.project_id}>
-            {project.name}
-          </option>
-        ))}
-      </select>
-      <label htmlFor="requirement-brief">Requirement</label>
-      <select
-        id="requirement-brief"
-        value={creatingNewBrief ? NEW_BRIEF_SELECTION : (briefId ?? "")}
-        disabled={briefs.length === 0}
-        onChange={(event) => onBriefChange(event.target.value)}
-      >
-        {briefs.length === 0 ? (
-          <option value="">No brief frozen yet</option>
-        ) : (
-          <>
-            {briefs.map((brief) => (
-              <option key={brief.brief_id} value={brief.brief_id}>
-                {brief.title}
-              </option>
-            ))}
-            <option value={NEW_BRIEF_SELECTION}>+ New Brief</option>
-          </>
-        )}
-      </select>
+    <div className="min-h-dvh flex flex-col md:flex-row bg-canvas text-ink">
+      <Sidebar
+        pane={pane}
+        onSelectPane={setPane}
+        openCardCount={openCardCount}
+        hasTier2Open={hasTier2Open}
+        activeSessionCount={activeSessionCount}
+        collapsed={sidebarCollapsed}
+        onToggleCollapse={toggleSidebar}
+        username={session.username}
+        onLogout={() => void logout()}
+      />
+
+      <div className="flex min-w-0 flex-1 flex-col pb-[calc(64px+env(safe-area-inset-bottom))] md:pb-0">
+        <Topbar
+          connection={state?.connection ?? null}
+          commandSlot={
+            <button
+              type="button"
+              data-testid="command-palette-trigger"
+              onClick={() => setPaletteOpen(true)}
+              title={t("shell.openCommandPalette")}
+              className="inline-flex h-8 items-center gap-1.5 rounded-[8px] border border-border-subtle bg-elevated px-2.5 text-xs text-ink-secondary hover:border-border-strong hover:text-ink cursor-pointer"
+            >
+              <Command className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+              <span>{t("shell.commandShortcutHint")}</span>
+              <kbd className="rounded border border-border-subtle bg-panel px-1 py-0.5 font-mono-tabular text-[10px] text-ink-secondary">
+                ⌘K
+              </kbd>
+            </button>
+          }
+          requirementPicker={
+            <RequirementPicker
+              projects={projects.map((project) => ({
+                project_id: project.project_id,
+                name: project.name,
+              }))}
+              briefs={briefs.map((brief) => ({
+                brief_id: brief.brief_id,
+                title: brief.requirement.title,
+              }))}
+              projectId={projectId}
+              briefId={briefId}
+              creatingNewBrief={creatingNewBrief}
+              newBriefValue={NEW_BRIEF_SELECTION}
+              onProjectChange={(nextProjectId) => {
+                // A brief belongs to one project, so the pick is dropped with its project.
+                setPickedProjectId(nextProjectId);
+                setPickedBriefId(null);
+                setKnownBriefIdsBeforeNew(null);
+              }}
+              onBriefChange={(nextBriefId) => {
+                if (nextBriefId === NEW_BRIEF_SELECTION) {
+                  setKnownBriefIdsBeforeNew(new Set(briefs.map((brief) => brief.brief_id)));
+                  setPickedBriefId(NEW_BRIEF_SELECTION);
+                  setPane("spec-studio");
+                  return;
+                }
+                setKnownBriefIdsBeforeNew(null);
+                setPickedBriefId(nextBriefId);
+              }}
+            />
+          }
+        />
+
+        <main
+          className="mx-auto w-full max-w-[1360px] min-w-0 flex-1 px-3 py-4 md:px-6 md:py-6"
+          data-testid={`pane-${pane}`}
+        >
+          <Pane pane={pane} view={viewProps} />
+        </main>
+      </div>
+
+      <CommandPalette
+        open={paletteOpen}
+        onClose={() => setPaletteOpen(false)}
+        onSelectPane={setPane}
+        projects={projects}
+        onSelectProject={(nextProjectId) => {
+          setPickedProjectId(nextProjectId);
+          setPickedBriefId(null);
+          setKnownBriefIdsBeforeNew(null);
+        }}
+        briefs={briefs}
+        onSelectBrief={(nextBriefId) => {
+          setKnownBriefIdsBeforeNew(null);
+          setPickedBriefId(nextBriefId);
+        }}
+        hasActiveProject={projectId !== null}
+        onNewBrief={() => {
+          setKnownBriefIdsBeforeNew(new Set(briefs.map((brief) => brief.brief_id)));
+          setPickedBriefId(NEW_BRIEF_SELECTION);
+          setPane("spec-studio");
+        }}
+        onToggleSidebar={toggleSidebar}
+      />
     </div>
   );
 }
 
 /** The pane on screen, each view given its own props interface. */
 function Pane({ pane, view }: { pane: PaneId; view: ViewProps }): ReactElement {
+  const { t } = useTranslation();
   const { client, session, state, store, now, clipboard, projectId, briefId, bundle } = view;
 
   if (pane === "tokens") {
@@ -530,7 +540,11 @@ function Pane({ pane, view }: { pane: PaneId; view: ViewProps }): ReactElement {
     );
   }
   if (state === null) {
-    return <p>Waiting for the Hub&apos;s live state…</p>;
+    return (
+      <Card className="py-8 text-center text-sm text-ink-secondary">
+        {t("shell.waitingForState")}
+      </Card>
+    );
   }
 
   switch (pane) {
@@ -545,10 +559,17 @@ function Pane({ pane, view }: { pane: PaneId; view: ViewProps }): ReactElement {
       );
     case "spec-studio":
       return store === undefined ? (
-        <p>The Spec Studio needs the live store the shell connects.</p>
+        <Card className="py-6 text-sm text-ink-secondary">{t("spec.needStore")}</Card>
       ) : projectId === null ? (
-        <section className="empty-project" data-testid="no-project">
-          <p>The Hub reports no project yet, so there is no baseline to scope a brief from.</p>
+        <section className="space-y-4" data-testid="no-project">
+          <Card className="flex items-start gap-3">
+            <FolderGit2
+              className="mt-0.5 size-5 shrink-0 text-accent"
+              strokeWidth={1.75}
+              aria-hidden="true"
+            />
+            <p className="text-sm text-ink-secondary m-0">{t("shell.noProjectNotice")}</p>
+          </Card>
           <ProjectRegistrationPanel
             client={client}
             onProjectCreated={(created) => view.onProjectSaved(created, { select: true })}

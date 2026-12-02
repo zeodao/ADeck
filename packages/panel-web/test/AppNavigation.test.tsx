@@ -13,6 +13,8 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, test } from "vitest";
 
 import { App, NEW_BRIEF_SELECTION, targetPaneForCard } from "../src/App";
+import { setLocale } from "../src/i18n";
+import { setThemePreference } from "../src/lib/theme";
 import { CSRF_HEADER, PanelClient } from "../src/api/client";
 import {
   CARD_OPTION_ACCEPT_AND_MERGE,
@@ -33,7 +35,12 @@ import {
 } from "./support/fixtures";
 import { FakeTimers, MockEventSourceFactory, MockHub } from "./support/mock_transport";
 
-afterEach(cleanup);
+afterEach(() => {
+  localStorage.clear();
+  setLocale("en");
+  setThemePreference("dark");
+  cleanup();
+});
 
 const SESSION_PATH = "/api/v1/auth/session";
 const INBOX_PATH = "/api/v1/attention-inbox";
@@ -452,5 +459,55 @@ describe("App navigation", () => {
     );
     expect(targetPaneForCard(attentionCard({ kind: "tier2_approval_gate" }))).toBe("pipeline-dag");
     expect(targetPaneForCard(attentionCard({ kind: "stage4_sign_off" }))).toBe("pipeline-dag");
+  });
+
+  test("sidebar renders live Attention Inbox / Fleet Monitor badges, Tier 2 indicator, and persists collapse", async () => {
+    const user = userEvent.setup();
+    const hub = scriptedHub()
+      .reply("GET", INBOX_PATH, {
+        cards: [
+          attentionCard({ card_id: "c1", tier: "tier_1" }),
+          attentionCard({ card_id: "c2", tier: "tier_2", kind: "tier2_approval_gate" }),
+        ],
+        batches: [],
+        generated_at_ms: 10,
+      })
+      .reply("GET", SESSIONS_PATH, {
+        sessions: [agentSession({ session_id: "s1", managed: true })],
+      });
+    await renderApp(hub);
+
+    expect(screen.getByTestId("nav-badge-inbox")).toHaveTextContent("2");
+    expect(screen.getByTestId("inbox-tier2-dot")).toBeTruthy();
+    expect(screen.getByTestId("nav-badge-fleet")).toHaveTextContent("1");
+
+    const sidebar = screen.getByTestId("workbench-sidebar");
+    expect(sidebar).toHaveAttribute("data-collapsed", "false");
+    await user.click(screen.getByTestId("sidebar-collapse-toggle"));
+    expect(sidebar).toHaveAttribute("data-collapsed", "true");
+    expect(localStorage.getItem("panel-sidebar-collapsed")).toBe("true");
+  });
+
+  test("shell footer switches theme and locale live", async () => {
+    const user = userEvent.setup();
+    await renderApp();
+
+    const sidebar = screen.getByTestId("workbench-sidebar");
+    const lightBtn = Array.from(sidebar.querySelectorAll("button")).find(
+      (btn) => btn.textContent === "Light",
+    );
+    expect(lightBtn).toBeTruthy();
+    await user.click(lightBtn as HTMLButtonElement);
+    expect(
+      document.head.querySelector<HTMLMetaElement>('meta[name="color-scheme"]')?.content,
+    ).toBe("light");
+
+    const zhBtn = Array.from(sidebar.querySelectorAll("button")).find(
+      (btn) => btn.textContent === "中文",
+    );
+    expect(zhBtn).toBeTruthy();
+    await user.click(zhBtn as HTMLButtonElement);
+    expect(document.documentElement.lang).toBe("zh-CN");
+    expect(screen.getByRole("button", { name: /决策收件箱/i })).toBeTruthy();
   });
 });

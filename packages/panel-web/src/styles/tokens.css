@@ -1,0 +1,296 @@
+/*
+ * Precision Mission Control — Semantic Color & Typography Tokens (Baseline 2024).
+ *
+ * Follows modern-web-guidance (`dark-mode`, `dark-mode-toggle`, `color`,
+ * `customize-scrollbar-color-and-thickness`, `dialog`, `prevent-page-scroll-under-modal-dialog`,
+ * and `accordion`).
+ */
+
+:root {
+  /* Raw Light / Dark palette pairs (Spec §2.2) */
+  --raw-surface-canvas-light: #f7f8fa;
+  --raw-surface-canvas-dark: #0b0d12;
+
+  --raw-surface-panel-light: #ffffff;
+  --raw-surface-panel-dark: #12151e;
+
+  --raw-surface-elevated-light: #f1f3f7;
+  --raw-surface-elevated-dark: #191d28;
+
+  --raw-surface-subtle-light: #ebeef5;
+  --raw-surface-subtle-dark: #141824;
+
+  --raw-border-subtle-light: #e2e6ef;
+  --raw-border-subtle-dark: #232838;
+
+  --raw-border-strong-light: #c7ceda;
+  --raw-border-strong-dark: #343c52;
+
+  --raw-text-primary-light: #0f172a;
+  --raw-text-primary-dark: #f1f5f9;
+
+  --raw-text-secondary-light: #475569;
+  --raw-text-secondary-dark: #94a3b8;
+
+  --raw-text-muted-light: #64748b;
+  --raw-text-muted-dark: #64748b;
+
+  --raw-accent-primary-light: #0284c7;
+  --raw-accent-primary-dark: #38bdf8;
+
+  --raw-accent-primary-fg-light: #ffffff;
+  --raw-accent-primary-fg-dark: #082f49;
+
+  --raw-status-success-light: #059669;
+  --raw-status-success-dark: #34d399;
+
+  --raw-status-warning-light: #d97706;
+  --raw-status-warning-dark: #fbbf24;
+
+  --raw-status-danger-light: #dc2626;
+  --raw-status-danger-dark: #f87171;
+
+  --raw-status-info-light: #2563eb;
+  --raw-status-info-dark: #60a5fa;
+
+  --raw-status-merge-light: #7c3aed;
+  --raw-status-merge-dark: #a78bfa;
+
+  /* Base declaration stays `light dark` and reflects `<meta name="color-scheme">` overrides */
+  color-scheme: light dark;
+
+  &:has(> head > meta[name="color-scheme"][content="dark"]) {
+    color-scheme: dark;
+  }
+
+  &:has(> head > meta[name="color-scheme"][content="light"]) {
+    color-scheme: light;
+  }
+
+  /* Semantic tokens using CSS light-dark() */
+  --surface-canvas: light-dark(var(--raw-surface-canvas-light), var(--raw-surface-canvas-dark));
+  --surface-panel: light-dark(var(--raw-surface-panel-light), var(--raw-surface-panel-dark));
+  --surface-elevated: light-dark(var(--raw-surface-elevated-light), var(--raw-surface-elevated-dark));
+  --surface-subtle: light-dark(var(--raw-surface-subtle-light), var(--raw-surface-subtle-dark));
+
+  --border-subtle: light-dark(var(--raw-border-subtle-light), var(--raw-border-subtle-dark));
+  --border-strong: light-dark(var(--raw-border-strong-light), var(--raw-border-strong-dark));
+
+  --text-primary: light-dark(var(--raw-text-primary-light), var(--raw-text-primary-dark));
+  --text-secondary: light-dark(var(--raw-text-secondary-light), var(--raw-text-secondary-dark));
+  --text-muted: light-dark(var(--raw-text-muted-light), var(--raw-text-muted-dark));
+
+  --accent-primary: light-dark(var(--raw-accent-primary-light), var(--raw-accent-primary-dark));
+  --accent-primary-fg: light-dark(
+    var(--raw-accent-primary-fg-light),
+    var(--raw-accent-primary-fg-dark)
+  );
+
+  --status-success: light-dark(var(--raw-status-success-light), var(--raw-status-success-dark));
+  --status-warning: light-dark(var(--raw-status-warning-light), var(--raw-status-warning-dark));
+  --status-danger: light-dark(var(--raw-status-danger-light), var(--raw-status-danger-dark));
+  --status-info: light-dark(var(--raw-status-info-light), var(--raw-status-info-dark));
+  --status-merge: light-dark(var(--raw-status-merge-light), var(--raw-status-merge-dark));
+
+  /* Tinted surface & border helpers (mixed in oklab to avoid oklch neutral hue bug) */
+  --accent-soft: color-mix(in oklab, var(--accent-primary) 13%, var(--surface-panel));
+  --accent-border: color-mix(in oklab, var(--accent-primary) 42%, var(--border-subtle));
+
+  --success-bg: color-mix(in oklab, var(--status-success) 13%, var(--surface-panel));
+  --success-border: color-mix(in oklab, var(--status-success) 40%, var(--border-subtle));
+
+  --warning-bg: color-mix(in oklab, var(--status-warning) 14%, var(--surface-panel));
+  --warning-border: color-mix(in oklab, var(--status-warning) 42%, var(--border-subtle));
+
+  --danger-bg: color-mix(in oklab, var(--status-danger) 13%, var(--surface-panel));
+  --danger-border: color-mix(in oklab, var(--status-danger) 42%, var(--border-subtle));
+
+  --info-bg: color-mix(in oklab, var(--status-info) 13%, var(--surface-panel));
+  --info-border: color-mix(in oklab, var(--status-info) 42%, var(--border-subtle));
+
+  --merge-bg: color-mix(in oklab, var(--status-merge) 14%, var(--surface-panel));
+  --merge-border: color-mix(in oklab, var(--status-merge) 45%, var(--border-subtle));
+
+  /* Elevation */
+  --shadow-card: light-dark(0 1px 2px rgb(15 23 42 / 0.05), 0 0 0 1px rgb(255 255 255 / 0.02));
+  --shadow-elevated: light-dark(
+    0 8px 24px rgb(15 23 42 / 0.08),
+    0 12px 32px rgb(0 0 0 / 0.45)
+  );
+
+  /* Typography stacks (zero external CDN dependencies) */
+  --font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "PingFang SC",
+    "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  --font-mono: ui-monospace, "JetBrains Mono", "Fira Code", SFMono-Regular, Menlo, Consolas,
+    monospace;
+
+  /* Scrollbar tokens — never animate scrollbar-color (WebKit bug #311752) */
+  --scrollbar-thumb: light-dark(#94a3b8, #475569);
+  --scrollbar-track: light-dark(#eef1f6, #11151f);
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+  scrollbar-width: thin;
+
+  accent-color: var(--accent-primary);
+
+  /* Legacy bridge variables for Phase 1 incremental view migration */
+  --bg: var(--surface-canvas);
+  --surface: var(--surface-panel);
+  --surface-muted: var(--surface-elevated);
+  --border: var(--border-subtle);
+  --text: var(--text-primary);
+  --accent: var(--accent-primary);
+  --accent-hover: color-mix(in oklab, var(--accent-primary) 88%, var(--text-primary));
+  --success: var(--status-success);
+  --warning: var(--status-warning);
+  --danger: var(--status-danger);
+  --verifying: var(--status-info);
+  --verifying-bg: var(--info-bg);
+  --verifying-border: var(--info-border);
+  --merging: var(--status-merge);
+  --merging-bg: var(--merge-bg);
+  --merging-border: var(--merge-border);
+  --blocked: var(--status-warning);
+  --blocked-bg: var(--warning-bg);
+  --blocked-border: var(--warning-border);
+  --radius-sm: 8px;
+  --radius-md: 10px;
+  --radius-lg: 12px;
+  --shadow-sm: var(--shadow-card);
+  --shadow-md: var(--shadow-elevated);
+}
+
+@supports not (scrollbar-color: auto) {
+  :root {
+    scrollbar-width: auto;
+  }
+
+  ::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+
+  ::-webkit-scrollbar-thumb {
+    background: var(--scrollbar-thumb);
+    border-radius: 9999px;
+  }
+
+  ::-webkit-scrollbar-track {
+    background: var(--scrollbar-track);
+  }
+}
+
+@theme inline {
+  --color-canvas: var(--surface-canvas);
+  --color-panel: var(--surface-panel);
+  --color-elevated: var(--surface-elevated);
+  --color-subtle: var(--surface-subtle);
+  --color-border-subtle: var(--border-subtle);
+  --color-border-strong: var(--border-strong);
+  --color-ink: var(--text-primary);
+  --color-ink-secondary: var(--text-secondary);
+  --color-ink-muted: var(--text-muted);
+  --color-accent: var(--accent-primary);
+  --color-accent-fg: var(--accent-primary-fg);
+  --color-accent-soft: var(--accent-soft);
+  --color-accent-border: var(--accent-border);
+  --color-success: var(--status-success);
+  --color-success-bg: var(--success-bg);
+  --color-success-border: var(--success-border);
+  --color-warning: var(--status-warning);
+  --color-warning-bg: var(--warning-bg);
+  --color-warning-border: var(--warning-border);
+  --color-danger: var(--status-danger);
+  --color-danger-bg: var(--danger-bg);
+  --color-danger-border: var(--danger-border);
+  --color-info: var(--status-info);
+  --color-info-bg: var(--info-bg);
+  --color-info-border: var(--info-border);
+  --color-merge: var(--status-merge);
+  --color-merge-bg: var(--merge-bg);
+  --color-merge-border: var(--merge-border);
+  --font-sans: var(--font-sans);
+  --font-mono: var(--font-mono);
+}
+
+@layer base {
+  *,
+  *::before,
+  *::after {
+    box-sizing: border-box;
+  }
+
+  html,
+  body {
+    margin: 0;
+    padding: 0;
+    background-color: var(--surface-canvas);
+    color: var(--text-primary);
+    font-family: var(--font-sans);
+    font-size: 14px;
+    line-height: 1.55;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--accent-primary);
+    outline-offset: 2px;
+  }
+
+  /* Prevent background page scroll under modal <dialog> (modern-web-guidance) */
+  dialog:modal {
+    overscroll-behavior: contain;
+    margin: auto;
+    border: 1px solid var(--border-strong);
+    border-radius: 12px;
+    background-color: var(--surface-panel);
+    color: var(--text-primary);
+    box-shadow: var(--shadow-elevated);
+    padding: 0;
+    max-width: min(32rem, calc(100vw - 2rem));
+    width: 100%;
+  }
+
+  dialog[open] {
+    display: block;
+  }
+
+  dialog::backdrop {
+    overflow: hidden;
+    overscroll-behavior: contain;
+    background-color: rgb(2 6 23 / 0.65);
+    backdrop-filter: blur(4px);
+  }
+
+  /* Native <details> smooth disclosure */
+  details::details-content {
+    interpolate-size: allow-keywords;
+    overflow: clip;
+    contain: layout;
+  }
+
+  details:not([open])::details-content {
+    block-size: 0;
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    details::details-content {
+      transition: block-size 0.22s ease-in-out, content-visibility 0.22s ease-in-out;
+      transition-behavior: allow-discrete;
+    }
+  }
+}
+
+/* Tabular-nums & monospace alignment helper */
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.font-mono-tabular {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Container query helper for modular cards */
+.cq-container {
+  container-type: inline-size;
+}

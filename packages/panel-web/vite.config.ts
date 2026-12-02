@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import { defineConfig, type Plugin } from "vite";
 
@@ -61,7 +62,7 @@ const httpsConfig =
     : undefined;
 
 export default defineConfig({
-  plugins: [react(), panelProtocolConstantsPlugin()],
+  plugins: [tailwindcss(), react(), panelProtocolConstantsPlugin()],
   build: {
     outDir: "dist",
     emptyOutDir: true,

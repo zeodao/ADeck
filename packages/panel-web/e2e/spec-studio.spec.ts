@@ -342,4 +342,64 @@ test.describe("Discuss & Spec Studio", () => {
     const payload = resolveReqs[0]?.body as ResolveCardRequest;
     expect(payload.open_question_answers).toEqual([{ question_id: "q-req", answer: "HTTP" }]);
   });
+
+  test("visual snapshots: spec-stage1-dark-desktop, spec-stage2-dark-desktop, and spec-stage2-light-desktop", async ({
+    page,
+  }) => {
+    const fixedNow = Date.parse("2026-12-01T12:00:00.000Z");
+    await page.clock.install({ time: fixedNow });
+    await page.clock.pauseAt(fixedNow);
+
+    // Stage 1 snapshot
+    const project = projectResponse({
+      project_id: "proj-1",
+      name: "Panel",
+      baseline_facts: repoBaselineFacts({
+        project_id: "proj-1",
+        head_commit_sha: "abc1234",
+        tech_stack: ["rust", "typescript", "react"],
+        build_and_test_cmds: ["cargo test --workspace", "pnpm -r test"],
+        module_topology: [
+          { path: "crates/panel-hub", summary: "Central Hub", depends_on: [] },
+          { path: "packages/panel-web", summary: "Web Console", depends_on: ["crates/panel-hub"] },
+        ],
+      }),
+    });
+    await MockHub.install(page, { projects: [project], briefs: [] });
+    await page.goto("/");
+    await page.getByRole("button", { name: "Spec Studio" }).click();
+    await expect(page.getByRole("heading", { name: "Stage 1 · Requirement brief" })).toBeVisible();
+    await expect(page).toHaveScreenshot("spec-stage1-dark-desktop.png");
+
+    // Stage 2 Dark & Light snapshots
+    const brief = briefSummary({
+      brief_id: "brief-1",
+      project_id: "proj-1",
+      stage2_substate: "wait_decision",
+      active_round: 1,
+    });
+    const report = comparisonReport({ brief_id: "brief-1", project_id: "proj-1" });
+    const round = roundResponse({ round: 1, comparison_report: report });
+    const gateCard = attentionCard({
+      card_id: "card-gate-snap",
+      brief_id: "brief-1",
+      project_id: "proj-1",
+      kind: "stage2_spec_gate",
+    });
+
+    await MockHub.install(page, {
+      projects: [project],
+      briefs: [brief],
+      rounds: { "brief-1": round },
+      cards: [gateCard],
+    });
+    await page.goto("/");
+    await page.getByRole("button", { name: "Spec Studio" }).click();
+    await expect(page.getByTestId("stage2-state")).toHaveText("Round 1 · Waiting for your decision");
+    await expect(page).toHaveScreenshot("spec-stage2-dark-desktop.png");
+
+    await page.getByTestId("workbench-sidebar").getByRole("button", { name: "Light" }).click();
+    await expect(page.locator('meta[name="color-scheme"]')).toHaveAttribute("content", "light");
+    await expect(page).toHaveScreenshot("spec-stage2-light-desktop.png");
+  });
 });

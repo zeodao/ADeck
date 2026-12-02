@@ -2,50 +2,32 @@
  * The Discuss & Spec Studio: Stage 1 brief authoring against the repository baseline, and Stage 2's
  * conclusion-first review of the dual-proposal `ComparisonReport`.
  *
- * `docs/specs/m5-panel-web.md` §Solution §3 splits the view in two, and so does this file:
- *
- * * **Stage 1** renders the project's pre-synced `RepoBaselineFacts` — the module topology as a
- *   pickable tree, the detected tech stack, and the standard build/test commands — so the Commander
- *   scopes a `RequirementBrief` against what the repository actually contains. `Fast-Track` is one
- *   toggle on the same form. Freezing posts `POST /api/v1/projects/{project_id}/briefs` and the view
- *   moves to Stage 2 for the brief the Hub just accepted.
- * * **Stage 2** is read top-down in one screen: the reality-check stat bar, the synthesized proposal,
- *   what was adopted from the external proposal, what was rejected *with* its `<REPO_ROOT>/…`
- *   evidence, the mandatory `open_questions` selectors, and the editable `TicketDAGDraft` — with the
- *   two raw proposals available, side by side, only when asked for. The spec's Problem Statement §2
- *   is the reason: two long proposals flat on the first screen is what makes a Commander stop
- *   reading and start blind-approving.
- *
- * # Where the state comes from
- *
- * The Hub is the authority on every fact this view shows, so nothing is guessed here:
- * `state.projectsById` carries the baseline, `state.briefsById` the sub-state and active round,
- * `state.roundsByBriefId` the round's `ComparisonReport`, and `state.attentionCardsById` the open
- * card a decision is posted to. `stage2_substate_changed` therefore moves the screen with no reload.
- *
- * # What this view will not do
- *
- * No source code is rendered — even the rejected ideas show a `<REPO_ROOT>`-normalized path and line,
- * never the lines themselves (`docs/specs/m5-panel-web.md` §"Zero Source Code Guarantee in UI").
- *
- * # Decisions this view posts
- *
- * `panel-hub` owns exactly one decision route (`POST /api/v1/attention-inbox/{card_id}/resolve`) and
- * routes the body's `chosen_option_id` to the state machine that owns it
- * (`crates/panel-hub/src/web_api.rs::resolve_route`). `Approve & Freeze Spec` therefore carries the
- * Commander's edited `TicketDAGDraft` and the `open_questions` answers in the same body, which is
- * what ticket M5-T3's fourth criterion asks for.
+ * @see docs/specs/m5-panel-web.md §Solution §3
+ * @see docs/specs/panel-web-ui-redesign.md §6.3
  */
+import "../i18n";
+import type { TFunction } from "i18next";
+import {
+  CheckCircle2,
+  Cpu,
+  FileCode2,
+  FolderTree,
+  Loader2,
+  Lock,
+  RotateCcw,
+  Send,
+  Terminal,
+  Zap,
+} from "lucide-react";
 import { useEffect, useState } from "react";
 import type { ReactElement } from "react";
+import { useTranslation } from "react-i18next";
 
 import { buildQuestionAnswers, type PanelClient } from "../api/client";
 import type {
   AttentionCard,
   ComparisonReport,
   ModuleTopologyEntry,
-  OpenQuestion,
-  ProposalBody,
   RealityVerdict,
   RepoBaselineFacts,
   RequirementBrief,
@@ -65,6 +47,16 @@ import {
 } from "../api/hub_rest";
 import type { SseStore } from "../api/sse_store";
 import { selectOpenCards } from "../api/sse_store";
+import {
+  AdoptedRejectedColumns,
+  type DagText,
+  OpenQuestionPicker,
+  ProposalView,
+  RawProposalsPanel,
+  RealityCheckBar,
+  TicketDagEditor,
+} from "../components/spec";
+import { AlertBanner, Badge, Button, Card, StatusDot } from "../components/ui";
 import { messageOf } from "../lib/format";
 import { usePanelState } from "../lib/use_panel_state";
 
@@ -113,6 +105,9 @@ export function stage2SubstateLabel(substate: Stage2SubState): string {
   }
 }
 
+const INPUT_CLASS =
+  "w-full rounded-[8px] border border-border-subtle bg-canvas px-3 py-2 text-sm text-ink placeholder:text-ink-muted focus-visible:border-accent focus-visible:outline-2 focus-visible:outline-accent";
+
 /** The Discuss & Spec Studio. */
 export function SpecStudio({
   client,
@@ -121,9 +116,8 @@ export function SpecStudio({
   briefId = null,
   now = () => Date.now(),
 }: SpecStudioProps): ReactElement {
+  const { t } = useTranslation();
   const state = usePanelState(store);
-  // A brief this session froze, held until the next store snapshot carries it: the Hub publishes no
-  // frame for a brief the Commander just created.
   const [frozen, setFrozen] = useState<BriefSummary | null>(null);
 
   const activeBriefId = frozen?.brief_id ?? briefId;
@@ -135,13 +129,20 @@ export function SpecStudio({
   const project = state.projectsById[projectId] ?? null;
 
   return (
-    <section className="spec-studio" aria-labelledby="spec-studio-title">
-      <h1 id="spec-studio-title">Discuss &amp; Spec Studio</h1>
+    <section className="space-y-5" aria-labelledby="spec-studio-title">
+      <header className="flex items-center gap-2">
+        <FileCode2 className="size-5 text-accent" strokeWidth={1.75} aria-hidden="true" />
+        <h1 id="spec-studio-title" className="text-xl font-semibold tracking-tight text-ink m-0">
+          {t("spec.title")}
+        </h1>
+      </header>
+
       {activeBriefId !== null && summary === null ? (
-        <p data-testid="brief-pending">
-          Waiting for the Hub&apos;s snapshot of brief <code>{activeBriefId}</code>. A brief the Hub
-          has not sent yet is not a new draft: freezing here would mint a second brief.
-        </p>
+        <AlertBanner tone="info" liveRole="status" data-testid="brief-pending">
+          {t("spec.briefPendingPrefix")}{" "}
+          <code className="font-mono-tabular text-xs">{activeBriefId}</code>.{" "}
+          {t("spec.briefPendingSuffix")}
+        </AlertBanner>
       ) : summary === null || activeBriefId === null ? (
         <StageOneDraft
           client={client}
@@ -166,7 +167,7 @@ export function SpecStudio({
 // Stage 1
 // ---------------------------------------------------------------------------
 
-/** Stage 1: scope a `RequirementBrief` against the project's `RepoBaselineFacts`. */
+/** Stage 1: two-column `RepoBaselineFacts` (left) + `RequirementBrief` form (right). */
 function StageOneDraft({
   client,
   projectId,
@@ -180,6 +181,7 @@ function StageOneDraft({
   now: () => number;
   onFrozen: (brief: BriefSummary) => void;
 }): ReactElement {
+  const { t } = useTranslation();
   const [title, setTitle] = useState("");
   const [goal, setGoal] = useState("");
   const [constraints, setConstraints] = useState("");
@@ -222,92 +224,212 @@ function StageOneDraft({
   }
 
   return (
-    <section className="stage1" aria-labelledby="stage1-title">
-      <h2 id="stage1-title">Stage 1 · Requirement brief</h2>
+    <section className="space-y-4" aria-labelledby="stage1-title">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h2 id="stage1-title" className="text-base font-semibold text-ink m-0">
+          {t("spec.stage1.title")}
+        </h2>
+        {facts !== null && (
+          <Badge tone="neutral" mono>
+            HEAD {facts.head_commit_sha.slice(0, 7)}
+          </Badge>
+        )}
+      </div>
+
       {facts === null ? (
-        <p>Waiting for this project&apos;s baseline scan from the Worker…</p>
+        <Card className="py-8 text-center space-y-2">
+          <Loader2
+            className="mx-auto size-5 text-accent motion-safe:animate-spin"
+            strokeWidth={1.75}
+            aria-hidden="true"
+          />
+          <p className="text-sm text-ink-secondary m-0">{t("spec.stage1.waitingBaseline")}</p>
+        </Card>
       ) : (
-        <>
-          <h3>Modules</h3>
-          <p>Pick the modules this requirement may touch; they become the brief&apos;s scope.</p>
-          <ul className="module-tree" aria-label="Module topology">
-            {facts.module_topology.map((module) => (
-              <li key={module.path}>
-                <ModulePicker
-                  module={module}
-                  picked={targetModules.includes(module.path)}
-                  onToggle={toggleModule}
-                />
-              </li>
-            ))}
-          </ul>
+        <div className="grid grid-cols-1 gap-5 lg:grid-cols-12 items-start">
+          {/* Left column: RepoBaselineFacts */}
+          <div className="space-y-4 lg:col-span-5">
+            <Card className="space-y-4">
+              <div className="space-y-1.5">
+                <div className="flex items-center gap-2">
+                  <FolderTree className="size-4 text-accent" strokeWidth={1.75} aria-hidden="true" />
+                  <h3 className="text-sm font-semibold text-ink m-0">
+                    {t("spec.stage1.modulesHeading")}
+                  </h3>
+                </div>
+                <p className="text-xs text-ink-secondary m-0">{t("spec.stage1.modulesHint")}</p>
+              </div>
 
-          <h3>Tech stack</h3>
-          <ul aria-label="Tech stack">
-            {facts.tech_stack.map((entry) => (
-              <li key={entry}>{entry}</li>
-            ))}
-          </ul>
+              <ul
+                className="module-tree space-y-2 m-0 p-0 list-none"
+                aria-label="Module topology"
+              >
+                {facts.module_topology.map((module) => (
+                  <li key={module.path}>
+                    <ModulePicker
+                      module={module}
+                      picked={targetModules.includes(module.path)}
+                      onToggle={toggleModule}
+                    />
+                  </li>
+                ))}
+              </ul>
 
-          <h3>Standard build &amp; test commands</h3>
-          <ul aria-label="Baseline commands">
-            {facts.build_and_test_cmds.map((command) => (
-              <li key={command}>
-                <code>{command}</code>
-              </li>
-            ))}
-          </ul>
+              <div className="space-y-2 border-t border-border-subtle pt-3">
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-ink-secondary">
+                  <Cpu className="size-3.5 text-accent" strokeWidth={1.75} aria-hidden="true" />
+                  <h3 className="text-xs font-semibold text-ink-secondary m-0">
+                    {t("spec.stage1.techStackHeading")}
+                  </h3>
+                </div>
+                <ul className="flex flex-wrap gap-1.5 m-0 p-0 list-none" aria-label="Tech stack">
+                  {facts.tech_stack.map((entry) => (
+                    <li key={entry}>
+                      <Badge tone="neutral">{entry}</Badge>
+                    </li>
+                  ))}
+                </ul>
+              </div>
 
-          <form
-            className="brief-draft"
-            onSubmit={(event) => {
-              event.preventDefault();
-              void freeze();
-            }}
-          >
-            <h3>Brief</h3>
-            <label htmlFor="brief-title">Title</label>
-            <input
-              id="brief-title"
-              name="brief-title"
-              value={title}
-              onChange={(event) => setTitle(event.target.value)}
-            />
-            <label htmlFor="brief-goal">Goal</label>
-            <textarea
-              id="brief-goal"
-              name="brief-goal"
-              value={goal}
-              onChange={(event) => setGoal(event.target.value)}
-            />
-            <label htmlFor="brief-constraints">Constraints (one per line)</label>
-            <textarea
-              id="brief-constraints"
-              name="brief-constraints"
-              value={constraints}
-              onChange={(event) => setConstraints(event.target.value)}
-            />
-            <label htmlFor="brief-fast-track">
-              <input
-                id="brief-fast-track"
-                name="brief-fast-track"
-                type="checkbox"
-                checked={fastTrack}
-                onChange={(event) => setFastTrack(event.target.checked)}
-              />
-              Fast-Track
-            </label>
-            <p className="hint">
-              Fast-Track skips the external proposal and builds a single-proposal comparison report
-              directly from the repository exploration.
-            </p>
-            <button type="submit" disabled={freezing || title.trim() === "" || goal.trim() === ""}>
-              {freezing ? "Freezing…" : "Freeze brief & start Stage 2"}
-            </button>
-          </form>
+              <div className="space-y-2 border-t border-border-subtle pt-3">
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-ink-secondary">
+                  <Terminal className="size-3.5 text-accent" strokeWidth={1.75} aria-hidden="true" />
+                  <h3 className="text-xs font-semibold text-ink-secondary m-0">
+                    {t("spec.stage1.commandsHeading")}
+                  </h3>
+                </div>
+                <ul
+                  className="space-y-1.5 m-0 p-0 list-none"
+                  aria-label={t("spec.stage1.commandsAria")}
+                >
+                  {facts.build_and_test_cmds.map((command) => (
+                    <li key={command}>
+                      <code className="font-mono-tabular block rounded-[8px] border border-border-subtle bg-subtle px-2.5 py-1.5 text-xs text-ink">
+                        {command}
+                      </code>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            </Card>
+          </div>
 
-          {error !== null && <p role="alert">{error}</p>}
-        </>
+          {/* Right column: RequirementBrief Form */}
+          <div className="lg:col-span-7">
+            <Card>
+              <form
+                className="brief-draft space-y-4"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  void freeze();
+                }}
+              >
+                <h3 className="text-base font-semibold text-ink m-0">
+                  {t("spec.stage1.briefHeading")}
+                </h3>
+
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="brief-title"
+                    className="block text-xs font-medium text-ink-secondary"
+                  >
+                    {t("spec.stage1.titleLabel")}
+                  </label>
+                  <input
+                    id="brief-title"
+                    name="brief-title"
+                    placeholder={t("spec.stage1.titlePlaceholder")}
+                    value={title}
+                    onChange={(event) => setTitle(event.target.value)}
+                    className={`${INPUT_CLASS} h-9`}
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="brief-goal"
+                    className="block text-xs font-medium text-ink-secondary"
+                  >
+                    {t("spec.stage1.goalLabel")}
+                  </label>
+                  <textarea
+                    id="brief-goal"
+                    name="brief-goal"
+                    rows={4}
+                    placeholder={t("spec.stage1.goalPlaceholder")}
+                    value={goal}
+                    onChange={(event) => setGoal(event.target.value)}
+                    className={INPUT_CLASS}
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="brief-constraints"
+                    className="block text-xs font-medium text-ink-secondary"
+                  >
+                    {t("spec.stage1.constraintsLabel")}
+                  </label>
+                  <textarea
+                    id="brief-constraints"
+                    name="brief-constraints"
+                    rows={3}
+                    placeholder={t("spec.stage1.constraintsPlaceholder")}
+                    value={constraints}
+                    onChange={(event) => setConstraints(event.target.value)}
+                    className={`${INPUT_CLASS} font-mono-tabular text-xs`}
+                  />
+                </div>
+
+                <div
+                  className={`rounded-[10px] border p-3.5 transition-colors ${
+                    fastTrack
+                      ? "border-accent-border bg-accent-soft"
+                      : "border-border-subtle bg-subtle/60"
+                  }`}
+                >
+                  <label
+                    htmlFor="brief-fast-track"
+                    className="flex items-center gap-2.5 cursor-pointer text-sm font-semibold text-ink"
+                  >
+                    <input
+                      id="brief-fast-track"
+                      name="brief-fast-track"
+                      type="checkbox"
+                      checked={fastTrack}
+                      onChange={(event) => setFastTrack(event.target.checked)}
+                      className="size-4 accent-accent"
+                    />
+                    <Zap className="size-4 text-accent" strokeWidth={1.75} aria-hidden="true" />
+                    <span>{t("spec.stage1.fastTrackLabel")}</span>
+                  </label>
+                  <p className="mt-1.5 pl-6 text-xs text-ink-secondary m-0 leading-relaxed">
+                    {t("spec.stage1.fastTrackHint")}
+                  </p>
+                </div>
+
+                <div className="flex items-center justify-end pt-1">
+                  <Button
+                    type="submit"
+                    variant="primary"
+                    disabled={freezing || title.trim() === "" || goal.trim() === ""}
+                  >
+                    <Lock className="size-4" strokeWidth={1.75} aria-hidden="true" />
+                    <span>
+                      {freezing ? t("spec.stage1.freezing") : t("spec.stage1.freezeButton")}
+                    </span>
+                  </Button>
+                </div>
+              </form>
+
+              {error !== null && (
+                <div className="mt-3">
+                  <AlertBanner tone="danger">{error}</AlertBanner>
+                </div>
+              )}
+            </Card>
+          </div>
+        </div>
       )}
     </section>
   );
@@ -323,16 +445,33 @@ function ModulePicker({
   picked: boolean;
   onToggle: (path: string) => void;
 }): ReactElement {
+  const { t } = useTranslation();
+
   return (
-    <label>
-      <input type="checkbox" checked={picked} onChange={() => onToggle(module.path)} />
-      <code>{module.path}</code> — {module.summary}
-      {module.depends_on.length > 0 && (
-        <span className="depends">
-          {" "}
-          (depends on {module.depends_on.join(", ")})
+    <label
+      className={`flex items-start gap-2.5 rounded-[8px] border p-2.5 text-xs cursor-pointer transition-colors ${
+        picked
+          ? "border-accent-border bg-accent-soft"
+          : "border-border-subtle bg-subtle/60 hover:border-border-strong"
+      }`}
+    >
+      <input
+        type="checkbox"
+        checked={picked}
+        onChange={() => onToggle(module.path)}
+        className="mt-0.5 size-4 shrink-0 accent-accent"
+      />
+      <span className="min-w-0 flex-1 space-y-1">
+        <span className="block text-ink leading-snug">
+          <code className="font-mono-tabular font-semibold text-ink">{module.path}</code> —{" "}
+          <span className="text-ink-secondary">{module.summary}</span>
         </span>
-      )}
+        {module.depends_on.length > 0 && (
+          <span className="depends block text-[11px] text-ink-muted font-mono-tabular">
+            {t("spec.stage1.moduleDependsOn", { deps: module.depends_on.join(", ") })}
+          </span>
+        )}
+      </span>
     </label>
   );
 }
@@ -347,15 +486,6 @@ interface StageTwoTransition {
   substate: Stage2SubState;
 }
 
-/**
- * The raw text of a ticket's two editable fields.
- *
- * The text is held verbatim rather than re-derived from the parsed array on every keystroke: a
- * trailing empty line the Commander is still typing must not be swallowed, and `splitLines` would do
- * exactly that.
- */
-type DagText = Record<string, { verify_cmds: string; owned_paths: string }>;
-
 /** Stage 2, in progress or awaiting the Commander's decision. */
 function StageTwoReview({
   client,
@@ -368,12 +498,11 @@ function StageTwoReview({
   round: RoundResponse | null;
   cards: AttentionCard[];
 }): ReactElement {
+  const { t } = useTranslation();
   const [pending, setPending] = useState<StageTwoTransition | null>(null);
   const hubSubstate = brief.stage2_substate;
   const hubRound = brief.active_round;
 
-  // The Hub is the authority: the moment its own record moves (over SSE, or on the next snapshot),
-  // the local expectation is dropped and the Hub's sub-state is what the screen reads.
   useEffect(() => {
     setPending(null);
   }, [hubSubstate, hubRound]);
@@ -383,13 +512,48 @@ function StageTwoReview({
   const report = round?.comparison_report ?? null;
   const gate = cards.find((card) => card.kind === "stage2_spec_gate") ?? null;
   const recovery = cards.find((card) => card.kind === "degraded_recovery") ?? null;
+  const isRunning =
+    substate === "worker_exploring" ||
+    substate === "mcp_solving" ||
+    substate === "worker_comparing";
+  const substateText = t(`spec.stage2.substate.${substate}`);
 
   return (
-    <section className="stage2" aria-labelledby="stage2-title">
-      <h2 id="stage2-title">Stage 2 · Proposal review</h2>
-      <p data-testid="stage2-state">
-        Round {activeRound} · {stage2SubstateLabel(substate)}
-      </p>
+    <section className="space-y-5" aria-labelledby="stage2-title">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h2 id="stage2-title" className="text-base font-semibold text-ink m-0">
+          {t("spec.stage2.title")}
+        </h2>
+        <div
+          data-testid="stage2-state"
+          className={`inline-flex items-center gap-2 rounded-full border px-3 py-1 text-xs font-medium ${
+            substate === "failed_degraded"
+              ? "border-danger-border bg-danger-bg text-danger"
+              : substate === "spec_frozen"
+                ? "border-success-border bg-success-bg text-success"
+                : substate === "wait_decision"
+                  ? "border-accent-border bg-accent-soft text-ink"
+                  : "border-info-border bg-info-bg text-ink"
+          }`}
+        >
+          <StatusDot
+            tone={
+              substate === "failed_degraded"
+                ? "danger"
+                : substate === "spec_frozen"
+                  ? "success"
+                  : substate === "wait_decision"
+                    ? "warning"
+                    : "info"
+            }
+            pulse={isRunning}
+          />
+          <span className="font-mono-tabular">
+            {t("spec.stage2.roundPrefix", { round: activeRound })} · {substateText}
+          </span>
+        </div>
+      </div>
+
       {substate === "failed_degraded" ? (
         <DegradedRecovery client={client} round={activeRound} card={recovery} onDecided={setPending} />
       ) : (substate === "worker_exploring" || substate === "worker_comparing") &&
@@ -409,18 +573,29 @@ function StageTwoReview({
           onDecided={setPending}
         />
       ) : substate === "spec_frozen" ? (
-        <p className="hint">The spec is frozen; the ticket DAG is dispatching.</p>
+        <AlertBanner tone="success" liveRole="status">
+          {t("spec.stage2.frozenNotice")}
+        </AlertBanner>
       ) : (
-        <p className="hint">
-          Round {activeRound} is running: {stage2SubstateLabel(substate).toLowerCase()}. The proposals
-          appear here the moment the Hub has a comparison report.
-        </p>
+        <Card className="py-8 text-center space-y-2">
+          <Loader2
+            className="mx-auto size-5 text-info motion-safe:animate-spin"
+            strokeWidth={1.75}
+            aria-hidden="true"
+          />
+          <p className="text-sm text-ink-secondary m-0">
+            {t("spec.stage2.runningNotice", {
+              round: activeRound,
+              substate: substateText.toLowerCase(),
+            })}
+          </p>
+        </Card>
       )}
     </section>
   );
 }
 
-/** The conclusion-first review of one `ComparisonReport`. */
+/** The conclusion-first review of one `ComparisonReport` with Sticky Decision Bar. */
 function ReportPanel({
   client,
   report,
@@ -434,7 +609,7 @@ function ReportPanel({
   gate: AttentionCard | null;
   onDecided: (transition: StageTwoTransition) => void;
 }): ReactElement {
-  const [open, setOpen] = useState(false);
+  const { t } = useTranslation();
   const [answers, setAnswers] = useState<Record<string, string>>({});
   const [dagText, setDagText] = useState<DagText>(() => dagToText(report.execution_plan));
   const [feedback, setFeedback] = useState("");
@@ -442,7 +617,6 @@ function ReportPanel({
   const [error, setError] = useState<string | null>(null);
   const counts = realityCheckCounts(report);
 
-  // A different report is a different round: nothing the Commander typed for the old one carries over.
   useEffect(() => {
     setAnswers({});
     setDagText(dagToText(report.execution_plan));
@@ -450,15 +624,15 @@ function ReportPanel({
   }, [report]);
 
   const draft = textToDag(report.execution_plan, dagText);
-  const problems = validateTicketDag(draft);
+  const problems = validateTicketDagWithT(draft, t);
   const unansweredMandatory = report.open_questions.filter(
     (question) => question.mandatory && answers[question.question_id] === undefined,
   );
   const blocker =
     gate === null
-      ? "This round has no open spec-gate card to resolve."
+      ? t("spec.stage2.gate.noOpenCard")
       : unansweredMandatory.length > 0
-        ? `Answer ${unansweredMandatory.length} open question${unansweredMandatory.length === 1 ? "" : "s"} to freeze the spec.`
+        ? t("spec.stage2.gate.unanswered", { count: unansweredMandatory.length })
         : (problems[0] ?? null);
   const canApprove = blocker === null;
 
@@ -489,32 +663,17 @@ function ReportPanel({
       gate.options.some((option) => option.option_id === CARD_OPTION_REFINE_MCP_SOLUTION));
 
   return (
-    <div className="report">
+    <div className="space-y-5">
       <RealityCheckBar report={report} counts={counts} />
 
-      <h3>Synthesized proposal</h3>
-      <ProposalView body={report.synthesized_proposal} />
+      <Card className="space-y-3">
+        <h3 className="text-base font-semibold text-ink m-0">
+          {t("spec.stage2.synthesizedHeading")}
+        </h3>
+        <ProposalView body={report.synthesized_proposal} />
+      </Card>
 
-      <h3>Adopted from MCP</h3>
-      <ul className="adopted">
-        {report.adopted_from_mcp.map((idea) => (
-          <li key={idea.idea}>
-            <strong>{idea.idea}</strong>
-            <p>{idea.rationale}</p>
-          </li>
-        ))}
-      </ul>
-
-      <h3>Rejected from MCP</h3>
-      <ul className="rejected">
-        {report.rejected_from_mcp.map((idea) => (
-          <li key={idea.idea}>
-            <strong>{idea.idea}</strong>
-            <p>{idea.reason}</p>
-            <code>{idea.code_reference}</code>
-          </li>
-        ))}
-      </ul>
+      <AdoptedRejectedColumns report={report} />
 
       <OpenQuestionPicker
         questions={report.open_questions}
@@ -526,90 +685,103 @@ function ReportPanel({
 
       <TicketDagEditor draft={draft} text={dagText} onChange={setDagText} />
 
-      <h3>Raw proposals</h3>
-      <button
-        type="button"
-        aria-expanded={open}
-        aria-controls="raw-proposals"
-        onClick={() => setOpen((expanded) => !expanded)}
+      <RawProposalsPanel report={report} />
+
+      {/* Sticky Decision Bar */}
+      <div
+        data-testid="sticky-decision-bar"
+        className="sticky bottom-[calc(58px+env(safe-area-inset-bottom))] md:bottom-3 z-20 rounded-[12px] border border-border-strong bg-panel/95 p-3 shadow-[var(--shadow-elevated)] backdrop-blur-md space-y-2.5"
       >
-        {open ? "Hide raw proposals" : "Show raw proposals"}
-      </button>
-      {open && (
-        <div id="raw-proposals" className="raw-proposals" role="region" aria-label="Raw proposals">
-          <section aria-label="Worker proposal">
-            <h4>WorkerProposal</h4>
-            <ProposalView body={report.worker_proposal} />
-          </section>
-          <section aria-label="MCP proposal">
-            <h4>McpProposal</h4>
-            {report.mcp_proposal === null || report.mcp_proposal === undefined ? (
-              <p>No external proposal was kept for this round (a degraded or fast-track round).</p>
+        <div className="flex flex-col gap-2 lg:flex-row lg:items-center lg:justify-between">
+          <div className="space-y-0.5">
+            <h3 className="text-sm font-semibold text-ink m-0">
+              {t("spec.stage2.decision.heading")}
+            </h3>
+            {blocker !== null ? (
+              <p className="text-xs font-medium text-warning m-0" data-testid="approve-gate">
+                {blocker}
+              </p>
             ) : (
-              <ProposalView body={report.mcp_proposal} />
+              <p className="inline-flex items-center gap-1.5 text-xs font-medium text-success m-0">
+                <CheckCircle2 className="size-3.5" strokeWidth={2} aria-hidden="true" />
+                <span>{t("spec.stage2.decision.readyGate")}</span>
+              </p>
             )}
-          </section>
-          {report.mcp_steelman_strengths.length > 0 && (
-            <section aria-label="MCP steelman strengths">
-              <h4>Why the external proposal was worth reading</h4>
-              <ul>
-                {report.mcp_steelman_strengths.map((strength) => (
-                  <li key={strength}>{strength}</li>
-                ))}
-              </ul>
-            </section>
-          )}
+          </div>
+
+          <Button
+            variant="primary"
+            onClick={() => void approve()}
+            disabled={!canApprove || busy !== null}
+          >
+            <Lock className="size-4" strokeWidth={1.75} aria-hidden="true" />
+            <span>
+              {busy === CARD_OPTION_APPROVE_AND_FREEZE
+                ? t("spec.stage2.decision.freezing")
+                : t("spec.stage2.decision.approveButton")}
+            </span>
+          </Button>
         </div>
-      )}
 
-      <h3>Decision</h3>
-      <button type="button" onClick={() => void approve()} disabled={!canApprove || busy !== null}>
-        {busy === CARD_OPTION_APPROVE_AND_FREEZE ? "Freezing…" : "Approve & Freeze Spec"}
-      </button>
-      {blocker !== null && (
-        <p className="gate" data-testid="approve-gate">
-          {blocker}
-        </p>
-      )}
+        <div className="border-t border-border-subtle pt-2.5 space-y-1.5">
+          <div className="flex flex-col gap-2 lg:flex-row lg:items-end">
+            <div className="flex-1 space-y-1">
+              <label
+                htmlFor="stage2-feedback"
+                className="block text-[11px] font-medium text-ink-secondary"
+              >
+                {t("spec.stage2.decision.feedbackLabel")}
+              </label>
+              <textarea
+                id="stage2-feedback"
+                name="stage2-feedback"
+                rows={1}
+                placeholder={t("spec.stage2.decision.feedbackPlaceholder")}
+                value={feedback}
+                onChange={(event) => setFeedback(event.target.value)}
+                className={`${INPUT_CLASS} min-h-[36px] py-1.5 resize-y`}
+              />
+            </div>
 
-      <h4>Send the round back</h4>
-      <label htmlFor="stage2-feedback">Feedback for the next round</label>
-      <textarea
-        id="stage2-feedback"
-        name="stage2-feedback"
-        value={feedback}
-        onChange={(event) => setFeedback(event.target.value)}
-      />
-      <button
-        type="button"
-        disabled={cannotDecide || feedback.trim() === ""}
-        onClick={() =>
-          void decide(
-            CARD_OPTION_REJECT_AND_RE_EXPLORE,
-            { note: feedback.trim() },
-            { round: round + 1, substate: "worker_exploring" },
-          )
-        }
-      >
-        Reject & Re-Explore (Round + 1)
-      </button>
-      {canRefineMcp && (
-        <button
-          type="button"
-          disabled={cannotDecide || feedback.trim() === ""}
-          onClick={() =>
-            void decide(
-              CARD_OPTION_REFINE_MCP_SOLUTION,
-              { note: feedback.trim() },
-              { round: round + 1, substate: "mcp_solving" },
-            )
-          }
-        >
-          Refine MCP Solution (Round + 1)
-        </button>
-      )}
-      {error !== null && <p role="alert">{error}</p>}
+            <div className="flex flex-wrap gap-2">
+              <Button
+                variant="secondary"
+                size="sm"
+                disabled={cannotDecide || feedback.trim() === ""}
+                onClick={() =>
+                  void decide(
+                    CARD_OPTION_REJECT_AND_RE_EXPLORE,
+                    { note: feedback.trim() },
+                    { round: round + 1, substate: "worker_exploring" },
+                  )
+                }
+              >
+                <RotateCcw className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+                <span>{t("spec.stage2.decision.rejectButton")}</span>
+              </Button>
+              {canRefineMcp && (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  disabled={cannotDecide || feedback.trim() === ""}
+                  onClick={() =>
+                    void decide(
+                      CARD_OPTION_REFINE_MCP_SOLUTION,
+                      { note: feedback.trim() },
+                      { round: round + 1, substate: "mcp_solving" },
+                    )
+                  }
+                >
+                  <Send className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+                  <span>{t("spec.stage2.decision.refineButton")}</span>
+                </Button>
+              )}
+            </div>
+          </div>
+        </div>
 
+        {error !== null && <AlertBanner tone="danger">{error}</AlertBanner>}
+      </div>
     </div>
   );
 
@@ -625,13 +797,7 @@ function ReportPanel({
   }
 }
 
-/**
- * The `FailedDegraded` recovery banner.
- *
- * The round cannot move on its own here, so the two legal moves are one click each: re-submit the
- * round to `solution-mcp` (`retry_mcp`), or abandon the blind proposal and let the Worker compare its
- * own proposal alone (`degrade_to_single_proposal`).
- */
+/** The `FailedDegraded` recovery banner. */
 function DegradedRecovery({
   client,
   round,
@@ -643,6 +809,7 @@ function DegradedRecovery({
   card: AttentionCard | null;
   onDecided: (transition: StageTwoTransition) => void;
 }): ReactElement {
+  const { t } = useTranslation();
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -661,39 +828,38 @@ function DegradedRecovery({
   }
 
   return (
-    <div className="degraded" role="alert">
-      <h3>Degraded recovery</h3>
-      <p>
-        {card?.question ??
-          "The external solution-mcp proposal is unavailable for this round, and its recovery card has not reached the console yet."}
-      </p>
-      <button
-        type="button"
-        disabled={card === null || busy !== null}
-        onClick={() => void recover(CARD_OPTION_RETRY_MCP, "mcp_solving")}
-      >
-        {busy === CARD_OPTION_RETRY_MCP ? "Retrying…" : "Retry MCP"}
-      </button>
-      <button
-        type="button"
-        disabled={card === null || busy !== null}
-        onClick={() => void recover(CARD_OPTION_DEGRADE_TO_SINGLE_PROPOSAL, "worker_comparing")}
-      >
-        Degrade to Single Proposal
-      </button>
-      {error !== null && <p role="alert">{error}</p>}
-    </div>
+    <AlertBanner
+      tone="danger"
+      title={<h3 className="text-sm font-semibold text-ink m-0">{t("spec.stage2.degraded.title")}</h3>}
+      className="space-y-3"
+    >
+      <p className="m-0">{card?.question ?? t("spec.stage2.degraded.fallbackQuestion")}</p>
+      <div className="flex flex-wrap gap-2 pt-2">
+        <Button
+          variant="primary"
+          size="sm"
+          disabled={card === null || busy !== null}
+          onClick={() => void recover(CARD_OPTION_RETRY_MCP, "mcp_solving")}
+        >
+          {busy === CARD_OPTION_RETRY_MCP
+            ? t("spec.stage2.degraded.retrying")
+            : t("spec.stage2.degraded.retryMcp")}
+        </Button>
+        <Button
+          variant="secondary"
+          size="sm"
+          disabled={card === null || busy !== null}
+          onClick={() => void recover(CARD_OPTION_DEGRADE_TO_SINGLE_PROPOSAL, "worker_comparing")}
+        >
+          {t("spec.stage2.degraded.degradeSingle")}
+        </Button>
+      </div>
+      {error !== null && <p className="text-xs font-medium text-danger m-0">{error}</p>}
+    </AlertBanner>
   );
 }
 
-/**
- * Recovery banner for a failed Stage 2 Worker session (`worker_exploring` or `worker_comparing`).
- *
- * When a Worker session crashes during exploration or comparison, the Hub keeps `stage2_substate`
- * on the interrupted phase and opens a `degraded_recovery` card offering
- * `CARD_OPTION_RETRY_STAGE2_SESSION`. Rendering it here ensures the Commander sees the failure and
- * can re-dispatch the Stage 2 session rather than staring at a misleading "running" banner.
- */
+/** Recovery banner for a failed Stage 2 Worker session (`worker_exploring` or `worker_comparing`). */
 function Stage2SessionRecovery({
   client,
   round,
@@ -705,6 +871,7 @@ function Stage2SessionRecovery({
   substate: "worker_exploring" | "worker_comparing";
   card: AttentionCard;
 }): ReactElement {
+  const { t } = useTranslation();
   const [busy, setBusy] = useState(false);
   const [retriedCardId, setRetriedCardId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -730,216 +897,42 @@ function Stage2SessionRecovery({
   }
 
   return (
-    <div className="degraded" role="alert" data-testid="stage2-session-recovery">
-      <h3>Stage 2 session recovery</h3>
-      <p>{card.question}</p>
-      <button
-        type="button"
-        disabled={busy || alreadyRetried}
-        onClick={() => void retrySession()}
-      >
-        {busy ? "Retrying…" : (retryOption?.label ?? "Retry Stage 2 Session")}
-      </button>
+    <AlertBanner
+      tone="danger"
+      title={
+        <h3 className="text-sm font-semibold text-ink m-0">
+          {t("spec.stage2.sessionRecovery.title")}
+        </h3>
+      }
+      data-testid="stage2-session-recovery"
+    >
+      <p className="m-0">{card.question}</p>
+      <div className="mt-3 flex flex-wrap items-center gap-2">
+        <Button
+          variant="primary"
+          size="sm"
+          disabled={busy || alreadyRetried}
+          onClick={() => void retrySession()}
+        >
+          {busy
+            ? t("spec.stage2.sessionRecovery.retrying")
+            : (retryOption?.label ?? t("spec.stage2.sessionRecovery.retryButton"))}
+        </Button>
+      </div>
       {alreadyRetried && (
-        <p role="status" data-testid="stage2-retry-status">
-          Retry dispatched for Round {round} ({stage2SubstateLabel(substate).toLowerCase()}) —
-          waiting for the Worker to resume.
+        <p
+          role="status"
+          className="mt-2 text-xs font-medium text-success m-0"
+          data-testid="stage2-retry-status"
+        >
+          {t("spec.stage2.sessionRecovery.dispatched", {
+            round,
+            substate: t(`spec.stage2.substate.${substate}`).toLowerCase(),
+          })}
         </p>
       )}
-      {error !== null && <p role="alert">{error}</p>}
-    </div>
-  );
-}
-
-/** The reality-check stat bar: the first thing a Commander reads. */
-function RealityCheckBar({
-  report,
-  counts,
-}: {
-  report: ComparisonReport;
-  counts: Record<RealityVerdict, number>;
-}): ReactElement {
-  return (
-    <ul className="stats" aria-label="Reality check summary">
-      <li data-testid="stat-verified">
-        Verified <strong>{counts.verified}</strong>
-      </li>
-      <li data-testid="stat-conflict">
-        Conflict <strong>{counts.conflict}</strong>
-      </li>
-      <li data-testid="stat-infeasible">
-        Infeasible <strong>{counts.infeasible}</strong>
-      </li>
-      {counts.missing_dep > 0 && (
-        <li data-testid="stat-missing-dep">
-          Missing dep <strong>{counts.missing_dep}</strong>
-        </li>
-      )}
-      <li data-testid="stat-adopted">
-        Adopted from MCP <strong>{report.adopted_from_mcp.length}</strong>
-      </li>
-      <li data-testid="stat-open-questions">
-        Open questions <strong>{report.open_questions.length}</strong>
-      </li>
-    </ul>
-  );
-}
-
-/** One proposal, rendered the same way wherever it appears. */
-function ProposalView({ body }: { body: ProposalBody }): ReactElement {
-  return (
-    <div className="proposal">
-      <p>{body.understanding}</p>
-      <p>{body.interface_and_data_flow}</p>
-      <p>{body.ux_or_interaction_design}</p>
-      <h5>Architecture changes</h5>
-      <ul>
-        {body.architecture_changes.map((change) => (
-          <li key={change}>{change}</li>
-        ))}
-      </ul>
-      <h5>Assumptions</h5>
-      <ul>
-        {body.assumptions.map((assumption) => (
-          <li key={assumption.statement}>
-            {assumption.statement} <em>({assumption.provenance})</em>
-          </li>
-        ))}
-      </ul>
-      <h5>Risks and mitigations</h5>
-      <ul>
-        {body.risks_and_mitigations.map((entry) => (
-          <li key={entry.risk}>
-            {entry.risk} — {entry.mitigation}
-          </li>
-        ))}
-      </ul>
-      <p>
-        Estimated scope: {body.estimated_scope.complexity} ·{" "}
-        {body.estimated_scope.estimated_ticket_count} ticket(s) ·{" "}
-        {body.estimated_scope.modules_touched.join(", ")}
-      </p>
-    </div>
-  );
-}
-
-/**
- * The `open_questions` selectors.
- *
- * Every question is a single-choice decision; `mandatory` marks the ones the Hub refuses a frozen
- * spec without. Only mandatory questions gate `Approve & Freeze Spec`; optional questions may be
- * left unanswered or answered and included in the freeze payload.
- */
-function OpenQuestionPicker({
-  questions,
-  answers,
-  onAnswer,
-}: {
-  questions: OpenQuestion[];
-  answers: Record<string, string>;
-  onAnswer: (questionId: string, answer: string) => void;
-}): ReactElement | null {
-  if (questions.length === 0) return null;
-  const hasMandatory = questions.some((question) => question.mandatory);
-  const hasOptional = questions.some((question) => !question.mandatory);
-  return (
-    <>
-      <h3>Open questions</h3>
-      <p className="hint">
-        {hasMandatory && hasOptional
-          ? "Answer every required question to freeze the spec; optional questions may be left unanswered or selected now."
-          : hasMandatory
-            ? "Answer every required question to freeze the spec."
-            : "All open questions below are optional; select any preferences or freeze the spec directly."}
-      </p>
-      {questions.map((question) => (
-        <fieldset className="question" key={question.question_id}>
-          <legend>
-            {question.question}
-            {question.mandatory ? (
-              <span className="mandatory"> (required)</span>
-            ) : (
-              <span className="optional"> (optional)</span>
-            )}
-          </legend>
-          {question.options.map((option) => (
-            <label key={option}>
-              <input
-                type="radio"
-                name={question.question_id}
-                value={option}
-                checked={answers[question.question_id] === option}
-                onChange={() => onAnswer(question.question_id, option)}
-              />
-              {option}
-            </label>
-          ))}
-        </fieldset>
-      ))}
-    </>
-  );
-}
-
-/** The `TicketDAGDraft` preview, with `verify_cmds` and `owned_paths` editable in place. */
-function TicketDagEditor({
-  draft,
-  text,
-  onChange,
-}: {
-  draft: TicketDAGDraft;
-  text: DagText;
-  onChange: (next: DagText) => void;
-}): ReactElement {
-  function edit(
-    ticketId: string,
-    field: "verify_cmds" | "owned_paths",
-    value: string,
-  ): void {
-    const current = text[ticketId] ?? { verify_cmds: "", owned_paths: "" };
-    onChange({ ...text, [ticketId]: { ...current, [field]: value } });
-  }
-
-  return (
-    <>
-      <h3>Ticket DAG draft</h3>
-      <p className="hint">One entry per line. Edits travel with the approval, not before it.</p>
-      <table className="ticket-dag">
-        <thead>
-          <tr>
-            <th scope="col">Ticket</th>
-            <th scope="col">Objective</th>
-            <th scope="col">Depends on</th>
-            <th scope="col">Verify commands</th>
-            <th scope="col">Owned paths</th>
-          </tr>
-        </thead>
-        <tbody>
-          {draft.tickets.map((ticket) => (
-            <tr key={ticket.ticket_id}>
-              <th scope="row">{ticket.ticket_id}</th>
-              <td>{ticket.title}</td>
-              <td>{ticket.depends_on.length === 0 ? "—" : ticket.depends_on.join(", ")}</td>
-              <td>
-                <textarea
-                  aria-label={`${ticket.ticket_id} verify_cmds`}
-                  value={text[ticket.ticket_id]?.verify_cmds ?? ""}
-                  onChange={(event) =>
-                    edit(ticket.ticket_id, "verify_cmds", event.target.value)
-                  }
-                />
-              </td>
-              <td>
-                <textarea
-                  aria-label={`${ticket.ticket_id} owned_paths`}
-                  value={text[ticket.ticket_id]?.owned_paths ?? ""}
-                  onChange={(event) => edit(ticket.ticket_id, "owned_paths", event.target.value)}
-                />
-              </td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
-    </>
+      {error !== null && <p className="mt-2 text-xs font-medium text-danger m-0">{error}</p>}
+    </AlertBanner>
   );
 }
 
@@ -956,8 +949,7 @@ function dagToText(draft: TicketDAGDraft): DagText {
 }
 
 /**
- * The draft the Commander has edited: `plan` supplies everything the editor does not touch, and the
- * two text fields supply what it does.
+ * The draft the Commander has edited.
  */
 function textToDag(plan: TicketDAGDraft, text: DagText): TicketDAGDraft {
   return {
@@ -975,13 +967,7 @@ function textToDag(plan: TicketDAGDraft, text: DagText): TicketDAGDraft {
 }
 
 /**
- * The structural defects an in-place edit can introduce, checked before the Hub is asked.
- *
- * These mirror the first checks of `TicketDAGDraft::validate` (`crates/panel-protocol/src/dag.rs`) —
- * duplicates, unknown dependencies, cycles, and a ticket that lost its verification gate or its
- * modification boundary — so the Commander gets the answer while typing instead of after a freeze.
- * The one rule missing here is the concurrent `owned_paths` glob-overlap test: matching globs is the
- * protocol's, and re-implementing it in the console would be a second, drifting authority.
+ * Structural defects an in-place edit can introduce, checked before the Hub is asked.
  */
 export function validateTicketDag(draft: TicketDAGDraft): string[] {
   const problems: string[] = [];
@@ -1009,6 +995,42 @@ export function validateTicketDag(draft: TicketDAGDraft): string[] {
 
   const cycle = findCycle(draft);
   if (cycle !== null) problems.push(`The draft has a dependency cycle: ${cycle}.`);
+  return problems;
+}
+
+function validateTicketDagWithT(draft: TicketDAGDraft, t: TFunction): string[] {
+  const problems: string[] = [];
+  if (draft.tickets.length === 0) return [t("spec.stage2.validation.noTickets")];
+
+  const ids = new Set<string>();
+  for (const ticket of draft.tickets) {
+    if (ids.has(ticket.ticket_id)) {
+      problems.push(t("spec.stage2.validation.duplicateId", { ticketId: ticket.ticket_id }));
+    }
+    ids.add(ticket.ticket_id);
+  }
+
+  for (const ticket of draft.tickets) {
+    for (const dependency of ticket.depends_on) {
+      if (!ids.has(dependency)) {
+        problems.push(
+          t("spec.stage2.validation.unknownDep", {
+            ticketId: ticket.ticket_id,
+            dep: dependency,
+          }),
+        );
+      }
+    }
+    if (ticket.verify_cmds.length === 0 || ticket.verify_cmds.some((cmd) => cmd.trim() === "")) {
+      problems.push(t("spec.stage2.validation.emptyVerify", { ticketId: ticket.ticket_id }));
+    }
+    if (ticket.owned_paths.length === 0 || ticket.owned_paths.some((glob) => glob.trim() === "")) {
+      problems.push(t("spec.stage2.validation.emptyOwned", { ticketId: ticket.ticket_id }));
+    }
+  }
+
+  const cycle = findCycle(draft);
+  if (cycle !== null) problems.push(t("spec.stage2.validation.cycle", { cycle }));
   return problems;
 }
 
@@ -1043,9 +1065,6 @@ function findCycle(draft: TicketDAGDraft): string | null {
 
 /**
  * Count the reality checks by verdict.
- *
- * `RealityVerdict` has a fourth case — `missing_dep` — that the spec's stat bar does not name, so it
- * is counted (nothing is dropped) and rendered only when it is non-zero.
  */
 export function realityCheckCounts(report: ComparisonReport): Record<RealityVerdict, number> {
   const counts: Record<RealityVerdict, number> = {
