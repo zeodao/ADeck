@@ -770,6 +770,27 @@ describe("SpecStudio helpers", () => {
     expect(realityCheckCounts(withMissing)).toMatchObject({ missing_dep: 1, verified: 1 });
   });
 
+  test("omits Refine MCP Solution on fast-track and degraded single-proposal rounds", async () => {
+    await mountStudio({
+      report: comparisonReport({
+        fast_track: true,
+        degraded_single_proposal: true,
+        mcp_proposal: null,
+      }),
+      cards: [
+        gateCard({
+          options: [
+            { option_id: "approve_and_freeze", label: "Approve & Freeze Spec", description: "" },
+            { option_id: "reject_and_re_explore", label: "Reject & Re-Explore", description: "" },
+          ],
+        }),
+      ],
+    });
+
+    expect(screen.getByRole("button", { name: /reject & re-explore/i })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /refine mcp solution/i })).toBeNull();
+  });
+
   test("stage2SubstateLabel names every sub-state the Hub can publish", () => {
     expect(stage2SubstateLabel("worker_exploring")).toBe("Worker exploring");
     expect(stage2SubstateLabel("mcp_solving")).toBe("MCP solving");

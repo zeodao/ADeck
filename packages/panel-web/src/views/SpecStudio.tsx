@@ -481,6 +481,12 @@ function ReportPanel({
   }
 
   const cannotDecide = gate === null || busy !== null;
+  const canRefineMcp =
+    !report.fast_track &&
+    !report.degraded_single_proposal &&
+    report.mcp_proposal != null &&
+    (gate === null ||
+      gate.options.some((option) => option.option_id === CARD_OPTION_REFINE_MCP_SOLUTION));
 
   return (
     <div className="report">
@@ -587,19 +593,21 @@ function ReportPanel({
       >
         Reject & Re-Explore (Round + 1)
       </button>
-      <button
-        type="button"
-        disabled={cannotDecide || feedback.trim() === ""}
-        onClick={() =>
-          void decide(
-            CARD_OPTION_REFINE_MCP_SOLUTION,
-            { note: feedback.trim() },
-            { round: round + 1, substate: "mcp_solving" },
-          )
-        }
-      >
-        Refine MCP Solution (Round + 1)
-      </button>
+      {canRefineMcp && (
+        <button
+          type="button"
+          disabled={cannotDecide || feedback.trim() === ""}
+          onClick={() =>
+            void decide(
+              CARD_OPTION_REFINE_MCP_SOLUTION,
+              { note: feedback.trim() },
+              { round: round + 1, substate: "mcp_solving" },
+            )
+          }
+        >
+          Refine MCP Solution (Round + 1)
+        </button>
+      )}
       {error !== null && <p role="alert">{error}</p>}
 
     </div>

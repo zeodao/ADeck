@@ -13,7 +13,8 @@ COPY Cargo.toml Cargo.lock ./
 COPY crates/ crates/
 COPY schemas/ schemas/
 COPY tests/e2e/Cargo.toml tests/e2e/Cargo.toml
-RUN mkdir -p tests/e2e/src && touch tests/e2e/src/lib.rs && \
+RUN mkdir -p tests/e2e/src/bin && touch tests/e2e/src/lib.rs && \
+    printf 'fn main() {}\n' > tests/e2e/src/bin/scripted_pi.rs && \
     cargo build --release -p solution-mcp --bin solution-mcp
 
 FROM debian:bookworm-slim AS runtime

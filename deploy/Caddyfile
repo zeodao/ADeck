@@ -24,16 +24,6 @@
 		}
 	}
 
-	# Health check & remaining REST API + same-origin SPA assets served by
-	# `panel-hub` (`PANEL_HUB_WEB_DIST`).
-	handle {
-		reverse_proxy panel-hub:8080 {
-			transport http {
-				read_timeout 45s
-			}
-		}
-	}
-
 	# Internal / protected MCP route (restrict to internal callers / VPN CIDR
 	# when exposing beyond the Docker network; `panel-hub` normally reaches
 	# `http://solution-mcp:8787/mcp` directly over the internal compose network).
@@ -43,6 +33,16 @@
 		reverse_proxy solution-mcp:8787 {
 			transport http {
 				read_timeout 240s
+			}
+		}
+	}
+
+	# Health check & remaining REST API + same-origin SPA assets served by
+	# `panel-hub` (`PANEL_HUB_WEB_DIST`).
+	handle {
+		reverse_proxy panel-hub:8080 {
+			transport http {
+				read_timeout 45s
 			}
 		}
 	}

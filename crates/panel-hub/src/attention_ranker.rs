@@ -254,6 +254,16 @@ impl AttentionRanker {
         }
     }
 
+    /// Score one card as of `now_ms` (e.g. before emitting `AttentionCardCreated` over SSE).
+    pub fn score_card(
+        &self,
+        card: AttentionCard,
+        graphs: &BTreeMap<String, TicketGraph>,
+        now_ms: i64,
+    ) -> AttentionCard {
+        self.rescore(card, graphs, now_ms)
+    }
+
     /// One card with its factors, score and Quick Batch group recomputed.
     fn rescore(
         &self,

@@ -590,7 +590,9 @@ impl WorkflowEngine {
                 Ok((reply, transitioned)) => {
                     if let Some(events) = &engine.events {
                         if let Some(card) = reply.card {
-                            events.publish(HubEvent::AttentionCardCreated { card });
+                            let scored = crate::attention_ranker::AttentionRanker::default()
+                                .score_card(card, &std::collections::BTreeMap::new(), now_ms());
+                            events.publish(HubEvent::AttentionCardCreated { card: scored });
                         }
                         if let Some((project_id, to)) = transitioned {
                             events.publish(HubEvent::Stage2SubstateChanged {

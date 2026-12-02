@@ -2214,14 +2214,17 @@ impl WebRuntime {
                     .degrade_on_boot(&brief.brief_id, brief.active_round, reason)
                     .await?
                 {
-                    self.events.publish(HubEvent::AttentionCardCreated { card });
-                    self.events.publish(HubEvent::Stage2SubstateChanged {
-                        brief_id: brief.brief_id,
-                        project_id: brief.project_id,
-                        proposal_round: brief.active_round,
-                        from: Stage2SubState::McpSolving,
-                        to: Stage2SubState::FailedDegraded,
-                    });
+                    self.publish(vec![
+                        HubEvent::AttentionCardCreated { card },
+                        HubEvent::Stage2SubstateChanged {
+                            brief_id: brief.brief_id,
+                            project_id: brief.project_id,
+                            proposal_round: brief.active_round,
+                            from: Stage2SubState::McpSolving,
+                            to: Stage2SubState::FailedDegraded,
+                        },
+                    ])
+                    .await;
                     degraded += 1;
                 }
             }
@@ -2404,7 +2407,7 @@ impl WebRuntime {
                 Ok(())
             }
             other => {
-                self.publish(self.scheduler.apply_event(other).await?);
+                self.publish(self.scheduler.apply_event(other).await?).await;
                 Ok(())
             }
         }
@@ -2791,7 +2794,7 @@ impl WebRuntime {
                 _ => None,
             })
             .collect();
-        self.publish(events);
+        self.publish(events).await;
 
         // A Stage 2 rejection supersedes its gate rather than resolving it, so the reply reports what
         // actually happened to the card instead of what the option was called.
@@ -2890,7 +2893,7 @@ impl WebRuntime {
                 });
             }
             events.extend(recorded.frames);
-            self.publish(events);
+            self.publish(events).await;
         }
 
         Ok(BatchResolveReply {
@@ -3072,14 +3075,14 @@ impl WebRuntime {
         };
 
         let reply = self.engine.apply_event(event).await?;
+        let mut events = Vec::new();
         if let Some(card) = reply.card {
-            self.events.publish(HubEvent::AttentionCardCreated { card });
+            events.push(HubEvent::AttentionCardCreated { card });
         }
         if let Some(brief_id) = brief_id {
-            for frame in self.substate_change(before, brief_id).await? {
-                self.events.publish(frame);
-            }
+            events.extend(self.substate_change(before, brief_id).await?);
         }
+        self.publish(events).await;
         self.engine.spawn_driver(reply.step);
         Ok(())
     }
@@ -3101,9 +3104,29 @@ impl WebRuntime {
         Ok(graphs)
     }
 
-    /// Publish every frame of `events`.
-    fn publish(&self, events: Vec<HubEvent>) {
+    /// Score any newly created cards with [`AttentionRanker`] and publish every frame of `events`.
+    async fn publish(&self, events: Vec<HubEvent>) {
+        let created_cards: Vec<AttentionCard> = events
+            .iter()
+            .filter_map(|event| match event {
+                HubEvent::AttentionCardCreated { card } => Some(card.clone()),
+                _ => None,
+            })
+            .collect();
+        let graphs = if created_cards.is_empty() {
+            BTreeMap::new()
+        } else {
+            self.ticket_graphs(&created_cards).await.unwrap_or_default()
+        };
+        let scored_at_ms = now_ms();
+
         for event in events {
+            let event = match event {
+                HubEvent::AttentionCardCreated { card } => HubEvent::AttentionCardCreated {
+                    card: self.ranker.score_card(card, &graphs, scored_at_ms),
+                },
+                other => other,
+            };
             self.events.publish(event);
         }
     }
@@ -5858,6 +5881,17 @@ mod tests {
                 "every frame carries its payload"
             );
         }
+        let created = frames
+            .iter()
+            .find(|(name, _)| name == "attention_card_created")
+            .expect("a card created frame");
+        assert!(
+            created.1["data"]["card"]["priority_score"]
+                .as_f64()
+                .is_some_and(|score| score > 0.0),
+            "SSE AttentionCardCreated must carry ranked priority_score: {}",
+            created.1
+        );
         let stage2 = frames
             .iter()
             .find(|(name, _)| name == "stage2_substate_changed")
