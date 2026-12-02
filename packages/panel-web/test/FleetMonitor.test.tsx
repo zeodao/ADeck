@@ -411,4 +411,25 @@ describe("FleetMonitor", () => {
 
     expect(screen.getByTestId("session-age-sess-T1")).toHaveTextContent("6 s ago");
   });
+
+  test("Abort Session uses a native <dialog> that focuses Cancel and dismisses on Esc/cancel", async () => {
+    const user = userEvent.setup();
+    const onAbortSession = vi.fn();
+    const { store } = await live(scriptedHub(), [managedHeartbeat]);
+
+    renderMonitor(store, { onAbortSession });
+
+    await user.click(screen.getByRole("button", { name: /abort session/i }));
+    const dialog = screen.getByTestId("abort-confirm-sess-T1");
+    expect(dialog.tagName).toBe("DIALOG");
+    expect(dialog.hasAttribute("open")).toBe(true);
+    expect(dialog.getAttribute("role")).toBeNull();
+    expect(document.activeElement).toBe(within(dialog).getByRole("button", { name: /^cancel$/i }));
+
+    act(() => {
+      dialog.dispatchEvent(new Event("cancel", { cancelable: true }));
+    });
+    expect(screen.queryByTestId("abort-confirm-sess-T1")).toBeNull();
+    expect(onAbortSession).not.toHaveBeenCalled();
+  });
 });

@@ -3,6 +3,19 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
+    <script>
+      try {
+        var s = localStorage.getItem("panel-color-scheme");
+        var meta = document.querySelector('meta[name="color-scheme"]');
+        if (meta) {
+          meta.content = s === "light" || s === "dark" || s === "light dark" ? s : "dark";
+        }
+      } catch (e) {
+        var fallbackMeta = document.querySelector('meta[name="color-scheme"]');
+        if (fallbackMeta) fallbackMeta.content = "dark";
+      }
+    </script>
     <title>Panel Console</title>
   </head>
   <body>

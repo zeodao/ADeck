@@ -1,47 +1,46 @@
 /**
  * The Attention Inbox: the console's landing view.
  *
- * `docs/specs/m5-panel-web.md` §Solution §2 and ticket M5-T2 spell the contract out, and this file
- * is where each clause is *decided*:
- *
- * * **Order is the Hub's, not the view's.** `selectOpenCards` (`api/sse_store.ts`) is the console's
- *   one ranking rule — descending `priority_score`, then the longest wait, then the card id — and it
- *   mirrors `attention_ranker::AttentionRanker::rank`. Re-sorting here would be a second opinion
- *   about ROI, so the view renders that selector's answer as it is; even "open" is the selector's
- *   rule rather than a second filter here.
- * * **Quick Batch membership is the Hub's answer too.** `GET /api/v1/attention-inbox` returns the
- *   groups, because eligibility is a router fact (`web_api::is_batchable`) rather than something the
- *   browser may re-derive from `tier` and `batch_group_id`; the view joins each group to the open
- *   cards it names and renders nothing for a group whose members have all left.
- * * **Quick Batch option selection.** A batch defaults to the group's common recommended option,
- *   while allowing the Commander to switch to any shared option in the group and inspect each
- *   member card's question summary before resolving.
- * * **The leverage badge is the card's own count.** `priority.downstream_blocked_count` is the
- *   `N_downstream` term of the score ([ADR 0005](../../../../docs/adr/0005-attention-score-is-an-additive-weighted-sum.md)),
- *   so the badge the Commander reads is the same number that ranked the card.
- * * **The wait age is computed, not stored.** ADR 0005 makes wait age `now - created_at_ms` and
- *   explicitly not a column, so the view derives it from the card and an injected clock, refreshed
- *   periodically so quiet views stay current.
- * * **Cross-pane inspection.** Brief- and ticket-scoped cards offer an `"Inspect"` button that
- *   jumps straight to `SpecStudio` or `PipelineDagBoard` scoped to that card's project and brief.
- * * **Removal is the store's, and instant.** `applyEvent` deletes a card on
- *   `attention_card_resolved` / `attention_card_superseded`, so a card whose Stage 2 round was
- *   superseded leaves the DOM on the frame, with no reload and no view-side bookkeeping.
- *
- * No domain type is declared here: `AttentionCard`, `AttentionOption` and the rest come from M1's
- * generated declarations through `api/client.ts`.
+ * Ranks open `AttentionCard` items strictly by the Hub's `selectOpenCards` order (descending
+ * `priority_score`), presents a prominent Quick Batch bar for homogeneous `Tier 1` groups, and
+ * highlights the recommended option and downstream unblock leverage on every card.
  *
  * @see docs/specs/m5-panel-web.md §"Implementation Decisions §2. View Component Contracts"
+ * @see docs/specs/panel-web-ui-redesign.md §6.2
  */
-import { useState } from "react";
-import type { ReactElement } from "react";
+import "../i18n";
+import {
+  ArrowUpRight,
+  CheckCircle2,
+  Inbox,
+  Keyboard,
+  Sparkles,
+  Zap,
+} from "lucide-react";
+import { Fragment, useCallback, useEffect, useRef, useState } from "react";
+import type { ReactElement, ReactNode } from "react";
+import { useTranslation } from "react-i18next";
 
 import type { PanelClient } from "../api/client";
 import type { AttentionCard, AttentionKind, AttentionOption } from "../api/client";
 import { CARD_OPTION_ACCEPT_AND_MERGE, CARD_OPTION_ACCEPT_AND_TAG } from "../api/hub_rest";
 import type { PanelState } from "../api/sse_store";
 import { selectOpenCards } from "../api/sse_store";
+import {
+  AlertBanner,
+  Badge,
+  Button,
+  Card,
+  ConfirmDialog,
+  EmptyState,
+  type BadgeTone,
+} from "../components/ui";
 import { formatWaitAge, messageOf } from "../lib/format";
+import {
+  hasModifierKey,
+  prefersReducedMotion,
+  shouldSuppressKeyboardShortcut,
+} from "../lib/keyboard";
 import { useAgeTick } from "../lib/use_age_tick";
 
 /** Detail panes an AttentionCard's "Inspect" action can jump to. */
@@ -125,10 +124,6 @@ const NAMED_RECOMMENDATION = /recommends?\s+`([^`]+)`/i;
 
 /**
  * The option the inbox highlights for `card`.
- *
- * A named recommendation (Stage 3 asks carry the agent's own) wins when it matches an option;
- * otherwise the Hub's option order does, where every card builder writes its affirmative option
- * first. `null` only for a card the protocol should not build — one with no options at all.
  */
 export function recommendedOption(card: AttentionCard): AttentionOption | null {
   const fallback = card.options[0];
@@ -158,9 +153,6 @@ export function sharedBatchOptions(cards: readonly AttentionCard[]): AttentionOp
 
 /**
  * The Hub's Quick Batches, joined to the open cards each one names.
- *
- * A group whose members have all been resolved — or that names cards this snapshot never received —
- * is dropped rather than rendered empty, and no group the Hub did not send is invented.
  */
 export function quickBatchGroups(state: PanelState): QuickBatchGroup[] {
   const byCardId = new Map(selectOpenCards(state).map((card) => [card.card_id, card]));
@@ -177,6 +169,41 @@ export function quickBatchGroups(state: PanelState): QuickBatchGroup[] {
   return groups;
 }
 
+/** Left semantic accent bar & stage badge tone by card urgency/kind. */
+function cardAccentStyle(card: AttentionCard): { borderClass: string; stageTone: BadgeTone } {
+  if (card.tier === "tier_2" || card.kind === "tier2_approval_gate") {
+    return { borderClass: "border-l-[3px] border-l-warning", stageTone: "warning" };
+  }
+  switch (card.kind) {
+    case "stage4_sign_off":
+      return { borderClass: "border-l-[3px] border-l-merge", stageTone: "merge" };
+    case "stage2_spec_gate":
+      return { borderClass: "border-l-[3px] border-l-accent", stageTone: "accent" };
+    case "stage3_blocked_question":
+      return { borderClass: "border-l-[3px] border-l-info", stageTone: "info" };
+    case "degraded_recovery":
+      return { borderClass: "border-l-[3px] border-l-danger", stageTone: "danger" };
+  }
+}
+
+/** Highlight inline `` `code` `` spans in card questions with monospace styling. */
+function renderQuestionWithCode(question: string): ReactNode {
+  const parts = question.split(/(`[^`]+`)/g);
+  return parts.map((part, index) => {
+    if (part.startsWith("`") && part.endsWith("`") && part.length >= 2) {
+      return (
+        <code
+          key={index}
+          className="font-mono-tabular rounded border border-border-subtle bg-subtle px-1.5 py-0.5 text-xs text-ink"
+        >
+          {part.slice(1, -1)}
+        </code>
+      );
+    }
+    return <Fragment key={index}>{part}</Fragment>;
+  });
+}
+
 /** The Attention Inbox. */
 export function AttentionInbox({
   state,
@@ -184,6 +211,7 @@ export function AttentionInbox({
   now = () => Date.now(),
   onInspectCard,
 }: AttentionInboxProps): ReactElement {
+  const { t } = useTranslation();
   useAgeTick();
 
   const [excludedCardIds, setExcludedCardIds] = useState<readonly string[]>([]);
@@ -195,11 +223,41 @@ export function AttentionInbox({
   } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [outcome, setOutcome] = useState<string | null>(null);
+  const [activeIndex, setActiveIndex] = useState(-1);
+  const [tier2PendingConfirm, setTier2PendingConfirm] = useState<{
+    card: AttentionCard;
+    option: AttentionOption;
+  } | null>(null);
+  const [fallbackPopoverOpen, setFallbackPopoverOpen] = useState(false);
+
+  const popoverRef = useRef<HTMLDivElement | null>(null);
+  const cardRefs = useRef(new Map<string, HTMLLIElement>());
 
   const nowMs = now();
   const cards = selectOpenCards(state);
   const groups = quickBatchGroups(state);
   const batchedCardIds = new Set(groups.flatMap((group) => group.cards.map((card) => card.card_id)));
+  const deciding = pendingDecision !== null || pendingBatchId !== null;
+  const supportsNativePopover =
+    typeof HTMLElement !== "undefined" && "popover" in HTMLElement.prototype;
+
+  // Keep keyboard focus index in bounds as cards arrive or resolve over SSE.
+  useEffect(() => {
+    if (cards.length === 0) {
+      setActiveIndex(-1);
+      return;
+    }
+    setActiveIndex((current) => (current >= cards.length ? cards.length - 1 : current));
+  }, [cards.length]);
+
+  const toggleShortcutPopover = useCallback(() => {
+    const el = popoverRef.current;
+    if (el !== null && typeof el.togglePopover === "function") {
+      el.togglePopover();
+    } else {
+      setFallbackPopoverOpen((open) => !open);
+    }
+  }, []);
 
   function toggleMember(cardId: string, included: boolean): void {
     setExcludedCardIds((current) => {
@@ -230,8 +288,8 @@ export function AttentionInbox({
       const count = reply.resolved_card_ids.length;
       setOutcome(
         isDefaultOption
-          ? `Approved ${count} ${count === 1 ? "card" : "cards"}.`
-          : `Applied “${choice.label}” to ${count} ${count === 1 ? "card" : "cards"}.`,
+          ? t("inbox.outcome.batchDefault", { count })
+          : t("inbox.outcome.batchCustom", { label: choice.label, count }),
       );
     } catch (failure) {
       setError(messageOf(failure));
@@ -240,38 +298,234 @@ export function AttentionInbox({
     }
   }
 
-  async function decide(card: AttentionCard, option: AttentionOption): Promise<void> {
-    setPendingDecision({ cardId: card.card_id, optionId: option.option_id });
-    setError(null);
-    setOutcome(null);
-    try {
-      const reply = await client.resolveCard(card.card_id, {
-        chosen_option_id: option.option_id,
+  const decide = useCallback(
+    async (card: AttentionCard, option: AttentionOption): Promise<void> => {
+      setPendingDecision({ cardId: card.card_id, optionId: option.option_id });
+      setError(null);
+      setOutcome(null);
+      try {
+        const reply = await client.resolveCard(card.card_id, {
+          chosen_option_id: option.option_id,
+        });
+        const dispatched = reply.dispatched_ticket_ids.length;
+        setOutcome(
+          dispatched > 0
+            ? t("inbox.outcome.decideDispatched", { label: option.label, count: dispatched })
+            : t("inbox.outcome.decideSimple", { label: option.label }),
+        );
+      } catch (failure) {
+        setError(messageOf(failure));
+      } finally {
+        setPendingDecision(null);
+      }
+    },
+    [client, t],
+  );
+
+  // Scroll newly activated card into view when navigating with j/k or ArrowUp/ArrowDown.
+  useEffect(() => {
+    if (activeIndex < 0 || activeIndex >= cards.length) return;
+    const activeCard = cards[activeIndex];
+    if (activeCard === undefined) return;
+    const node = cardRefs.current.get(activeCard.card_id);
+    if (node !== undefined && typeof node.scrollIntoView === "function") {
+      node.scrollIntoView({
+        block: "nearest",
+        behavior: prefersReducedMotion() ? "auto" : "smooth",
       });
-      // The card leaves when the Hub says it did — its `attention_card_resolved` frame, or the
-      // store's healing inbox read. The outcome line only reports what the reply claimed.
-      const dispatched = reply.dispatched_ticket_ids.length;
-      setOutcome(
-        dispatched > 0
-          ? `Decided “${option.label}” — ${dispatched} ticket${dispatched === 1 ? "" : "s"} dispatched.`
-          : `Decided “${option.label}”.`,
-      );
-    } catch (failure) {
-      setError(messageOf(failure));
-    } finally {
-      setPendingDecision(null);
     }
-  }
+  }, [activeIndex, cards]);
+
+  // Inbox keyboard decision flow: j/k (or ↓/↑), 1–9 options (Tier 2 guarded), Enter Inspect, ? help.
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (hasModifierKey(event)) return;
+      if (tier2PendingConfirm !== null) return;
+      if (shouldSuppressKeyboardShortcut(event.target)) return;
+
+      if (event.key === "?" || (event.key === "/" && event.shiftKey)) {
+        event.preventDefault();
+        toggleShortcutPopover();
+        return;
+      }
+
+      if (cards.length === 0) return;
+
+      if (event.key === "j" || event.key === "ArrowDown") {
+        event.preventDefault();
+        setActiveIndex((current) =>
+          current < 0 ? 0 : Math.min(current + 1, cards.length - 1),
+        );
+        return;
+      }
+
+      if (event.key === "k" || event.key === "ArrowUp") {
+        event.preventDefault();
+        setActiveIndex((current) => (current < 0 ? 0 : Math.max(current - 1, 0)));
+        return;
+      }
+
+      const activeCard = activeIndex >= 0 ? cards[activeIndex] : undefined;
+      if (activeCard === undefined) return;
+
+      if (/^[1-9]$/.test(event.key)) {
+        if (deciding) return;
+        const option = activeCard.options[Number(event.key) - 1];
+        if (option === undefined) return;
+        event.preventDefault();
+        if (activeCard.tier === "tier_2") {
+          setTier2PendingConfirm({ card: activeCard, option });
+        } else {
+          void decide(activeCard, option);
+        }
+        return;
+      }
+
+      if (event.key === "Enter") {
+        if (
+          event.target instanceof HTMLButtonElement ||
+          event.target instanceof HTMLAnchorElement ||
+          (event.target instanceof HTMLElement && event.target.tagName === "SUMMARY")
+        ) {
+          return;
+        }
+        const hasBrief = activeCard.brief_id.trim() !== "";
+        const hasTicket = activeCard.ticket_id != null && activeCard.ticket_id.trim() !== "";
+        if (onInspectCard !== undefined && (hasBrief || hasTicket)) {
+          event.preventDefault();
+          onInspectCard(
+            activeCard.project_id,
+            hasBrief ? activeCard.brief_id : null,
+            targetPaneForCard(activeCard),
+          );
+        }
+      }
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [
+    activeIndex,
+    cards,
+    deciding,
+    decide,
+    onInspectCard,
+    tier2PendingConfirm,
+    toggleShortcutPopover,
+  ]);
 
   return (
-    <section className="inbox" aria-labelledby="inbox-title">
-      <h1 id="inbox-title">Attention Inbox</h1>
+    <section className="space-y-5" aria-labelledby="inbox-title">
+      <header className="flex flex-wrap items-end justify-between gap-3">
+        <div className="space-y-1">
+          <div className="flex items-center gap-2">
+            <Inbox className="size-5 text-accent" strokeWidth={1.75} aria-hidden="true" />
+            <h1 id="inbox-title" className="text-xl font-semibold tracking-tight text-ink m-0">
+              {t("inbox.title")}
+            </h1>
+            {cards.length > 0 && (
+              <Badge tone="accent" mono>
+                {cards.length}
+              </Badge>
+            )}
+          </div>
+          <p className="text-sm text-ink-secondary m-0">{t("inbox.subtitle")}</p>
+        </div>
+
+        <div className="relative hidden md:block">
+          <Button
+            variant="ghost"
+            size="sm"
+            data-testid="inbox-shortcuts-trigger"
+            {...(supportsNativePopover
+              ? { popoverTarget: "inbox-shortcuts-popover" }
+              : { onClick: toggleShortcutPopover })}
+          >
+            <Keyboard className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+            <span>{t("shortcuts.triggerLabel")}</span>
+            <kbd className="rounded border border-border-subtle bg-elevated px-1 py-0.5 font-mono-tabular text-[10px] text-ink-secondary">
+              ?
+            </kbd>
+          </Button>
+
+          <div
+            ref={popoverRef}
+            id="inbox-shortcuts-popover"
+            data-testid="inbox-shortcuts-popover"
+            {...(supportsNativePopover
+              ? ({ popover: "auto" } as Record<string, string>)
+              : { hidden: !fallbackPopoverOpen })}
+            className="m-auto w-80 rounded-[12px] border border-border-strong bg-panel p-4 text-ink shadow-[var(--shadow-elevated)] space-y-3"
+          >
+            <div className="flex items-center justify-between gap-2 border-b border-border-subtle pb-2">
+              <div className="flex items-center gap-2">
+                <Keyboard className="size-4 text-accent" strokeWidth={1.75} aria-hidden="true" />
+                <h2 className="text-sm font-semibold text-ink m-0">
+                  {t("shortcuts.popoverTitle")}
+                </h2>
+              </div>
+              <kbd className="rounded border border-border-subtle bg-elevated px-1.5 py-0.5 font-mono-tabular text-[10px] text-ink-muted">
+                ?
+              </kbd>
+            </div>
+            <dl className="space-y-2 text-xs m-0">
+              <div className="flex items-center justify-between gap-3">
+                <dt className="text-ink-secondary">{t("shortcuts.moveSelection")}</dt>
+                <dd className="flex items-center gap-1 m-0 font-mono-tabular">
+                  <kbd className="rounded border border-border-subtle bg-elevated px-1.5 py-0.5">
+                    j
+                  </kbd>
+                  <span>/</span>
+                  <kbd className="rounded border border-border-subtle bg-elevated px-1.5 py-0.5">
+                    k
+                  </kbd>
+                </dd>
+              </div>
+              <div className="flex items-center justify-between gap-3">
+                <dt className="text-ink-secondary">{t("shortcuts.chooseOption")}</dt>
+                <dd className="m-0 font-mono-tabular">
+                  <kbd className="rounded border border-border-subtle bg-elevated px-1.5 py-0.5">
+                    1
+                  </kbd>{" "}
+                  –{" "}
+                  <kbd className="rounded border border-border-subtle bg-elevated px-1.5 py-0.5">
+                    9
+                  </kbd>
+                </dd>
+              </div>
+              <div className="flex items-center justify-between gap-3">
+                <dt className="text-ink-secondary">{t("shortcuts.inspectCard")}</dt>
+                <dd className="m-0 font-mono-tabular">
+                  <kbd className="rounded border border-border-subtle bg-elevated px-1.5 py-0.5">
+                    Enter
+                  </kbd>
+                </dd>
+              </div>
+              <div className="flex items-center justify-between gap-3">
+                <dt className="text-ink-secondary">{t("shortcuts.commandPalette")}</dt>
+                <dd className="m-0 font-mono-tabular">
+                  <kbd className="rounded border border-border-subtle bg-elevated px-1.5 py-0.5">
+                    ⌘K
+                  </kbd>
+                </dd>
+              </div>
+              <div className="flex items-center justify-between gap-3">
+                <dt className="text-ink-secondary">{t("shortcuts.toggleHelp")}</dt>
+                <dd className="m-0 font-mono-tabular">
+                  <kbd className="rounded border border-border-subtle bg-elevated px-1.5 py-0.5">
+                    ?
+                  </kbd>
+                </dd>
+              </div>
+            </dl>
+          </div>
+        </div>
+      </header>
 
       {state.quickBatchesStale && (
-        <p role="status" className="inbox-warning">
-          The Hub could not be re-read for Quick Batch grouping, so the batches below may be out of
-          date.
-        </p>
+        <AlertBanner tone="warning" liveRole="status">
+          {t("inbox.staleWarning")}
+        </AlertBanner>
       )}
 
       {groups.map((group) => {
@@ -294,57 +548,80 @@ export function AttentionInbox({
         const pending = pendingBatchId === group.batchGroupId;
         const optionSelectId = `quick-batch-option-${group.batchGroupId}`;
         return (
-          <section
+          <Card
             key={group.batchGroupId}
-            className="quick-batch"
+            className="border-accent-border bg-accent-soft space-y-3.5"
             data-testid={`quick-batch-${group.batchGroupId}`}
             aria-labelledby={`quick-batch-title-${group.batchGroupId}`}
           >
-            <h2 id={`quick-batch-title-${group.batchGroupId}`}>
-              Quick Batch · {group.cards.length} homogeneous Tier 1 card
-              {group.cards.length === 1 ? "" : "s"}
-            </h2>
-            {sharedOptions.length > 0 && (
-              <div className="quick-batch-option">
-                <label htmlFor={optionSelectId}>Batch option</label>
-                <select
-                  id={optionSelectId}
-                  value={choice?.option_id ?? ""}
-                  disabled={pending}
-                  onChange={(event) =>
-                    setBatchOptionById((current) => ({
-                      ...current,
-                      [group.batchGroupId]: event.target.value,
-                    }))
-                  }
+            <div className="flex flex-col gap-3 @lg:flex-row @lg:items-center @lg:justify-between">
+              <div className="flex items-center gap-2">
+                <span className="flex size-7 shrink-0 items-center justify-center rounded-[8px] bg-accent text-accent-fg">
+                  <Zap className="size-4" strokeWidth={2} aria-hidden="true" />
+                </span>
+                <h2
+                  id={`quick-batch-title-${group.batchGroupId}`}
+                  className="text-sm font-semibold text-ink m-0"
                 >
-                  {sharedOptions.map((option) => (
-                    <option key={option.option_id} value={option.option_id}>
-                      {option.label}
-                    </option>
-                  ))}
-                </select>
+                  {t("inbox.quickBatch.heading", { count: group.cards.length })}
+                </h2>
               </div>
-            )}
-            <p className="quick-batch-note">
-              One click applies <strong>{choice?.label ?? "the recommended option"}</strong> to the{" "}
-              {selected.length} selected card{selected.length === 1 ? "" : "s"}; untick an exception
-              to leave it for its own review.
+
+              {sharedOptions.length > 0 && (
+                <div className="flex items-center gap-2">
+                  <label
+                    htmlFor={optionSelectId}
+                    className="text-xs font-medium text-ink-secondary shrink-0"
+                  >
+                    {t("inbox.quickBatch.optionLabel")}
+                  </label>
+                  <select
+                    id={optionSelectId}
+                    value={choice?.option_id ?? ""}
+                    disabled={pending}
+                    onChange={(event) =>
+                      setBatchOptionById((current) => ({
+                        ...current,
+                        [group.batchGroupId]: event.target.value,
+                      }))
+                    }
+                    className="h-8 rounded-[8px] border border-border-strong bg-panel px-2.5 text-xs font-medium text-ink focus-visible:border-accent"
+                  >
+                    {sharedOptions.map((option) => (
+                      <option key={option.option_id} value={option.option_id}>
+                        {option.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+            </div>
+
+            <p className="text-xs text-ink-secondary m-0">
+              {t("inbox.quickBatch.note", {
+                option: choice?.label ?? t("inbox.quickBatch.recommendedFallback"),
+                count: selected.length,
+              })}
             </p>
-            <ul className="quick-batch-items">
+
+            <ul className="space-y-2 m-0 p-0 list-none">
               {group.cards.map((card) => (
-                <li key={card.card_id}>
-                  <label>
+                <li
+                  key={card.card_id}
+                  className="rounded-[8px] border border-border-subtle bg-panel/90 px-3 py-2"
+                >
+                  <label className="flex items-center gap-2.5 cursor-pointer text-sm font-medium text-ink">
                     <input
                       type="checkbox"
                       checked={!excludedCardIds.includes(card.card_id)}
                       onChange={(event) => toggleMember(card.card_id, event.target.checked)}
+                      className="size-4 rounded border-border-strong accent-accent"
                     />
                     <span className="quick-batch-item-title">{card.title}</span>
                   </label>
                   {card.question.trim() !== "" && (
                     <p
-                      className="quick-batch-item-summary"
+                      className="mt-1 pl-6 text-xs text-ink-secondary m-0"
                       data-testid={`quick-batch-summary-${card.card_id}`}
                     >
                       {card.question}
@@ -353,70 +630,120 @@ export function AttentionInbox({
                 </li>
               ))}
             </ul>
-            <button
-              type="button"
-              disabled={pending || selected.length === 0 || choice === null}
-              onClick={() => void applyBatch(group, choice, isDefaultOption)}
-            >
-              {pending
-                ? "Approving…"
-                : isDefaultOption || choice === null
-                  ? `Approve Batch (${selected.length})`
-                  : `Apply “${choice.label}” (${selected.length})`}
-            </button>
-          </section>
+
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              <Button
+                variant="primary"
+                className="w-full @md:w-auto"
+                disabled={pending || selected.length === 0 || choice === null}
+                onClick={() => void applyBatch(group, choice, isDefaultOption)}
+              >
+                {pending
+                  ? t("inbox.quickBatch.approving")
+                  : isDefaultOption || choice === null
+                    ? t("inbox.quickBatch.approveCount", { count: selected.length })
+                    : t("inbox.quickBatch.applyOptionCount", {
+                        label: choice.label,
+                        count: selected.length,
+                      })}
+              </Button>
+            </div>
+          </Card>
         );
       })}
 
-      {error !== null && <p role="alert">{error}</p>}
+      {error !== null && <AlertBanner tone="danger">{error}</AlertBanner>}
       {outcome !== null && (
-        <p role="status" className="inbox-outcome">
+        <AlertBanner tone="success" liveRole="status">
           {outcome}
-        </p>
+        </AlertBanner>
       )}
 
       {cards.length === 0 ? (
-        <p className="inbox-empty">Nothing is waiting on you — the Attention Inbox is empty.</p>
+        <EmptyState
+          className="inbox-empty"
+          icon={<CheckCircle2 className="size-5" strokeWidth={1.75} aria-hidden="true" />}
+          title={t("inbox.emptyTitle")}
+          description={t("inbox.empty")}
+        />
       ) : (
-        <ol className="inbox-cards" data-testid="inbox-cards">
-          {cards.map((card) => (
+        <ol className="inbox-cards space-y-3 m-0 p-0 list-none" data-testid="inbox-cards">
+          {cards.map((card, index) => (
             <CardItem
               key={card.card_id}
+              refCallback={(node) => {
+                if (node === null) {
+                  cardRefs.current.delete(card.card_id);
+                } else {
+                  cardRefs.current.set(card.card_id, node);
+                }
+              }}
               card={card}
               nowMs={nowMs}
               batched={batchedCardIds.has(card.card_id)}
+              keyboardActive={index === activeIndex}
               pendingOptionId={
                 pendingDecision !== null && pendingDecision.cardId === card.card_id
                   ? pendingDecision.optionId
                   : null
               }
-              deciding={pendingDecision !== null || pendingBatchId !== null}
+              deciding={deciding}
               onDecide={(option) => void decide(card, option)}
               {...(onInspectCard === undefined ? {} : { onInspectCard })}
             />
           ))}
         </ol>
       )}
+
+      <ConfirmDialog
+        open={tier2PendingConfirm !== null}
+        title={t("shortcuts.tier2ConfirmTitle")}
+        description={
+          tier2PendingConfirm === null
+            ? ""
+            : t("shortcuts.tier2ConfirmPrompt", {
+                option: tier2PendingConfirm.option.label,
+                title: tier2PendingConfirm.card.title,
+              })
+        }
+        confirmLabel={t("shortcuts.tier2ConfirmButton", {
+          option: tier2PendingConfirm?.option.label ?? "",
+        })}
+        cancelLabel={t("common.cancel")}
+        destructive
+        busy={deciding}
+        testId="tier2-keyboard-confirm"
+        onConfirm={() => {
+          const pending = tier2PendingConfirm;
+          setTier2PendingConfirm(null);
+          if (pending !== null) {
+            void decide(pending.card, pending.option);
+          }
+        }}
+        onCancel={() => setTier2PendingConfirm(null)}
+      />
     </section>
   );
 }
 
 /** One card of the ranked feed, with the controls that decide or inspect it. */
 function CardItem({
+  refCallback,
   card,
   nowMs,
   batched,
+  keyboardActive,
   pendingOptionId,
   deciding,
   onDecide,
   onInspectCard,
 }: {
+  refCallback: (node: HTMLLIElement | null) => void;
   card: AttentionCard;
   nowMs: number;
   batched: boolean;
-  /** The option this card is currently sending, so the control can show its own pending state. */
+  keyboardActive: boolean;
   pendingOptionId: string | null;
-  /** Whether any decision is in flight, which disables every option so two cannot race. */
   deciding: boolean;
   onDecide: (option: AttentionOption) => void;
   onInspectCard?: (
@@ -425,62 +752,124 @@ function CardItem({
     targetPane: InspectTargetPane,
   ) => void;
 }): ReactElement {
+  const { t } = useTranslation();
   const recommended = recommendedOption(card);
   const hasBrief = card.brief_id.trim() !== "";
   const hasTicket = card.ticket_id != null && card.ticket_id.trim() !== "";
   const inspectable = onInspectCard !== undefined && (hasBrief || hasTicket);
   const targetPane = targetPaneForCard(card);
+  const { borderClass, stageTone } = cardAccentStyle(card);
+  const downstreamCount = card.priority.downstream_blocked_count;
 
   return (
     <li
-      className="inbox-card"
+      ref={refCallback}
+      className={`@container rounded-[10px] border bg-panel p-4 shadow-[var(--shadow-card)] space-y-3 transition-colors hover:border-border-strong ${borderClass} ${
+        keyboardActive
+          ? "border-accent ring-2 ring-accent/50"
+          : "border-border-subtle"
+      }`}
       data-testid={`card-${card.card_id}`}
       data-priority-score={card.priority_score}
+      data-keyboard-active={keyboardActive ? "true" : "false"}
     >
-      <div className="inbox-card-header">
-        <h3>{card.title}</h3>
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <h3 className="text-base font-semibold text-ink m-0 leading-snug">{card.title}</h3>
         {inspectable && (
-          <button
-            type="button"
-            className="card-inspect"
-            data-testid={`inspect-card-${card.card_id}`}
-            title={targetPane === "spec-studio" ? "Open in Spec Studio" : "Open in Pipeline DAG"}
-            onClick={() => onInspectCard(card.project_id, hasBrief ? card.brief_id : null, targetPane)}
-          >
-            Inspect
-          </button>
+          <div className="flex items-center gap-1.5">
+            <Button
+              variant="secondary"
+              size="sm"
+              data-testid={`inspect-card-${card.card_id}`}
+              title={
+                targetPane === "spec-studio"
+                  ? t("inbox.inspectSpecTitle")
+                  : t("inbox.inspectDagTitle")
+              }
+              onClick={() =>
+                onInspectCard(card.project_id, hasBrief ? card.brief_id : null, targetPane)
+              }
+            >
+              <span>{t("inbox.inspect")}</span>
+              <ArrowUpRight className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+            </Button>
+            <kbd
+              aria-hidden="true"
+              className="hidden md:inline-flex [@media(pointer:coarse)]:hidden rounded border border-border-subtle bg-elevated px-1.5 py-0.5 font-mono-tabular text-[10px] text-ink-muted"
+            >
+              ↵
+            </kbd>
+          </div>
         )}
       </div>
-      <p className="inbox-card-tags">
-        <span className="tag-stage">{stageTag(card.kind)}</span>
-        <span className="tag-tier">{card.tier === "tier_1" ? "Tier 1" : "Tier 2"}</span>
-        <span className="tag-leverage">{unlockBadge(card)}</span>
-        <span className="tag-wait">{formatWaitAge(card.created_at_ms, nowMs)}</span>
-        {batched && <span className="tag-batch">Quick Batch</span>}
+
+      <div className="flex flex-wrap items-center gap-1.5">
+        <Badge tone={stageTone}>{t(`inbox.stageTags.${card.kind}`)}</Badge>
+        <Badge tone={card.tier === "tier_2" ? "warning" : "neutral"}>
+          {card.tier === "tier_1" ? t("inbox.tier1") : t("inbox.tier2")}
+        </Badge>
+        <Badge tone={downstreamCount > 0 ? "accent" : "neutral"} mono>
+          {t("inbox.unlocks", { count: downstreamCount })}
+        </Badge>
+        <Badge tone="neutral" mono>
+          {t("inbox.priorityLabel")} {Math.round(card.priority_score)}
+        </Badge>
+        <Badge tone="neutral" mono>
+          {formatWaitAge(card.created_at_ms, nowMs)}
+        </Badge>
+        {batched && <Badge tone="info">{t("inbox.quickBatchBadge")}</Badge>}
+      </div>
+
+      <p className="text-sm text-ink-secondary leading-relaxed m-0">
+        {renderQuestionWithCode(card.question)}
       </p>
-      <p className="inbox-card-question">{card.question}</p>
-      <ul className="inbox-card-options">
-        {card.options.map((option) => {
+
+      <ul className="grid grid-cols-1 gap-2 @md:flex @md:flex-wrap m-0 p-0 list-none">
+        {card.options.map((option, optionIndex) => {
           const highlighted = recommended !== null && option.option_id === recommended.option_id;
           const pending = pendingOptionId === option.option_id;
           return (
             <li
               key={option.option_id}
-              className={highlighted ? "option option-recommended" : "option"}
               data-option-id={option.option_id}
               data-recommended={highlighted ? "true" : "false"}
+              className={`flex flex-col gap-1.5 rounded-[8px] border p-2.5 @md:min-w-[210px] @md:flex-1 ${
+                highlighted
+                  ? "border-accent-border bg-accent-soft"
+                  : "border-border-subtle bg-subtle/70"
+              }`}
             >
-              <button
-                type="button"
-                className="option-decide"
-                disabled={deciding}
-                aria-busy={pending}
-                onClick={() => onDecide(option)}
-              >
-                {pending ? `Deciding ${option.label}…` : option.label}
-              </button>
-              {highlighted && <span className="tag-recommended">Recommended</span>}
-              <span className="option-description">{option.description}</span>
+              <div className="flex flex-wrap items-center gap-2">
+                {optionIndex < 9 && (
+                  <kbd
+                    aria-hidden="true"
+                    className="hidden md:inline-flex [@media(pointer:coarse)]:hidden rounded border border-border-subtle bg-panel px-1.5 py-0.5 font-mono-tabular text-[10px] text-ink-muted"
+                  >
+                    {optionIndex + 1}
+                  </kbd>
+                )}
+                <Button
+                  variant={highlighted ? "primary" : "secondary"}
+                  size="sm"
+                  className="w-full @md:w-auto min-h-[40px] @md:min-h-[32px]"
+                  disabled={deciding}
+                  aria-busy={pending}
+                  onClick={() => onDecide(option)}
+                >
+                  {pending
+                    ? t("inbox.decidingOption", { label: option.label })
+                    : option.label}
+                </Button>
+                {highlighted && (
+                  <Badge tone="accent">
+                    <Sparkles className="size-3" strokeWidth={1.75} aria-hidden="true" />
+                    <span>{t("inbox.recommended")}</span>
+                  </Badge>
+                )}
+              </div>
+              {option.description.trim() !== "" && (
+                <span className="text-xs text-ink-secondary">{option.description}</span>
+              )}
             </li>
           );
         })}

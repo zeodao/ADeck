@@ -7,7 +7,7 @@
  * The seam is the one §Testing Decisions §1 names: the view over the *real* `SseStore` and
  * `PanelClient`, driven through the deterministic Mock REST + SSE transport.
  */
-import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { ReactElement } from "react";
 import { useSyncExternalStore } from "react";
@@ -16,6 +16,7 @@ import { afterEach, describe, expect, test } from "vitest";
 import type { AttentionCard } from "../src/api/client";
 import { PanelClient } from "../src/api/client";
 import { SseStore } from "../src/api/sse_store";
+import { computeConnectedChain } from "../src/components/dag";
 import {
   CARD_OPTION_ACCEPT_AND_MERGE,
   CARD_OPTION_ACCEPT_AND_TAG,
@@ -400,5 +401,35 @@ describe("PipelineDagBoard", () => {
     renderBoard(store);
 
     expect(screen.getByText(/no ticket dag has been frozen yet/i)).toBeTruthy();
+  });
+
+  test("renders SVG dependency edges and highlights transitive upstream/downstream chains on hover/focus", async () => {
+    const t1 = ticket("T1", [], "succeeded");
+    const t2 = ticket("T2", ["T1"], "running");
+    const t3 = ticket("T3", ["T2"], "pending");
+    const tOther = ticket("T4", [], "succeeded");
+    const { store } = await live(scriptedHub([t1, t2, t3, tOther]));
+
+    renderBoard(store);
+
+    const svg = screen.getByTestId("dag-edges");
+    expect(svg.querySelector('[data-edge="T1->T2"]')).toBeTruthy();
+    expect(svg.querySelector('[data-edge="T2->T3"]')).toBeTruthy();
+
+    fireEvent.mouseEnter(screen.getByTestId("ticket-node-T2"));
+
+    expect(screen.getByTestId("ticket-node-T1")).toHaveAttribute("data-chain", "upstream");
+    expect(screen.getByTestId("ticket-node-T2")).toHaveAttribute("data-chain", "focus");
+    expect(screen.getByTestId("ticket-node-T3")).toHaveAttribute("data-chain", "downstream");
+    expect(screen.getByTestId("ticket-node-T4").getAttribute("data-chain")).toBeNull();
+    expect(svg.querySelector('[data-edge="T1->T2"]')).toHaveAttribute("data-highlighted", "true");
+    expect(svg.querySelector('[data-edge="T2->T3"]')).toHaveAttribute("data-highlighted", "true");
+
+    // Cycle-safe pure helper
+    const cyclic = computeConnectedChain(
+      [ticket("A", ["B"], "pending"), ticket("B", ["A"], "pending")],
+      "A",
+    );
+    expect([...cyclic.activeIds].sort()).toEqual(["A", "B"]);
   });
 });

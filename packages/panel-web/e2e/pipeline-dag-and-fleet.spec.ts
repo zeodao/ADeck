@@ -6,6 +6,7 @@ import {
   attentionCard,
   briefSummary,
   projectResponse,
+  requirementBrief,
   ticketResponse,
   ticketSpec,
   wslMountWarning,
@@ -273,5 +274,122 @@ test.describe("Agent Fleet Monitor", () => {
     await expect(managedRow).toBeHidden();
     await expect(page.getByText("No managed session is running.")).toBeVisible();
     await expect(unmanagedRow).toBeVisible();
+  });
+
+  test("hovering a DAG ticket highlights SVG edges & chain and captures Stage 3/4 + Fleet visual snapshots", async ({
+    page,
+  }) => {
+    const fixedNow = Date.parse("2026-12-01T12:00:00.000Z");
+    await page.clock.install({ time: fixedNow });
+    await page.clock.pauseAt(fixedNow);
+
+    const project = projectResponse({
+      project_id: "proj-1",
+      name: "Panel",
+      current_stage: "accept",
+    });
+    const brief = briefSummary({
+      brief_id: "brief-1",
+      project_id: "proj-1",
+      stage2_substate: "spec_frozen",
+      requirement: requirementBrief({
+        brief_id: "brief-1",
+        project_id: "proj-1",
+        title: "Mission Control Pipeline",
+      }),
+    });
+    const t1 = ticketResponse({
+      ticket_id: "T1",
+      status: "succeeded",
+      depends_on: [],
+      retry_count: 1,
+      spec: ticketSpec({ ticket_id: "T1", title: "Protocol Contracts", depends_on: [] }),
+    });
+    const t2 = ticketResponse({
+      ticket_id: "T2",
+      status: "merging_integration",
+      depends_on: ["T1"],
+      retry_count: 0,
+      spec: ticketSpec({ ticket_id: "T2", title: "Hub Router", depends_on: ["T1"] }),
+    });
+    const t3 = ticketResponse({
+      ticket_id: "T3",
+      status: "pending",
+      depends_on: ["T2"],
+      retry_count: 0,
+      spec: ticketSpec({ ticket_id: "T3", title: "Web Console", depends_on: ["T2"] }),
+    });
+    const signOffCard = attentionCard({
+      card_id: "card-stage4-snap",
+      brief_id: "brief-1",
+      project_id: "proj-1",
+      kind: "stage4_sign_off",
+      title: "Stage 4 sign-off: panel/brief-1/integration",
+      options: [
+        { option_id: "accept_and_merge", label: "Sign-off & Merge", description: "merge to main" },
+        { option_id: "accept_and_tag", label: "Accept & Tag", description: "archive as tag" },
+      ],
+    });
+    const bundle = acceptanceBundle({ brief_id: "brief-1", project_id: "proj-1" });
+
+    const hub = await MockHub.install(page, {
+      projects: [project],
+      briefs: [brief],
+      tickets: { "brief-1": [t1, t2, t3] },
+      cards: [
+        signOffCard,
+        attentionCard({
+          card_id: "card-ask-snap",
+          ticket_id: "T2",
+          kind: "stage3_blocked_question",
+          answer_to: { session_id: "sess-managed-1", ask_id: "ask-1" },
+        }),
+      ],
+      acceptanceBundles: { "brief-1": bundle },
+      sessions: [
+        {
+          session_id: "sess-managed-1",
+          worker_id: "worker-1",
+          managed: true,
+          state: "awaiting_human",
+          active_tool: "human_ask",
+          cwd: null,
+          reported_at_ms: fixedNow - 12_000,
+        },
+        {
+          session_id: "sess-unmanaged-1",
+          worker_id: "worker-1",
+          managed: false,
+          state: "running",
+          active_tool: "bash",
+          cwd: "/home/dev/panel",
+          reported_at_ms: fixedNow - 4_000,
+        },
+      ],
+    });
+
+    await page.goto("/");
+    await page.getByRole("button", { name: "Pipeline DAG" }).click();
+    await expect(page.getByTestId("dag-edges")).toBeVisible();
+
+    // Hover T2 and verify transitive chain + SVG edge highlight.
+    await page.getByTestId("ticket-node-T2").hover();
+    await expect(page.getByTestId("ticket-node-T1")).toHaveAttribute("data-chain", "upstream");
+    await expect(page.getByTestId("ticket-node-T3")).toHaveAttribute("data-chain", "downstream");
+    await expect(page.locator('[data-edge="T1->T2"]')).toHaveAttribute("data-highlighted", "true");
+    await expect(page.locator('[data-edge="T2->T3"]')).toHaveAttribute("data-highlighted", "true");
+
+    // Reset hover to top-left before snapshot.
+    await page.mouse.move(0, 0);
+    await expect(page).toHaveScreenshot("dag-stage3-stage4-dark-desktop.png");
+
+    // Switch to Fleet Monitor, emit WSL 9P warning, and snapshot.
+    await page.getByRole("button", { name: "Fleet Monitor" }).click();
+    await hub.emit("worker_warning", {
+      worker_id: "worker-1",
+      warning: wslMountWarning({ repo_path: "/mnt/c/work/panel" }),
+    });
+    await expect(page.getByTestId("wsl-warning")).toBeVisible();
+    await expect(page).toHaveScreenshot("fleet-wsl-warning-dark-desktop.png");
   });
 });

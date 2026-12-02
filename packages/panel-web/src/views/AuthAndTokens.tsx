@@ -1,33 +1,24 @@
 /**
- * The Auth & Tokens console: administrator login, Worker `Node Token` issuance, instant revocation,
- * and project registration / Worker binding management.
+ * The Auth & Tokens console: administrator login, Worker `Node Token` issuance, instant revocation
+ * (via native `<dialog>` confirmation), and project registration / Worker binding management.
  *
- * `docs/specs/m5-panel-web.md` §Solution §5 and ticket M5-T1 spell the auth/token contract out, and
- * P0-12 extends the same administration surface with project registration (`POST /api/v1/projects`)
- * and Worker rebinding (`PATCH /api/v1/projects/{project_id}`):
- *
- * * **Login** posts to `POST /api/v1/auth/login`; a rejected password renders the Hub's own reason
- *   and leaves the shell signed out, while a `401` on any *other* route means the session expired
- *   and is handled by the shell (`api/client.ts` → `onUnauthorized`).
- * * **Issuance** shows the plaintext `Node Token` exactly once, inside a `role="status"` panel with
- *   a copy action, because the Hub stores only its SHA-256 and can never show it again. Dismissing
- *   the panel is irreversible by design — the token is not kept in component state afterwards.
- * * **Identity is the shell's.** The signed-in user is rendered once, in `App.tsx`; this view never
- *   repeats it, so the two cannot drift.
- * * **The Worker list** is the Hub's answer, not a local guess: `last_seen_at_ms` renders as an age
- *   (`never connected` until the Worker calls in), refreshed periodically so quiet views stay
- *   accurate, and every mutation re-reads the list.
- * * **Revocation** is two-step. A single misclick must not cut a Worker off mid-ticket, so the row
- *   asks for confirmation first and only then sends `DELETE /api/v1/admin/worker-tokens/{id}`.
- * * **Projects & Worker bindings** allow operators to register a project bound to an active Worker
- *   directly in the console and rebind any existing project to another active Worker.
- *
- * No domain type is declared here: `WorkerTokenSummary`, `ProjectResponse`, `SessionResponse` and
- * friends are the Hub envelopes from `api/hub_rest.ts`, which are themselves built out of M1's
- * generated types.
+ * @see docs/specs/m5-panel-web.md §Solution §5
+ * @see docs/specs/panel-web-ui-redesign.md §6.5
  */
+import "../i18n";
+import {
+  Check,
+  Copy,
+  FolderPlus,
+  KeyRound,
+  Link2,
+  Radar,
+  ShieldAlert,
+  Trash2,
+} from "lucide-react";
 import { useCallback, useEffect, useId, useState } from "react";
 import type { FormEvent, ReactElement } from "react";
+import { useTranslation } from "react-i18next";
 
 import { ApiError } from "../api/client";
 import type { PanelClient } from "../api/client";
@@ -37,6 +28,8 @@ import type {
   SessionResponse,
   WorkerTokenSummary,
 } from "../api/hub_rest";
+import { LocaleToggle, ThemeToggle } from "../components/layout";
+import { AlertBanner, Badge, Button, Card, ConfirmDialog, StatusDot } from "../components/ui";
 import { formatLastSeen, messageOf } from "../lib/format";
 import { useAgeTick } from "../lib/use_age_tick";
 
@@ -75,18 +68,22 @@ export interface ProjectRegistrationPanelProps {
   heading?: string;
 }
 
+const INPUT_CLASS =
+  "w-full h-9 rounded-[8px] border border-border-subtle bg-canvas px-3 text-sm text-ink placeholder:text-ink-muted focus-visible:border-accent focus-visible:outline-2 focus-visible:outline-accent";
+
+const SELECT_CLASS =
+  "w-full h-9 rounded-[8px] border border-border-subtle bg-canvas px-2.5 text-sm text-ink focus-visible:border-accent focus-visible:outline-2 focus-visible:outline-accent";
+
 /**
  * Reusable project registration form (`POST /api/v1/projects`).
- *
- * Rendered both in the empty-project Spec Studio shell state (so an operator with no projects yet
- * can bind one without hunting through menus) and inside the Worker Tokens & Projects console.
  */
 export function ProjectRegistrationPanel({
   client,
   workers,
   onProjectCreated,
-  heading = "Register a project",
+  heading,
 }: ProjectRegistrationPanelProps): ReactElement {
+  const { t } = useTranslation();
   const idPrefix = useId();
   const [fetchedWorkers, setFetchedWorkers] = useState<WorkerTokenSummary[] | null>(null);
   const [projectName, setProjectName] = useState("");
@@ -141,32 +138,45 @@ export function ProjectRegistrationPanel({
   const workerSelectId = `${idPrefix}-project-worker`;
 
   return (
-    <div className="project-registration" data-testid="project-registration">
-      <h3>{heading}</h3>
+    <Card surface="subtle" className="space-y-3" data-testid="project-registration">
+      <div className="flex items-center gap-2">
+        <FolderPlus className="size-4 text-accent" strokeWidth={1.75} aria-hidden="true" />
+        <h3 className="text-sm font-semibold text-ink m-0">
+          {heading ?? t("auth.registration.defaultHeading")}
+        </h3>
+      </div>
+
       <form
-        className="project-register-form"
+        className="grid grid-cols-1 gap-3 sm:grid-cols-12 sm:items-end"
         data-testid="register-project-form"
         onSubmit={(event) => void submit(event)}
       >
-        <div className="field">
-          <label htmlFor={nameInputId}>Project name</label>
+        <div className="space-y-1 sm:col-span-5">
+          <label htmlFor={nameInputId} className="block text-xs font-medium text-ink-secondary">
+            {t("auth.registration.projectName")}
+          </label>
           <input
             id={nameInputId}
             name="project-name"
-            placeholder="panel"
+            placeholder={t("auth.registration.projectNamePlaceholder")}
             value={projectName}
             onChange={(event) => setProjectName(event.target.value)}
+            className={INPUT_CLASS}
           />
         </div>
-        <div className="field">
-          <label htmlFor={workerSelectId}>Assigned worker</label>
+
+        <div className="space-y-1 sm:col-span-4">
+          <label htmlFor={workerSelectId} className="block text-xs font-medium text-ink-secondary">
+            {t("auth.registration.assignedWorker")}
+          </label>
           <select
             id={workerSelectId}
             name="project-worker"
             value={workerId}
             onChange={(event) => setWorkerId(event.target.value)}
+            className={SELECT_CLASS}
           >
-            <option value="">Unassigned (bind later)</option>
+            <option value="">{t("auth.registration.unassignedOption")}</option>
             {activeWorkers.map((worker) => (
               <option key={worker.worker_id} value={worker.worker_id}>
                 {worker.name} ({worker.worker_id})
@@ -174,18 +184,31 @@ export function ProjectRegistrationPanel({
             ))}
           </select>
         </div>
-        <button type="submit" disabled={submitting || projectName.trim() === ""}>
-          {submitting ? "Registering…" : "Register project"}
-        </button>
+
+        <div className="sm:col-span-3">
+          <Button
+            type="submit"
+            variant="primary"
+            className="w-full"
+            disabled={submitting || projectName.trim() === ""}
+          >
+            {submitting ? t("auth.registration.submitting") : t("auth.registration.submit")}
+          </Button>
+        </div>
       </form>
-      {error !== null && <p role="alert">{error}</p>}
+
+      {error !== null && <AlertBanner tone="danger">{error}</AlertBanner>}
       {created !== null && (
-        <p role="status" className="project-status" data-testid="project-created-status">
-          Registered project <strong>{created.name}</strong> (<code>{created.project_id}</code>)
-          {created.worker_id !== null ? ` bound to ${created.worker_id}` : " (unassigned)"}.
-        </p>
+        <AlertBanner tone="success" data-testid="project-created-status">
+          {t("auth.registration.registeredPrefix")} <strong>{created.name}</strong> (
+          <code className="font-mono-tabular text-xs">{created.project_id}</code>){" "}
+          {created.worker_id !== null
+            ? t("auth.registration.boundTo", { workerId: created.worker_id })
+            : t("auth.registration.unassignedSuffix")}
+          .
+        </AlertBanner>
       )}
-    </div>
+    </Card>
   );
 }
 
@@ -221,6 +244,7 @@ function LoginPanel({
   client: PanelClient;
   onSessionChange: (session: SessionResponse | null) => void;
 }): ReactElement {
+  const { t } = useTranslation();
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [pending, setPending] = useState(false);
@@ -241,32 +265,74 @@ function LoginPanel({
   }
 
   return (
-    <section className="login" aria-labelledby="login-title">
-      <h1 id="login-title">Administrator login</h1>
-      <form onSubmit={(event) => void submit(event)}>
-        <label htmlFor="login-username">Username</label>
-        <input
-          id="login-username"
-          name="username"
-          autoComplete="username"
-          value={username}
-          onChange={(event) => setUsername(event.target.value)}
-        />
-        <label htmlFor="login-password">Password</label>
-        <input
-          id="login-password"
-          name="password"
-          type="password"
-          autoComplete="current-password"
-          value={password}
-          onChange={(event) => setPassword(event.target.value)}
-        />
-        <button type="submit" disabled={pending}>
-          {pending ? "Logging in…" : "Log in"}
-        </button>
-      </form>
-      {error !== null && <p role="alert">{error}</p>}
-    </section>
+    <div className="relative min-h-dvh flex flex-col items-center justify-center overflow-hidden bg-canvas px-4 py-10">
+      {/* Subtle ambient glow */}
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute -top-32 left-1/2 h-80 w-[42rem] -translate-x-1/2 rounded-full opacity-20 blur-3xl"
+        style={{
+          background:
+            "radial-gradient(circle at center, var(--accent-primary), transparent 70%)",
+        }}
+      />
+
+      <div className="absolute top-4 right-4 flex items-center gap-2">
+        <ThemeToggle compact />
+        <LocaleToggle compact />
+      </div>
+
+      <section
+        className="relative w-full max-w-md rounded-[12px] border border-border-strong bg-panel p-6 sm:p-7 shadow-[var(--shadow-elevated)] space-y-5"
+        aria-labelledby="login-title"
+      >
+        <div className="space-y-2 text-center">
+          <div className="mx-auto flex size-11 items-center justify-center rounded-[10px] border border-accent-border bg-accent-soft text-accent">
+            <Radar className="size-5" strokeWidth={1.75} aria-hidden="true" />
+          </div>
+          <h1 id="login-title" className="text-xl font-semibold tracking-tight text-ink m-0">
+            {t("auth.loginTitle")}
+          </h1>
+          <p className="text-xs text-ink-secondary m-0">{t("auth.loginSubtitle")}</p>
+        </div>
+
+        <form className="space-y-4" onSubmit={(event) => void submit(event)}>
+          <div className="space-y-1.5">
+            <label htmlFor="login-username" className="block text-xs font-medium text-ink-secondary">
+              {t("auth.username")}
+            </label>
+            <input
+              id="login-username"
+              name="username"
+              autoComplete="username"
+              value={username}
+              onChange={(event) => setUsername(event.target.value)}
+              className={INPUT_CLASS}
+            />
+          </div>
+
+          <div className="space-y-1.5">
+            <label htmlFor="login-password" className="block text-xs font-medium text-ink-secondary">
+              {t("auth.password")}
+            </label>
+            <input
+              id="login-password"
+              name="password"
+              type="password"
+              autoComplete="current-password"
+              value={password}
+              onChange={(event) => setPassword(event.target.value)}
+              className={INPUT_CLASS}
+            />
+          </div>
+
+          <Button type="submit" variant="primary" className="w-full h-10" disabled={pending}>
+            {pending ? t("auth.loggingIn") : t("auth.loginButton")}
+          </Button>
+        </form>
+
+        {error !== null && <AlertBanner tone="danger">{error}</AlertBanner>}
+      </section>
+    </div>
   );
 }
 
@@ -284,6 +350,7 @@ function TokenConsole({
   projects?: readonly ProjectResponse[];
   onProjectSaved?: (project: ProjectResponse, options?: { select?: boolean }) => void;
 }): ReactElement {
+  const { t } = useTranslation();
   useAgeTick();
 
   const [workers, setWorkers] = useState<WorkerTokenSummary[] | null>(null);
@@ -327,7 +394,6 @@ function TokenConsole({
         if (!cancelled) setFetchedProjects(list);
       } catch (failure) {
         if (cancelled) return;
-        // Standalone test fixtures that only stub worker-token endpoints return 404 here.
         if (failure instanceof ApiError && failure.status === 404) {
           setFetchedProjects([]);
         }
@@ -382,9 +448,9 @@ function TokenConsole({
     try {
       await client.revokeWorkerToken(workerId);
       setConfirming(null);
-      // The Hub is the authority on revocation, so the row is re-read rather than patched locally.
       await refresh();
     } catch (failure) {
+      setConfirming(null);
       setRevokeError(messageOf(failure));
     } finally {
       setRevoking(null);
@@ -412,7 +478,7 @@ function TokenConsole({
       onProjectSaved?.(updated, { select: false });
       const workerName =
         activeWorkers.find((worker) => worker.worker_id === targetWorkerId)?.name ?? targetWorkerId;
-      setRebindStatus(`Rebound ${updated.name} to ${workerName}.`);
+      setRebindStatus(t("auth.projects.reboundStatus", { project: updated.name, worker: workerName }));
     } catch (failure) {
       setRebindError(messageOf(failure));
     } finally {
@@ -421,114 +487,196 @@ function TokenConsole({
   }
 
   return (
-    <section className="tokens" aria-labelledby="tokens-title">
-      <h1 id="tokens-title">Worker node tokens</h1>
-
-      <form className="issue" onSubmit={(event) => void issue(event)}>
-        <label htmlFor="worker-name">Worker name</label>
-        <input
-          id="worker-name"
-          name="worker-name"
-          placeholder="work-wsl-01"
-          value={name}
-          onChange={(event) => setName(event.target.value)}
-        />
-        <button type="submit" disabled={issuing || name.trim() === ""}>
-          {issuing ? "Issuing…" : "Issue Node Token"}
-        </button>
-      </form>
-
-      {issueError !== null && <p role="alert">{issueError}</p>}
-
-      {issued !== null && (
-        <div role="status" aria-live="polite" className="issued">
-          <p>
-            Node Token for <strong>{issued.name}</strong> — this is the only time the Hub will show
-            it. Copy it into the Worker configuration now.
-          </p>
-          <code>{issued.node_token}</code>
-          <button type="button" onClick={() => void copy()}>
-            Copy
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              // Deliberate: the plaintext leaves component state and is unrecoverable afterwards.
-              setIssued(null);
-              setCopyState("idle");
-            }}
-          >
-            Stored it
-          </button>
-          {copyState === "copied" && <span className="copy-state">Copied to the clipboard</span>}
-          {copyState === "failed" && (
-            <span className="copy-state">Copy failed — select the token and copy it manually.</span>
-          )}
+    <section className="space-y-6" aria-labelledby="tokens-title">
+      <header className="space-y-1">
+        <div className="flex items-center gap-2">
+          <KeyRound className="size-5 text-accent" strokeWidth={1.75} aria-hidden="true" />
+          <h1 id="tokens-title" className="text-xl font-semibold tracking-tight text-ink m-0">
+            {t("auth.tokensTitle")}
+          </h1>
         </div>
-      )}
+        <p className="text-sm text-ink-secondary m-0">{t("auth.tokensSubtitle")}</p>
+      </header>
 
-      {listError !== null && <p role="alert">{listError}</p>}
-      {revokeError !== null && <p role="alert">{revokeError}</p>}
+      {/* Issue Node Token Card */}
+      <Card className="space-y-4">
+        <form
+          className="flex flex-col gap-3 sm:flex-row sm:items-end"
+          onSubmit={(event) => void issue(event)}
+        >
+          <div className="flex-1 space-y-1">
+            <label htmlFor="worker-name" className="block text-xs font-medium text-ink-secondary">
+              {t("auth.workerName")}
+            </label>
+            <input
+              id="worker-name"
+              name="worker-name"
+              placeholder={t("auth.workerNamePlaceholder")}
+              value={name}
+              onChange={(event) => setName(event.target.value)}
+              className={INPUT_CLASS}
+            />
+          </div>
+          <Button type="submit" variant="primary" disabled={issuing || name.trim() === ""}>
+            <KeyRound className="size-4" strokeWidth={1.75} aria-hidden="true" />
+            <span>{issuing ? t("auth.issuing") : t("auth.issueButton")}</span>
+          </Button>
+        </form>
 
-      <table className="workers">
-        <thead>
-          <tr>
-            <th scope="col">Worker</th>
-            <th scope="col">Worker id</th>
-            <th scope="col">Liveness</th>
-            <th scope="col">Status</th>
-            <th scope="col">Access</th>
-          </tr>
-        </thead>
-        <tbody>
-          {workers?.map((worker) => (
-            <tr key={worker.worker_id}>
-              <td>{worker.name}</td>
-              <td>
-                <code>{worker.worker_id}</code>
-              </td>
-              <td>{formatLastSeen(worker.last_seen_at_ms, nowMs)}</td>
-              <td>{worker.status}</td>
-              <td>
-                {confirming === worker.worker_id ? (
-                  <span className="confirm">
-                    Revoke <strong>{worker.name}</strong>? It loses access immediately.
-                    <button
-                      type="button"
-                      disabled={revoking !== null}
-                      onClick={() => void revoke(worker.worker_id)}
-                    >
-                      {revoking === worker.worker_id ? "Revoking…" : "Confirm revoke"}
-                    </button>
-                    <button type="button" onClick={() => setConfirming(null)}>
-                      Cancel
-                    </button>
-                  </span>
+        {issueError !== null && <AlertBanner tone="danger">{issueError}</AlertBanner>}
+
+        {issued !== null && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="rounded-[10px] border border-success-border border-l-4 border-l-success bg-success-bg p-4 space-y-3"
+          >
+            <div className="flex items-start gap-2.5 text-sm text-ink">
+              <ShieldAlert
+                className="mt-0.5 size-4 shrink-0 text-success"
+                strokeWidth={1.75}
+                aria-hidden="true"
+              />
+              <p className="m-0">
+                {t("auth.issuedPrefix")} <strong>{issued.name}</strong> {t("auth.issuedSuffix")}
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <code className="font-mono-tabular min-w-[200px] flex-1 break-all rounded-[8px] border border-border-strong bg-canvas px-3 py-2 text-xs text-ink select-all">
+                {issued.node_token}
+              </code>
+              <Button variant="secondary" size="sm" onClick={() => void copy()}>
+                {copyState === "copied" ? (
+                  <Check className="size-3.5 text-success" strokeWidth={1.75} aria-hidden="true" />
                 ) : (
-                  <button
-                    type="button"
-                    disabled={worker.status !== "active"}
-                    onClick={() => setConfirming(worker.worker_id)}
-                  >
-                    Revoke
-                  </button>
+                  <Copy className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
                 )}
-              </td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
-      {workers === null && listError === null && <p>Loading Workers…</p>}
-      {workers !== null && workers.length === 0 && (
-        <p>No Worker has registered a Node Token yet.</p>
-      )}
+                <span>{t("common.copy")}</span>
+              </Button>
+              <Button
+                variant="primary"
+                size="sm"
+                onClick={() => {
+                  setIssued(null);
+                  setCopyState("idle");
+                }}
+              >
+                {t("auth.storedIt")}
+              </Button>
+            </div>
+            {copyState === "copied" && (
+              <p className="text-xs font-medium text-success m-0">{t("common.copied")}</p>
+            )}
+            {copyState === "failed" && (
+              <p className="text-xs font-medium text-danger m-0">{t("common.copyFailed")}</p>
+            )}
+          </div>
+        )}
+      </Card>
 
-      <section
-        className="projects-section"
-        aria-labelledby="projects-title"
-        data-testid="projects-management"
-      >
-        <h2 id="projects-title">Projects &amp; Worker bindings</h2>
+      {listError !== null && <AlertBanner tone="danger">{listError}</AlertBanner>}
+      {revokeError !== null && <AlertBanner tone="danger">{revokeError}</AlertBanner>}
+
+      {/* Worker Table */}
+      <Card className="p-0 overflow-hidden">
+        <div className="overflow-x-auto">
+          <table className="w-full border-collapse text-left text-sm">
+            <thead>
+              <tr className="border-b border-border-subtle bg-elevated text-xs font-semibold text-ink-secondary">
+                <th scope="col" className="px-4 py-2.5">
+                  {t("auth.workersTable.worker")}
+                </th>
+                <th scope="col" className="px-4 py-2.5">
+                  {t("auth.workersTable.workerId")}
+                </th>
+                <th scope="col" className="px-4 py-2.5">
+                  {t("auth.workersTable.liveness")}
+                </th>
+                <th scope="col" className="px-4 py-2.5">
+                  {t("auth.workersTable.status")}
+                </th>
+                <th scope="col" className="px-4 py-2.5 text-right">
+                  {t("auth.workersTable.access")}
+                </th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-border-subtle">
+              {workers?.map((worker) => {
+                const isActive = worker.status === "active";
+                return (
+                  <tr key={worker.worker_id} className="hover:bg-subtle/60 transition-colors">
+                    <td className="px-4 py-3 font-medium text-ink whitespace-nowrap">
+                      {worker.name}
+                    </td>
+                    <td className="px-4 py-3 whitespace-nowrap">
+                      <code className="font-mono-tabular rounded border border-border-subtle bg-subtle px-1.5 py-0.5 text-xs text-ink-secondary">
+                        {worker.worker_id}
+                      </code>
+                    </td>
+                    <td className="font-mono-tabular px-4 py-3 text-xs text-ink-secondary whitespace-nowrap">
+                      {formatLastSeen(worker.last_seen_at_ms, nowMs)}
+                    </td>
+                    <td className="px-4 py-3 whitespace-nowrap">
+                      <Badge tone={isActive ? "success" : "danger"}>
+                        <StatusDot tone={isActive ? "success" : "danger"} pulse={isActive} />
+                        <span>{isActive ? t("auth.statusActive") : t("auth.statusRevoked")}</span>
+                      </Badge>
+                    </td>
+                    <td className="px-4 py-3 text-right whitespace-nowrap">
+                      <Button
+                        variant="danger"
+                        size="sm"
+                        disabled={!isActive}
+                        onClick={() => setConfirming(worker.worker_id)}
+                      >
+                        <Trash2 className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+                        <span>{t("auth.revoke.button")}</span>
+                      </Button>
+
+                      <ConfirmDialog
+                        open={confirming === worker.worker_id}
+                        title={t("auth.revoke.confirmTitle")}
+                        description={t("auth.revoke.confirmPrompt", { name: worker.name })}
+                        confirmLabel={
+                          revoking === worker.worker_id
+                            ? t("auth.revoke.revoking")
+                            : t("auth.revoke.confirmButton")
+                        }
+                        cancelLabel={t("common.cancel")}
+                        destructive
+                        busy={revoking !== null}
+                        testId={`revoke-dialog-${worker.worker_id}`}
+                        onConfirm={() => void revoke(worker.worker_id)}
+                        onCancel={() => setConfirming(null)}
+                      />
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+
+        {workers === null && listError === null && (
+          <p className="px-4 py-6 text-center text-sm text-ink-secondary m-0">
+            {t("auth.loadingWorkers")}
+          </p>
+        )}
+        {workers !== null && workers.length === 0 && (
+          <p className="px-4 py-6 text-center text-sm text-ink-secondary m-0">
+            {t("auth.noWorkers")}
+          </p>
+        )}
+      </Card>
+
+      {/* Projects & Worker bindings */}
+      <Card className="space-y-4" aria-labelledby="projects-title" data-testid="projects-management">
+        <div className="flex items-center gap-2">
+          <Link2 className="size-4 text-accent" strokeWidth={1.75} aria-hidden="true" />
+          <h2 id="projects-title" className="text-base font-semibold text-ink m-0">
+            {t("auth.projects.title")}
+          </h2>
+        </div>
 
         <ProjectRegistrationPanel
           client={client}
@@ -536,88 +684,123 @@ function TokenConsole({
           onProjectCreated={handleProjectCreated}
         />
 
-        {rebindError !== null && <p role="alert">{rebindError}</p>}
+        {rebindError !== null && <AlertBanner tone="danger">{rebindError}</AlertBanner>}
         {rebindStatus !== null && (
-          <p role="status" className="project-status" data-testid="project-rebind-status">
+          <AlertBanner tone="success" data-testid="project-rebind-status">
             {rebindStatus}
-          </p>
+          </AlertBanner>
         )}
 
         {displayedProjects.length === 0 ? (
-          <p className="hint">No project has been registered yet.</p>
+          <p className="text-sm text-ink-muted m-0">{t("auth.projects.empty")}</p>
         ) : (
-          <table className="projects-table" data-testid="projects-table">
-            <thead>
-              <tr>
-                <th scope="col">Project</th>
-                <th scope="col">Project id</th>
-                <th scope="col">Stage</th>
-                <th scope="col">Assigned worker</th>
-                <th scope="col">Action</th>
-              </tr>
-            </thead>
-            <tbody>
-              {displayedProjects.map((project) => {
-                const currentWorkerId = project.worker_id ?? "";
-                const selectedWorkerId = rebindDrafts[project.project_id] ?? currentWorkerId;
-                const currentIsActive = activeWorkers.some(
-                  (worker) => worker.worker_id === currentWorkerId,
-                );
-                const selectedIsActive = activeWorkers.some(
-                  (worker) => worker.worker_id === selectedWorkerId,
-                );
-                const canRebind =
-                  rebindingId === null &&
-                  selectedWorkerId !== "" &&
-                  selectedWorkerId !== currentWorkerId &&
-                  selectedIsActive;
+          <div className="overflow-x-auto rounded-[10px] border border-border-subtle">
+            <table
+              className="w-full border-collapse text-left text-sm"
+              data-testid="projects-table"
+            >
+              <thead>
+                <tr className="border-b border-border-subtle bg-elevated text-xs font-semibold text-ink-secondary">
+                  <th scope="col" className="px-4 py-2.5">
+                    {t("auth.projects.table.project")}
+                  </th>
+                  <th scope="col" className="px-4 py-2.5">
+                    {t("auth.projects.table.projectId")}
+                  </th>
+                  <th scope="col" className="px-4 py-2.5">
+                    {t("auth.projects.table.stage")}
+                  </th>
+                  <th scope="col" className="px-4 py-2.5">
+                    {t("auth.projects.table.assignedWorker")}
+                  </th>
+                  <th scope="col" className="px-4 py-2.5 text-right">
+                    {t("auth.projects.table.action")}
+                  </th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-border-subtle">
+                {displayedProjects.map((project) => {
+                  const currentWorkerId = project.worker_id ?? "";
+                  const selectedWorkerId = rebindDrafts[project.project_id] ?? currentWorkerId;
+                  const currentIsActive = activeWorkers.some(
+                    (worker) => worker.worker_id === currentWorkerId,
+                  );
+                  const selectedIsActive = activeWorkers.some(
+                    (worker) => worker.worker_id === selectedWorkerId,
+                  );
+                  const canRebind =
+                    rebindingId === null &&
+                    selectedWorkerId !== "" &&
+                    selectedWorkerId !== currentWorkerId &&
+                    selectedIsActive;
 
-                return (
-                  <tr key={project.project_id} data-testid={`project-row-${project.project_id}`}>
-                    <td>{project.name}</td>
-                    <td>
-                      <code>{project.project_id}</code>
-                    </td>
-                    <td>{project.current_stage}</td>
-                    <td>
-                      <select
-                        aria-label={`Worker for ${project.name}`}
-                        value={selectedWorkerId}
-                        disabled={rebindingId === project.project_id}
-                        onChange={(event) =>
-                          setRebindDrafts((current) => ({
-                            ...current,
-                            [project.project_id]: event.target.value,
-                          }))
-                        }
-                      >
-                        {currentWorkerId === "" && <option value="">Unassigned</option>}
-                        {currentWorkerId !== "" && !currentIsActive && (
-                          <option value={currentWorkerId}>{currentWorkerId} (inactive)</option>
-                        )}
-                        {activeWorkers.map((worker) => (
-                          <option key={worker.worker_id} value={worker.worker_id}>
-                            {worker.name} ({worker.worker_id})
-                          </option>
-                        ))}
-                      </select>
-                    </td>
-                    <td>
-                      <button
-                        type="button"
-                        disabled={!canRebind}
-                        onClick={() => void rebind(project, selectedWorkerId)}
-                      >
-                        {rebindingId === project.project_id ? "Rebinding…" : "Rebind worker"}
-                      </button>
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
+                  return (
+                    <tr
+                      key={project.project_id}
+                      data-testid={`project-row-${project.project_id}`}
+                      className="hover:bg-subtle/60 transition-colors"
+                    >
+                      <td className="px-4 py-3 font-medium text-ink whitespace-nowrap">
+                        {project.name}
+                      </td>
+                      <td className="px-4 py-3 whitespace-nowrap">
+                        <code className="font-mono-tabular rounded border border-border-subtle bg-subtle px-1.5 py-0.5 text-xs text-ink-secondary">
+                          {project.project_id}
+                        </code>
+                      </td>
+                      <td className="px-4 py-3 whitespace-nowrap">
+                        <Badge tone="info">{project.current_stage}</Badge>
+                      </td>
+                      <td className="px-4 py-3">
+                        <select
+                          aria-label={t("auth.projects.workerForProjectAria", {
+                            name: project.name,
+                          })}
+                          value={selectedWorkerId}
+                          disabled={rebindingId === project.project_id}
+                          onChange={(event) =>
+                            setRebindDrafts((current) => ({
+                              ...current,
+                              [project.project_id]: event.target.value,
+                            }))
+                          }
+                          className="h-8 min-w-[180px] rounded-[8px] border border-border-subtle bg-canvas px-2 text-xs text-ink focus-visible:border-accent"
+                        >
+                          {currentWorkerId === "" && (
+                            <option value="">{t("auth.projects.unassigned")}</option>
+                          )}
+                          {currentWorkerId !== "" && !currentIsActive && (
+                            <option value={currentWorkerId}>
+                              {currentWorkerId} {t("auth.projects.inactiveSuffix")}
+                            </option>
+                          )}
+                          {activeWorkers.map((worker) => (
+                            <option key={worker.worker_id} value={worker.worker_id}>
+                              {worker.name} ({worker.worker_id})
+                            </option>
+                          ))}
+                        </select>
+                      </td>
+                      <td className="px-4 py-3 text-right whitespace-nowrap">
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          disabled={!canRebind}
+                          onClick={() => void rebind(project, selectedWorkerId)}
+                        >
+                          {rebindingId === project.project_id
+                            ? t("auth.projects.rebinding")
+                            : t("auth.projects.rebindButton")}
+                        </Button>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
         )}
-      </section>
+      </Card>
     </section>
   );
 }

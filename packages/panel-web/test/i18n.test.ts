@@ -1,0 +1,91 @@
+import { act, cleanup, render, screen } from "@testing-library/react";
+import { createElement } from "react";
+import { useTranslation } from "react-i18next";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+
+import {
+  LOCALE_STORAGE_KEY,
+  detectInitialLocale,
+  i18n,
+  parseLocale,
+  setLocale,
+  useLocale,
+} from "../src/i18n";
+import { en } from "../src/i18n/locales/en";
+import { zhCN } from "../src/i18n/locales/zh-CN";
+
+function LocaleProbe() {
+  const { t } = useTranslation();
+  const { locale, setLocale: updateLocale } = useLocale();
+  return createElement(
+    "div",
+    null,
+    createElement("span", { "data-testid": "locale" }, locale),
+    createElement("span", { "data-testid": "nav-inbox" }, t("shell.views.inbox")),
+    createElement("span", { "data-testid": "fast-track" }, t("spec.stage1.fastTrackLabel")),
+    createElement("button", { type: "button", onClick: () => updateLocale("zh-CN") }, "中文"),
+    createElement("button", { type: "button", onClick: () => updateLocale("en") }, "EN"),
+  );
+}
+
+describe("i18n localization", () => {
+  beforeEach(() => {
+    setLocale("en");
+    localStorage.clear();
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+    setLocale("en");
+  });
+
+  test("resolves zh* browser languages to zh-CN and falls back to en", () => {
+    expect(parseLocale("zh-CN")).toBe("zh-CN");
+    expect(parseLocale("zh-TW")).toBe("zh-CN");
+    expect(parseLocale("zh")).toBe("zh-CN");
+    expect(parseLocale("en-US")).toBe("en");
+    expect(parseLocale("fr-FR")).toBeNull();
+
+    vi.spyOn(navigator, "language", "get").mockReturnValue("zh-CN");
+    expect(detectInitialLocale()).toBe("zh-CN");
+
+    vi.spyOn(navigator, "language", "get").mockReturnValue("en-US");
+    expect(detectInitialLocale()).toBe("en");
+
+    localStorage.setItem(LOCALE_STORAGE_KEY, "zh-CN");
+    expect(detectInitialLocale()).toBe("zh-CN");
+  });
+
+  test("switches locale, updates <html lang>, persists to localStorage, and keeps GLOSSARY terms", () => {
+    render(createElement(LocaleProbe));
+    expect(screen.getByTestId("locale")).toHaveTextContent("en");
+    expect(screen.getByTestId("nav-inbox")).toHaveTextContent("Attention Inbox");
+    expect(document.documentElement.lang).toBe("en");
+
+    act(() => {
+      screen.getByRole("button", { name: "中文" }).click();
+    });
+
+    expect(i18n.language).toBe("zh-CN");
+    expect(screen.getByTestId("locale")).toHaveTextContent("zh-CN");
+    expect(screen.getByTestId("nav-inbox")).toHaveTextContent("决策收件箱");
+    expect(screen.getByTestId("fast-track")).toHaveTextContent("Fast-Track");
+    expect(document.documentElement.lang).toBe("zh-CN");
+    expect(localStorage.getItem(LOCALE_STORAGE_KEY)).toBe("zh-CN");
+  });
+
+  test("zh-CN preserves canonical GLOSSARY.md domain terms", () => {
+    expect(zhCN.spec.stage1.fastTrackLabel).toBe("Fast-Track");
+    expect(zhCN.inbox.quickBatchBadge).toBe("Quick Batch");
+    expect(zhCN.dag.mergeLockLabel).toBe("IntegrationMergeLock");
+    expect(zhCN.dag.stage4.phaseA).toBe("Phase A");
+    expect(zhCN.dag.stage4.phaseB).toBe("Phase B");
+    expect(zhCN.inbox.tier1).toBe("Tier 1");
+    expect(zhCN.inbox.tier2).toBe("Tier 2");
+    expect(zhCN.fleet.colSessionId).toBe("PANEL_SESSION_ID");
+    expect(zhCN.spec.stage2.rawProposals.workerTitle).toBe("WorkerProposal");
+    expect(zhCN.spec.stage2.rawProposals.mcpTitle).toBe("McpProposal");
+    expect(en.shell.views.inbox).toBe("Attention Inbox");
+  });
+});
