@@ -3,7 +3,7 @@ import type { ReactElement } from "react";
 import { useTranslation } from "react-i18next";
 
 import type { TicketDAGDraft } from "../../api/client";
-import { Badge, Card } from "../ui";
+import { Badge, DisclosureCard } from "../ui";
 
 export type DagText = Record<string, { verify_cmds: string; owned_paths: string }>;
 
@@ -34,20 +34,22 @@ export function TicketDagEditor({
   }
 
   return (
-    <Card className="space-y-4">
-      <div className="space-y-1">
-        <div className="flex items-center gap-2">
-          <GitBranch className="size-4 text-accent" strokeWidth={1.75} aria-hidden="true" />
-          <h3 className="text-sm font-semibold text-ink m-0">
-            {t("spec.stage2.ticketDag.heading")}
-          </h3>
-          <Badge tone="neutral" mono>
-            {draft.tickets.length}
-          </Badge>
-        </div>
-        <p className="text-xs text-ink-secondary m-0">{t("spec.stage2.ticketDag.hint")}</p>
-      </div>
-
+    <DisclosureCard
+      defaultOpen
+      testId="ticket-dag-disclosure"
+      title={
+        <span className="inline-flex items-center gap-2">
+          <GitBranch className="size-4 text-accent shrink-0" strokeWidth={1.75} aria-hidden="true" />
+          <span>{t("spec.stage2.ticketDag.heading")}</span>
+        </span>
+      }
+      meta={
+        <Badge tone="neutral" mono>
+          {draft.tickets.length}
+        </Badge>
+      }
+      description={t("spec.stage2.ticketDag.hint")}
+    >
       <div className="space-y-3">
         {draft.tickets.map((ticket) => {
           const emptyVerify =
@@ -145,6 +147,6 @@ export function TicketDagEditor({
           );
         })}
       </div>
-    </Card>
+    </DisclosureCard>
   );
 }

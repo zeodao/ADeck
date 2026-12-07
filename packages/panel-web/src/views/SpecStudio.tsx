@@ -56,7 +56,7 @@ import {
   RealityCheckBar,
   TicketDagEditor,
 } from "../components/spec";
-import { AlertBanner, Badge, Button, Card, StatusDot } from "../components/ui";
+import { AlertBanner, Badge, Button, Card, DisclosureCard, StatusDot } from "../components/ui";
 import { messageOf } from "../lib/format";
 import { usePanelState } from "../lib/use_panel_state";
 
@@ -666,15 +666,7 @@ function ReportPanel({
     <div className="space-y-5">
       <RealityCheckBar report={report} counts={counts} />
 
-      <Card className="space-y-3">
-        <h3 className="text-base font-semibold text-ink m-0">
-          {t("spec.stage2.synthesizedHeading")}
-        </h3>
-        <ProposalView body={report.synthesized_proposal} />
-      </Card>
-
-      <AdoptedRejectedColumns report={report} />
-
+      {/* 1. Decision items first: open questions & editable ticket DAG */}
       <OpenQuestionPicker
         questions={report.open_questions}
         answers={answers}
@@ -684,6 +676,44 @@ function ReportPanel({
       />
 
       <TicketDagEditor draft={draft} text={dagText} onChange={setDagText} />
+
+      {/* 2. MCP comparison (collapsed by default) */}
+      <DisclosureCard
+        testId="mcp-comparison-disclosure"
+        title={t("spec.stage2.mcpComparisonHeading")}
+        meta={
+          <>
+            <Badge tone="success" mono>
+              {t("spec.stage2.adoptedBadge", { count: report.adopted_from_mcp.length })}
+            </Badge>
+            <Badge tone="danger" mono>
+              {t("spec.stage2.rejectedBadge", { count: report.rejected_from_mcp.length })}
+            </Badge>
+          </>
+        }
+      >
+        <AdoptedRejectedColumns report={report} />
+      </DisclosureCard>
+
+      {/* 3. Full content at the end (collapsed by default) */}
+      <DisclosureCard
+        testId="synthesized-proposal-disclosure"
+        title={t("spec.stage2.synthesizedHeading")}
+        meta={
+          <>
+            <Badge tone="accent">
+              {report.synthesized_proposal.estimated_scope.complexity}
+            </Badge>
+            <Badge tone="neutral" mono>
+              {t("spec.stage2.ticketCount", {
+                count: report.synthesized_proposal.estimated_scope.estimated_ticket_count,
+              })}
+            </Badge>
+          </>
+        }
+      >
+        <ProposalView body={report.synthesized_proposal} />
+      </DisclosureCard>
 
       <RawProposalsPanel report={report} />
 

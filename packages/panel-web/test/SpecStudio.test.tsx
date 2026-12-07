@@ -816,4 +816,34 @@ describe("SpecStudio helpers", () => {
       setLocale("en");
     }
   });
+
+  test("Stage 2 puts decision items first, collapses MCP comparison next, and places full content last", async () => {
+    await mountStudio({ substate: "wait_decision", activeRound: 1 });
+
+    const ticketDag = screen.getByTestId("ticket-dag-disclosure") as HTMLDetailsElement;
+    const mcpDisclosure = screen.getByTestId("mcp-comparison-disclosure") as HTMLDetailsElement;
+    const synthDisclosure = screen.getByTestId(
+      "synthesized-proposal-disclosure",
+    ) as HTMLDetailsElement;
+    const rawButton = screen.getByRole("button", { name: "Show raw proposals" });
+    const questionsHeading = screen.getByRole("heading", { name: "Open questions" });
+
+    expect(ticketDag.open).toBe(true);
+    expect(mcpDisclosure.open).toBe(false);
+    expect(synthDisclosure.open).toBe(false);
+
+    // DOM order: open questions -> ticket DAG -> MCP comparison -> synthesized proposal -> raw proposals
+    expect(
+      questionsHeading.compareDocumentPosition(ticketDag) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(
+      ticketDag.compareDocumentPosition(mcpDisclosure) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(
+      mcpDisclosure.compareDocumentPosition(synthDisclosure) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(
+      synthDisclosure.compareDocumentPosition(rawButton) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+  });
 });

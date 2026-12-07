@@ -1,2 +1,43 @@
 @import "tailwindcss";
 @import "./styles/tokens.css";
+
+/* Native <details> disclosure card with inline-start chevron & progressive-enhancement slide. */
+details.panel-disclosure > summary {
+  list-style: none;
+  cursor: pointer;
+}
+
+details.panel-disclosure > summary::-webkit-details-marker {
+  display: none;
+}
+
+details.panel-disclosure > summary .panel-disclosure__chevron {
+  rotate: -90deg;
+}
+
+details.panel-disclosure[open] > summary .panel-disclosure__chevron {
+  rotate: 0deg;
+}
+
+details.panel-disclosure::details-content {
+  interpolate-size: allow-keywords;
+  overflow: clip;
+  contain: layout;
+}
+
+details.panel-disclosure:not([open])::details-content {
+  block-size: 0;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  details.panel-disclosure > summary .panel-disclosure__chevron {
+    transition: rotate 0.2s ease;
+  }
+
+  details.panel-disclosure::details-content {
+    transition: block-size, content-visibility, display;
+    transition-duration: 0.25s;
+    transition-timing-function: ease-in-out;
+    transition-behavior: allow-discrete;
+  }
+}
