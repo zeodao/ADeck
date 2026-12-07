@@ -38,8 +38,8 @@ pub fn path_is_owned(owned_paths: &[String], target: &str) -> bool {
     };
     owned_paths
         .iter()
-        .filter(|pattern| !pattern.trim().is_empty())
-        .any(|pattern| panel_protocol::globs_overlap(pattern, &normalized))
+        .filter_map(|pattern| normalize(pattern))
+        .any(|pattern| panel_protocol::globs_overlap(&pattern, &normalized))
 }
 
 /// `target` as a repository-relative path, or `None` when it is outside the repository.
@@ -172,5 +172,22 @@ mod tests {
                 "{relative} in the sanitizer's spelling"
             );
         }
+        // `<REPO_ROOT>/...` patterns in `owned_paths` normalize identically to relative patterns.
+        assert!(path_is_owned(
+            &owned(&["<REPO_ROOT>/PANEL_SMOKE_TEST.md"]),
+            "PANEL_SMOKE_TEST.md"
+        ));
+        assert!(path_is_owned(
+            &owned(&["<REPO_ROOT>/crates/panel-worker/**"]),
+            "crates/panel-worker/src/owned_paths.rs"
+        ));
+        assert!(!path_is_owned(
+            &owned(&["<REPO_ROOT>"]),
+            "PANEL_SMOKE_TEST.md"
+        ));
+        assert!(!path_is_owned(
+            &owned(&["<HOME>/.ssh/**"]),
+            "id_rsa"
+        ));
     }
 }
