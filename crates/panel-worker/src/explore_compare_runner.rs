@@ -677,10 +677,14 @@ fn explore_completed_event(
     request: &Stage2RunRequest,
     accepted: &Stage2ExploreAccepted,
 ) -> WorkerEvent {
+    let mut repo_facts = accepted.scrubbed_repo_facts.clone();
+    // Stamp the authoritative brief identity from the run request so LLM-abbreviated or
+    // invented `brief_id` strings inside the submitted JSON cannot drift from the session.
+    repo_facts.brief_id = request.brief_id.clone();
     WorkerEvent::Stage2ExploreCompleted(Stage2ExploreCompletedEvent {
         brief_id: request.brief_id.clone(),
         proposal_round: request.proposal_round,
-        repo_facts: accepted.scrubbed_repo_facts.clone(),
+        repo_facts,
         worker_proposal: accepted.scrubbed_worker_proposal.clone(),
     })
 }
@@ -690,10 +694,17 @@ fn compare_completed_event(
     request: &Stage2RunRequest,
     accepted: &Stage2CompareAccepted,
 ) -> WorkerEvent {
+    let mut report = accepted.scrubbed_report.clone();
+    // Stamp the authoritative round metadata from the run request: the agent session is already
+    // bound to `(project_id, brief_id, proposal_round)`, whereas LLMs routinely truncate UUIDs or
+    // invent slugs in `report.brief_id` — which `panel-hub` would otherwise dead-letter.
+    report.project_id = request.project_id.clone();
+    report.brief_id = request.brief_id.clone();
+    report.proposal_round = request.proposal_round;
     WorkerEvent::Stage2CompareCompleted(Stage2CompareCompletedEvent {
         brief_id: request.brief_id.clone(),
         proposal_round: request.proposal_round,
-        report: accepted.scrubbed_report.clone(),
+        report,
     })
 }
 
@@ -1902,5 +1913,49 @@ mod tests {
             "driver.spawn failure must emit Stage2Failed: {:?}",
             harness.sink.events()
         );
+    }
+
+    #[test]
+    fn completed_events_stamp_authoritative_request_metadata() {
+        let head = "0123456789abcdef0123456789abcdef01234567";
+
+        let explore_req = Stage2RunRequest::explore(PROJECT_ID, BRIEF_ID, 2, head, "explore");
+        let drifted_facts = SanitizedRepoFacts {
+            brief_id: "brief-short-slug".into(),
+            head_commit_sha: head.into(),
+            public_contracts: Vec::new(),
+            constraints_and_debt: Vec::new(),
+        };
+        let explore_accepted = Stage2ExploreAccepted {
+            session_id: "sess-explore".into(),
+            scrubbed_repo_facts: drifted_facts,
+            scrubbed_worker_proposal: sample_proposal(),
+        };
+        let WorkerEvent::Stage2ExploreCompleted(explore_event) =
+            explore_completed_event(&explore_req, &explore_accepted)
+        else {
+            panic!("expected Stage2ExploreCompleted");
+        };
+        assert_eq!(explore_event.brief_id, BRIEF_ID);
+        assert_eq!(explore_event.proposal_round, 2);
+        assert_eq!(explore_event.repo_facts.brief_id, BRIEF_ID);
+
+        let compare_req = Stage2RunRequest::compare(PROJECT_ID, BRIEF_ID, 3, head, "compare");
+        let mut drifted_report = sample_report("wrong-brief", 99, head);
+        drifted_report.project_id = "wrong-project".into();
+        let compare_accepted = Stage2CompareAccepted {
+            session_id: "sess-compare".into(),
+            scrubbed_report: drifted_report,
+        };
+        let WorkerEvent::Stage2CompareCompleted(compare_event) =
+            compare_completed_event(&compare_req, &compare_accepted)
+        else {
+            panic!("expected Stage2CompareCompleted");
+        };
+        assert_eq!(compare_event.brief_id, BRIEF_ID);
+        assert_eq!(compare_event.proposal_round, 3);
+        assert_eq!(compare_event.report.project_id, PROJECT_ID);
+        assert_eq!(compare_event.report.brief_id, BRIEF_ID);
+        assert_eq!(compare_event.report.proposal_round, 3);
     }
 }
