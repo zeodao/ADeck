@@ -580,6 +580,12 @@ pub struct RoundResponse {
     pub has_mcp_proposal: bool,
     /// The validated decision package, once Stage 2.3 finished.
     pub comparison_report: Option<ComparisonReport>,
+    /// 1-based `/grill-with-docs` Q&A round within `round`.
+    pub grill_round: u32,
+    /// Active `/grill-with-docs` questions waiting for the Commander, when in `WaitGrillAnswer`.
+    pub grill_questions: Vec<panel_protocol::domain::OpenQuestion>,
+    /// Accumulated exposed files, Q&A history, and notes across grill rounds.
+    pub grill_ledger: Option<panel_protocol::domain::Stage2GrillLedger>,
 }
 
 /// One ticket of the brief's DAG, as the ticket board renders it.
@@ -2714,6 +2720,9 @@ impl WebRuntime {
                 mcp_task_id: round.mcp_task_id,
                 has_mcp_proposal: round.mcp_proposal.is_some(),
                 comparison_report: round.comparison_report,
+                grill_round: round.grill_round,
+                grill_questions: round.grill_questions,
+                grill_ledger: round.grill_ledger,
             }),
             tickets,
             open_cards,
@@ -4063,6 +4072,8 @@ mod tests {
                     proposal_round: 1,
                     repo_facts: sample_repo_facts(),
                     worker_proposal: sample_worker_proposal(),
+                    grill_questions: vec![],
+                    exposed_files: vec![],
                 },
             )])
             .await;
@@ -5807,6 +5818,8 @@ mod tests {
                 proposal_round: 1,
                 repo_facts: sample_repo_facts(),
                 worker_proposal: sample_worker_proposal(),
+                grill_questions: vec![],
+                exposed_files: vec![],
             },
         )])
         .await;
@@ -6055,6 +6068,8 @@ mod tests {
                         proposal_round: 1,
                         repo_facts: sample_repo_facts(),
                         worker_proposal: sample_worker_proposal(),
+                        grill_questions: vec![],
+                        exposed_files: vec![],
                     }),
                 },
                 WorkerEventEnvelope {
@@ -6066,6 +6081,8 @@ mod tests {
                         proposal_round: 1,
                         repo_facts: sample_repo_facts(),
                         worker_proposal: sample_worker_proposal(),
+                        grill_questions: vec![],
+                        exposed_files: vec![],
                     }),
                 },
             ],
@@ -6716,6 +6733,7 @@ mod tests {
             fast_track: false,
             repo_facts: &sample_repo_facts(),
             worker_proposal: &sample_worker_proposal(),
+            grill_ledger: None,
         })
         .await
         .expect("claim");
@@ -6776,6 +6794,7 @@ mod tests {
             fast_track: false,
             repo_facts: &sample_repo_facts(),
             worker_proposal: &sample_worker_proposal(),
+            grill_ledger: None,
         })
         .await
         .expect("claim");

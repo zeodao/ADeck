@@ -132,6 +132,7 @@ interface StudioOptions {
   report?: ComparisonReport | null;
   substate?: Stage2SubState;
   activeRound?: number;
+  roundOverride?: Partial<ReturnType<typeof roundResponse>>;
 }
 
 /** A Hub scripted with one project, one brief and the Stage 2 decision routes. */
@@ -147,7 +148,10 @@ function studioHub(options: StudioOptions = {}): MockHub {
     .reply("GET", PROJECT_PATH, { project: PROJECT, briefs: [brief] })
     .reply("GET", BRIEF_PATH, {
       brief,
-      round: roundResponse({ round: activeRound, comparison_report: report }),
+      round: {
+        ...roundResponse({ round: activeRound, comparison_report: report }),
+        ...options.roundOverride,
+      },
       tickets: [],
       open_cards: cards,
     })
@@ -845,5 +849,72 @@ describe("SpecStudio helpers", () => {
     expect(
       synthDisclosure.compareDocumentPosition(rawButton) & Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy();
+  });
+
+  test("Stage 2 wait_grill_answer renders grill questions, exposed files ledger, and gates finalization", async () => {
+    const grillCard: AttentionCard = {
+      ...gateCard(),
+      card_id: "card-grill-1",
+      kind: "stage2_grill",
+      title: "Stage 2 grill",
+      question: "1 grill question(s) across 2 exposed file(s).",
+      options: [
+        {
+          option_id: "continue_grill",
+          label: "Answer & Continue Grill",
+          description: "Dig deeper",
+        },
+        {
+          option_id: "finish_grill",
+          label: "Finalize Grill & Proceed",
+          description: "Proceed to blind MCP",
+        },
+      ],
+    };
+
+    const user = userEvent.setup();
+    await mountStudio({
+      substate: "wait_grill_answer",
+      activeRound: 1,
+      report: null,
+      cards: [grillCard],
+      roundOverride: {
+        grill_round: 2,
+        grill_questions: [
+          {
+            question_id: "g2",
+            question: "Rotate refresh tokens on use?",
+            options: ["Yes", "No"],
+            mandatory: true,
+            answer: null,
+          },
+        ],
+        grill_ledger: {
+          exposed_files: ["<REPO_ROOT>/src/auth.rs", "<REPO_ROOT>/src/refresh.rs"],
+          qa_history: [
+            {
+              grill_round: 1,
+              question_id: "g1",
+              question: "Session TTL?",
+              options: ["7 days", "30 days"],
+              answer: "7 days",
+            },
+          ],
+          commander_notes: ["Check token refresh too"],
+        },
+      },
+    });
+
+    expect(screen.getByTestId("grill-review-panel")).toBeInTheDocument();
+    expect(screen.getByText("Rotate refresh tokens on use?")).toBeInTheDocument();
+    expect(screen.getByText("<REPO_ROOT>/src/auth.rs")).toBeInTheDocument();
+    expect(screen.getByText("<REPO_ROOT>/src/refresh.rs")).toBeInTheDocument();
+    expect(screen.getByText("Session TTL?")).toBeInTheDocument();
+
+    const finishBtn = screen.getByRole("button", { name: "Finalize Grill & Start Blind MCP" });
+    expect(finishBtn).toBeDisabled();
+
+    await user.click(screen.getByLabelText("Yes"));
+    expect(finishBtn).toBeEnabled();
   });
 });

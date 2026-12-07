@@ -55,6 +55,10 @@ macro_rules! card_options {
 }
 
 card_options! {
+    /// Stage 2: submit answers to the current grill round and continue exploring (`grill_round + 1`).
+    CARD_OPTION_CONTINUE_GRILL => "continue_grill",
+    /// Stage 2: finalize the grill Q&A ledger and proceed to blind MCP / comparison.
+    CARD_OPTION_FINISH_GRILL => "finish_grill",
     /// Stage 2: approve the decision package and freeze the spec (`SpecFrozen`).
     CARD_OPTION_APPROVE_AND_FREEZE => "approve_and_freeze",
     /// Stage 2: send the round back for a fresh exploration (`round + 1`).
@@ -95,6 +99,8 @@ mod tests {
         assert_eq!(
             exported(),
             vec![
+                ("CARD_OPTION_CONTINUE_GRILL", "continue_grill"),
+                ("CARD_OPTION_FINISH_GRILL", "finish_grill"),
                 ("CARD_OPTION_APPROVE_AND_FREEZE", "approve_and_freeze"),
                 ("CARD_OPTION_REJECT_AND_RE_EXPLORE", "reject_and_re_explore"),
                 ("CARD_OPTION_REFINE_MCP_SOLUTION", "refine_mcp_solution"),
@@ -147,7 +153,7 @@ mod tests {
             ids.push(option.option_id);
         }
 
-        assert_eq!(names.len(), 10, "the Hub routes ten card options");
+        assert_eq!(names.len(), 12, "the Hub routes twelve card options");
     }
 
     /// The exported name is the constant's own identifier, so the generated TypeScript cannot drift
@@ -155,6 +161,8 @@ mod tests {
     #[test]
     fn an_export_name_is_the_identifier_of_its_constant() {
         for (option, constant) in CARD_OPTION_CONSTANTS.iter().zip([
+            CARD_OPTION_CONTINUE_GRILL,
+            CARD_OPTION_FINISH_GRILL,
             CARD_OPTION_APPROVE_AND_FREEZE,
             CARD_OPTION_REJECT_AND_RE_EXPLORE,
             CARD_OPTION_REFINE_MCP_SOLUTION,
@@ -170,11 +178,11 @@ mod tests {
         }
 
         assert_eq!(
-            CARD_OPTION_CONSTANTS[0].name, "CARD_OPTION_APPROVE_AND_FREEZE",
+            CARD_OPTION_CONSTANTS[0].name, "CARD_OPTION_CONTINUE_GRILL",
             "the exported identifier is stringified from the constant itself"
         );
         assert_eq!(
-            CARD_OPTION_CONSTANTS[9].name, "CARD_OPTION_TIER2_DENY",
+            CARD_OPTION_CONSTANTS[11].name, "CARD_OPTION_TIER2_DENY",
             "the list ends where the declaration ends"
         );
     }

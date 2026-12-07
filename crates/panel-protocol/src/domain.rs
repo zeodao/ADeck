@@ -255,6 +255,35 @@ pub struct OpenQuestion {
     pub answer: Option<String>,
 }
 
+/// One answered (or surfaced) Q&A entry recorded across Stage 2 `/grill-with-docs` rounds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Stage2GrillQaEntry {
+    /// 1-based grill round in which the question was raised.
+    pub grill_round: u32,
+    /// Stable question identifier.
+    pub question_id: String,
+    /// The question text presented to the Commander.
+    pub question: String,
+    /// Offered options.
+    pub options: Vec<String>,
+    /// The Commander's chosen answer, if answered.
+    pub answer: Option<String>,
+}
+
+/// Accumulated multi-round `/grill-with-docs` ledger carried across Stage 2 exploration rounds.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Stage2GrillLedger {
+    /// Deduplicated `<REPO_ROOT>/...` file paths surfaced across all rounds so far.
+    #[serde(default)]
+    pub exposed_files: Vec<String>,
+    /// Chronological Q&A history from prior grill rounds.
+    #[serde(default)]
+    pub qa_history: Vec<Stage2GrillQaEntry>,
+    /// Commander feedback notes submitted alongside grill answers.
+    #[serde(default)]
+    pub commander_notes: Vec<String>,
+}
+
 /// The complete Stage 2 decision package submitted by the Worker.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ComparisonReport {
@@ -478,6 +507,8 @@ pub struct AcceptanceBundle {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum AttentionKind {
+    /// Answer Stage 2 `/grill-with-docs` questions before blind MCP / comparison.
+    Stage2Grill,
     /// Approve, reject, or refine the Stage 2 spec and ticket DAG.
     Stage2SpecGate,
     /// Answer a Stage 3 blocked question or Tier 2 gate.

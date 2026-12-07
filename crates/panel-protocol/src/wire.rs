@@ -32,8 +32,9 @@ use schemars::{schema_for, JsonSchema, Schema};
 use serde::{Deserialize, Serialize};
 
 use crate::domain::{
-    AcceptanceBundle, AttentionResolution, ComparisonReport, ProposalBody, RepoBaselineFacts,
-    RequirementBrief, SanitizedRepoFacts, TicketSpec, VerifyReport,
+    AcceptanceBundle, AttentionResolution, ComparisonReport, OpenQuestion, ProposalBody,
+    RepoBaselineFacts, RequirementBrief, SanitizedRepoFacts, Stage2GrillLedger, TicketSpec,
+    VerifyReport,
 };
 use crate::state::{AgentRunState, Stage2SubState, TicketStatus};
 
@@ -127,6 +128,12 @@ pub struct DispatchExploreCommand {
     pub proposal_round: u32,
     /// Commit the read-only snapshot worktree is detached at.
     pub head_commit_sha: String,
+    /// 1-based `/grill-with-docs` Q&A round within `proposal_round` (0/1 for initial).
+    #[serde(default)]
+    pub grill_round: u32,
+    /// Accumulated exposed files, prior Q&A history, and Commander notes from earlier rounds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grill_ledger: Option<Stage2GrillLedger>,
 }
 
 /// Stage 2.3: compare and synthesise, given both proposals.
@@ -382,6 +389,12 @@ pub struct Stage2ExploreCompletedEvent {
     pub repo_facts: SanitizedRepoFacts,
     /// The Worker's own proposal, authored with full access to the source tree.
     pub worker_proposal: ProposalBody,
+    /// Optional `/grill-with-docs` questions for the Commander before proceeding to MCP.
+    #[serde(default)]
+    pub grill_questions: Vec<OpenQuestion>,
+    /// Additional `<REPO_ROOT>/...` file paths exposed during this exploration round.
+    #[serde(default)]
+    pub exposed_files: Vec<String>,
 }
 
 /// Stage 2.3 output: the complete, bias-checked decision package.
@@ -1129,6 +1142,8 @@ mod tests {
                     brief: sample_brief(),
                     proposal_round: 1,
                     head_commit_sha: "c41031e".to_string(),
+                    grill_round: 1,
+                    grill_ledger: None,
                 }),
             ),
             (
@@ -1202,6 +1217,8 @@ mod tests {
                     proposal_round: 1,
                     repo_facts: sample_repo_facts(),
                     worker_proposal: sample_proposal(),
+                    grill_questions: vec![],
+                    exposed_files: vec![],
                 }),
             ),
             (

@@ -126,6 +126,8 @@ wire_state_enum! {
     pub enum Stage2SubState {
         /// Stage 2.1: read-only exploration and `WorkerProposal` authoring.
         WorkerExploring => "worker_exploring",
+        /// Stage 2.1b: multi-round `/grill-with-docs` Q&A waiting for the Commander's answers.
+        WaitGrillAnswer => "wait_grill_answer",
         /// Stage 2.2: blind external `McpProposal` generation (skipped when `fast_track`).
         McpSolving => "mcp_solving",
         /// Stage 2.3: evidence-based reality checks and synthesis.
@@ -153,8 +155,12 @@ impl Stage2SubState {
     ) -> Result<(), ProtocolError> {
         let allowed = match (self, next) {
             (Stage2SubState::WorkerExploring, Stage2SubState::WorkerExploring) => true,
+            (Stage2SubState::WorkerExploring, Stage2SubState::WaitGrillAnswer) => true,
             (Stage2SubState::WorkerExploring, Stage2SubState::McpSolving) => !fast_track,
             (Stage2SubState::WorkerExploring, Stage2SubState::WaitDecision) => fast_track,
+            (Stage2SubState::WaitGrillAnswer, Stage2SubState::WorkerExploring) => true,
+            (Stage2SubState::WaitGrillAnswer, Stage2SubState::McpSolving) => !fast_track,
+            (Stage2SubState::WaitGrillAnswer, Stage2SubState::WorkerComparing) => fast_track,
             (Stage2SubState::McpSolving, Stage2SubState::WorkerComparing) => true,
             (Stage2SubState::McpSolving, Stage2SubState::FailedDegraded) => true,
             (Stage2SubState::WorkerComparing, Stage2SubState::WaitDecision) => true,
@@ -308,6 +314,14 @@ mod tests {
             Stage2SubState::WorkerExploring,
             Stage2SubState::WorkerExploring,
         ),
+        (
+            Stage2SubState::WorkerExploring,
+            Stage2SubState::WaitGrillAnswer,
+        ),
+        (
+            Stage2SubState::WaitGrillAnswer,
+            Stage2SubState::WorkerExploring,
+        ),
         (Stage2SubState::McpSolving, Stage2SubState::WorkerComparing),
         (Stage2SubState::McpSolving, Stage2SubState::FailedDegraded),
         (
@@ -327,15 +341,23 @@ mod tests {
         ),
     ];
 
-    /// Spec §2: "WorkerExploring → McpSolving: Valid only when fast_track == false".
-    const STAGE2_STANDARD_MODE_ONLY: &[(Stage2SubState, Stage2SubState)] =
-        &[(Stage2SubState::WorkerExploring, Stage2SubState::McpSolving)];
+    /// Spec §2: transitions valid only when `fast_track == false`.
+    const STAGE2_STANDARD_MODE_ONLY: &[(Stage2SubState, Stage2SubState)] = &[
+        (Stage2SubState::WorkerExploring, Stage2SubState::McpSolving),
+        (Stage2SubState::WaitGrillAnswer, Stage2SubState::McpSolving),
+    ];
 
-    /// Spec §2: "WorkerExploring → WaitDecision: Valid only when fast_track == true".
-    const STAGE2_FAST_TRACK_ONLY: &[(Stage2SubState, Stage2SubState)] = &[(
-        Stage2SubState::WorkerExploring,
-        Stage2SubState::WaitDecision,
-    )];
+    /// Spec §2: transitions valid only when `fast_track == true`.
+    const STAGE2_FAST_TRACK_ONLY: &[(Stage2SubState, Stage2SubState)] = &[
+        (
+            Stage2SubState::WorkerExploring,
+            Stage2SubState::WaitDecision,
+        ),
+        (
+            Stage2SubState::WaitGrillAnswer,
+            Stage2SubState::WorkerComparing,
+        ),
+    ];
 
     /// Spec §2: the Stage 3 ticket pipeline, its recovery edges, and both verification retry loops.
     const TICKET_LEGAL: &[(TicketStatus, TicketStatus)] = &[

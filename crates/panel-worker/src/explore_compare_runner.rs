@@ -686,6 +686,8 @@ fn explore_completed_event(
         proposal_round: request.proposal_round,
         repo_facts,
         worker_proposal: accepted.scrubbed_worker_proposal.clone(),
+        grill_questions: accepted.scrubbed_grill_questions.clone(),
+        exposed_files: accepted.scrubbed_exposed_files.clone(),
     })
 }
 
@@ -1260,6 +1262,8 @@ mod tests {
                     constraints_and_debt: vec!["the snapshot is read-only".to_string()],
                 },
                 worker_proposal: sample_proposal(),
+                grill_questions: vec![],
+                exposed_files: vec![],
             })
         }
 
@@ -1930,6 +1934,8 @@ mod tests {
             session_id: "sess-explore".into(),
             scrubbed_repo_facts: drifted_facts,
             scrubbed_worker_proposal: sample_proposal(),
+            scrubbed_grill_questions: vec![],
+            scrubbed_exposed_files: vec![],
         };
         let WorkerEvent::Stage2ExploreCompleted(explore_event) =
             explore_completed_event(&explore_req, &explore_accepted)

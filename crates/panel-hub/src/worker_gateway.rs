@@ -893,6 +893,8 @@ mod tests {
             },
             proposal_round,
             head_commit_sha: "c41031e".to_string(),
+            grill_round: 1,
+            grill_ledger: None,
         })
     }
 

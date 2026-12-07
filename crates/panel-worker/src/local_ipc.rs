@@ -1746,6 +1746,8 @@ async fn handle_explore(state: IpcState, request: Stage2ExploreSubmitRequest) ->
 
     let mut repo_facts = request.repo_facts.clone();
     let mut proposal = request.worker_proposal.clone();
+    let mut grill_questions = request.grill_questions.clone();
+    let mut exposed_files = request.exposed_files.clone();
     violations.extend(scrub_artifact(
         &state.sanitizer,
         "repo_facts",
@@ -1755,6 +1757,16 @@ async fn handle_explore(state: IpcState, request: Stage2ExploreSubmitRequest) ->
         &state.sanitizer,
         "worker_proposal",
         &mut proposal,
+    ));
+    violations.extend(scrub_artifact(
+        &state.sanitizer,
+        "grill_questions",
+        &mut grill_questions,
+    ));
+    violations.extend(scrub_artifact(
+        &state.sanitizer,
+        "exposed_files",
+        &mut exposed_files,
     ));
     violations.extend(facts_size_violation(&repo_facts));
 
@@ -1766,6 +1778,8 @@ async fn handle_explore(state: IpcState, request: Stage2ExploreSubmitRequest) ->
         session_id: request.session_id,
         scrubbed_repo_facts: repo_facts,
         scrubbed_worker_proposal: proposal,
+        scrubbed_grill_questions: grill_questions,
+        scrubbed_exposed_files: exposed_files,
     };
     if let Err(response) = publish_accepted(
         &state,
@@ -2390,6 +2404,8 @@ mod tests {
             head_commit_sha: "c41031e".to_string(),
             repo_facts,
             worker_proposal: sample_proposal(),
+            grill_questions: vec![],
+            exposed_files: vec![],
         })
     }
 

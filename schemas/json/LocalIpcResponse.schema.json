@@ -702,6 +702,22 @@
     "Stage2ExploreAccepted": {
       "description": "`200` answer to a Stage 2.1 submission, echoing the scrubbed artifact.",
       "properties": {
+        "scrubbed_exposed_files": {
+          "default": [],
+          "description": "Path-scrubbed `<REPO_ROOT>/...` file paths exposed during this exploration round.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "scrubbed_grill_questions": {
+          "default": [],
+          "description": "Path-scrubbed `/grill-with-docs` questions for the Commander.",
+          "items": {
+            "$ref": "#/$defs/OpenQuestion"
+          },
+          "type": "array"
+        },
         "scrubbed_repo_facts": {
           "$ref": "#/$defs/SanitizedRepoFacts",
           "description": "The path-rewritten facts the Hub will receive."

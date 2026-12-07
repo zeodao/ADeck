@@ -40,8 +40,8 @@ use panel_protocol::{
     AcceptanceFinalizeFailedEvent, ActiveSessionReport, AgentHeartbeatEvent, AgentRunState,
     AttentionResolution, FinalizeAcceptanceCommand, HubCommand, HubCommandEnvelope,
     ProjectSyncEvent, ProposalBody, ReconcileDirective, RepoBaselineFacts, RequirementBrief,
-    SessionEndedEvent, SessionScope, Stage2FailedEvent, Stage2SubState, TicketFailedEvent,
-    WorkerEvent, WorkerProjectDescriptor, WslMountWarningEvent,
+    SessionEndedEvent, SessionScope, Stage2FailedEvent, Stage2GrillLedger, Stage2SubState,
+    TicketFailedEvent, WorkerEvent, WorkerProjectDescriptor, WslMountWarningEvent,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, mpsc, Semaphore};
@@ -2000,6 +2000,8 @@ impl Daemon {
                     &command.brief,
                     command.proposal_round,
                     &command.head_commit_sha,
+                    command.grill_round,
+                    command.grill_ledger.as_ref(),
                 );
                 let request = Stage2RunRequest::explore(
                     project_id,
@@ -2656,6 +2658,8 @@ pub fn stage2_explore_prompt(
     brief: &RequirementBrief,
     proposal_round: u32,
     head_commit_sha: &str,
+    grill_round: u32,
+    grill_ledger: Option<&Stage2GrillLedger>,
 ) -> String {
     let modules = if brief.target_modules.is_empty() {
         "(none specified)".to_string()
@@ -2672,23 +2676,84 @@ pub fn stage2_explore_prompt(
             .collect::<Vec<_>>()
             .join("\n")
     };
+    let effective_grill_round = grill_round.max(1);
+    let prior_context = match grill_ledger {
+        Some(ledger)
+            if !ledger.exposed_files.is_empty()
+                || !ledger.qa_history.is_empty()
+                || !ledger.commander_notes.is_empty() =>
+        {
+            let files = if ledger.exposed_files.is_empty() {
+                "- (none)".to_string()
+            } else {
+                ledger
+                    .exposed_files
+                    .iter()
+                    .map(|path| format!("- {path}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            let qa = if ledger.qa_history.is_empty() {
+                "- (none)".to_string()
+            } else {
+                ledger
+                    .qa_history
+                    .iter()
+                    .map(|entry| {
+                        format!(
+                            "- [Grill {}.{}: {}] {} => {}",
+                            effective_grill_round.min(entry.grill_round),
+                            entry.question_id,
+                            entry.question,
+                            entry.options.join(" | "),
+                            entry.answer.as_deref().unwrap_or("(unanswered)")
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            let notes = if ledger.commander_notes.is_empty() {
+                "- (none)".to_string()
+            } else {
+                ledger
+                    .commander_notes
+                    .iter()
+                    .map(|note| format!("- {note}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            format!(
+                "\nPrior `/grill-with-docs` context (carry forward and build on these):\n\
+                 Exposed files from prior rounds:\n{files}\n\
+                 Prior Q&A decisions:\n{qa}\n\
+                 Commander notes:\n{notes}\n"
+            )
+        }
+        _ => String::new(),
+    };
     format!(
         "You are the local Stage 2.1 explorer for project `{project_id}`, requirement `{brief_id}` \
-         (round {proposal_round}, HEAD `{head_commit_sha}`): {title}.\n\
+         (round {proposal_round}.{effective_grill_round}, HEAD `{head_commit_sha}`): {title}.\n\
          Goal: {goal}\n\
          Target modules: {modules}\n\
          Constraints:\n{constraints}\n\
-         \n\
+         {prior_context}\n\
          Work inside this read-only snapshot only. Inspect files with read/grep/find/ls and use \
          the `git_ro_query` tool for read-only Git queries (status, log, show, diff, blame).\n\
          \n\
          When ready, submit your `SanitizedRepoFacts` (`repo_facts`, under 24 KB, public contract \
-         signatures only — no implementation bodies >15 lines) and your complete `ProposalBody` \
+         signatures only — no implementation bodies >15 lines), your complete `ProposalBody` \
          (`worker_proposal`, containing all 7 fields: `understanding`, `architecture_changes`, \
          `interface_and_data_flow`, `ux_or_interaction_design`, `assumptions`, \
-         `risks_and_mitigations`, `estimated_scope`) by calling the `submit_stage2_explore` tool \
+         `risks_and_mitigations`, `estimated_scope`), and `exposed_files` (all `<REPO_ROOT>/...` \
+         files inspected in this round) by calling the `submit_stage2_explore` tool \
          with `brief_id: \"{brief_id}\"`, `proposal_round: {proposal_round}`, and \
          `head_commit_sha: \"{head_commit_sha}\"`.\n\
+         \n\
+         If critical architectural, scope, or contract ambiguities remain that the Commander \
+         should clarify before blind MCP solving, include them in `grill_questions` (each with \
+         clear `options` and `mandatory`). If all decisions have converged, omit `grill_questions` \
+         (or pass `[]`).\n\
          \n\
          Cite all repository paths as `<REPO_ROOT>/...`. If `submit_stage2_explore` returns \
          validation or sanitizer errors, fix every reported field path and call \
@@ -2696,11 +2761,13 @@ pub fn stage2_explore_prompt(
         project_id = brief.project_id,
         brief_id = brief.brief_id,
         proposal_round = proposal_round,
+        effective_grill_round = effective_grill_round,
         head_commit_sha = head_commit_sha,
         title = brief.title,
         goal = brief.goal,
         modules = modules,
         constraints = constraints,
+        prior_context = prior_context,
     )
 }
 
@@ -3273,7 +3340,7 @@ mod tests {
         let mcp_prop = rich_proposal("mcp");
         let head = "abcdef0123456789abcdef0123456789abcdef01";
 
-        let explore = stage2_explore_prompt(&brief, 2, head);
+        let explore = stage2_explore_prompt(&brief, 2, head, 1, None);
         assert!(explore.contains("project-1"));
         assert!(explore.contains("brief-7"));
         assert!(explore.contains("round 2"));
@@ -3508,6 +3575,8 @@ mod tests {
                 },
                 proposal_round: 1,
                 head_commit_sha: head.clone(),
+                grill_round: 1,
+                grill_ledger: None,
             })
         };
 
@@ -3615,6 +3684,8 @@ mod tests {
                         },
                         proposal_round: 1,
                         head_commit_sha: head.clone(),
+                        grill_round: 1,
+                        grill_ledger: None,
                     },
                 ))
                 .await;

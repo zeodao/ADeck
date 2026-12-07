@@ -185,6 +185,24 @@
           "$ref": "#/$defs/RequirementBrief",
           "description": "The frozen Stage 1 output driving the exploration."
         },
+        "grill_ledger": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Stage2GrillLedger"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Accumulated exposed files, prior Q&A history, and Commander notes from earlier rounds."
+        },
+        "grill_round": {
+          "default": 0,
+          "description": "1-based `/grill-with-docs` Q&A round within `proposal_round` (0/1 for initial).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
         "head_commit_sha": {
           "description": "Commit the read-only snapshot worktree is detached at.",
           "type": "string"
@@ -694,6 +712,76 @@
           "type": "string"
         }
       ]
+    },
+    "Stage2GrillLedger": {
+      "description": "Accumulated multi-round `/grill-with-docs` ledger carried across Stage 2 exploration rounds.",
+      "properties": {
+        "commander_notes": {
+          "default": [],
+          "description": "Commander feedback notes submitted alongside grill answers.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "exposed_files": {
+          "default": [],
+          "description": "Deduplicated `<REPO_ROOT>/...` file paths surfaced across all rounds so far.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "qa_history": {
+          "default": [],
+          "description": "Chronological Q&A history from prior grill rounds.",
+          "items": {
+            "$ref": "#/$defs/Stage2GrillQaEntry"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "Stage2GrillQaEntry": {
+      "description": "One answered (or surfaced) Q&A entry recorded across Stage 2 `/grill-with-docs` rounds.",
+      "properties": {
+        "answer": {
+          "description": "The Commander's chosen answer, if answered.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "grill_round": {
+          "description": "1-based grill round in which the question was raised.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "options": {
+          "description": "Offered options.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "question": {
+          "description": "The question text presented to the Commander.",
+          "type": "string"
+        },
+        "question_id": {
+          "description": "Stable question identifier.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "grill_round",
+        "question_id",
+        "question",
+        "options"
+      ],
+      "type": "object"
     },
     "TicketSpec": {
       "description": "A frozen Stage 3 work item, instantiated from [`TicketDraftItem`] at `SpecFrozen`.",

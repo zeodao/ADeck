@@ -967,6 +967,22 @@
           "description": "The requirement explored.",
           "type": "string"
         },
+        "exposed_files": {
+          "default": [],
+          "description": "Additional `<REPO_ROOT>/...` file paths exposed during this exploration round.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "grill_questions": {
+          "default": [],
+          "description": "Optional `/grill-with-docs` questions for the Commander before proceeding to MCP.",
+          "items": {
+            "$ref": "#/$defs/OpenQuestion"
+          },
+          "type": "array"
+        },
         "proposal_round": {
           "description": "1-based Stage 2 round explored.",
           "format": "uint32",
@@ -1026,6 +1042,11 @@
         {
           "const": "worker_exploring",
           "description": "Stage 2.1: read-only exploration and `WorkerProposal` authoring.",
+          "type": "string"
+        },
+        {
+          "const": "wait_grill_answer",
+          "description": "Stage 2.1b: multi-round `/grill-with-docs` Q&A waiting for the Commander's answers.",
           "type": "string"
         },
         {

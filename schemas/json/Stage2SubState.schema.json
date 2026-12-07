@@ -8,6 +8,11 @@
       "type": "string"
     },
     {
+      "const": "wait_grill_answer",
+      "description": "Stage 2.1b: multi-round `/grill-with-docs` Q&A waiting for the Commander's answers.",
+      "type": "string"
+    },
+    {
       "const": "mcp_solving",
       "description": "Stage 2.2: blind external `McpProposal` generation (skipped when `fast_track`).",
       "type": "string"

@@ -3,6 +3,11 @@
   "description": "What kind of human decision an [`AttentionCard`] requests.",
   "oneOf": [
     {
+      "const": "stage2_grill",
+      "description": "Answer Stage 2 `/grill-with-docs` questions before blind MCP / comparison.",
+      "type": "string"
+    },
+    {
       "const": "stage2_spec_gate",
       "description": "Approve, reject, or refine the Stage 2 spec and ticket DAG.",
       "type": "string"

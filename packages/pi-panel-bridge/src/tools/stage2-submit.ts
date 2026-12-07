@@ -251,6 +251,18 @@ const exploreParameters = Type.Object({
   }),
   repo_facts: sanitizedRepoFactsSchema,
   worker_proposal: proposalBodySchema,
+  grill_questions: Type.Optional(
+    Type.Array(openQuestionSchema, {
+      description:
+        "Optional /grill-with-docs questions for the Commander before proceeding to blind MCP / comparison.",
+    }),
+  ),
+  exposed_files: Type.Optional(
+    Type.Array(Type.String(), {
+      description:
+        "Additional `<REPO_ROOT>/...` file paths inspected and exposed during this exploration round.",
+    }),
+  ),
 });
 
 const compareParameters = Type.Object({
@@ -294,6 +306,10 @@ export function createSubmitExploreTool(
           head_commit_sha: params.head_commit_sha,
           repo_facts: params.repo_facts,
           worker_proposal: params.worker_proposal,
+          ...(params.grill_questions !== undefined
+            ? { grill_questions: params.grill_questions }
+            : {}),
+          ...(params.exposed_files !== undefined ? { exposed_files: params.exposed_files } : {}),
         },
         successText:
           "The Worker accepted the exploration submission and scrubbed it for the Hub. Stage 2.1 is complete for this round: conclude Stage 2.1 now and end your turn — do not keep exploring and do not submit again unless the Worker reports a violation.",

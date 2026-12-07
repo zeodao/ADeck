@@ -24,9 +24,11 @@ import type {
   AttentionKind,
   ComparisonReport,
   HubCommandEnvelope,
+  OpenQuestion,
   QuestionAnswer,
   RepoBaselineFacts,
   RequirementBrief,
+  Stage2GrillLedger,
   Stage2SubState,
   TicketDAGDraft,
   TicketSpec,
@@ -43,7 +45,9 @@ export {
   CARD_OPTION_ACCEPT_AND_MERGE,
   CARD_OPTION_ACCEPT_AND_TAG,
   CARD_OPTION_APPROVE_AND_FREEZE,
+  CARD_OPTION_CONTINUE_GRILL,
   CARD_OPTION_DEGRADE_TO_SINGLE_PROPOSAL,
+  CARD_OPTION_FINISH_GRILL,
   CARD_OPTION_REFINE_MCP_SOLUTION,
   CARD_OPTION_REJECT_AND_RE_EXPLORE,
   CARD_OPTION_RETRY_MCP,
@@ -110,6 +114,9 @@ export interface RoundResponse {
   mcp_task_id: string | null;
   has_mcp_proposal: boolean;
   comparison_report: ComparisonReport | null;
+  grill_round?: number;
+  grill_questions?: OpenQuestion[];
+  grill_ledger?: Stage2GrillLedger | null;
 }
 
 /** One ticket of a brief's DAG, as the ticket board renders it. */

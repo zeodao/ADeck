@@ -5,6 +5,8 @@
 // Generated wire values: one constant per `AttentionCard` option id, derived from
 // `panel_protocol::CARD_OPTION_CONSTANTS`. Import these instead of writing a literal; the
 // hand-written copies in `panel-hub` and `panel-web` are transitional and are being removed.
+export const CARD_OPTION_CONTINUE_GRILL = "continue_grill";
+export const CARD_OPTION_FINISH_GRILL = "finish_grill";
 export const CARD_OPTION_APPROVE_AND_FREEZE = "approve_and_freeze";
 export const CARD_OPTION_REJECT_AND_RE_EXPLORE = "reject_and_re_explore";
 export const CARD_OPTION_REFINE_MCP_SOLUTION = "refine_mcp_solution";
@@ -102,6 +104,7 @@ export interface AttentionCard {
 }
 
 export type AttentionKind =
+  | "stage2_grill"
   | "stage2_spec_gate"
   | "stage3_blocked_question"
   | "tier2_approval_gate"
@@ -205,6 +208,8 @@ export interface DispatchCompareCommand {
 
 export interface DispatchExploreCommand {
   brief: RequirementBrief;
+  grill_ledger?: Stage2GrillLedger | null;
+  grill_round?: number;
   head_commit_sha: string;
   proposal_round: number;
 }
@@ -508,6 +513,8 @@ export interface Stage2CompareSubmitRequest {
 }
 
 export interface Stage2ExploreAccepted {
+  scrubbed_exposed_files?: Array<string>;
+  scrubbed_grill_questions?: Array<OpenQuestion>;
   scrubbed_repo_facts: SanitizedRepoFacts;
   scrubbed_worker_proposal: ProposalBody;
   session_id: string;
@@ -515,6 +522,8 @@ export interface Stage2ExploreAccepted {
 
 export interface Stage2ExploreCompletedEvent {
   brief_id: string;
+  exposed_files?: Array<string>;
+  grill_questions?: Array<OpenQuestion>;
   proposal_round: number;
   repo_facts: SanitizedRepoFacts;
   worker_proposal: ProposalBody;
@@ -522,6 +531,8 @@ export interface Stage2ExploreCompletedEvent {
 
 export interface Stage2ExploreSubmitRequest {
   brief_id: string;
+  exposed_files?: Array<string>;
+  grill_questions?: Array<OpenQuestion>;
   head_commit_sha: string;
   proposal_round: number;
   repo_facts: SanitizedRepoFacts;
@@ -536,8 +547,23 @@ export interface Stage2FailedEvent {
   substate: Stage2SubState;
 }
 
+export interface Stage2GrillLedger {
+  commander_notes?: Array<string>;
+  exposed_files?: Array<string>;
+  qa_history?: Array<Stage2GrillQaEntry>;
+}
+
+export interface Stage2GrillQaEntry {
+  answer?: string | null;
+  grill_round: number;
+  options: Array<string>;
+  question: string;
+  question_id: string;
+}
+
 export type Stage2SubState =
   | "worker_exploring"
+  | "wait_grill_answer"
   | "mcp_solving"
   | "worker_comparing"
   | "wait_decision"

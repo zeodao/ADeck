@@ -36,7 +36,9 @@ import type {
 } from "../api/client";
 import {
   CARD_OPTION_APPROVE_AND_FREEZE,
+  CARD_OPTION_CONTINUE_GRILL,
   CARD_OPTION_DEGRADE_TO_SINGLE_PROPOSAL,
+  CARD_OPTION_FINISH_GRILL,
   CARD_OPTION_REFINE_MCP_SOLUTION,
   CARD_OPTION_REJECT_AND_RE_EXPLORE,
   CARD_OPTION_RETRY_MCP,
@@ -50,6 +52,7 @@ import { selectOpenCards } from "../api/sse_store";
 import {
   AdoptedRejectedColumns,
   type DagText,
+  GrillLedgerPanel,
   OpenQuestionPicker,
   ProposalView,
   RawProposalsPanel,
@@ -66,7 +69,9 @@ import { usePanelState } from "../lib/use_panel_state";
  */
 export {
   CARD_OPTION_APPROVE_AND_FREEZE,
+  CARD_OPTION_CONTINUE_GRILL,
   CARD_OPTION_DEGRADE_TO_SINGLE_PROPOSAL,
+  CARD_OPTION_FINISH_GRILL,
   CARD_OPTION_REFINE_MCP_SOLUTION,
   CARD_OPTION_REJECT_AND_RE_EXPLORE,
   CARD_OPTION_RETRY_MCP,
@@ -92,6 +97,8 @@ export function stage2SubstateLabel(substate: Stage2SubState): string {
   switch (substate) {
     case "worker_exploring":
       return "Worker exploring";
+    case "wait_grill_answer":
+      return "Waiting for grill answers";
     case "mcp_solving":
       return "MCP solving";
     case "worker_comparing":
@@ -511,11 +518,13 @@ function StageTwoReview({
   const activeRound = pending?.round ?? hubRound;
   const report = round?.comparison_report ?? null;
   const gate = cards.find((card) => card.kind === "stage2_spec_gate") ?? null;
+  const grillCard = cards.find((card) => card.kind === "stage2_grill") ?? null;
   const recovery = cards.find((card) => card.kind === "degraded_recovery") ?? null;
   const isRunning =
     substate === "worker_exploring" ||
     substate === "mcp_solving" ||
     substate === "worker_comparing";
+  const isWaitingHuman = substate === "wait_decision" || substate === "wait_grill_answer";
   const substateText = t(`spec.stage2.substate.${substate}`);
 
   return (
@@ -531,7 +540,7 @@ function StageTwoReview({
               ? "border-danger-border bg-danger-bg text-danger"
               : substate === "spec_frozen"
                 ? "border-success-border bg-success-bg text-success"
-                : substate === "wait_decision"
+                : isWaitingHuman
                   ? "border-accent-border bg-accent-soft text-ink"
                   : "border-info-border bg-info-bg text-ink"
           }`}
@@ -542,7 +551,7 @@ function StageTwoReview({
                 ? "danger"
                 : substate === "spec_frozen"
                   ? "success"
-                  : substate === "wait_decision"
+                  : isWaitingHuman
                     ? "warning"
                     : "info"
             }
@@ -564,12 +573,22 @@ function StageTwoReview({
           substate={substate}
           card={recovery}
         />
+      ) : substate === "wait_grill_answer" ? (
+        <GrillReviewPanel
+          client={client}
+          brief={brief}
+          round={round}
+          activeRound={activeRound}
+          card={grillCard}
+          onDecided={setPending}
+        />
       ) : report !== null && substate === "wait_decision" ? (
         <ReportPanel
           client={client}
           report={report}
           round={activeRound}
           gate={gate}
+          grillLedger={round?.grill_ledger ?? null}
           onDecided={setPending}
         />
       ) : substate === "spec_frozen" ? (
@@ -601,12 +620,14 @@ function ReportPanel({
   report,
   round,
   gate,
+  grillLedger,
   onDecided,
 }: {
   client: PanelClient;
   report: ComparisonReport;
   round: number;
   gate: AttentionCard | null;
+  grillLedger?: RoundResponse["grill_ledger"];
   onDecided: (transition: StageTwoTransition) => void;
 }): ReactElement {
   const { t } = useTranslation();
@@ -676,6 +697,8 @@ function ReportPanel({
       />
 
       <TicketDagEditor draft={draft} text={dagText} onChange={setDagText} />
+
+      <GrillLedgerPanel ledger={grillLedger} />
 
       {/* 2. MCP comparison (collapsed by default) */}
       <DisclosureCard
@@ -825,6 +848,139 @@ function ReportPanel({
       { round, substate: "spec_frozen" },
     );
   }
+}
+
+/** Multi-round `/grill-with-docs` Q&A panel before blind MCP / comparison. */
+function GrillReviewPanel({
+  client,
+  brief,
+  round,
+  activeRound,
+  card,
+  onDecided,
+}: {
+  client: PanelClient;
+  brief: BriefSummary;
+  round: RoundResponse | null;
+  activeRound: number;
+  card: AttentionCard | null;
+  onDecided: (transition: StageTwoTransition) => void;
+}): ReactElement {
+  const { t } = useTranslation();
+  const questions = round?.grill_questions ?? [];
+  const grillRound = round?.grill_round ?? 1;
+  const [answers, setAnswers] = useState<Record<string, string>>({});
+  const [note, setNote] = useState("");
+  const [busy, setBusy] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setAnswers({});
+    setNote("");
+  }, [activeRound, grillRound]);
+
+  const unansweredMandatory = questions.filter(
+    (question) => question.mandatory && answers[question.question_id] === undefined,
+  );
+  const blocker =
+    card === null
+      ? t("spec.stage2.grill.noOpenCard")
+      : unansweredMandatory.length > 0
+        ? t("spec.stage2.grill.unanswered", { count: unansweredMandatory.length })
+        : null;
+  const canProceed = blocker === null;
+  const nextSubstate: Stage2SubState = brief.fast_track ? "worker_comparing" : "mcp_solving";
+
+  async function submitGrill(optionId: string, next: Stage2SubState): Promise<void> {
+    if (card === null) return;
+    setBusy(optionId);
+    setError(null);
+    try {
+      await client.resolveCard(card.card_id, {
+        chosen_option_id: optionId,
+        open_question_answers: buildQuestionAnswers(questions, answers),
+        note: note.trim() === "" ? undefined : note.trim(),
+      });
+      onDecided({ round: activeRound, substate: next });
+    } catch (failure) {
+      setError(messageOf(failure));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  return (
+    <div className="space-y-5" data-testid="grill-review-panel">
+      <Card className="space-y-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 className="text-base font-semibold text-ink m-0">
+            {t("spec.stage2.grill.title", { grillRound })}
+          </h3>
+          {blocker !== null ? (
+            <span className="text-xs font-medium text-warning" data-testid="grill-gate">
+              {blocker}
+            </span>
+          ) : (
+            <span className="inline-flex items-center gap-1.5 text-xs font-medium text-success">
+              <CheckCircle2 className="size-3.5" strokeWidth={2} aria-hidden="true" />
+              <span>{t("spec.stage2.grill.readyProceed")}</span>
+            </span>
+          )}
+        </div>
+      </Card>
+
+      <OpenQuestionPicker
+        questions={questions}
+        answers={answers}
+        onAnswer={(questionId, answer) =>
+          setAnswers((current) => ({ ...current, [questionId]: answer }))
+        }
+      />
+
+      <GrillLedgerPanel ledger={round?.grill_ledger ?? null} defaultOpen />
+
+      <Card className="space-y-3">
+        <div className="space-y-1">
+          <label htmlFor="stage2-grill-note" className="block text-xs font-medium text-ink-secondary">
+            {t("spec.stage2.grill.noteLabel")}
+          </label>
+          <textarea
+            id="stage2-grill-note"
+            rows={2}
+            placeholder={t("spec.stage2.grill.notePlaceholder")}
+            value={note}
+            onChange={(event) => setNote(event.target.value)}
+            className={`${INPUT_CLASS} resize-y`}
+          />
+        </div>
+
+        <div className="flex flex-wrap items-center justify-end gap-2">
+          <Button
+            variant="secondary"
+            disabled={card === null || busy !== null}
+            onClick={() => void submitGrill(CARD_OPTION_CONTINUE_GRILL, "worker_exploring")}
+          >
+            <RotateCcw className="size-4" strokeWidth={1.75} aria-hidden="true" />
+            <span>{t("spec.stage2.grill.continueButton")}</span>
+          </Button>
+          <Button
+            variant="primary"
+            disabled={!canProceed || busy !== null}
+            onClick={() => void submitGrill(CARD_OPTION_FINISH_GRILL, nextSubstate)}
+          >
+            <Send className="size-4" strokeWidth={1.75} aria-hidden="true" />
+            <span>
+              {brief.fast_track
+                ? t("spec.stage2.grill.finishFastTrackButton")
+                : t("spec.stage2.grill.finishButton")}
+            </span>
+          </Button>
+        </div>
+
+        {error !== null && <AlertBanner tone="danger">{error}</AlertBanner>}
+      </Card>
+    </div>
+  );
 }
 
 /** The `FailedDegraded` recovery banner. */

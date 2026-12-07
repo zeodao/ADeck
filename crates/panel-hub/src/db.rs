@@ -33,8 +33,8 @@ use sqlx::{Row, SqlitePool};
 
 use panel_protocol::domain::{
     AcceptanceBundle, AttentionCard, AttentionResolution, AttentionStatus, ComparisonReport,
-    ProposalBody, RepoBaselineFacts, RequirementBrief, SanitizedRepoFacts, TicketDAGDraft,
-    TicketSpec, VerifyReport,
+    OpenQuestion, ProposalBody, RepoBaselineFacts, RequirementBrief, SanitizedRepoFacts,
+    Stage2GrillLedger, TicketDAGDraft, TicketSpec, VerifyReport,
 };
 use panel_protocol::state::{AgentRunState, Stage2SubState, TicketStatus, WorkflowStage};
 use panel_protocol::wire::{WorkerEvent, WorkerEventEnvelope};
@@ -126,7 +126,7 @@ pub const CORE_TABLES: [&str; 11] = [
 /// additive schema change is listed here as `(table, column, ddl)` and [`Db::init`] applies the ones
 /// the file is still missing. A fresh file already has the column from [`SCHEMA_SQL`] and the entry
 /// becomes a no-op, which is what makes the migration idempotent.
-const MIGRATIONS: [(&str, &str, &str); 4] = [
+const MIGRATIONS: [(&str, &str, &str); 7] = [
     (
         "briefs",
         "stage",
@@ -148,6 +148,21 @@ const MIGRATIONS: [(&str, &str, &str); 4] = [
         "worker_event_log",
         "last_error",
         "ALTER TABLE worker_event_log ADD COLUMN last_error TEXT",
+    ),
+    (
+        "stage2_rounds",
+        "grill_round",
+        "ALTER TABLE stage2_rounds ADD COLUMN grill_round INTEGER NOT NULL DEFAULT 1",
+    ),
+    (
+        "stage2_rounds",
+        "grill_questions_json",
+        "ALTER TABLE stage2_rounds ADD COLUMN grill_questions_json TEXT",
+    ),
+    (
+        "stage2_rounds",
+        "grill_ledger_json",
+        "ALTER TABLE stage2_rounds ADD COLUMN grill_ledger_json TEXT",
     ),
 ];
 
@@ -253,6 +268,9 @@ CREATE TABLE IF NOT EXISTS stage2_rounds (
     mcp_task_id            TEXT,
     mcp_proposal_json      TEXT,
     comparison_report_json TEXT,
+    grill_round            INTEGER NOT NULL DEFAULT 1,
+    grill_questions_json   TEXT,
+    grill_ledger_json      TEXT,
     PRIMARY KEY (brief_id, round)
 );
 
@@ -545,6 +563,12 @@ pub struct Stage2RoundRow {
     pub mcp_proposal: Option<ProposalBody>,
     /// The validated decision package, once Stage 2.3 finished.
     pub comparison_report: Option<ComparisonReport>,
+    /// 1-based `/grill-with-docs` Q&A round within `round`.
+    pub grill_round: u32,
+    /// Active `/grill-with-docs` questions waiting for the Commander, when in `WaitGrillAnswer`.
+    pub grill_questions: Vec<OpenQuestion>,
+    /// Accumulated exposed files, Q&A history, and notes across grill rounds.
+    pub grill_ledger: Option<Stage2GrillLedger>,
 }
 
 /// Who recorded one round's Stage 2.1 artifacts; the verdict of
@@ -692,6 +716,8 @@ pub struct Stage2ExploreClaim<'a> {
     pub repo_facts: &'a SanitizedRepoFacts,
     /// The Worker's own proposal.
     pub worker_proposal: &'a ProposalBody,
+    /// Optional accumulated grill ledger (e.g. exposed files from this exploration).
+    pub grill_ledger: Option<&'a Stage2GrillLedger>,
 }
 
 /// Stage 2.1 artifacts carried into the next round by `Refine MCP Solution`.
@@ -1865,6 +1891,15 @@ impl Db {
                 column: "stage2_rounds.worker_proposal_json",
                 source,
             })?;
+        let ledger_json = claim
+            .grill_ledger
+            .map(|ledger| {
+                serde_json::to_string(ledger).map_err(|source| DbError::Json {
+                    column: "stage2_rounds.grill_ledger_json",
+                    source,
+                })
+            })
+            .transpose()?;
         let next_substate = if claim.fast_track {
             Stage2SubState::WorkerExploring
         } else {
@@ -1873,11 +1908,14 @@ impl Db {
 
         let mut tx = self.pool.begin().await?;
         let claimed = sqlx::query(
-            "UPDATE stage2_rounds SET repo_facts_json = ?, worker_proposal_json = ? \
+            "UPDATE stage2_rounds \
+             SET repo_facts_json = ?, worker_proposal_json = ?, grill_questions_json = NULL, \
+                 grill_ledger_json = COALESCE(?, grill_ledger_json) \
              WHERE brief_id = ? AND round = ? AND worker_proposal_json IS NULL",
         )
         .bind(facts_json)
         .bind(proposal_json)
+        .bind(ledger_json)
         .bind(claim.brief_id)
         .bind(i64::from(claim.round))
         .execute(&mut *tx)
@@ -1927,6 +1965,175 @@ impl Db {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    /// Stage 2.1 surfaced `/grill-with-docs` questions: record the round's facts, proposal,
+    /// questions, and updated ledger, move the brief to `WaitGrillAnswer`, and open the grill card.
+    pub async fn record_stage2_grill_round(
+        &self,
+        brief_id: &str,
+        round: u32,
+        repo_facts: &SanitizedRepoFacts,
+        worker_proposal: &ProposalBody,
+        grill_questions: &[OpenQuestion],
+        grill_ledger: &Stage2GrillLedger,
+        card: &AttentionCard,
+    ) -> Result<bool> {
+        let facts_json = serde_json::to_string(repo_facts).map_err(|source| DbError::Json {
+            column: "stage2_rounds.repo_facts_json",
+            source,
+        })?;
+        let proposal_json =
+            serde_json::to_string(worker_proposal).map_err(|source| DbError::Json {
+                column: "stage2_rounds.worker_proposal_json",
+                source,
+            })?;
+        let questions_json =
+            serde_json::to_string(grill_questions).map_err(|source| DbError::Json {
+                column: "stage2_rounds.grill_questions_json",
+                source,
+            })?;
+        let ledger_json = serde_json::to_string(grill_ledger).map_err(|source| DbError::Json {
+            column: "stage2_rounds.grill_ledger_json",
+            source,
+        })?;
+
+        let mut tx = self.pool.begin().await?;
+        let advanced = sqlx::query(
+            "UPDATE briefs SET stage2_substate = ? \
+             WHERE brief_id = ? AND stage2_substate = ? AND active_round = ?",
+        )
+        .bind(wire(&Stage2SubState::WaitGrillAnswer, "briefs.stage2_substate")?)
+        .bind(brief_id)
+        .bind(wire(&Stage2SubState::WorkerExploring, "briefs.stage2_substate")?)
+        .bind(i64::from(round))
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            > 0;
+        if !advanced {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+
+        sqlx::query(
+            "UPDATE stage2_rounds \
+             SET repo_facts_json = ?, worker_proposal_json = ?, grill_questions_json = ?, \
+                 grill_ledger_json = ? \
+             WHERE brief_id = ? AND round = ?",
+        )
+        .bind(facts_json)
+        .bind(proposal_json)
+        .bind(questions_json)
+        .bind(ledger_json)
+        .bind(brief_id)
+        .bind(i64::from(round))
+        .execute(&mut *tx)
+        .await?;
+
+        insert_attention_card_tx(&mut tx, card).await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    /// Commander answered a grill round and asked to dig deeper (`WaitGrillAnswer -> WorkerExploring`).
+    pub async fn continue_stage2_grill(
+        &self,
+        brief_id: &str,
+        round: u32,
+        next_grill_round: u32,
+        grill_ledger: &Stage2GrillLedger,
+        resolution: &AttentionResolution,
+        resolved_at_ms: i64,
+    ) -> Result<bool> {
+        let ledger_json = serde_json::to_string(grill_ledger).map_err(|source| DbError::Json {
+            column: "stage2_rounds.grill_ledger_json",
+            source,
+        })?;
+
+        let mut tx = self.pool.begin().await?;
+        let advanced = sqlx::query(
+            "UPDATE briefs SET stage2_substate = ? \
+             WHERE brief_id = ? AND stage2_substate = ? AND active_round = ?",
+        )
+        .bind(wire(&Stage2SubState::WorkerExploring, "briefs.stage2_substate")?)
+        .bind(brief_id)
+        .bind(wire(&Stage2SubState::WaitGrillAnswer, "briefs.stage2_substate")?)
+        .bind(i64::from(round))
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            > 0;
+        if !advanced {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+
+        sqlx::query(
+            "UPDATE stage2_rounds \
+             SET grill_round = ?, grill_questions_json = NULL, grill_ledger_json = ?, \
+                 worker_proposal_json = NULL \
+             WHERE brief_id = ? AND round = ?",
+        )
+        .bind(i64::from(next_grill_round))
+        .bind(ledger_json)
+        .bind(brief_id)
+        .bind(i64::from(round))
+        .execute(&mut *tx)
+        .await?;
+
+        resolve_attention_card_tx(&mut tx, resolution, resolved_at_ms).await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    /// Commander finalized the grill Q&A ledger (`WaitGrillAnswer -> McpSolving | WorkerComparing`).
+    pub async fn finish_stage2_grill(
+        &self,
+        brief_id: &str,
+        round: u32,
+        next: Stage2SubState,
+        grill_ledger: &Stage2GrillLedger,
+        resolution: &AttentionResolution,
+        resolved_at_ms: i64,
+    ) -> Result<bool> {
+        let ledger_json = serde_json::to_string(grill_ledger).map_err(|source| DbError::Json {
+            column: "stage2_rounds.grill_ledger_json",
+            source,
+        })?;
+
+        let mut tx = self.pool.begin().await?;
+        let advanced = sqlx::query(
+            "UPDATE briefs SET stage2_substate = ? \
+             WHERE brief_id = ? AND stage2_substate = ? AND active_round = ?",
+        )
+        .bind(wire(&next, "briefs.stage2_substate")?)
+        .bind(brief_id)
+        .bind(wire(&Stage2SubState::WaitGrillAnswer, "briefs.stage2_substate")?)
+        .bind(i64::from(round))
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            > 0;
+        if !advanced {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+
+        sqlx::query(
+            "UPDATE stage2_rounds \
+             SET grill_questions_json = NULL, grill_ledger_json = ? \
+             WHERE brief_id = ? AND round = ?",
+        )
+        .bind(ledger_json)
+        .bind(brief_id)
+        .bind(i64::from(round))
+        .execute(&mut *tx)
+        .await?;
+
+        resolve_attention_card_tx(&mut tx, resolution, resolved_at_ms).await?;
+        tx.commit().await?;
+        Ok(true)
     }
 
     /// Stage 2.2 succeeded: record the blind proposal and move the round to `WorkerComparing`.
@@ -2201,7 +2408,8 @@ impl Db {
     pub async fn stage2_round(&self, brief_id: &str, round: u32) -> Result<Option<Stage2RoundRow>> {
         let row = sqlx::query(
             "SELECT brief_id, round, head_commit_sha, repo_facts_json, worker_proposal_json, \
-                    mcp_task_id, mcp_proposal_json, comparison_report_json \
+                    mcp_task_id, mcp_proposal_json, comparison_report_json, \
+                    grill_round, grill_questions_json, grill_ledger_json \
              FROM stage2_rounds WHERE brief_id = ? AND round = ?",
         )
         .bind(brief_id)
@@ -2836,6 +3044,16 @@ fn round_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<Stage2RoundRow> {
             "stage2_rounds.comparison_report_json",
             row.get("comparison_report_json"),
         )?,
+        grill_round: row.get::<i64, _>("grill_round").max(1) as u32,
+        grill_questions: optional_json_column::<Vec<OpenQuestion>>(
+            "stage2_rounds.grill_questions_json",
+            row.get("grill_questions_json"),
+        )?
+        .unwrap_or_default(),
+        grill_ledger: optional_json_column(
+            "stage2_rounds.grill_ledger_json",
+            row.get("grill_ledger_json"),
+        )?,
     })
 }
 
@@ -3220,6 +3438,7 @@ mod tests {
                 fast_track: false,
                 repo_facts: &facts,
                 worker_proposal: &proposal,
+                grill_ledger: None,
             })
             .await
             .expect("claim"),
@@ -3265,6 +3484,7 @@ mod tests {
             fast_track,
             repo_facts: &facts,
             worker_proposal: &proposal,
+            grill_ledger: None,
         };
 
         // A fast-track claim leaves the sub-state alone, so only the artifact write can tell a

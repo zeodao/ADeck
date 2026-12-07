@@ -610,6 +610,22 @@
           "description": "The requirement being explored.",
           "type": "string"
         },
+        "exposed_files": {
+          "default": [],
+          "description": "Additional `<REPO_ROOT>/...` file paths exposed during this exploration round.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "grill_questions": {
+          "default": [],
+          "description": "Optional `/grill-with-docs` questions for the Commander before proceeding to MCP.",
+          "items": {
+            "$ref": "#/$defs/OpenQuestion"
+          },
+          "type": "array"
+        },
         "head_commit_sha": {
           "description": "Commit the read-only snapshot worktree is detached at.",
           "type": "string"

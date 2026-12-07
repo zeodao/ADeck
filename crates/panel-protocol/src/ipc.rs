@@ -155,6 +155,12 @@ pub struct Stage2ExploreSubmitRequest {
     pub repo_facts: SanitizedRepoFacts,
     /// The Worker's own proposal.
     pub worker_proposal: ProposalBody,
+    /// Optional `/grill-with-docs` questions for the Commander before proceeding to MCP.
+    #[serde(default)]
+    pub grill_questions: Vec<crate::domain::OpenQuestion>,
+    /// Additional `<REPO_ROOT>/...` file paths exposed during this exploration round.
+    #[serde(default)]
+    pub exposed_files: Vec<String>,
 }
 
 /// Stage 2.3 submission: the comparison report carrying the synthesized spec and ticket DAG.
@@ -282,6 +288,12 @@ pub struct Stage2ExploreAccepted {
     pub scrubbed_repo_facts: SanitizedRepoFacts,
     /// The path-rewritten proposal the Hub will receive.
     pub scrubbed_worker_proposal: ProposalBody,
+    /// Path-scrubbed `/grill-with-docs` questions for the Commander.
+    #[serde(default)]
+    pub scrubbed_grill_questions: Vec<crate::domain::OpenQuestion>,
+    /// Path-scrubbed `<REPO_ROOT>/...` file paths exposed during this exploration round.
+    #[serde(default)]
+    pub scrubbed_exposed_files: Vec<String>,
 }
 
 /// `200` answer to a Stage 2.3 submission, echoing the scrubbed artifact.
@@ -590,6 +602,8 @@ mod tests {
             session_id: "sess-9".to_string(),
             scrubbed_repo_facts: sample_repo_facts(),
             scrubbed_worker_proposal: sample_proposal(),
+            scrubbed_grill_questions: vec![],
+            scrubbed_exposed_files: vec![],
         });
         vec![
             ("stage2_explore_accepted", accepted_explore),
@@ -720,6 +734,8 @@ mod tests {
                     head_commit_sha: "c41031e".to_string(),
                     repo_facts: sample_repo_facts(),
                     worker_proposal: sample_proposal(),
+                    grill_questions: vec![],
+                    exposed_files: vec![],
                 }),
             ),
             (
@@ -849,6 +865,8 @@ mod tests {
             session_id: "sess-9".to_string(),
             scrubbed_repo_facts: sample_repo_facts(),
             scrubbed_worker_proposal: sample_proposal(),
+            scrubbed_grill_questions: vec![],
+            scrubbed_exposed_files: vec![],
         });
         assert_eq!(accepted.http_status(), LocalIpcProtocol::OK);
         let json = round_trip(&accepted);

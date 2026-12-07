@@ -75,8 +75,8 @@ use std::sync::Arc;
 
 use panel_protocol::domain::{
     AttentionCard, AttentionKind, AttentionOption, AttentionPriorityFactors, AttentionResolution,
-    AttentionStatus, AttentionTier, ComparisonReport, ProposalBody, RealityVerdict,
-    RepoBaselineFacts, RequirementBrief,
+    AttentionStatus, AttentionTier, ComparisonReport, OpenQuestion, ProposalBody, RealityVerdict,
+    RepoBaselineFacts, RequirementBrief, Stage2GrillLedger, Stage2GrillQaEntry,
 };
 use panel_protocol::state::{Stage2SubState, WorkflowStage};
 use panel_protocol::wire::{
@@ -84,7 +84,8 @@ use panel_protocol::wire::{
     Stage2CompareCompletedEvent, Stage2ExploreCompletedEvent, Stage2FailedEvent, WorkerEvent,
 };
 pub use panel_protocol::{
-    CARD_OPTION_APPROVE_AND_FREEZE, CARD_OPTION_DEGRADE_TO_SINGLE_PROPOSAL,
+    CARD_OPTION_APPROVE_AND_FREEZE, CARD_OPTION_CONTINUE_GRILL,
+    CARD_OPTION_DEGRADE_TO_SINGLE_PROPOSAL, CARD_OPTION_FINISH_GRILL,
     CARD_OPTION_REFINE_MCP_SOLUTION, CARD_OPTION_REJECT_AND_RE_EXPLORE, CARD_OPTION_RETRY_MCP,
     CARD_OPTION_RETRY_STAGE2_SESSION,
 };
@@ -105,6 +106,10 @@ use crate::{now_ms, random_hex, HubError};
 /// [`HubError::DecisionNotOwned`] rather than half-implementing it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stage2Decision {
+    /// Submit answers to the current `/grill-with-docs` round and keep exploring (`grill_round + 1`).
+    ContinueGrill,
+    /// Finalize the grill Q&A ledger and proceed to blind MCP / comparison.
+    FinishGrill,
     /// `round + 1` with a fresh read-only exploration.
     RejectAndReExplore,
     /// `round + 1` that re-runs only the blind external proposal.
@@ -125,6 +130,8 @@ impl Stage2Decision {
     /// The card `option_id` that triggers this decision.
     pub const fn option_id(self) -> &'static str {
         match self {
+            Stage2Decision::ContinueGrill => CARD_OPTION_CONTINUE_GRILL,
+            Stage2Decision::FinishGrill => CARD_OPTION_FINISH_GRILL,
             Stage2Decision::RejectAndReExplore => CARD_OPTION_REJECT_AND_RE_EXPLORE,
             Stage2Decision::RefineMcpSolution => CARD_OPTION_REFINE_MCP_SOLUTION,
             Stage2Decision::RetryMcp => CARD_OPTION_RETRY_MCP,
@@ -136,6 +143,8 @@ impl Stage2Decision {
     /// The decision `option_id` names, if this engine owns it.
     pub fn from_option_id(option_id: &str) -> Option<Self> {
         match option_id {
+            CARD_OPTION_CONTINUE_GRILL => Some(Stage2Decision::ContinueGrill),
+            CARD_OPTION_FINISH_GRILL => Some(Stage2Decision::FinishGrill),
             CARD_OPTION_REJECT_AND_RE_EXPLORE => Some(Stage2Decision::RejectAndReExplore),
             CARD_OPTION_REFINE_MCP_SOLUTION => Some(Stage2Decision::RefineMcpSolution),
             CARD_OPTION_RETRY_MCP => Some(Stage2Decision::RetryMcp),
@@ -364,6 +373,8 @@ impl WorkflowEngine {
                     brief: brief.clone(),
                     proposal_round: 1,
                     head_commit_sha: head_commit_sha.to_string(),
+                    grill_round: 1,
+                    grill_ledger: None,
                 }),
             )
             .await?)
@@ -429,11 +440,53 @@ impl WorkflowEngine {
             // The round already left exploration, so this delivery carries nothing new.
             return Ok(Stage2Reply::idle());
         }
+        let existing_round = self
+            .db
+            .stage2_round(&brief.brief_id, event.proposal_round)
+            .await?;
+        let grill_round = existing_round.as_ref().map_or(1, |row| row.grill_round);
+        let ledger = merge_grill_ledger(
+            existing_round.and_then(|row| row.grill_ledger),
+            event,
+        );
+
+        if !event.grill_questions.is_empty() {
+            let card = stage2_grill_card(
+                &brief,
+                event.proposal_round,
+                grill_round,
+                &event.grill_questions,
+                &ledger,
+            );
+            let recorded = self
+                .db
+                .record_stage2_grill_round(
+                    &brief.brief_id,
+                    event.proposal_round,
+                    &event.repo_facts,
+                    &event.worker_proposal,
+                    &event.grill_questions,
+                    &ledger,
+                    &card,
+                )
+                .await?;
+            return Ok(if recorded {
+                Stage2Reply::with_card(card)
+            } else {
+                Stage2Reply::idle()
+            });
+        }
+
         let mcp = if brief.fast_track {
             None
         } else {
             Some(self.require_mcp()?)
         };
+
+        let ledger_opt = (!ledger.exposed_files.is_empty()
+            || !ledger.qa_history.is_empty()
+            || !ledger.commander_notes.is_empty())
+        .then_some(&ledger);
 
         let claim = self
             .db
@@ -443,6 +496,7 @@ impl WorkflowEngine {
                 fast_track: brief.fast_track,
                 repo_facts: &event.repo_facts,
                 worker_proposal: &event.worker_proposal,
+                grill_ledger: ledger_opt,
             })
             .await?;
         match claim {
@@ -743,6 +797,8 @@ impl WorkflowEngine {
         })?;
 
         let reply = match decision {
+            Stage2Decision::ContinueGrill => self.continue_grill(&card, resolution).await?,
+            Stage2Decision::FinishGrill => self.finish_grill(&card, resolution).await?,
             Stage2Decision::RejectAndReExplore => self.reject_and_re_explore(&card).await?,
             Stage2Decision::RefineMcpSolution => {
                 self.refine_mcp_solution(&card, resolution).await?
@@ -797,6 +853,121 @@ impl WorkflowEngine {
 
     // -- internals ---------------------------------------------------------
 
+    /// Submit Commander answers for the current `/grill-with-docs` round and dispatch another
+    /// exploration round (`WaitGrillAnswer -> WorkerExploring`) carrying the accumulated ledger.
+    async fn continue_grill(
+        &self,
+        card: &AttentionCard,
+        resolution: &AttentionResolution,
+    ) -> Result<Stage2Reply, HubError> {
+        let (brief, round, previous) = self.round_of(card).await?;
+        brief
+            .stage2_substate
+            .can_transition_to(Stage2SubState::WorkerExploring, brief.fast_track)?;
+        let row = round_artifact(&brief, round, previous, "stage2_rounds row")?;
+        let head_commit_sha = head_commit_sha(&brief, round, Some(&row))?;
+        let mut ledger = row.grill_ledger.unwrap_or_default();
+        append_grill_answers(&mut ledger, row.grill_round, &row.grill_questions, resolution);
+        let next_grill_round = row.grill_round.saturating_add(1);
+
+        let worker_id = self.project_worker(&brief.project_id).await?;
+        self.gateway
+            .enqueue_command(
+                &worker_id,
+                Some(&brief.project_id),
+                HubCommand::DispatchExplore(DispatchExploreCommand {
+                    brief: brief.requirement.clone(),
+                    proposal_round: round,
+                    head_commit_sha,
+                    grill_round: next_grill_round,
+                    grill_ledger: Some(ledger.clone()),
+                }),
+            )
+            .await?;
+
+        let continued = self
+            .db
+            .continue_stage2_grill(
+                &brief.brief_id,
+                round,
+                next_grill_round,
+                &ledger,
+                resolution,
+                now_ms(),
+            )
+            .await?;
+        if !continued {
+            return Err(self.stale(&brief, round));
+        }
+        Ok(Stage2Reply::idle())
+    }
+
+    /// Finalize the `/grill-with-docs` Q&A ledger and proceed to blind MCP (`McpSolving`) or
+    /// fast-track comparison (`WorkerComparing`).
+    async fn finish_grill(
+        &self,
+        card: &AttentionCard,
+        resolution: &AttentionResolution,
+    ) -> Result<Stage2Reply, HubError> {
+        let (brief, round, previous) = self.round_of(card).await?;
+        let next = if brief.fast_track {
+            Stage2SubState::WorkerComparing
+        } else {
+            Stage2SubState::McpSolving
+        };
+        brief
+            .stage2_substate
+            .can_transition_to(next, brief.fast_track)?;
+        let row = round_artifact(&brief, round, previous, "stage2_rounds row")?;
+        let repo_facts = round_artifact(&brief, round, row.repo_facts.clone(), "repo_facts")?;
+        let mut ledger = row.grill_ledger.unwrap_or_default();
+        append_grill_answers(&mut ledger, row.grill_round, &row.grill_questions, resolution);
+
+        let mcp = if brief.fast_track {
+            None
+        } else {
+            Some(self.require_mcp()?)
+        };
+
+        let finished = self
+            .db
+            .finish_stage2_grill(
+                &brief.brief_id,
+                round,
+                next,
+                &ledger,
+                resolution,
+                now_ms(),
+            )
+            .await?;
+        if !finished {
+            return Err(self.stale(&brief, round));
+        }
+
+        if brief.fast_track {
+            self.dispatch_compare(&brief, round, None).await?;
+            return Ok(Stage2Reply::idle());
+        }
+
+        match mcp
+            .expect("standard mode verified solution-mcp availability above")
+            .submit_blind_solution(&brief.requirement, &repo_facts)
+            .await
+        {
+            Ok(ticket) => {
+                self.db
+                    .record_mcp_task(&brief.brief_id, round, &ticket.task_id)
+                    .await?;
+                Ok(Stage2Reply::awaiting(Stage2Step::AwaitingBlindSolution {
+                    brief_id: brief.brief_id,
+                    proposal_round: round,
+                    ticket,
+                }))
+            }
+            Err(error) => self.degrade(&brief.brief_id, round, &error).await,
+        }
+    }
+
     /// `round + 1` with a fresh exploration: the previous round's card is superseded and
     /// `DispatchExplore` is enqueued for the new round.
     async fn reject_and_re_explore(&self, card: &AttentionCard) -> Result<Stage2Reply, HubError> {
@@ -821,6 +992,8 @@ impl WorkflowEngine {
                     brief: brief.requirement.clone(),
                     proposal_round: next_round,
                     head_commit_sha: head_commit_sha.clone(),
+                    grill_round: 1,
+                    grill_ledger: previous.as_ref().and_then(|row| row.grill_ledger.clone()),
                 }),
             )
             .await?;
@@ -1065,6 +1238,8 @@ impl WorkflowEngine {
                         brief: brief.requirement.clone(),
                         proposal_round: round,
                         head_commit_sha,
+                        grill_round: row.grill_round,
+                        grill_ledger: row.grill_ledger,
                     }),
                 )
                 .await?;
@@ -1370,6 +1545,110 @@ fn stage2_spec_gate_card(brief: &BriefRow, round: u32, report: &ComparisonReport
     }
 }
 
+fn merge_grill_ledger(
+    existing: Option<Stage2GrillLedger>,
+    event: &Stage2ExploreCompletedEvent,
+) -> Stage2GrillLedger {
+    let mut ledger = existing.unwrap_or_default();
+    for path in event
+        .exposed_files
+        .iter()
+        .chain(event.repo_facts.public_contracts.iter().map(|c| &c.path))
+    {
+        if !path.trim().is_empty() && !ledger.exposed_files.iter().any(|seen| seen == path) {
+            ledger.exposed_files.push(path.clone());
+        }
+    }
+    ledger
+}
+
+fn append_grill_answers(
+    ledger: &mut Stage2GrillLedger,
+    grill_round: u32,
+    questions: &[OpenQuestion],
+    resolution: &AttentionResolution,
+) {
+    for question in questions {
+        let answer = resolution
+            .open_question_answers
+            .iter()
+            .find(|entry| entry.question_id == question.question_id)
+            .map(|entry| entry.answer.clone());
+        ledger.qa_history.push(Stage2GrillQaEntry {
+            grill_round,
+            question_id: question.question_id.clone(),
+            question: question.question.clone(),
+            options: question.options.clone(),
+            answer,
+        });
+    }
+    let note = resolution.note.trim();
+    if !note.is_empty() {
+        ledger.commander_notes.push(note.to_string());
+    }
+}
+
+fn stage2_grill_card(
+    brief: &BriefRow,
+    round: u32,
+    grill_round: u32,
+    questions: &[OpenQuestion],
+    ledger: &Stage2GrillLedger,
+) -> AttentionCard {
+    let mandatory_count = questions.iter().filter(|q| q.mandatory).count();
+    let exposed_count = ledger.exposed_files.len();
+    let next_step = if brief.fast_track {
+        "Fast-Track comparison"
+    } else {
+        "blind MCP solving"
+    };
+    AttentionCard {
+        card_id: format!("card_{}", random_hex(8)),
+        answer_to: None,
+        tier2_approval: None,
+        project_id: brief.project_id.clone(),
+        brief_id: brief.brief_id.clone(),
+        proposal_round: Some(round),
+        ticket_id: None,
+        kind: AttentionKind::Stage2Grill,
+        tier: AttentionTier::TierTwo,
+        status: AttentionStatus::Open,
+        title: format!(
+            "Stage 2 grill (round {round}.{grill_round}): {}",
+            brief.requirement.title
+        ),
+        question: format!(
+            "{} grill question(s) ({mandatory_count} required) across {exposed_count} exposed file(s). \
+             Answer and dig deeper, or finalize to proceed to {next_step}.",
+            questions.len()
+        ),
+        options: vec![
+            AttentionOption {
+                option_id: CARD_OPTION_CONTINUE_GRILL.to_string(),
+                label: "Answer & Continue Grill".to_string(),
+                description: "Send answers + exposed files back to Worker for another exploration round."
+                    .to_string(),
+            },
+            AttentionOption {
+                option_id: CARD_OPTION_FINISH_GRILL.to_string(),
+                label: "Finalize Grill & Proceed".to_string(),
+                description: format!("Lock in the Q&A ledger and advance to {next_step}."),
+            },
+        ],
+        priority: AttentionPriorityFactors {
+            downstream_blocked_count: 1,
+            stage_weight: 2.0,
+            quick_win_speed: 0.7,
+            business_priority: 0.0,
+            wait_age_ms: 0,
+        },
+        priority_score: 0.0,
+        batch_group_id: None,
+        created_at_ms: now_ms(),
+        resolved_at_ms: None,
+    }
+}
+
 /// The card a lost Stage 2.1/2.3 session opens.
 ///
 /// `DegradedRecovery` is the only Stage 2 recovery kind the M1 contract offers, so the card names
@@ -1637,6 +1916,8 @@ mod tests {
                 proposal_round: round,
                 repo_facts: sample_repo_facts(),
                 worker_proposal: sample_worker_proposal(),
+                grill_questions: vec![],
+                exposed_files: vec![],
             }
         }
 
@@ -3122,5 +3403,101 @@ mod tests {
             }
         }
         assert!(saw_card && saw_degraded);
+    }
+
+    #[tokio::test]
+    async fn multi_round_grill_accumulates_exposed_files_and_qa_before_mcp() {
+        let h = harness_for(
+            Script::Succeeds {
+                proposal: Box::new(sample_mcp_proposal()),
+                running_polls: 0,
+            },
+            false,
+        )
+        .await;
+        h.freeze().await;
+
+        // Grill round 1: Worker surfaces a question + exposed file.
+        let mut explore1 = h.explore_event(1).await;
+        explore1.exposed_files = vec!["<REPO_ROOT>/src/auth.rs".to_string()];
+        explore1.grill_questions = vec![OpenQuestion {
+            question_id: "g1".to_string(),
+            question: "Should sessions expire after 7 days?".to_string(),
+            options: vec!["7 days".to_string(), "30 days".to_string()],
+            mandatory: true,
+            answer: None,
+        }];
+        let reply1 = h
+            .engine
+            .apply_event(&WorkerEvent::Stage2ExploreCompleted(explore1))
+            .await
+            .expect("grill 1");
+        let card1 = reply1.card.expect("Stage2Grill card");
+        assert_eq!(card1.kind, AttentionKind::Stage2Grill);
+        assert_eq!(h.brief_row().await.stage2_substate, Stage2SubState::WaitGrillAnswer);
+        assert_eq!(h.server.requests().len(), 0);
+
+        // Commander answers and continues grilling.
+        let mut res1 = h.resolve(&card1, CARD_OPTION_CONTINUE_GRILL, "Check token refresh too");
+        res1.open_question_answers = vec![panel_protocol::domain::QuestionAnswer {
+            question_id: "g1".to_string(),
+            answer: "7 days".to_string(),
+        }];
+        h.engine.decide(&res1).await.expect("continue grill");
+        assert_eq!(h.brief_row().await.stage2_substate, Stage2SubState::WorkerExploring);
+
+        let cmds = h.outbox().await;
+        let HubCommand::DispatchExplore(ref cmd) = cmds.last().expect("DispatchExplore") else {
+            panic!("expected DispatchExplore");
+        };
+        assert_eq!(cmd.grill_round, 2);
+        let ledger = cmd.grill_ledger.as_ref().expect("carried grill ledger");
+        assert!(ledger
+            .exposed_files
+            .contains(&"<REPO_ROOT>/src/auth.rs".to_string()));
+        assert_eq!(ledger.qa_history.len(), 1);
+        assert_eq!(ledger.qa_history[0].answer.as_deref(), Some("7 days"));
+        assert_eq!(ledger.commander_notes, vec!["Check token refresh too"]);
+
+        // Grill round 2: Worker surfaces another file and question.
+        let mut explore2 = h.explore_event(1).await;
+        explore2.exposed_files = vec!["<REPO_ROOT>/src/refresh.rs".to_string()];
+        explore2.grill_questions = vec![OpenQuestion {
+            question_id: "g2".to_string(),
+            question: "Rotate refresh tokens on use?".to_string(),
+            options: vec!["Yes".to_string(), "No".to_string()],
+            mandatory: true,
+            answer: None,
+        }];
+        let reply2 = h
+            .engine
+            .apply_event(&WorkerEvent::Stage2ExploreCompleted(explore2))
+            .await
+            .expect("grill 2");
+        let card2 = reply2.card.expect("Stage2Grill card 2");
+
+        // Commander finalizes grill and proceeds to blind MCP solving.
+        let mut res2 = h.resolve(&card2, CARD_OPTION_FINISH_GRILL, "");
+        res2.open_question_answers = vec![panel_protocol::domain::QuestionAnswer {
+            question_id: "g2".to_string(),
+            answer: "Yes".to_string(),
+        }];
+        let finish_reply = h.engine.decide(&res2).await.expect("finish grill");
+        assert_eq!(h.brief_row().await.stage2_substate, Stage2SubState::McpSolving);
+        assert!(matches!(
+            finish_reply.step,
+            Stage2Step::AwaitingBlindSolution { .. }
+        ));
+        assert_eq!(h.server.requests().len(), 1);
+
+        let round_row = h.round_row(1).await.unwrap();
+        let final_ledger = round_row.grill_ledger.unwrap();
+        assert!(final_ledger
+            .exposed_files
+            .contains(&"<REPO_ROOT>/src/auth.rs".to_string()));
+        assert!(final_ledger
+            .exposed_files
+            .contains(&"<REPO_ROOT>/src/refresh.rs".to_string()));
+        assert_eq!(final_ledger.qa_history.len(), 2);
     }
 }

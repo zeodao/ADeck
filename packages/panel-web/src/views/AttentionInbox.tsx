@@ -62,6 +62,7 @@ export function isStage4OfferCard(card: AttentionCard): boolean {
 export function targetPaneForCard(card: AttentionCard): InspectTargetPane {
   if (isStage4OfferCard(card)) return "pipeline-dag";
   switch (card.kind) {
+    case "stage2_grill":
     case "stage2_spec_gate":
     case "degraded_recovery":
       return "spec-studio";
@@ -98,6 +99,7 @@ export interface AttentionInboxProps {
 
 /** The human name of each card kind, which is the stage the decision belongs to. */
 const STAGE_TAGS: Record<AttentionKind, string> = {
+  stage2_grill: "Stage 2 · Grill",
   stage2_spec_gate: "Stage 2 · Spec gate",
   stage3_blocked_question: "Stage 3 · Blocked question",
   tier2_approval_gate: "Tier 2 · Approval gate",
@@ -177,6 +179,7 @@ function cardAccentStyle(card: AttentionCard): { borderClass: string; stageTone:
   switch (card.kind) {
     case "stage4_sign_off":
       return { borderClass: "border-l-[3px] border-l-merge", stageTone: "merge" };
+    case "stage2_grill":
     case "stage2_spec_gate":
       return { borderClass: "border-l-[3px] border-l-accent", stageTone: "accent" };
     case "stage3_blocked_question":
