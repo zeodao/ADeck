@@ -5,7 +5,10 @@
 // with `422` and accepts the second. Nothing here mocks the client, the transport, or the envelope.
 
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 
 import { PanelIpcClient } from "../src/ipc-client.ts";
 import type { ToolExecutionResult } from "../src/pi-api.ts";
@@ -33,7 +36,27 @@ const PROPOSAL = {
   ux_or_interaction_design: "",
   assumptions: [],
   risks_and_mitigations: [],
-  estimated_scope: { complexity: "medium", modules_touched: [], estimated_ticket_count: 2 },
+  estimated_scope: { complexity: "medium" as const, modules_touched: [], estimated_ticket_count: 2 },
+};
+
+const COMPARISON_REPORT = {
+  schema_version: "1.0.0",
+  project_id: "proj-1",
+  brief_id: "brief-1",
+  proposal_round: 2,
+  parent_round: null,
+  head_commit_sha: "958c7b4",
+  fast_track: false,
+  degraded_single_proposal: false,
+  worker_proposal: PROPOSAL,
+  mcp_proposal: PROPOSAL,
+  reality_checks: [],
+  mcp_steelman_strengths: [],
+  adopted_from_mcp: [],
+  rejected_from_mcp: [],
+  synthesized_proposal: PROPOSAL,
+  execution_plan: { brief_id: "brief-1", tickets: [] },
+  open_questions: [],
 };
 
 const VIOLATIONS = [
@@ -149,7 +172,7 @@ test("an accepted exploration submission tells the agent to conclude Stage 2.1, 
 });
 
 test("submit_stage2_compare posts the report to its own endpoint", async () => {
-  const report = { schema_version: "1.0.0", brief_id: "brief-1" };
+  const report = COMPARISON_REPORT;
   const server = await FakeIpcServer.start(() => ({
     status: 200,
     body: {
@@ -211,7 +234,7 @@ test("a compare 422 names the DAG cycle field so the agent can repair it", async
     const tool = createSubmitCompareTool({ client, sessionId: SESSION_ID });
     const result = await tool.execute(
       "call-1",
-      { brief_id: "brief-1", proposal_round: 1, head_commit_sha: "958c7b4", report: {} },
+      { brief_id: "brief-1", proposal_round: 1, head_commit_sha: "958c7b4", report: COMPARISON_REPORT },
       undefined,
       undefined,
       undefined as never,
@@ -235,7 +258,7 @@ test("a stale token is reported as an error the agent can act on, not as a succe
     const tool = createSubmitExploreTool({ client, sessionId: SESSION_ID });
     const result = await tool.execute(
       "call-1",
-      { brief_id: "b", proposal_round: 1, head_commit_sha: "958c7b4", repo_facts: {}, worker_proposal: {} },
+      { brief_id: "b", proposal_round: 1, head_commit_sha: "958c7b4", repo_facts: REPO_FACTS, worker_proposal: PROPOSAL },
       undefined,
       undefined,
       undefined as never,
@@ -253,7 +276,7 @@ test("a Worker that is not running is a reported IPC failure", async () => {
   const tool = createSubmitExploreTool({ client, sessionId: SESSION_ID });
   const result = await tool.execute(
     "call-1",
-    { brief_id: "b", proposal_round: 1, head_commit_sha: "958c7b4", repo_facts: {}, worker_proposal: {} },
+    { brief_id: "b", proposal_round: 1, head_commit_sha: "958c7b4", repo_facts: REPO_FACTS, worker_proposal: PROPOSAL },
     undefined,
     undefined,
     undefined as never,
@@ -261,4 +284,101 @@ test("a Worker that is not running is a reported IPC failure", async () => {
 
   assert.equal(result.isError, true);
   assert.match(text(result), /did not answer|did not answer:/);
+});
+
+interface JsonSchemaNode {
+  properties?: Record<string, JsonSchemaNode>;
+  required?: string[];
+  items?: JsonSchemaNode;
+  oneOf?: JsonSchemaNode[];
+  anyOf?: JsonSchemaNode[];
+  const?: string;
+  $ref?: string;
+  $defs?: Record<string, JsonSchemaNode>;
+}
+
+function derefSchema(node: JsonSchemaNode, defs: Record<string, JsonSchemaNode>): JsonSchemaNode {
+  if (node.$ref) {
+    const name = node.$ref.replace(/^#\/\$defs\//, "");
+    return derefSchema(defs[name] ?? {}, defs);
+  }
+  return node;
+}
+
+function assertObjectSchemaParity(
+  actual: JsonSchemaNode,
+  expected: JsonSchemaNode,
+  defs: Record<string, JsonSchemaNode>,
+  label: string,
+): void {
+  const exp = derefSchema(expected, defs);
+  if (exp.oneOf) {
+    const expectedLiterals = exp.oneOf.map((v) => v.const).filter(Boolean).sort();
+    const actualLiterals = (actual.anyOf ?? actual.oneOf ?? []).map((v) => v.const).filter(Boolean).sort();
+    assert.deepEqual(actualLiterals, expectedLiterals, `${label} enum variants mismatch`);
+    return;
+  }
+  if (exp.anyOf) {
+    const nonNullExp = exp.anyOf.find((v) => v.$ref || v.properties);
+    const nonNullAct = (actual.anyOf ?? []).find((v) => v.properties);
+    if (nonNullExp && nonNullAct) {
+      assertObjectSchemaParity(nonNullAct, nonNullExp, defs, label);
+    }
+    return;
+  }
+  if (exp.items && actual.items) {
+    assertObjectSchemaParity(actual.items, exp.items, defs, `${label}[]`);
+    return;
+  }
+  if (!exp.properties) {
+    return;
+  }
+  const actualProps = actual.properties ?? {};
+  assert.deepEqual(
+    Object.keys(actualProps).sort(),
+    Object.keys(exp.properties).sort(),
+    `${label} properties mismatch`,
+  );
+  assert.deepEqual(
+    [...(actual.required ?? [])].sort(),
+    [...(exp.required ?? [])].sort(),
+    `${label} required fields mismatch`,
+  );
+  for (const [key, expChild] of Object.entries(exp.properties)) {
+    assertObjectSchemaParity(actualProps[key]!, expChild, defs, `${label}.${key}`);
+  }
+}
+
+test("TypeBox schemas for submit_stage2_explore and submit_stage2_compare match committed JSON Schemas", () => {
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
+  const loadSchema = (name: string): JsonSchemaNode =>
+    JSON.parse(readFileSync(path.join(repoRoot, "schemas/json", `${name}.schema.json`), "utf8"));
+
+  const client = new PanelIpcClient({ baseUrl: "http://127.0.0.1:1", token: "tok" });
+  const exploreTool = createSubmitExploreTool({ client, sessionId: SESSION_ID });
+  const compareTool = createSubmitCompareTool({ client, sessionId: SESSION_ID });
+
+  const repoFactsSchema = loadSchema("SanitizedRepoFacts");
+  assertObjectSchemaParity(
+    (exploreTool.parameters as unknown as JsonSchemaNode).properties!.repo_facts!,
+    repoFactsSchema,
+    repoFactsSchema.$defs ?? {},
+    "SanitizedRepoFacts",
+  );
+
+  const proposalSchema = loadSchema("ProposalBody");
+  assertObjectSchemaParity(
+    (exploreTool.parameters as unknown as JsonSchemaNode).properties!.worker_proposal!,
+    proposalSchema,
+    proposalSchema.$defs ?? {},
+    "ProposalBody",
+  );
+
+  const comparisonSchema = loadSchema("ComparisonReport");
+  assertObjectSchemaParity(
+    (compareTool.parameters as unknown as JsonSchemaNode).properties!.report!,
+    comparisonSchema,
+    comparisonSchema.$defs ?? {},
+    "ComparisonReport",
+  );
 });

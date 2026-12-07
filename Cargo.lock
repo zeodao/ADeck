@@ -1460,6 +1460,7 @@ dependencies = [
  "axum",
  "axum-server",
  "getrandom 0.4.3",
+ "jsonschema",
  "panel-process",
  "panel-protocol",
  "rcgen",

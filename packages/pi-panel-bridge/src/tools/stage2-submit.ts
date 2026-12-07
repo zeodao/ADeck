@@ -36,10 +36,212 @@ export interface Stage2SubmitOptions {
   readonly sessionId: string;
 }
 
-const proposalBodySchema = Type.Record(Type.String(), Type.Unknown(), {
-  description:
-    "A `ProposalBody`: understanding, architecture_changes, interface_and_data_flow, ux_or_interaction_design, assumptions[{statement,provenance}], risks_and_mitigations[{risk,mitigation}], estimated_scope{complexity,modules_touched,estimated_ticket_count}.",
+const contractItemKindSchema = Type.Union(
+  [
+    Type.Literal("struct"),
+    Type.Literal("enum"),
+    Type.Literal("trait"),
+    Type.Literal("function"),
+    Type.Literal("type_alias"),
+  ],
+  { description: "Kind of the declared public contract item." },
+);
+
+const publicContractFactSchema = Type.Object(
+  {
+    path: Type.String({ description: "`<REPO_ROOT>/…` path of the declaring file." }),
+    item_kind: contractItemKindSchema,
+    signature: Type.String({ description: "The signature, without any body." }),
+  },
+  { description: "A single public contract signature in the sanitized facts." },
+);
+
+const sanitizedRepoFactsSchema = Type.Object(
+  {
+    brief_id: Type.String({ description: "The requirement these facts were extracted for." }),
+    head_commit_sha: Type.String({ description: "Commit the facts were extracted at." }),
+    public_contracts: Type.Array(publicContractFactSchema, {
+      description: "Public contract facts for the targeted modules (signatures only, no bodies).",
+    }),
+    constraints_and_debt: Type.Array(Type.String(), {
+      description: "Architectural constraints and known debt the solution must accommodate.",
+    }),
+  },
+  { description: "Requirement-specific objective facts extracted during Stage 2.1, under 24 KB." },
+);
+
+const assumptionProvenanceSchema = Type.Union(
+  [Type.Literal("verified_in_repo"), Type.Literal("inferred")],
+  { description: "How a proposal premise was established." },
+);
+
+const proposalAssumptionSchema = Type.Object({
+  statement: Type.String({ description: "The premise itself." }),
+  provenance: assumptionProvenanceSchema,
 });
+
+const riskMitigationSchema = Type.Object({
+  risk: Type.String({ description: "The risk." }),
+  mitigation: Type.String({ description: "How the proposal mitigates it." }),
+});
+
+const scopeComplexitySchema = Type.Union(
+  [Type.Literal("small"), Type.Literal("medium"), Type.Literal("large")],
+  { description: "Coarse complexity class of a proposed change." },
+);
+
+const estimatedScopeSchema = Type.Object({
+  complexity: scopeComplexitySchema,
+  modules_touched: Type.Array(Type.String(), {
+    description: "`<REPO_ROOT>/…` modules the change would touch.",
+  }),
+  estimated_ticket_count: Type.Integer({
+    minimum: 0,
+    description: "Rough number of Stage 3 tickets expected.",
+  }),
+});
+
+const proposalBodySchema = Type.Object(
+  {
+    understanding: Type.String({ description: "The author's restatement of the requirement." }),
+    architecture_changes: Type.Array(Type.String(), {
+      description: "Proposed architectural changes.",
+    }),
+    interface_and_data_flow: Type.String({
+      description: "Interfaces and the data flow between them.",
+    }),
+    ux_or_interaction_design: Type.String({
+      description: "UX or interaction consequences of the change.",
+    }),
+    assumptions: Type.Array(proposalAssumptionSchema, {
+      description: "Explicit premises, each tagged with its provenance.",
+    }),
+    risks_and_mitigations: Type.Array(riskMitigationSchema, {
+      description: "Risks with their mitigations.",
+    }),
+    estimated_scope: estimatedScopeSchema,
+  },
+  { description: "A `ProposalBody` shared by WorkerProposal, McpProposal, and SynthesizedProposal." },
+);
+
+const realityVerdictSchema = Type.Union(
+  [
+    Type.Literal("verified"),
+    Type.Literal("conflict"),
+    Type.Literal("infeasible"),
+    Type.Literal("missing_dep"),
+  ],
+  { description: "The verdict of a Stage 2.3 reality check." },
+);
+
+const realityCheckItemSchema = Type.Object({
+  assumption: Type.String({ description: "The external assumption being checked." }),
+  verdict: realityVerdictSchema,
+  code_reference: Type.String({ description: "`<REPO_ROOT>/path:line` evidence for the verdict." }),
+  note: Type.String({ description: "Optional explanation (empty string if none)." }),
+});
+
+const adoptedIdeaSchema = Type.Object({
+  idea: Type.String({ description: "The adopted idea." }),
+  rationale: Type.String({ description: "Why it improves the synthesized proposal." }),
+});
+
+const rejectedIdeaSchema = Type.Object({
+  idea: Type.String({ description: "The rejected idea." }),
+  code_reference: Type.String({ description: "`<REPO_ROOT>/path:line` evidence of the conflict." }),
+  reason: Type.String({ description: "Why the evidence defeats the idea." }),
+});
+
+const ticketDraftItemSchema = Type.Object({
+  ticket_id: Type.String({ description: "Ticket identifier, unique within the draft." }),
+  title: Type.String({ description: "Short human-facing title." }),
+  objective: Type.String({ description: "What the ticket must accomplish." }),
+  depends_on: Type.Array(Type.String(), {
+    description: "Ticket identifiers this ticket waits on.",
+  }),
+  owned_paths: Type.Array(Type.String(), {
+    description: "Glob patterns this ticket exclusively owns (no overlaps across parallel tickets).",
+  }),
+  shared_readonly_paths: Type.Array(Type.String(), {
+    description: "Paths the ticket may read but not write.",
+  }),
+  verify_cmds: Type.Array(Type.String(), {
+    description: "Commands that must pass before the ticket may reach Succeeded.",
+  }),
+  acceptance_criteria: Type.Array(Type.String(), {
+    description: "Observable criteria the ticket must satisfy.",
+  }),
+});
+
+const ticketDagDraftSchema = Type.Object({
+  brief_id: Type.String({ description: "The requirement this graph implements." }),
+  tickets: Type.Array(ticketDraftItemSchema, { description: "The draft tickets." }),
+});
+
+const openQuestionSchema = Type.Object({
+  question_id: Type.String({
+    description: "Question identifier, stable across rounds for the same brief.",
+  }),
+  question: Type.String({ description: "The question text." }),
+  options: Type.Array(Type.String(), { description: "The answers offered to the Commander." }),
+  mandatory: Type.Boolean({
+    description: "When true, Approve & Freeze Spec stays blocked until answered.",
+  }),
+  answer: Type.Optional(
+    Type.Union([Type.String(), Type.Null()], {
+      description: "The Commander's answer, once given (null or omitted before answered).",
+    }),
+  ),
+});
+
+const comparisonReportSchema = Type.Object(
+  {
+    schema_version: Type.String({ description: "Always `1.0.0` (STAGE2_SCHEMA_VERSION)." }),
+    project_id: Type.String({ description: "Owning project identifier." }),
+    brief_id: Type.String({ description: "The requirement this round belongs to." }),
+    proposal_round: Type.Integer({
+      minimum: 0,
+      description: "1-based Stage 2 round this report was produced in.",
+    }),
+    parent_round: Type.Optional(
+      Type.Union([Type.Integer({ minimum: 0 }), Type.Null()], {
+        description: "The round this one supersedes, or null for round 1.",
+      }),
+    ),
+    head_commit_sha: Type.String({ description: "Commit the round explored." }),
+    fast_track: Type.Boolean({ description: "Mirrors RequirementBrief::fast_track." }),
+    degraded_single_proposal: Type.Optional(
+      Type.Boolean({
+        default: false,
+        description: "True only when external proposal failed and Worker fell back to single proposal.",
+      }),
+    ),
+    worker_proposal: proposalBodySchema,
+    mcp_proposal: Type.Optional(
+      Type.Union([proposalBodySchema, Type.Null()], {
+        description: "The blind external proposal; null in fast-track or degraded single-proposal mode.",
+      }),
+    ),
+    reality_checks: Type.Array(realityCheckItemSchema, {
+      description: "Reality checks of the external proposal's assumptions.",
+    }),
+    mcp_steelman_strengths: Type.Array(Type.String(), {
+      description: "Genuine strengths of the external proposal, stated as plain strings.",
+    }),
+    adopted_from_mcp: Type.Array(adoptedIdeaSchema, {
+      description: "External ideas adopted into the synthesis.",
+    }),
+    rejected_from_mcp: Type.Array(rejectedIdeaSchema, {
+      description: "External ideas rejected with `<REPO_ROOT>/path:line` evidence.",
+    }),
+    synthesized_proposal: proposalBodySchema,
+    execution_plan: ticketDagDraftSchema,
+    open_questions: Type.Array(openQuestionSchema, {
+      description: "Questions the Commander must answer before approval.",
+    }),
+  },
+  { description: "The complete Stage 2 decision package submitted by the Worker." },
+);
 
 const exploreParameters = Type.Object({
   brief_id: Type.String({ description: "The RequirementBrief being explored." }),
@@ -47,10 +249,7 @@ const exploreParameters = Type.Object({
   head_commit_sha: Type.String({
     description: "Commit the read-only snapshot worktree is detached at.",
   }),
-  repo_facts: Type.Record(Type.String(), Type.Unknown(), {
-    description:
-      "A `SanitizedRepoFacts`: brief_id, head_commit_sha, public_contracts[{path,item_kind,signature}] (signatures only, no bodies), constraints_and_debt[]. Under 24 KB.",
-  }),
+  repo_facts: sanitizedRepoFactsSchema,
   worker_proposal: proposalBodySchema,
 });
 
@@ -60,10 +259,7 @@ const compareParameters = Type.Object({
   head_commit_sha: Type.String({
     description: "Commit the read-only snapshot worktree is detached at.",
   }),
-  report: Type.Record(Type.String(), Type.Unknown(), {
-    description:
-      "A `ComparisonReport`: schema_version, project_id, brief_id, proposal_round, head_commit_sha, fast_track, worker_proposal, reality_checks[], mcp_steelman_strengths[], adopted_from_mcp[], rejected_from_mcp[] (each with a <REPO_ROOT>/path:line code_reference), synthesized_proposal, execution_plan (TicketDAGDraft), open_questions[].",
-  }),
+  report: comparisonReportSchema,
 });
 
 type ExploreParams = Static<typeof exploreParameters>;

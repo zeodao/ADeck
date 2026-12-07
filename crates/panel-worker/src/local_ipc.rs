@@ -1478,10 +1478,123 @@ async fn handle_ipc(
     }
 }
 
+const LOCAL_IPC_REQUEST_SCHEMA_JSON: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../schemas/json/LocalIpcRequest.schema.json"
+));
+const MAX_SCHEMA_VIOLATIONS: usize = 50;
+
+struct RequestSchemaValidators {
+    root: jsonschema::Validator,
+    by_kind: HashMap<&'static str, jsonschema::Validator>,
+}
+
+fn schema_validators() -> &'static RequestSchemaValidators {
+    static VALIDATORS: std::sync::OnceLock<RequestSchemaValidators> = std::sync::OnceLock::new();
+    VALIDATORS.get_or_init(|| {
+        let mut root_schema: serde_json::Value = serde_json::from_str(LOCAL_IPC_REQUEST_SCHEMA_JSON)
+            .expect("committed LocalIpcRequest.schema.json is valid JSON");
+        let root = jsonschema::validator_for(&root_schema)
+            .expect("committed LocalIpcRequest.schema.json compiles");
+
+        let mut by_kind = HashMap::new();
+        let kind_defs = [
+            ("stage2_submit_explore", "#/$defs/Stage2ExploreSubmitRequest"),
+            ("stage2_submit_compare", "#/$defs/Stage2CompareSubmitRequest"),
+            ("tier2_gate_check", "#/$defs/Tier2GateCheckRequest"),
+            ("human_ask", "#/$defs/HumanAskRequest"),
+            ("unmanaged_heartbeat", "#/$defs/UnmanagedHeartbeatRequest"),
+        ];
+        if let Some(obj) = root_schema.as_object_mut() {
+            obj.remove("oneOf");
+        }
+        for (kind, def_ref) in kind_defs {
+            let mut sub_schema = root_schema.clone();
+            if let Some(obj) = sub_schema.as_object_mut() {
+                obj.insert(
+                    "$ref".to_string(),
+                    serde_json::Value::String(def_ref.to_string()),
+                );
+            }
+            let validator = jsonschema::validator_for(&sub_schema)
+                .unwrap_or_else(|e| panic!("sub-schema for {kind} compiles: {e}"));
+            by_kind.insert(kind, validator);
+        }
+
+        RequestSchemaValidators { root, by_kind }
+    })
+}
+
+fn format_schema_field_path(prefix: &str, instance_path: &str) -> String {
+    let mut out = String::from(prefix);
+    for segment in instance_path.split('/').filter(|s| !s.is_empty()) {
+        if let Ok(index) = segment.parse::<usize>() {
+            out.push('[');
+            out.push_str(&index.to_string());
+            out.push(']');
+        } else {
+            if !out.is_empty() {
+                out.push('.');
+            }
+            out.push_str(segment);
+        }
+    }
+    if out.is_empty() {
+        "$".to_string()
+    } else {
+        out
+    }
+}
+
+fn collect_schema_violations(body: &[u8]) -> (Option<String>, Vec<ViolationEntry>) {
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return (None, Vec::new());
+    };
+    let session_id = value
+        .get("data")
+        .and_then(|d| d.get("session_id"))
+        .and_then(|s| s.as_str())
+        .map(str::to_string);
+
+    let validators = schema_validators();
+    let kind = value.get("type").and_then(|t| t.as_str());
+    let (validator, target, prefix) = match kind.and_then(|k| validators.by_kind.get(k)) {
+        Some(sub_validator) if value.get("data").is_some() => {
+            (sub_validator, &value["data"], "data")
+        }
+        _ => (&validators.root, &value, ""),
+    };
+
+    let hint = format!(
+        "fix this field to match the LocalIpcRequest schema ({})",
+        LocalIpcProtocol::ENDPOINTS.join(", ")
+    );
+    let violations = validator
+        .iter_errors(target)
+        .take(MAX_SCHEMA_VIOLATIONS)
+        .map(|error| {
+            let path_str = error.instance_path().to_string();
+            ViolationEntry::new(
+                ViolationSource::Schema,
+                format_schema_field_path(prefix, &path_str),
+                "schema.invalid_request",
+                error.to_string(),
+                hint.clone(),
+            )
+        })
+        .collect();
+
+    (session_id, violations)
+}
+
 fn parse_request(body: &[u8]) -> Result<LocalIpcRequest, Box<Response>> {
     serde_json::from_slice::<LocalIpcRequest>(body).map_err(|error| {
+        let (session_id, violations) = collect_schema_violations(body);
+        if !violations.is_empty() {
+            return Box::new(validation_response(session_id, violations));
+        }
         Box::new(validation_response(
-            None,
+            session_id,
             vec![ViolationEntry::new(
                 ViolationSource::Schema,
                 "$",
@@ -2922,6 +3035,51 @@ mod tests {
             "schema.invalid_request"
         );
         assert_eq!(body["data"]["violations"][0]["source"], "schema");
+    }
+
+    #[tokio::test]
+    async fn submit_compare_reports_multiple_schema_errors_in_one_422() {
+        let ipc = TestIpc::start().await;
+        let mut report = serde_json::to_value(sample_report()).unwrap();
+        // Introduce 3 distinct nested schema errors at once:
+        // 1) reality_checks[0]: remove `assumption` and set `verdict` to an invalid variant
+        let rc0 = report["reality_checks"][0].as_object_mut().unwrap();
+        rc0.remove("assumption");
+        rc0.insert("verdict".to_string(), serde_json::json!("confirmed"));
+        // 2) execution_plan.tickets[0]: remove `ticket_id`
+        report["execution_plan"]["tickets"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("ticket_id");
+
+        let payload = serde_json::json!({
+            "type": "stage2_submit_compare",
+            "data": {
+                "session_id": "sess-multi",
+                "brief_id": "brief-1",
+                "proposal_round": 1,
+                "head_commit_sha": "abc1234",
+                "report": report,
+            }
+        });
+
+        let (status, body) = ipc
+            .post_body(
+                LocalIpcProtocol::STAGE2_SUBMIT_COMPARE,
+                serde_json::to_vec(&payload).unwrap(),
+                Some(ipc.server.token()),
+            )
+            .await;
+        assert_eq!(status, 422);
+        let violations = body["data"]["violations"].as_array().unwrap();
+        assert!(
+            violations.len() >= 3,
+            "expected all 3 schema violations in one response, got: {violations:#?}"
+        );
+        let joined = serde_json::to_string(violations).unwrap();
+        assert!(joined.contains("assumption"), "missing assumption violation: {joined}");
+        assert!(joined.contains("verdict"), "missing verdict violation: {joined}");
+        assert!(joined.contains("ticket_id"), "missing ticket_id violation: {joined}");
     }
 
     #[tokio::test]
