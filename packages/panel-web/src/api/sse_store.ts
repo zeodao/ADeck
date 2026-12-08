@@ -40,6 +40,8 @@ import {
   PanelClient,
   type AgentHeartbeatEvent,
   type AttentionCard,
+  type ImplementFlowLedgerSnapshot,
+  type SpecQueryResult,
 } from "./client";
 import {
   applyEvent,
@@ -308,6 +310,8 @@ export class SseStore {
     const briefsById: Record<string, BriefSummary> = {};
     const roundsByBriefId: PanelState["roundsByBriefId"] = {};
     const ticketsByBriefId: Record<string, Record<string, TicketResponse>> = {};
+    const implementFlowLedgersByBriefId: Record<string, ImplementFlowLedgerSnapshot> = {};
+    const specQueriesByBriefId: Record<string, SpecQueryResult[]> = {};
     for (const project of projects) {
       const detail = await this.client.project(project.project_id);
       for (const brief of detail.briefs) {
@@ -316,6 +320,12 @@ export class SseStore {
         briefsById[brief.brief_id] = briefDetail.brief;
         if (briefDetail.round !== null) roundsByBriefId[brief.brief_id] = briefDetail.round;
         ticketsByBriefId[brief.brief_id] = keyById(briefDetail.tickets, (ticket) => ticket.ticket_id);
+        if (briefDetail.implement_flow_ledger != null) {
+          implementFlowLedgersByBriefId[brief.brief_id] = briefDetail.implement_flow_ledger;
+        }
+        if (briefDetail.spec_queries && briefDetail.spec_queries.length > 0) {
+          specQueriesByBriefId[brief.brief_id] = briefDetail.spec_queries;
+        }
       }
     }
 
@@ -345,6 +355,8 @@ export class SseStore {
       briefsById,
       roundsByBriefId,
       ticketsByBriefId,
+      implementFlowLedgersByBriefId,
+      specQueriesByBriefId,
       agentFleetById,
       snapshotAtMs: this.clock(),
     };
@@ -463,6 +475,18 @@ export class SseStore {
         delete nextRounds[briefId];
       }
 
+      const nextLedgers = { ...this.state.implementFlowLedgersByBriefId };
+      if (detail.implement_flow_ledger != null) {
+        nextLedgers[briefId] = detail.implement_flow_ledger;
+      } else {
+        delete nextLedgers[briefId];
+      }
+
+      const nextQueries = { ...this.state.specQueriesByBriefId };
+      if (detail.spec_queries !== undefined) {
+        nextQueries[briefId] = detail.spec_queries;
+      }
+
       this.state = {
         ...this.state,
         briefsById: {
@@ -474,6 +498,8 @@ export class SseStore {
           ...this.state.ticketsByBriefId,
           [briefId]: keyById(detail.tickets, (ticket) => ticket.ticket_id),
         },
+        implementFlowLedgersByBriefId: nextLedgers,
+        specQueriesByBriefId: nextQueries,
       };
       this.notify();
     } catch {

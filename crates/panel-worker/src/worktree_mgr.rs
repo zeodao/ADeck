@@ -448,6 +448,11 @@ impl WorktreeManager {
         }
     }
 
+    /// The `git` executable path.
+    pub fn git_program(&self) -> &Path {
+        &self.git_program
+    }
+
     /// Override the `git` executable, for hosts that keep it outside `PATH`.
     pub fn with_git_program(mut self, git_program: impl Into<PathBuf>) -> Self {
         self.git_program = git_program.into();

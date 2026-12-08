@@ -1,5 +1,5 @@
 [Unit]
-Description=Panel Worker Daemon (Work PC)
+Description=Panel Worker 守护进程（工作电脑）
 After=network-online.target
 Wants=network-online.target
 
@@ -10,12 +10,12 @@ ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=5
 
-# Multi-project config (defaults to ~/.panel/worker.toml)
+# 多项目配置（默认为 ~/.panel/worker.toml）
 Environment=PANEL_WORKER_CONFIG=%h/.panel/worker.toml
 Environment=PANEL_MAX_CONCURRENT_SESSIONS=4
 Environment=PANEL_BRIDGE_EXTENSION=%h/panel/packages/pi-panel-bridge/src/index.ts
 
-# Corporate proxy / custom CA (uncomment if behind a corporate gateway)
+# 企业代理 / 自定义 CA（若位于企业网关之后请取消注释）
 # Environment=HTTPS_PROXY=http://proxy.corp.local:3128
 # Environment=PANEL_HUB_CA_CERT=/etc/ssl/certs/corp-ca.pem
 

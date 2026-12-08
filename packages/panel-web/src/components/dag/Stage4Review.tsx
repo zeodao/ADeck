@@ -1,8 +1,11 @@
 import {
+  Check,
   CheckCircle2,
+  Copy,
   FileDiff,
   GitBranch,
   GitCommitHorizontal,
+  RotateCcw,
   ShieldCheck,
   Tag,
   Terminal,
@@ -17,6 +20,7 @@ import type { PanelClient } from "../../api/client";
 import {
   CARD_OPTION_ACCEPT_AND_MERGE,
   CARD_OPTION_ACCEPT_AND_TAG,
+  CARD_OPTION_STAGE4_REJECT_AND_REWORK,
   type ResolveCardRequest,
 } from "../../api/hub_rest";
 import { messageOf } from "../../lib/format";
@@ -36,6 +40,8 @@ export function Stage4Review({
 }: Stage4ReviewProps): ReactElement | null {
   const { t } = useTranslation();
   const [targetBranch, setTargetBranch] = useState("main");
+  const [reworkFeedback, setReworkFeedback] = useState("");
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [signingOffOption, setSigningOffOption] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -49,12 +55,32 @@ export function Stage4Review({
   const tagOption = signOffCard.options.find(
     (option) => option.option_id === CARD_OPTION_ACCEPT_AND_TAG,
   );
+  const reworkOption = signOffCard.options.find(
+    (option) => option.option_id === CARD_OPTION_STAGE4_REJECT_AND_REWORK,
+  );
   const busy = signingOffOption !== null;
   const trimmedBranch = targetBranch.trim();
+  const effectiveTargetBranch = trimmedBranch || "main";
+  const integrationBranch =
+    bundle?.integration_branch ?? `panel/${signOffCard.brief_id}/integration`;
+  const gitLogCommand = `git log --oneline ${effectiveTargetBranch}..${integrationBranch}`;
+  const gitDiffCommand = `git diff ${effectiveTargetBranch}..${integrationBranch}`;
+
   const canMerge = client !== undefined && mergeOption !== undefined && trimmedBranch !== "";
   const canTag = client !== undefined && tagOption !== undefined;
+  const canRework =
+    client !== undefined && reworkOption !== undefined && reworkFeedback.trim() !== "";
 
-  async function finalizeWith(option: AttentionOption): Promise<void> {
+  async function copyCommand(key: string, command: string): Promise<void> {
+    try {
+      await globalThis.navigator?.clipboard?.writeText(command);
+      setCopiedKey(key);
+    } catch {
+      setCopiedKey(null);
+    }
+  }
+
+  async function finalizeWith(option: AttentionOption, feedbackNote?: string): Promise<void> {
     if (client === undefined) return;
     setSigningOffOption(option.option_id);
     setNote(null);
@@ -62,15 +88,21 @@ export function Stage4Review({
     const body: ResolveCardRequest = {
       chosen_option_id: option.option_id,
       ...(trimmedBranch === "" ? {} : { target_branch: trimmedBranch }),
+      ...(feedbackNote === undefined || feedbackNote === "" ? {} : { note: feedbackNote }),
     };
     try {
       await client.resolveCard(signOffCard.card_id, body);
       const subject = signOffCard.title.split(": ")[1] ?? signOffCard.title;
-      setNote(
-        option.option_id === CARD_OPTION_ACCEPT_AND_TAG
-          ? t("dag.stage4.taggedNote", { subject })
-          : t("dag.stage4.mergedNote", { subject, branch: trimmedBranch || "main" }),
-      );
+      if (option.option_id === CARD_OPTION_STAGE4_REJECT_AND_REWORK) {
+        setReworkFeedback("");
+        setNote(t("dag.stage4.reworkNote", { subject }));
+      } else {
+        setNote(
+          option.option_id === CARD_OPTION_ACCEPT_AND_TAG
+            ? t("dag.stage4.taggedNote", { subject })
+            : t("dag.stage4.mergedNote", { subject, branch: effectiveTargetBranch }),
+        );
+      }
     } catch (failure) {
       setError(messageOf(failure));
     } finally {
@@ -99,55 +131,136 @@ export function Stage4Review({
         <BundleReview bundle={bundle} />
       )}
 
-      <div className="flex flex-col gap-3 rounded-[10px] border border-border-strong bg-elevated/70 p-4 sm:flex-row sm:items-end sm:justify-between">
-        <div className="space-y-1 sm:max-w-xs flex-1">
-          <label
-            htmlFor="stage4-target-branch"
-            className="block text-xs font-medium text-ink-secondary"
-          >
-            {t("dag.stage4.targetBranchLabel")}
-          </label>
-          <input
-            id="stage4-target-branch"
-            name="target-branch"
-            type="text"
-            value={targetBranch}
-            disabled={busy}
-            onChange={(event) => setTargetBranch(event.target.value)}
-            className="font-mono-tabular h-9 w-full rounded-[8px] border border-border-subtle bg-canvas px-3 text-sm text-ink focus-visible:border-accent"
-          />
+      <div
+        className="rounded-[10px] border border-border-subtle bg-subtle/60 p-3.5 space-y-2.5"
+        data-testid="stage4-git-commands"
+      >
+        <div className="flex items-center gap-2 text-xs font-semibold text-ink-secondary">
+          <Terminal className="size-3.5 text-accent" strokeWidth={1.75} aria-hidden="true" />
+          <span>{t("dag.stage4.gitCommandsHeading")}</span>
+        </div>
+        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+          {[
+            { key: "log", label: t("dag.stage4.gitLogLabel"), cmd: gitLogCommand },
+            { key: "diff", label: t("dag.stage4.gitDiffLabel"), cmd: gitDiffCommand },
+          ].map((item) => (
+            <div
+              key={item.key}
+              className="flex items-center justify-between gap-2 rounded-[8px] border border-border-subtle bg-canvas px-2.5 py-1.5"
+            >
+              <div className="min-w-0 flex-1 space-y-0.5">
+                <span className="block text-[11px] font-medium text-ink-muted">{item.label}</span>
+                <code className="font-mono-tabular block truncate text-xs text-ink">
+                  {item.cmd}
+                </code>
+              </div>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                aria-label={`${t("common.copy")} ${item.label}`}
+                data-testid={`copy-git-${item.key}`}
+                onClick={() => void copyCommand(item.key, item.cmd)}
+              >
+                {copiedKey === item.key ? (
+                  <Check className="size-3.5 text-success" strokeWidth={2} aria-hidden="true" />
+                ) : (
+                  <Copy className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+                )}
+                <span>{copiedKey === item.key ? t("dag.stage4.copied") : t("common.copy")}</span>
+              </Button>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      <div className="rounded-[10px] border border-border-strong bg-elevated/70 p-4 space-y-4">
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
+          <div className="space-y-1 sm:max-w-xs flex-1">
+            <label
+              htmlFor="stage4-target-branch"
+              className="block text-xs font-medium text-ink-secondary"
+            >
+              {t("dag.stage4.targetBranchLabel")}
+            </label>
+            <input
+              id="stage4-target-branch"
+              name="target-branch"
+              type="text"
+              value={targetBranch}
+              disabled={busy}
+              onChange={(event) => setTargetBranch(event.target.value)}
+              className="font-mono-tabular h-9 w-full rounded-[8px] border border-border-subtle bg-canvas px-3 text-sm text-ink focus-visible:border-accent"
+            />
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              variant="primary"
+              disabled={!canMerge || busy}
+              onClick={() => {
+                if (mergeOption !== undefined) void finalizeWith(mergeOption);
+              }}
+            >
+              <GitBranch className="size-4" strokeWidth={1.75} aria-hidden="true" />
+              <span>
+                {signingOffOption === CARD_OPTION_ACCEPT_AND_MERGE
+                  ? t("dag.stage4.signingOff")
+                  : t("dag.stage4.signOffButton")}
+              </span>
+            </Button>
+            <Button
+              variant="secondary"
+              disabled={!canTag || busy}
+              onClick={() => {
+                if (tagOption !== undefined) void finalizeWith(tagOption);
+              }}
+            >
+              <Tag className="size-4" strokeWidth={1.75} aria-hidden="true" />
+              <span>
+                {signingOffOption === CARD_OPTION_ACCEPT_AND_TAG
+                  ? t("dag.stage4.archiving")
+                  : t("dag.stage4.acceptTagButton")}
+              </span>
+            </Button>
+          </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <Button
-            variant="primary"
-            disabled={!canMerge || busy}
-            onClick={() => {
-              if (mergeOption !== undefined) void finalizeWith(mergeOption);
-            }}
-          >
-            <GitBranch className="size-4" strokeWidth={1.75} aria-hidden="true" />
-            <span>
-              {signingOffOption === CARD_OPTION_ACCEPT_AND_MERGE
-                ? t("dag.stage4.signingOff")
-                : t("dag.stage4.signOffButton")}
-            </span>
-          </Button>
-          <Button
-            variant="secondary"
-            disabled={!canTag || busy}
-            onClick={() => {
-              if (tagOption !== undefined) void finalizeWith(tagOption);
-            }}
-          >
-            <Tag className="size-4" strokeWidth={1.75} aria-hidden="true" />
-            <span>
-              {signingOffOption === CARD_OPTION_ACCEPT_AND_TAG
-                ? t("dag.stage4.archiving")
-                : t("dag.stage4.acceptTagButton")}
-            </span>
-          </Button>
-        </div>
+        {reworkOption !== undefined && (
+          <div className="border-t border-border-subtle pt-3 space-y-2">
+            <label
+              htmlFor="stage4-rework-feedback"
+              className="block text-xs font-medium text-ink-secondary"
+            >
+              {t("dag.stage4.reworkFeedbackLabel")}
+            </label>
+            <div className="flex flex-col gap-2 sm:flex-row sm:items-end">
+              <textarea
+                id="stage4-rework-feedback"
+                rows={2}
+                value={reworkFeedback}
+                disabled={busy}
+                placeholder={t("dag.stage4.reworkFeedbackPlaceholder")}
+                onChange={(event) => setReworkFeedback(event.target.value)}
+                className="flex-1 rounded-[8px] border border-border-subtle bg-canvas px-3 py-2 text-sm text-ink placeholder:text-ink-muted focus-visible:border-accent resize-y"
+              />
+              <Button
+                type="button"
+                variant="danger"
+                disabled={!canRework || busy}
+                data-testid="stage4-rework-button"
+                onClick={() => void finalizeWith(reworkOption, reworkFeedback.trim())}
+              >
+                <RotateCcw className="size-4" strokeWidth={1.75} aria-hidden="true" />
+                <span>
+                  {signingOffOption === CARD_OPTION_STAGE4_REJECT_AND_REWORK
+                    ? t("dag.stage4.reworking")
+                    : t("dag.stage4.reworkButton")}
+                </span>
+              </Button>
+            </div>
+          </div>
+        )}
       </div>
 
       {client !== undefined && mergeOption === undefined && tagOption === undefined && (

@@ -77,7 +77,7 @@ const humanAskParameters = Type.Object({
 
 type HumanAskParams = Static<typeof humanAskParameters>;
 
-/** `ask_human_decision`, registered for `stage3_ticket` sessions. */
+/** `ask_human_decision`, registered for `implement_flow_orchestrator` sessions. */
 export function createHumanAskTool(
   options: HumanAskOptions,
 ): ToolDefinition<typeof humanAskParameters, HumanAskDetails> {

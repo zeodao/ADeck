@@ -38,7 +38,10 @@ use tokio::task::JoinHandle;
 use super::process_group;
 use super::rpc::RpcCommand;
 use super::telemetry::{self, AgentTelemetryEvent};
-use super::{AgentDiagnostic, AgentDriver, DriverError, ManagedAgentSession, SpawnConfig};
+use super::{
+    AgentDiagnostic, AgentDriver, AgentSessionProfile, DriverError, ManagedAgentSession,
+    SpawnConfig,
+};
 
 /// The environment variable carrying the managed session's unique id.
 ///
@@ -47,7 +50,7 @@ use super::{AgentDiagnostic, AgentDriver, DriverError, ManagedAgentSession, Spaw
 pub const PANEL_SESSION_ID: &str = "PANEL_SESSION_ID";
 
 /// The environment variable naming the session's role profile (`stage2_explore`,
-/// `stage2_compare`, or `stage3_ticket`).
+/// `stage2_compare`, or `implement_flow_orchestrator`).
 pub const PANEL_PROFILE: &str = "PANEL_PROFILE";
 
 /// The environment variable carrying the Worker's loopback IPC base URL.
@@ -56,18 +59,13 @@ pub const PANEL_IPC_URL: &str = "PANEL_IPC_URL";
 /// The environment variable carrying the `0600` IPC token the L1 bridge sends back.
 pub const PANEL_IPC_TOKEN: &str = "PANEL_IPC_TOKEN";
 
-/// The environment variable carrying a Stage 3 ticket's owned globs as a JSON array.
-pub const PANEL_OWNED_PATHS: &str = "PANEL_OWNED_PATHS";
+/// The environment variable naming the parent orchestrator's PID for `implement_flow_orchestrator`
+/// sessions so `pi-subagents` child processes do not register `ask_human_decision` or hijack
+/// session lifecycle (`ADR-0014`).
+pub const PANEL_ORCHESTRATOR_PID: &str = "PANEL_ORCHESTRATOR_PID";
 
 /// The environment variable naming the requirement brief a brief-scoped session works for.
 pub const PANEL_BRIEF_ID: &str = "PANEL_BRIEF_ID";
-
-/// The environment variable naming the ticket a ticket-scoped session implements.
-///
-/// The L1 `pi-panel-bridge` stamps it on every `ask_human_decision` and Tier 2 gate check, which is
-/// how the Hub's `on_human_decision_requested` finds the ticket that is blocked. Omitting it is not
-/// cosmetic: the ask arrives as `unbound`, no ticket matches, and the Commander never sees the card.
-pub const PANEL_TICKET_ID: &str = "PANEL_TICKET_ID";
 
 /// The `pi` mode flag value that selects the JSONL RPC protocol.
 const RPC_MODE: &str = "rpc";
@@ -110,9 +108,21 @@ impl PiDriver {
 
     /// Spawn a session and keep the concrete handle, for callers that need `pi`-specific detail.
     pub async fn spawn_session(&self, cfg: SpawnConfig) -> Result<PiManagedSession, DriverError> {
-        let mut command = Command::new(&cfg.pi_binary_path);
+        let mut command = if cfg!(unix)
+            && matches!(cfg.profile, AgentSessionProfile::ImplementFlowOrchestrator)
+        {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.arg("-c")
+                .arg("export PANEL_ORCHESTRATOR_PID=$$; exec \"$0\" \"$@\"")
+                .arg(&cfg.pi_binary_path)
+                .args(command_args(&cfg));
+            cmd
+        } else {
+            let mut cmd = Command::new(&cfg.pi_binary_path);
+            cmd.args(command_args(&cfg));
+            cmd
+        };
         command
-            .args(command_args(&cfg))
             .current_dir(&cfg.cwd)
             .envs(panel_environment(&cfg))
             .stdin(std::process::Stdio::piped())
@@ -196,10 +206,8 @@ pub fn command_args(cfg: &SpawnConfig) -> Vec<String> {
 
 /// The `PANEL_*` environment injected into the child.
 ///
-/// `PANEL_OWNED_PATHS` is a JSON array of glob strings, which is what the L1 bridge parses; it is
-/// omitted entirely for Stage 2 sessions, whose boundary is the tool allowlist instead.
-/// `PANEL_TICKET_ID` follows the session's ticket scope for the same reason: a Stage 2 session is not
-/// working on one ticket, so claiming one would let the Hub attribute its asks to the wrong ticket.
+/// `PANEL_ORCHESTRATOR_PID` is injected at `exec` time for `ImplementFlowOrchestrator` sessions so
+/// `pi-subagents` child processes can distinguish themselves from the parent orchestrator.
 pub fn panel_environment(cfg: &SpawnConfig) -> Vec<(String, String)> {
     let mut environment = vec![
         (PANEL_SESSION_ID.to_owned(), cfg.session_id.clone()),
@@ -210,20 +218,9 @@ pub fn panel_environment(cfg: &SpawnConfig) -> Vec<(String, String)> {
         (PANEL_IPC_URL.to_owned(), cfg.ipc_url.clone()),
         (PANEL_IPC_TOKEN.to_owned(), cfg.ipc_token.clone()),
     ];
-    // A brief-scoped session owes the bridge its requirement brief: that is what scopes a card, a
-    // one-shot Tier 2 approval, and the session itself to one brief (`docs/adr/0011-…`).
+    // A brief-scoped session owes the bridge its requirement brief (`docs/adr/0011-…`).
     if let Some(brief_id) = &cfg.brief_id {
         environment.push((PANEL_BRIEF_ID.to_owned(), brief_id.clone()));
-    }
-    // A ticket-scoped session owes the bridge its ticket id: that is the identity the Hub resolves
-    // an ask or a Tier 2 gate check through. It is derived from the profile — the same place
-    // `PANEL_OWNED_PATHS` comes from — so a session cannot carry a ticket id its role does not name.
-    if let Some(ticket_id) = cfg.profile.ticket_id() {
-        environment.push((PANEL_TICKET_ID.to_owned(), ticket_id.to_owned()));
-    }
-    if let Some(owned_paths) = cfg.profile.owned_paths() {
-        let encoded = serde_json::to_string(owned_paths).expect("a Vec<String> always serializes");
-        environment.push((PANEL_OWNED_PATHS.to_owned(), encoded));
     }
     environment
 }
@@ -589,13 +586,7 @@ mod tests {
     }
 
     fn stage3() -> AgentSessionProfile {
-        AgentSessionProfile::Stage3Ticket {
-            ticket_id: "14".to_owned(),
-            owned_paths: vec![
-                "crates/panel-worker/src/drivers/**".to_owned(),
-                "Cargo.lock".to_owned(),
-            ],
-        }
+        AgentSessionProfile::ImplementFlowOrchestrator
     }
 
     /// A config that needs no real process, for the pure command-line and environment tests.
@@ -780,14 +771,6 @@ mod tests {
             env.get(PANEL_IPC_TOKEN).map(String::as_str),
             Some("ipc-token-abc123")
         );
-        assert!(
-            !env.contains_key(PANEL_OWNED_PATHS),
-            "a read-only session has no write boundary to declare"
-        );
-        assert!(
-            !env.contains_key(PANEL_TICKET_ID),
-            "a Stage 2 session implements no ticket, so it must not claim one"
-        );
     }
 
     #[test]
@@ -803,50 +786,17 @@ mod tests {
     }
 
     #[test]
-    fn stage3_ticket_injects_its_profile_and_owned_paths_as_a_json_array() {
+    fn implement_flow_orchestrator_injects_its_profile_and_keeps_full_tools() {
         let cfg = probe_config(stage3());
         let env = env_map(&cfg);
         assert_eq!(
             env.get(PANEL_PROFILE).map(String::as_str),
-            Some("stage3_ticket")
-        );
-        let encoded = env.get(PANEL_OWNED_PATHS).expect("PANEL_OWNED_PATHS");
-        assert!(encoded.starts_with('['), "owned paths are a JSON array");
-        let decoded: Vec<String> =
-            serde_json::from_str(encoded).expect("PANEL_OWNED_PATHS parses as a JSON array");
-        assert_eq!(
-            decoded,
-            vec![
-                "crates/panel-worker/src/drivers/**".to_owned(),
-                "Cargo.lock".to_owned()
-            ]
+            Some("implement_flow_orchestrator")
         );
         assert_eq!(
             command_args(&cfg),
             vec!["--mode", "rpc"],
-            "a Stage 3 session keeps the full tool set, extension tools included"
-        );
-    }
-
-    /// The escalation path's first link: the bridge can only stamp an ask with the ticket it is
-    /// implementing if the Worker put that ticket in the child's environment.
-    #[test]
-    fn stage3_ticket_injects_the_ticket_id_the_bridge_stamps_on_an_ask() {
-        let cfg = probe_config(stage3());
-        let env = env_map(&cfg);
-        assert_eq!(
-            env.get(PANEL_TICKET_ID).map(String::as_str),
-            Some("14"),
-            "PANEL_TICKET_ID is what the L1 bridge reads"
-        );
-        // The ticket is the profile's, so a session whose role names no ticket names none.
-        assert_eq!(cfg.profile.ticket_id(), Some("14"));
-        assert_eq!(env.get(PANEL_TICKET_ID).map(String::as_str), Some("14"));
-        let stage2 = env_map(&probe_config(stage2(1)));
-        assert_eq!(
-            stage2.get(PANEL_TICKET_ID),
-            None,
-            "a Stage 2 session implements no ticket, so it claims none"
+            "an implement_flow_orchestrator session keeps the full tool set, extension tools included"
         );
     }
 
@@ -887,7 +837,8 @@ mod tests {
             );
         }
         assert!(
-            !env.iter().any(|line| line.starts_with(PANEL_OWNED_PATHS)),
+            !env.iter()
+                .any(|line| line.starts_with("PANEL_OWNED_PATHS=")),
             "Stage 2 must not declare a write boundary"
         );
 
@@ -895,9 +846,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn spawning_stage3_hands_the_child_its_owned_paths() {
+    async fn spawning_implement_flow_orchestrator_injects_profile_and_orchestrator_pid() {
         let mock = MockPi::install(MockBehavior::default());
         let session = mock.spawn_session(&PiDriver::new(), stage3()).await;
+        let child_pid = session.pid();
 
         let argv = mock.wait_for_lines("argv.txt", 1).await;
         assert_eq!(
@@ -911,29 +863,13 @@ mod tests {
         );
 
         let env = mock.wait_for_lines("env.txt", 1).await;
-        let owned = env
-            .iter()
-            .find(|line| line.starts_with(&format!("{PANEL_OWNED_PATHS}=")))
-            .expect("PANEL_OWNED_PATHS in child environment");
-        let value = owned
-            .split_once('=')
-            .map(|(_, value)| value)
-            .expect("key=value");
-        let decoded: Vec<String> = serde_json::from_str(value).expect("JSON array");
-        assert_eq!(
-            decoded,
-            vec![
-                "crates/panel-worker/src/drivers/**".to_owned(),
-                "Cargo.lock".to_owned()
-            ]
-        );
         assert!(env
             .iter()
-            .any(|line| line == &format!("{PANEL_PROFILE}=stage3_ticket")));
+            .any(|line| line == &format!("{PANEL_PROFILE}=implement_flow_orchestrator")));
         assert!(
             env.iter()
-                .any(|line| line == &format!("{PANEL_TICKET_ID}=14")),
-            "the child process must receive the ticket it is implementing: {env:?}"
+                .any(|line| line == &format!("{PANEL_ORCHESTRATOR_PID}={child_pid}")),
+            "the orchestrator child must receive its own pid in {PANEL_ORCHESTRATOR_PID}: {env:?}"
         );
 
         drop(session);

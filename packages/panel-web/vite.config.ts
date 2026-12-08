@@ -9,6 +9,7 @@ import { defineConfig, type Plugin } from "vite";
 const PROTOCOL_DTS_PATH = fileURLToPath(
   new URL("../../schemas/typescript/panel-protocol.d.ts", import.meta.url),
 );
+const REPO_ROOT = fileURLToPath(new URL("../..", import.meta.url));
 const VIRTUAL_PROTOCOL_ID = "\0panel-protocol-constants";
 
 /**
@@ -51,13 +52,28 @@ function panelProtocolConstantsPlugin(): Plugin {
 }
 
 const hubTarget = process.env["PANEL_HUB_URL"] ?? "http://127.0.0.1:8080";
+const webHost = process.env["PANEL_WEB_HOST"] || "127.0.0.1";
+const rawWebPort = process.env["PANEL_WEB_PORT"];
+const webPort = rawWebPort ? Number.parseInt(rawWebPort, 10) : 4173;
+if (!Number.isInteger(webPort) || webPort < 1 || webPort > 65535) {
+  throw new Error(`Invalid PANEL_WEB_PORT: ${rawWebPort}`);
+}
 const tlsCertPath = process.env["PANEL_DEV_TLS_CERT"];
 const tlsKeyPath = process.env["PANEL_DEV_TLS_KEY"];
+const rawAllowedHosts = process.env["PANEL_WEB_ALLOWED_HOSTS"]?.trim();
+const allowedHosts: string[] | true | undefined = rawAllowedHosts
+  ? rawAllowedHosts === "true" || rawAllowedHosts === "*"
+    ? true
+    : rawAllowedHosts
+        .split(",")
+        .map((host) => host.trim())
+        .filter(Boolean)
+  : undefined;
 const httpsConfig =
   tlsCertPath && tlsKeyPath
     ? {
-        cert: readFileSync(tlsCertPath),
-        key: readFileSync(tlsKeyPath),
+        cert: readFileSync(resolve(REPO_ROOT, tlsCertPath)),
+        key: readFileSync(resolve(REPO_ROOT, tlsKeyPath)),
       }
     : undefined;
 
@@ -68,9 +84,10 @@ export default defineConfig({
     emptyOutDir: true,
   },
   server: {
-    host: "127.0.0.1",
-    port: 4173,
+    host: webHost,
+    port: webPort,
     strictPort: true,
+    ...(allowedHosts !== undefined ? { allowedHosts } : {}),
     ...(httpsConfig ? { https: httpsConfig } : {}),
     proxy: {
       "/api": {
@@ -80,8 +97,8 @@ export default defineConfig({
     },
   },
   preview: {
-    host: "127.0.0.1",
-    port: 4173,
+    host: webHost,
+    port: webPort,
     strictPort: true,
   },
 });

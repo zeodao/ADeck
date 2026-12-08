@@ -1,48 +1,67 @@
-# Panel — Multi-Agent Control Plane
+# Panel — 多 Agent 控制平面
 
-Panel is a two-zone control plane for orchestrating AI coding agents (`pi`) across multiple local repositories from a single web console:
+Panel 是一个双区隔离的控制平面，用于从单一 Web 控制台跨多个本地 Git 仓库编排与调度 AI 编码 Agent（`pi`）：
 
-- **External Zone (Public / Cloud Host)**:
-  - `panel-hub`: Rust control-plane server (SQLite WAL state store, Argon2id + Cookie auth, SSE live stream, 25s Worker long-poll gateway, optional same-origin static web hosting via `PANEL_HUB_WEB_DIST`).
-  - `panel-web`: TypeScript/React B/S console (Attention Inbox, Discuss & Spec Studio, Pipeline DAG & Stage 4 Acceptance, Agent Fleet Monitor).
-  - `solution-mcp`: Pure Rust MCP server (`AgyCliBackend`, invoking `agy --print` in isolated empty temp directories) that generates blind external proposals from sanitized facts alone.
-- **Work PC Zone (Linux / WSL, Outbound-Only)**:
-  - `panel-worker`: Rust daemon managing multiple local Git repositories via `~/.panel/worker.toml`, running `Sanitizer` (3-layer outbound scrubbing), `WorktreeManager`, `PiDriver` (`pi --mode rpc`), `VerifyLoop` (Phase A + Phase B), and loopback IPC (`127.0.0.1` + `0600` `~/.panel/ipc.token`).
-  - `pi-panel-bridge`: TypeScript `pi` extension providing structured Stage 2 submission tools, `owned_paths` write guards, in-place blocking Tier 2 `bash` gate checks, and unmanaged session heartbeats.
-
----
-
-## Prerequisites
-
-- **Rust**: `1.85+` (with `rustfmt` and `clippy`)
-- **Node.js**: `>= 24`
-- **pnpm**: `>= 12`
-- **External Host**: `agy` CLI installed and authenticated on `PATH` (or via `SOLUTION_MCP_AGY_BINARY`)
-- **Work PC**: `pi` CLI installed on `PATH` (or via `PANEL_PI_BINARY`)
-- **Zero Python requirement**: `solution-mcp` is pure Rust (`AgyCliBackend` invokes `agy --print` directly).
+- **外网区（公网 / 云主机）**：
+  - `panel-hub`：Rust 控制平面服务端（SQLite WAL 状态存储、Argon2id + Cookie 鉴权、SSE 实时事件流、25s Worker 长轮询网关，以及通过 `PANEL_HUB_WEB_DIST` 提供的同源静态前端托管）。
+  - `panel-web`：TypeScript/React B/S 控制台（Attention Inbox 注意力收件箱、需求讨论与 Spec Studio、Pipeline DAG 与 Stage 4 验收视图、Agent 舰队监控）。
+  - `solution-mcp`：纯 Rust 实现的 MCP 服务端（`AgyCliBackend`，在隔离的空临时目录中调用 `agy --print`），仅基于脱敏后的项目事实独立生成外部方案。
+- **工作电脑区（Linux / WSL，仅主动出站）**：
+  - `panel-worker`：Rust 守护进程，通过 `~/.panel/worker.toml` 管理多个本地 Git 仓库，运行 `Sanitizer`（三层出站脱敏）、`WorktreeManager`、`PiDriver`（`pi --mode rpc`）、`VerifyLoop`（Phase A + Phase B）以及本地回环 IPC（`127.0.0.1` + `0600` 权限 `~/.panel/ipc.token`）。
+  - `pi-panel-bridge`：TypeScript `pi` 扩展插件，提供结构化的 Stage 2 提交工具、`owned_paths` 越界写入防护、原地阻塞的 Tier 2 `bash` 门控审批以及非托管终端会话的心跳上报。
 
 ---
 
-## Local Development Quick-Start
+## 环境要求
 
-1. **Install workspace JS dependencies & build the web bundle**:
+- **Rust**：`1.85+`（包含 `rustfmt` 与 `clippy`）
+- **Node.js**：`>= 24`
+- **pnpm**：`>= 12`
+- **外网主机**：已安装并完成认证的 `agy` CLI，位于 `PATH` 中（或通过 `SOLUTION_MCP_AGY_BINARY` 指定）
+- **工作电脑**：已安装 `pi` CLI，位于 `PATH` 中（或通过 `PANEL_PI_BINARY` 指定）
+- **零 Python 依赖**：`solution-mcp` 为纯 Rust 实现（`AgyCliBackend` 直接调用 `agy --print`）。
+
+---
+
+## 本地开发快速启动
+
+### 方式一：使用一键启动脚本（推荐）
+
+仓库提供了 [`scripts/dev-up.sh`](scripts/dev-up.sh)，可自动完成依赖安装、前端构建、Rust 编译与服务健康检查，并在单终端内统一管理进程生命周期（按 `Ctrl+C` 退出全部服务）：
+
+```bash
+# 默认模式：使用 mock 方案后端并由 panel-hub 同源托管前端 (http://127.0.0.1:8080)
+bash scripts/dev-up.sh
+
+# 前端热更新模式：额外启动 Vite dev server (http://127.0.0.1:4173)
+bash scripts/dev-up.sh --dev
+
+# 使用真实 agy CLI 后端，并在 ~/.panel/worker.toml 存在时同时拉起 panel-worker
+bash scripts/dev-up.sh --agy --with-worker
+```
+
+默认管理员账号为 `commander` / `change-me-dev`，运行日志与临时 SQLite 数据库保存在 `.scratch/dev-up/` 下。可执行 `bash scripts/dev-up.sh --help` 查看全部参数。
+
+### 方式二：分步手动启动
+
+1. **安装工作区 JS 依赖并构建前端产物**：
 
 ```bash
 pnpm install
 pnpm --filter panel-web build
 ```
 
-2. **Start `solution-mcp`** (using `mock` backend for local dev without `agy`, or `agy_cli` with `agy` installed):
+2. **启动 `solution-mcp`**（本地无 `agy` 时可使用 `mock` 后端，已安装 `agy` 时可切换为 `agy_cli`）：
 
 ```bash
-# Generate a Domain C token hash: printf '%s' 'dev-mcp-token' | sha256sum
+# 生成域 C Token 哈希：printf '%s' 'dev-mcp-token' | sha256sum
 SOLUTION_MCP_ADDR=127.0.0.1:8787 \
 SOLUTION_MCP_BACKEND=mock \
 SOLUTION_MCP_TOKENS="local-hub:$(printf '%s' 'dev-mcp-token' | sha256sum | awk '{print $1}'):4" \
 cargo run -p solution-mcp
 ```
 
-3. **Start `panel-hub`** (serving the built `panel-web` SPA same-origin):
+3. **启动 `panel-hub`**（同源托管已构建的 `panel-web` SPA）：
 
 ```bash
 PANEL_HUB_BIND=127.0.0.1:8080 \
@@ -55,9 +74,9 @@ PANEL_HUB_WEB_DIST=packages/panel-web/dist \
 cargo run -p panel-hub
 ```
 
-For hot-reloading UI development, run `pnpm --filter panel-web dev` (Vite proxies `/api/*` to `PANEL_HUB_URL`, default `http://127.0.0.1:8080`).
+如需前端热更新开发，可额外运行 `pnpm --filter panel-web dev`（Vite 会将 `/api/*` 代理至 `PANEL_HUB_URL`，默认为 `http://127.0.0.1:8080`）。
 
-4. **Register a Worker & Project** in the `panel-web` console (`http://127.0.0.1:8080`), copy the issued `node_token` and `project_id`, configure `~/.panel/worker.toml` (see below), and start `panel-worker`:
+4. **注册 Worker 与项目**：打开 `panel-web` 控制台（`http://127.0.0.1:8080`），注册工作节点与项目后复制签发的 `node_token` 和 `project_id`，写入 `~/.panel/worker.toml`（示例见下文），然后启动 `panel-worker`：
 
 ```bash
 cargo run -p panel-worker
@@ -65,15 +84,15 @@ cargo run -p panel-worker
 
 ---
 
-## Production Dual-Zone Deployment
+## 生产环境双区部署
 
-### 1. External Zone (`panel-hub` + `solution-mcp` + Caddy)
+### 1. 外网区（`panel-hub` + `solution-mcp` + Caddy）
 
-Deployment templates live under [`deploy/`](deploy/):
+部署模板位于 [`deploy/`](deploy/) 目录：
 
-- [`deploy/docker-compose.yml`](deploy/docker-compose.yml): Runs `solution-mcp`, `panel-hub` (with bundled `panel-web/dist`), and `caddy` with `init: true` for PID-1 zombie reaping and `/health` checks.
-- [`deploy/Caddyfile`](deploy/Caddyfile): Terminates TLS, disables buffering on `/api/v1/events/stream*` (`flush_interval -1`), sets `read_timeout 45s` (`>= 35s`) on `/api/v1/worker/poll*`, and restricts `/mcp*` to private ranges.
-- [`deploy/Dockerfile.hub`](deploy/Dockerfile.hub) & [`deploy/Dockerfile.mcp`](deploy/Dockerfile.mcp): Multi-stage Rust release builds (zero Python layer).
+- [`deploy/docker-compose.yml`](deploy/docker-compose.yml)：编排运行 `solution-mcp`、`panel-hub`（内置 `panel-web/dist`）与 `caddy`，配置了 `init: true` 用于 PID-1 僵尸进程回收以及 `/health` 健康检查。
+- [`deploy/Caddyfile`](deploy/Caddyfile)：负责 TLS 终结、关闭 `/api/v1/events/stream*` 的响应缓冲（`flush_interval -1`）、为 `/api/v1/worker/poll*` 设置 `read_timeout 45s`（`>= 35s`），并将 `/mcp*` 限制在私有网段访问。
+- [`deploy/Dockerfile.hub`](deploy/Dockerfile.hub) 与 [`deploy/Dockerfile.mcp`](deploy/Dockerfile.mcp)：多阶段 Rust Release 构建镜像（无 Python 运行时层）。
 
 ```bash
 export PANEL_DOMAIN=panel.example.com
@@ -85,42 +104,42 @@ export SOLUTION_MCP_TOKENS="hub:$(printf '%s' "$PANEL_HUB_SOLUTION_MCP_TOKEN" | 
 docker compose -f deploy/docker-compose.yml up -d --build
 ```
 
-Mount your host `agy` binary and auth directory into `solution-mcp` in `deploy/docker-compose.yml` when running `SOLUTION_MCP_BACKEND=agy_cli`.
+当使用 `SOLUTION_MCP_BACKEND=agy_cli` 时，请在 `deploy/docker-compose.yml` 中取消注释并将宿主机的 `agy` 二进制与认证目录挂载到 `solution-mcp` 容器内。
 
-### 2. Work PC Zone (`panel-worker` + `pi-panel-bridge`)
+### 2. 工作电脑区（`panel-worker` + `pi-panel-bridge`）
 
-1. Build and install `panel-worker` (`cargo build --release -p panel-worker`) to `~/.local/bin/panel-worker`.
-2. Copy [`deploy/worker.toml.example`](deploy/worker.toml.example) to `~/.panel/worker.toml` and fill in `hub_base_url`, `worker_id`, `node_token`, and your `[[projects]]`.
-3. Install the systemd user service from [`deploy/systemd/panel-worker.service.example`](deploy/systemd/panel-worker.service.example) to `~/.config/systemd/user/panel-worker.service`:
+1. 编译并安装 `panel-worker`（`cargo build --release -p panel-worker`）到 `~/.local/bin/panel-worker`。
+2. 将 [`deploy/worker.toml.example`](deploy/worker.toml.example) 复制到 `~/.panel/worker.toml`，填写 `hub_base_url`、`worker_id`、`node_token` 以及你的 `[[projects]]` 配置。
+3. 将 [`deploy/systemd/panel-worker.service.example`](deploy/systemd/panel-worker.service.example) 安装至 `~/.config/systemd/user/panel-worker.service`：
 
 ```bash
 systemctl --user daemon-reload
 systemctl --user enable --now panel-worker
-# Reload ~/.panel/worker.toml without dropping active sessions:
+# 在不中断活动会话的前提下热重载 ~/.panel/worker.toml：
 systemctl --user reload panel-worker
 ```
 
 ---
 
-## Annotated `~/.panel/worker.toml` Example
+## `~/.panel/worker.toml` 配置示例
 
 ```toml
-# External Hub endpoint (HTTPS)
+# 外网 Hub 地址（HTTPS）
 hub_base_url = "https://panel.example.com"
-# Unique Worker identity registered in panel-hub
+# 在 panel-hub 中注册的唯一 Worker 标识
 worker_id = "work-linux-01"
-# Domain B Node Token issued by panel-hub
+# 由 panel-hub 签发的域 B Node Token
 node_token = "node_replace_with_hub_issued_token"
-# Path or binary name for `pi`
+# `pi` 可执行文件路径或命令名
 pi_binary_path = "pi"
-# Global cap on concurrent Stage 2 + Stage 3 managed sessions across all projects (default: 4)
+# 所有项目共享的 Stage 2 + Stage 3 托管会话全局并发上限（默认：4）
 max_concurrent_sessions = 4
 
-# Optional corporate TLS CA bundle and L1 bridge extension path:
+# 可选：企业 TLS CA 证书与 L1 桥接扩展路径
 # custom_ca_cert_path = "/etc/ssl/certs/corp-ca.pem"
 # bridge_extension_path = "/opt/panel/packages/pi-panel-bridge/src/index.ts"
 
-# Declare one `[[projects]]` block per local Git repository:
+# 为每个本地 Git 仓库声明一个 `[[projects]]` 配置块：
 [[projects]]
 project_id = "project_0123456789abcdef"
 name = "core-backend"
@@ -144,86 +163,86 @@ acceptance_cmds = [
 
 ---
 
-## Environment Variable Reference
+## 环境变量参考
 
 ### `panel-hub`
 
-| Variable | Default | Description |
+| 变量名 | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| `PANEL_HUB_DB` | `panel-hub.sqlite3` | SQLite database path (WAL mode) |
-| `PANEL_HUB_BIND` | `127.0.0.1:8080` | HTTP bind address (place behind TLS reverse proxy) |
-| `PANEL_HUB_ADMIN_USERNAME` | — | Initial Commander username seeded on first boot |
-| `PANEL_HUB_ADMIN_PASSWORD` | — | Initial Commander password (Argon2id-hashed on first boot) |
-| `PANEL_HUB_TRUST_FORWARDED_FOR` | `0` | Set `1` only behind a trusted proxy that rewrites `X-Forwarded-For` |
-| `PANEL_HUB_SOLUTION_MCP_URL` | — | `solution-mcp` endpoint URL (e.g. `http://solution-mcp:8787/mcp`) |
-| `PANEL_HUB_SOLUTION_MCP_TOKEN` | — | Domain C plaintext Bearer token matching `SOLUTION_MCP_TOKENS` |
-| `PANEL_HUB_TARGET_BRANCH` | `main` | Default target branch for Stage 4 sign-off merges |
-| `PANEL_HUB_WEB_DIST` | — | Optional directory of built `panel-web` static assets (same-origin SPA) |
+| `PANEL_HUB_DB` | `panel-hub.sqlite3` | SQLite 数据库路径（WAL 模式） |
+| `PANEL_HUB_BIND` | `127.0.0.1:8080` | HTTP 监听地址（生产环境应置于 TLS 反向代理之后） |
+| `PANEL_HUB_ADMIN_USERNAME` | — | 首次启动时初始化的管理员（Commander）用户名 |
+| `PANEL_HUB_ADMIN_PASSWORD` | — | 首次启动时初始化的管理员密码（启动时以 Argon2id 哈希存储） |
+| `PANEL_HUB_TRUST_FORWARDED_FOR` | `0` | 仅当置于会重写 `X-Forwarded-For` 的可信代理之后时设为 `1` |
+| `PANEL_HUB_SOLUTION_MCP_URL` | — | `solution-mcp` 服务端点 URL（例如 `http://solution-mcp:8787/mcp`） |
+| `PANEL_HUB_SOLUTION_MCP_TOKEN` | — | 与 `SOLUTION_MCP_TOKENS` 匹配的域 C 明文 Bearer Token |
+| `PANEL_HUB_TARGET_BRANCH` | `main` | Stage 4 验收合并的默认目标分支 |
+| `PANEL_HUB_WEB_DIST` | — | 可选：`panel-web` 构建产物目录（用于同源 SPA 静态托管） |
 
 ### `solution-mcp`
 
-| Variable | Default | Description |
+| 变量名 | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| `SOLUTION_MCP_ADDR` | `127.0.0.1:8787` | HTTP listen address |
-| `SOLUTION_MCP_TOKENS` | — | Comma-separated `token_id:sha256_hex:max_concurrent_jobs` |
-| `SOLUTION_MCP_BACKEND` | `agy_cli` | `agy_cli` (stateless `agy --print`) or `mock` (deterministic) |
-| `SOLUTION_MCP_AGY_BINARY` | `agy` | Path or binary name for the `agy` CLI |
-| `SOLUTION_MCP_AGY_PROJECT` | `panel-solution-mcp` | Isolated `--project` name passed to `agy` |
-| `SOLUTION_MCP_AGY_MODEL` | — | Optional `--model` override passed to `agy` |
-| `SOLUTION_MCP_AGY_EFFORT` | — | Optional `--effort` override passed to `agy` |
-| `SOLUTION_MCP_JOB_TIMEOUT_SECS` | `180` | Per-attempt timeout in seconds (`--print-timeout`) |
+| `SOLUTION_MCP_ADDR` | `127.0.0.1:8787` | HTTP 监听地址 |
+| `SOLUTION_MCP_TOKENS` | — | 逗号分隔的 `token_id:sha256_hex:max_concurrent_jobs` |
+| `SOLUTION_MCP_BACKEND` | `agy_cli` | `agy_cli`（无状态 `agy --print`）或 `mock`（确定性模拟后端） |
+| `SOLUTION_MCP_AGY_BINARY` | `agy` | `agy` CLI 的可执行文件路径或命令名 |
+| `SOLUTION_MCP_AGY_PROJECT` | `panel-solution-mcp` | 传递给 `agy` 的隔离 `--project` 名称 |
+| `SOLUTION_MCP_AGY_MODEL` | — | 可选：传递给 `agy` 的 `--model` 覆盖参数 |
+| `SOLUTION_MCP_AGY_EFFORT` | — | 可选：传递给 `agy` 的 `--effort` 覆盖参数 |
+| `SOLUTION_MCP_JOB_TIMEOUT_SECS` | `180` | 单次尝试超时时间，单位秒（`--print-timeout`） |
 
 ### `panel-worker`
 
-| Variable | Default | Description |
+| 变量名 | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| `PANEL_WORKER_CONFIG` | `~/.panel/worker.toml` | Multi-project TOML/JSON config path |
-| `PANEL_HUB_URL` | — | Hub base URL (overrides `hub_base_url` in `worker.toml`) |
-| `PANEL_WORKER_ID` | — | Worker identity (overrides `worker_id` in `worker.toml`) |
-| `PANEL_NODE_TOKEN` | — | Domain B Node Token (overrides `node_token` in `worker.toml`) |
-| `PANEL_PI_BINARY` | `pi` | `pi` executable path (overrides `pi_binary_path`) |
-| `PANEL_BRIDGE_EXTENSION` | auto-probed | Path to `packages/pi-panel-bridge/src/index.ts` |
-| `PANEL_MAX_CONCURRENT_SESSIONS` | `4` | Global concurrency cap across all projects |
-| `PANEL_HUB_CA_CERT` | — | Optional corporate TLS CA PEM path |
-| `HTTPS_PROXY` | — | Optional outbound HTTPS proxy URL |
-| `PANEL_IPC_PORT` | `0` (ephemeral) | Optional fixed `127.0.0.1` IPC port |
-| `PANEL_PROJECT_ID` | — | Single-project fallback ID (when no `worker.toml` is used) |
-| `PANEL_REPO_ROOT` | — | Single-project fallback repository path |
-| `PANEL_TARGET_BRANCH` | `main` | Single-project fallback target branch |
-| `PANEL_ACCEPTANCE_CMDS` | — | Single-project fallback Stage 4 acceptance commands |
+| `PANEL_WORKER_CONFIG` | `~/.panel/worker.toml` | 多项目 TOML/JSON 配置文件路径 |
+| `PANEL_HUB_URL` | — | Hub 基础 URL（覆盖 `worker.toml` 中的 `hub_base_url`） |
+| `PANEL_WORKER_ID` | — | Worker 标识（覆盖 `worker.toml` 中的 `worker_id`） |
+| `PANEL_NODE_TOKEN` | — | 域 B Node Token（覆盖 `worker.toml` 中的 `node_token`） |
+| `PANEL_PI_BINARY` | `pi` | `pi` 可执行文件路径（覆盖 `pi_binary_path`） |
+| `PANEL_BRIDGE_EXTENSION` | 自动探测 | `packages/pi-panel-bridge/src/index.ts` 的路径 |
+| `PANEL_MAX_CONCURRENT_SESSIONS` | `4` | 所有项目共享的全局并发会话上限 |
+| `PANEL_HUB_CA_CERT` | — | 可选：企业 TLS CA PEM 证书路径 |
+| `HTTPS_PROXY` | — | 可选：出站 HTTPS 代理 URL |
+| `PANEL_IPC_PORT` | `0`（随机端口） | 可选：固定的 `127.0.0.1` IPC 监听端口 |
+| `PANEL_PROJECT_ID` | — | 单项目回退配置：项目 ID（未使用 `worker.toml` 时） |
+| `PANEL_REPO_ROOT` | — | 单项目回退配置：仓库路径 |
+| `PANEL_TARGET_BRANCH` | `main` | 单项目回退配置：目标分支 |
+| `PANEL_ACCEPTANCE_CMDS` | — | 单项目回退配置：Stage 4 验收命令 |
 
-### `panel-web` (Vite Dev Server)
+### `panel-web`（Vite 开发服务器）
 
-| Variable | Default | Description |
+| 变量名 | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| `PANEL_HUB_URL` | `http://127.0.0.1:8080` | Proxy target for `/api/*` during `pnpm --filter panel-web dev` |
-| `PANEL_DEV_TLS_CERT` | — | Optional TLS certificate path for Vite dev server |
-| `PANEL_DEV_TLS_KEY` | — | Optional TLS private key path for Vite dev server |
+| `PANEL_HUB_URL` | `http://127.0.0.1:8080` | 运行 `pnpm --filter panel-web dev` 时 `/api/*` 的代理目标 |
+| `PANEL_DEV_TLS_CERT` | — | 可选：Vite 开发服务器 TLS 证书路径 |
+| `PANEL_DEV_TLS_KEY` | — | 可选：Vite 开发服务器 TLS 私钥路径 |
 
-### `pi-panel-bridge` (Injected by `PiDriver` / Read in Terminal)
+### `pi-panel-bridge`（由 `PiDriver` 注入 / 终端会话读取）
 
-| Variable | Default | Description |
+| 变量名 | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| `PANEL_SESSION_ID` | — | Managed session ID (unset in unmanaged terminal sessions) |
-| `PANEL_PROFILE` | — | Session profile (`stage2_explore`, `stage2_compare`, `stage3_ticket`) |
-| `PANEL_BRIEF_ID` | — | Owning `brief_id` for the active session |
-| `PANEL_TICKET_ID` | — | Active `ticket_id` (Stage 3 sessions) |
-| `PANEL_OWNED_PATHS` | — | JSON array of `owned_paths` globs enforced on file writes |
-| `PANEL_IPC_URL` | — | Worker loopback IPC URL (`http://127.0.0.1:<port>`) |
-| `PANEL_IPC_TOKEN` | `~/.panel/ipc.token` | Loopback IPC token (`X-Panel-Ipc-Token`) |
-| `PANEL_HEARTBEAT_INTERVAL_MS` | `15000` | Heartbeat interval for unmanaged terminal sessions |
+| `PANEL_SESSION_ID` | — | 托管会话 ID（手动终端非托管会话中未设置） |
+| `PANEL_PROFILE` | — | 会话配置文件（`stage2_explore`、`stage2_compare`、`stage3_ticket`） |
+| `PANEL_BRIEF_ID` | — | 当前活动会话所属的 `brief_id` |
+| `PANEL_TICKET_ID` | — | 当前活动的 `ticket_id`（Stage 3 会话） |
+| `PANEL_OWNED_PATHS` | — | 写入文件时强制校验的 `owned_paths` glob JSON 数组 |
+| `PANEL_IPC_URL` | — | Worker 本地回环 IPC 地址（`http://127.0.0.1:<port>`） |
+| `PANEL_IPC_TOKEN` | `~/.panel/ipc.token` | 本地回环 IPC 令牌（`X-Panel-Ipc-Token`） |
+| `PANEL_HEARTBEAT_INTERVAL_MS` | `15000` | 非托管终端会话的心跳上报间隔（毫秒） |
 
 ---
 
-## Running the Full Verification Gate
+## 运行全量验证门控
 
-Run the entire workspace gate (formatting, Clippy `-D warnings`, Rust unit & E2E tests, TypeScript typechecking, Vitest + Playwright tests, and `panel-web` production build):
+运行完整的工作区验证门控（代码格式化检查、Clippy `-D warnings`、Rust 单元测试与 E2E 测试、TypeScript 类型检查、Vitest + Playwright 测试以及 `panel-web` 生产构建）：
 
 ```bash
 bash scripts/test-all.sh
 ```
 
-To verify that generated JSON Schemas and TypeScript protocol constants are in sync:
+验证生成的 JSON Schema 与 TypeScript 协议常量是否与 Rust 契约保持同步：
 
 ```bash
 cargo run -p panel-protocol --bin export_schemas -- --check

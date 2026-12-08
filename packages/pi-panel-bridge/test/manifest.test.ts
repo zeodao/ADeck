@@ -50,19 +50,21 @@ test("the package declares the pi extension manifest and it names a real entry f
 });
 
 test("the real pi@1.7.0 extension loader discovers and loads the package cleanly", async () => {
-  // A stage3 session, because that is the profile that registers both a tool and the `tool_call`
-  // hook: it proves the factory actually ran rather than merely parsed.
+  // An implement_flow_orchestrator session, because that is the profile that registers
+  // `ask_human_decision` and lifecycle hooks: it proves the factory actually ran rather than merely
+  // parsed.
   const saved = { ...process.env };
   Object.assign(process.env, {
     HOME: scratch,
-    PANEL_PROFILE: "stage3_ticket",
+    PANEL_PROFILE: "implement_flow_orchestrator",
     PANEL_SESSION_ID: "sess-manifest-1",
-    PANEL_OWNED_PATHS: '["crates/panel-protocol/**"]',
     PANEL_IPC_URL: "http://127.0.0.1:1",
     PANEL_IPC_TOKEN: "tok-abc",
   });
   delete process.env.PANEL_BRIEF_ID;
   delete process.env.PANEL_TICKET_ID;
+  delete process.env.PANEL_ORCHESTRATOR_PID;
+  delete process.env.PI_SUBAGENT_CHILD;
 
   try {
     const result = await discoverAndLoadExtensions([PACKAGE_DIR], scratch, scratch);
@@ -79,7 +81,8 @@ test("the real pi@1.7.0 extension loader discovers and loads the package cleanly
 
     assert.deepEqual([...(extension?.tools.keys() ?? [])], ["ask_human_decision"]);
     const hooks = [...(extension?.handlers.keys() ?? [])];
-    for (const hook of ["tool_call", "session_start", "agent_start", "session_shutdown"]) {
+    assert.equal(hooks.includes("tool_call"), false, "legacy tool_call guard hook must be removed per ADR-0014");
+    for (const hook of ["session_start", "agent_start", "session_shutdown"]) {
       assert.ok(hooks.includes(hook), `the loaded extension must register ${hook}: saw ${hooks.join(", ")}`);
     }
   } finally {

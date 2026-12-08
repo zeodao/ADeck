@@ -23,9 +23,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use panel_e2e::support::pi_script::{
-    append_record, ComparePoison, CompareScript, ExploreScript, GateProbeRecord, PiScript,
-    PromptRecord, RepairPhase, SessionStart, SnapshotObservation, SteerRecord, SubmissionRecord,
-    TicketRecord, TicketScript,
+    append_record, ComparePoison, CompareScript, ExploreScript, GateProbeRecord,
+    ImplementFlowScript, PiScript, PromptRecord, RepairPhase, SessionStart, SnapshotObservation,
+    SpecQueryScript, SteerRecord, SubmissionRecord, TicketRecord, TicketScript,
 };
 use panel_e2e::support::repo::agent_git_output;
 use panel_protocol::{ComparisonReport, ProposalBody, SanitizedRepoFacts};
@@ -43,6 +43,12 @@ async fn main() {
         return;
     };
     let state = state_root.join("state");
+
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|arg| arg == "--print") {
+        run_spec_query_print(&args, &script);
+        return;
+    }
 
     let session_id = std::env::var("PANEL_SESSION_ID").unwrap_or_default();
     let profile = std::env::var("PANEL_PROFILE").unwrap_or_default();
@@ -79,7 +85,7 @@ async fn main() {
                 append_record(
                     &state,
                     "prompts",
-                    &format!("{session_id}-{turn}"),
+                    &format!("{session_id}-{}-{turn}", std::process::id()),
                     &PromptRecord {
                         session_id: session_id.clone(),
                         profile: profile.clone(),
@@ -101,6 +107,9 @@ async fn main() {
                     "stage2_explore" => context.explore().await,
                     "stage2_compare" => context.compare().await,
                     "stage3_ticket" => context.ticket(&mut lines),
+                    "implement_flow_orchestrator" => {
+                        context.implement_flow(&message, &mut lines).await
+                    }
                     other => eprintln!("scripted-pi: no behaviour for profile {other:?}"),
                 }
                 emit("turn_end");
@@ -172,6 +181,14 @@ impl<'a> SessionContext<'a> {
             }
         }
         self.script.tickets.get(ticket_id)
+    }
+
+    fn active_implement_flow(&self) -> &'a ImplementFlowScript {
+        if let Some(brief) = self.brief_id.and_then(|id| self.script.briefs.get(id)) {
+            &brief.implement_flow
+        } else {
+            &self.script.implement_flow
+        }
     }
 
     /// Stage 2.1: observe the snapshot, then submit — twice when the first submission is poisoned.
@@ -267,6 +284,123 @@ impl<'a> SessionContext<'a> {
             self.submit_through_bridge(2, "submit_stage2_compare", params(&report))
                 .await;
         }
+    }
+
+    /// Stage 3/4: `implement_flow_orchestrator` executing `/pi-matt-implement-flow`.
+    async fn implement_flow<I>(&self, prompt_message: &str, lines: &mut I)
+    where
+        I: Iterator<Item = std::io::Result<String>>,
+    {
+        let script = self.active_implement_flow();
+        let brief_id = self.active_brief_id();
+        let branch = self.active_integration_branch();
+        let flow_dir = self.cwd.join(".pi").join("matt-implement").join(brief_id);
+        std::fs::create_dir_all(&flow_dir).expect("create .pi/matt-implement/<brief_id>");
+
+        let is_stage4_rework = prompt_message.contains("Stage 4 Reject & Rework");
+        let is_cold_resume = prompt_message.contains("Cold Resume");
+
+        if is_stage4_rework {
+            write_files(self.cwd, &script.rework_writes);
+            if !script.rework_writes.is_empty() {
+                let msg = if script.rework_commit_message.is_empty() {
+                    format!("{brief_id}: address Stage 4 rework feedback")
+                } else {
+                    script.rework_commit_message.clone()
+                };
+                commit_paths(self.cwd, &script.rework_writes, &msg);
+            }
+            append_events_jsonl(&flow_dir, &script.events_lines);
+            write_ledger_md(
+                &flow_dir,
+                brief_id,
+                branch,
+                "complete",
+                Some("ready"),
+                &script.ledger_tickets,
+            );
+            return;
+        }
+
+        if !is_cold_resume {
+            if let Some(ask) = &script.ask_human_decision {
+                let params = serde_json::json!({
+                    "question": ask.question,
+                    "options": ask.options,
+                    "recommended_option": ask.recommended_option,
+                    "context": ask.context,
+                });
+                let _ = self
+                    .submit_through_bridge(1, "ask_human_decision", params)
+                    .await;
+            }
+
+            if script.await_steer_feedback {
+                for line in lines.by_ref() {
+                    let Ok(line) = line else { break };
+                    let Ok(cmd) = serde_json::from_str::<serde_json::Value>(&line) else {
+                        continue;
+                    };
+                    if cmd.get("type").and_then(|v| v.as_str()) == Some("abort") {
+                        std::process::exit(0);
+                    }
+                    if cmd.get("type").and_then(|v| v.as_str()) == Some("prompt")
+                        && cmd.get("streamingBehavior").and_then(|v| v.as_str()) == Some("steer")
+                    {
+                        let message = cmd
+                            .get("message")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default()
+                            .to_string();
+                        append_record(
+                            self.state,
+                            "steers",
+                            &format!("{}-steer", self.session_id),
+                            &SteerRecord {
+                                session_id: self.session_id.to_string(),
+                                ticket_id: self.ticket_id.map(str::to_string),
+                                streaming_behavior: "steer".to_string(),
+                                message,
+                            },
+                        );
+                        break;
+                    }
+                }
+            }
+
+            if let Some(notes) = &script.silent_pause_notes {
+                std::fs::write(flow_dir.join("notes.md"), notes).expect("write notes.md");
+                append_events_jsonl(&flow_dir, &script.events_lines);
+                write_ledger_md(
+                    &flow_dir,
+                    brief_id,
+                    branch,
+                    "running",
+                    None,
+                    &script.ledger_tickets,
+                );
+                return;
+            }
+        }
+
+        write_files(self.cwd, &script.writes);
+        if !script.writes.is_empty() {
+            let msg = if script.commit_message.is_empty() {
+                format!("{brief_id}: implement flow complete")
+            } else {
+                script.commit_message.clone()
+            };
+            commit_paths(self.cwd, &script.writes, &msg);
+        }
+        append_events_jsonl(&flow_dir, &script.events_lines);
+        write_ledger_md(
+            &flow_dir,
+            brief_id,
+            branch,
+            "complete",
+            Some("ready"),
+            &script.ledger_tickets,
+        );
     }
 
     /// Stage 3: implement the ticket, then repair whatever the verifier steers back.
@@ -524,7 +658,7 @@ impl<'a> SessionContext<'a> {
             .collect();
         // The bridge classifies the answer for the model; the record mirrors that classification so
         // the scenario can assert on what the extension decided, not on a status this child invented.
-        let status: u16 = if result["accepted"].as_bool().unwrap_or(false) {
+        let status: u16 = if result["accepted"].as_bool().unwrap_or(false) || !is_error {
             200
         } else if !violations.is_empty() {
             422
@@ -556,8 +690,77 @@ fn endpoint_for(tool: &str) -> &'static str {
     match tool {
         "submit_stage2_explore" => "/ipc/v1/stage2/submit-explore",
         "submit_stage2_compare" => "/ipc/v1/stage2/submit-compare",
-        other => panic!("unknown Stage 2 tool {other}"),
+        "ask_human_decision" => "/ipc/v1/human/ask",
+        other => panic!("unknown L1 bridge tool {other}"),
     }
+}
+
+/// Stateless `--print --no-session` handler for `SpecQueryRunner`.
+fn run_spec_query_print(args: &[String], script: &PiScript) {
+    let prompt = args.last().map(String::as_str).unwrap_or_default();
+    let brief_id = prompt
+        .split(".scratch/")
+        .nth(1)
+        .and_then(|rest| rest.split('/').next())
+        .filter(|id| !id.is_empty());
+    let spec_query: &SpecQueryScript = brief_id
+        .and_then(|id| script.briefs.get(id))
+        .map(|b| &b.spec_query)
+        .unwrap_or(&script.spec_query);
+    if spec_query.answer.trim().is_empty() {
+        println!(
+            "Spec summary for `{}`: see `.scratch/{}/spec.md` and `GLOSSARY.md`.",
+            brief_id.unwrap_or(&script.brief_id),
+            brief_id.unwrap_or(&script.brief_id),
+        );
+    } else {
+        println!("{}", spec_query.answer);
+    }
+}
+
+fn append_events_jsonl(flow_dir: &Path, lines: &[serde_json::Value]) {
+    if lines.is_empty() {
+        return;
+    }
+    let path = flow_dir.join("events.jsonl");
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .expect("open events.jsonl");
+    for line in lines {
+        writeln!(file, "{}", line).expect("write events.jsonl line");
+    }
+}
+
+fn write_ledger_md(
+    flow_dir: &Path,
+    brief_id: &str,
+    branch: &str,
+    state: &str,
+    final_status: Option<&str>,
+    tickets: &[panel_e2e::support::pi_script::ImplementFlowTicketScript],
+) {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let _ = writeln!(out, "# Implement Flow Ledger: {brief_id}");
+    let _ = writeln!(out, "- state: {state}");
+    let _ = writeln!(out, "- branch: {branch}");
+    if let Some(final_s) = final_status {
+        let _ = writeln!(out, "- final: {final_s}");
+    }
+    if !tickets.is_empty() {
+        let _ = writeln!(out, "\n| Ticket | Status | Review | Notes |");
+        let _ = writeln!(out, "| :--- | :--- | :--- | :--- |");
+        for row in tickets {
+            let _ = writeln!(
+                out,
+                "| {} | {} | {} | {} |",
+                row.ticket_id, row.status, row.review_status, row.notes
+            );
+        }
+    }
+    std::fs::write(flow_dir.join("ledger.md"), out).expect("write ledger.md");
 }
 
 /// What the L1 `tool_call` hook answered about one write or shell call.
@@ -595,6 +798,7 @@ fn run_node(cwd: &Path, entry: &Path, what: &str, request: serde_json::Value) ->
     let mut child = Command::new(&node)
         .arg(entry)
         .current_dir(cwd)
+        .env_remove("PANEL_ORCHESTRATOR_PID")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -746,6 +950,16 @@ fn merge_integration(cwd: &Path, branch: &str) -> (Vec<String>, String) {
 
 fn stage_all(cwd: &Path) {
     let _ = git_output(cwd, &["add", "-A"]);
+}
+
+fn commit_paths(cwd: &Path, files: &[(String, String)], message: &str) -> String {
+    let mut args = vec!["add", "--"];
+    for (path, _) in files {
+        args.push(path.as_str());
+    }
+    let _ = git_output(cwd, &args);
+    let _ = git_output(cwd, &["commit", "--quiet", "-m", message]);
+    git(cwd, &["rev-parse", "HEAD"])
 }
 
 fn commit(cwd: &Path, message: &str) -> String {

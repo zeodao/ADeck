@@ -11,10 +11,11 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import userEvent from "@testing-library/user-event";
 import type { ReactElement } from "react";
 import { useSyncExternalStore } from "react";
-import { afterEach, describe, expect, test } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 
 import type { AttentionCard } from "../src/api/client";
 import { PanelClient } from "../src/api/client";
+import { CARD_OPTION_STAGE4_REJECT_AND_REWORK } from "../src/api/hub_rest";
 import { SseStore } from "../src/api/sse_store";
 import { computeConnectedChain } from "../src/components/dag";
 import {
@@ -45,6 +46,7 @@ const INBOX_PATH = "/api/v1/attention-inbox";
 const PROJECTS_PATH = "/api/v1/projects";
 const PROJECT_PATH = "/api/v1/projects/project-1";
 const BRIEF_PATH = "/api/v1/briefs/brief-1";
+const SESSIONS_PATH = "/api/v1/sessions";
 
 /** A Hub whose snapshot carries `tickets` for one brief, plus `cards` in the inbox. */
 function scriptedHub(tickets: TicketResponse[], cards: AttentionCard[] = []): MockHub {
@@ -431,5 +433,168 @@ describe("PipelineDagBoard", () => {
       "A",
     );
     expect([...cyclic.activeIds].sort()).toEqual(["A", "B"]);
+  });
+
+  test("renders ImplementFlowLedgerSnapshot with live session controls (InjectFeedback & AbortSession)", async () => {
+    const user = userEvent.setup();
+    const hub = new MockHub()
+      .reply("GET", INBOX_PATH, { cards: [], batches: [], generated_at_ms: 1 })
+      .reply("GET", PROJECTS_PATH, [projectResponse({ current_stage: "implement" })])
+      .reply("GET", PROJECT_PATH, {
+        project: projectResponse({ current_stage: "implement" }),
+        briefs: [briefSummary()],
+      })
+      .reply("GET", BRIEF_PATH, {
+        ...briefDetail(),
+        implement_flow_ledger: {
+          brief_id: "brief-1",
+          integration_branch: "panel/brief-1/integration",
+          state: "paused",
+          final_review_status: "pending",
+          active_summary: "Paused on T-1 reviewer check",
+          notes_excerpt: "Need clarification on error code",
+          tickets: [
+            {
+              ticket_id: "T-1",
+              title: "Auth",
+              wave: 1,
+              status: "reviewing",
+              reviewer_verdict: "needs_fixes",
+              note: "Missing 401 test",
+            },
+          ],
+          updated_at_ms: 500,
+        },
+      })
+      .reply("GET", SESSIONS_PATH, {
+        sessions: [
+          {
+            session_id: "sess-orch-1",
+            worker_id: "worker-1",
+            managed: true,
+            state: "running",
+            active_tool: "bash",
+            cwd: "/repo",
+            reported_at_ms: 500,
+          },
+        ],
+      })
+      .reply("POST", "/api/v1/sessions/sess-orch-1/feedback", {
+        session_id: "sess-orch-1",
+        worker_id: "worker-1",
+        cmd_id: "cmd-fb-1",
+      })
+      .reply("POST", "/api/v1/sessions/sess-orch-1/abort", {
+        session_id: "sess-orch-1",
+        worker_id: "worker-1",
+        cmd_id: "cmd-ab-1",
+      });
+
+    const { store, client } = await live(hub);
+    renderBoard(store, { client, bundle: null });
+
+    const ledger = screen.getByTestId("implement-flow-ledger");
+    expect(within(ledger).getByTestId("implement-flow-state")).toHaveTextContent("paused");
+    expect(within(ledger).getByTestId("implement-flow-final-review")).toHaveTextContent("pending");
+    expect(within(ledger).getByTestId("implement-flow-active-summary")).toHaveTextContent(
+      "Paused on T-1 reviewer check",
+    );
+    expect(within(ledger).getByTestId("implement-flow-notes")).toHaveTextContent(
+      "Need clarification on error code",
+    );
+    expect(within(ledger).getByText("needs_fixes")).toBeInTheDocument();
+
+    await user.type(
+      within(ledger).getByLabelText("Feedback for sess-orch-1"),
+      "Use 401 for expired cookies",
+    );
+    await user.click(within(ledger).getByRole("button", { name: "Inject Feedback" }));
+    await waitFor(() =>
+      expect(hub.requestsTo("POST", "/api/v1/sessions/sess-orch-1/feedback")).toHaveLength(1),
+    );
+    expect(hub.requestsTo("POST", "/api/v1/sessions/sess-orch-1/feedback")[0]?.body).toEqual({
+      message: "Use 401 for expired cookies",
+    });
+
+    await user.click(within(ledger).getByRole("button", { name: "Abort Session" }));
+    await user.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Confirm abort" }));
+    await waitFor(() =>
+      expect(hub.requestsTo("POST", "/api/v1/sessions/sess-orch-1/abort")).toHaveLength(1),
+    );
+  });
+
+  test("Stage4Review exposes copyable git commands and Reject & Rework with feedback", async () => {
+    const user = userEvent.setup();
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+
+    const signOff = attentionCard({
+      card_id: "card-s4-rework",
+      brief_id: "brief-1",
+      kind: "stage4_sign_off",
+      tier: "tier_2",
+      title: "Stage 4 sign-off: panel/brief-1/integration",
+      options: [
+        { option_id: CARD_OPTION_ACCEPT_AND_MERGE, label: "Accept & Merge", description: "merge" },
+        { option_id: CARD_OPTION_ACCEPT_AND_TAG, label: "Accept & Tag", description: "tag" },
+        {
+          option_id: CARD_OPTION_STAGE4_REJECT_AND_REWORK,
+          label: "Reject & Rework",
+          description: "rework",
+        },
+      ],
+    });
+
+    const hub = new MockHub()
+      .reply("GET", INBOX_PATH, { cards: [signOff], batches: [], generated_at_ms: 1 })
+      .reply("GET", PROJECTS_PATH, [projectResponse({ current_stage: "accept" })])
+      .reply("GET", PROJECT_PATH, {
+        project: projectResponse({ current_stage: "accept" }),
+        briefs: [briefSummary()],
+      })
+      .reply("GET", BRIEF_PATH, briefDetail())
+      .reply("POST", `/api/v1/attention-inbox/${signOff.card_id}/resolve`, {
+        card_id: signOff.card_id,
+        chosen_option_id: CARD_OPTION_STAGE4_REJECT_AND_REWORK,
+        resolved_card_ids: [signOff.card_id],
+        dispatched_ticket_ids: [],
+      });
+
+    const { store, client } = await live(hub);
+    renderBoard(store, { client, bundle: acceptanceBundle() });
+
+    const gitBox = screen.getByTestId("stage4-git-commands");
+    expect(gitBox).toHaveTextContent("git log --oneline main..panel/brief-1/integration");
+    expect(gitBox).toHaveTextContent("git diff main..panel/brief-1/integration");
+
+    await user.click(screen.getByTestId("copy-git-diff"));
+    expect(writeText).toHaveBeenCalledWith("git diff main..panel/brief-1/integration");
+
+    const reworkBtn = screen.getByTestId("stage4-rework-button");
+    expect(reworkBtn).toBeDisabled();
+
+    await user.type(
+      screen.getByLabelText("Rework feedback for Stage 3"),
+      "Fix the edge case in handler.rs",
+    );
+    expect(reworkBtn).toBeEnabled();
+    await user.click(reworkBtn);
+
+    await waitFor(() =>
+      expect(hub.requestsTo("POST", `/api/v1/attention-inbox/${signOff.card_id}/resolve`)).toHaveLength(
+        1,
+      ),
+    );
+    expect(
+      hub.requestsTo("POST", `/api/v1/attention-inbox/${signOff.card_id}/resolve`)[0]?.body,
+    ).toEqual({
+      chosen_option_id: CARD_OPTION_STAGE4_REJECT_AND_REWORK,
+      target_branch: "main",
+      note: "Fix the edge case in handler.rs",
+    });
+    expect(await screen.findByTestId("sign-off-note")).toHaveTextContent(/Stage 3/i);
   });
 });

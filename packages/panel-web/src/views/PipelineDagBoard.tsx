@@ -18,8 +18,8 @@ import {
   type TicketResponse,
 } from "../api/hub_rest";
 import type { PanelState } from "../api/sse_store";
-import { selectOpenCards } from "../api/sse_store";
-import { DagSwimlanes, Stage4Review } from "../components/dag";
+import { selectAgentFleet, selectOpenCards } from "../api/sse_store";
+import { DagSwimlanes, ImplementFlowLedgerPanel, Stage4Review } from "../components/dag";
 import { DagCanvas } from "../components/dag/DagCanvas";
 import { Badge, Card, EmptyState, StatusDot } from "../components/ui";
 
@@ -88,6 +88,9 @@ export function PipelineDagBoard({
   const succeededCount = tickets.filter((ticket) => ticket.status === "succeeded").length;
   const progressPct =
     tickets.length === 0 ? 0 : Math.round((succeededCount / tickets.length) * 100);
+  const ledger =
+    activeBriefId === undefined ? undefined : state.implementFlowLedgersByBriefId[activeBriefId];
+  const managedSessions = selectAgentFleet(state).filter((session) => session.managed);
 
   return (
     <section className="space-y-5" aria-labelledby="dag-board-title">
@@ -214,6 +217,8 @@ export function PipelineDagBoard({
           lockHolderId={lockHolder?.ticket_id}
         />
       )}
+
+      <ImplementFlowLedgerPanel ledger={ledger} sessions={managedSessions} client={client} />
 
       <Stage4Review card={signOffCardFor(state, activeBriefId)} bundle={bundle} client={client} />
     </section>

@@ -457,7 +457,7 @@ describe("App navigation", () => {
     expect(targetPaneForCard(attentionCard({ kind: "stage3_blocked_question" }))).toBe(
       "pipeline-dag",
     );
-    expect(targetPaneForCard(attentionCard({ kind: "tier2_approval_gate" }))).toBe("pipeline-dag");
+    expect(targetPaneForCard(attentionCard({ kind: "pre_flight_dirty_tree" }))).toBe("spec-studio");
     expect(targetPaneForCard(attentionCard({ kind: "stage4_sign_off" }))).toBe("pipeline-dag");
   });
 
@@ -467,7 +467,7 @@ describe("App navigation", () => {
       .reply("GET", INBOX_PATH, {
         cards: [
           attentionCard({ card_id: "c1", tier: "tier_1" }),
-          attentionCard({ card_id: "c2", tier: "tier_2", kind: "tier2_approval_gate" }),
+          attentionCard({ card_id: "c2", tier: "tier_2", kind: "stage3_blocked_question" }),
         ],
         batches: [],
         generated_at_ms: 10,

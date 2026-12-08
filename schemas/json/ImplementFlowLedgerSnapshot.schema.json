@@ -1,0 +1,129 @@
+{
+  "$defs": {
+    "ImplementFlowRunState": {
+      "description": "Lifecycle state of a session-mode `/pi-matt-implement-flow` Stage 3 run.",
+      "oneOf": [
+        {
+          "const": "running",
+          "description": "Orchestrator is actively running waves and subagents.",
+          "type": "string"
+        },
+        {
+          "const": "paused",
+          "description": "Orchestrator paused for Commander input or hit a blocker in `notes.md`.",
+          "type": "string"
+        },
+        {
+          "const": "complete",
+          "description": "Ledger reached `state: complete` (`final: ready`).",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "Run failed or was aborted.",
+          "type": "string"
+        }
+      ]
+    },
+    "ImplementFlowTicketRow": {
+      "description": "One ticket row parsed from `.pi/matt-implement/<brief_id>/ledger.md`.",
+      "properties": {
+        "note": {
+          "description": "Brief note or blocker for this ticket, if any.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reviewer_verdict": {
+          "description": "Latest reviewer verdict, if any.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "description": "Current status string from the ledger.",
+          "type": "string"
+        },
+        "ticket_id": {
+          "description": "Ticket identifier (e.g. `\"01\"` or `\"T1\"`).",
+          "type": "string"
+        },
+        "title": {
+          "default": "",
+          "description": "Human-facing title or slug.",
+          "type": "string"
+        },
+        "wave": {
+          "description": "Wave number, if present.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "ticket_id",
+        "status"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Lightweight read-only projection of `.pi/matt-implement/<brief_id>/ledger.md` and `events.jsonl`.",
+  "properties": {
+    "active_summary": {
+      "default": "",
+      "description": "Human-readable summary of currently active or blocked work.",
+      "type": "string"
+    },
+    "brief_id": {
+      "description": "The requirement this run belongs to.",
+      "type": "string"
+    },
+    "final_review_status": {
+      "description": "Final-reviewer status from the ledger (e.g. `\"pending\"`, `\"ready\"`, `\"issues_found\"`).",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "integration_branch": {
+      "description": "Integration branch being built (`panel/<brief_id>/integration`).",
+      "type": "string"
+    },
+    "notes_excerpt": {
+      "default": "",
+      "description": "Sanitized excerpt from `.pi/matt-implement/<brief_id>/notes.md`.",
+      "type": "string"
+    },
+    "state": {
+      "$ref": "#/$defs/ImplementFlowRunState",
+      "description": "Overall run state (`running`, `paused`, `complete`, `failed`)."
+    },
+    "tickets": {
+      "default": [],
+      "description": "Parsed ticket rows in ledger order.",
+      "items": {
+        "$ref": "#/$defs/ImplementFlowTicketRow"
+      },
+      "type": "array"
+    },
+    "updated_at_ms": {
+      "description": "Snapshot timestamp in Unix milliseconds.",
+      "format": "int64",
+      "type": "integer"
+    }
+  },
+  "required": [
+    "brief_id",
+    "state",
+    "integration_branch",
+    "updated_at_ms"
+  ],
+  "title": "ImplementFlowLedgerSnapshot",
+  "type": "object"
+}

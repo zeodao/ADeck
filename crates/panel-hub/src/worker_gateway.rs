@@ -455,10 +455,10 @@ pub enum SessionBinding {
         /// The round the session works on.
         proposal_round: u32,
     },
-    /// A Stage 3 ticket: `DispatchTicket`.
-    Ticket {
-        /// The ticket the session implements.
-        ticket_id: String,
+    /// A Stage 3 `/pi-matt-implement-flow` session: `DispatchImplementFlow` / `ReworkStage4`.
+    ImplementFlow {
+        /// The requirement the orchestrator session implements.
+        brief_id: String,
     },
     /// The directive starts no managed session.
     None,
@@ -475,8 +475,11 @@ pub fn session_binding(command: &HubCommand) -> SessionBinding {
             brief_id: command.brief.brief_id.clone(),
             proposal_round: command.proposal_round,
         },
-        HubCommand::DispatchTicket(command) => SessionBinding::Ticket {
-            ticket_id: command.ticket.ticket_id.clone(),
+        HubCommand::DispatchImplementFlow(command) => SessionBinding::ImplementFlow {
+            brief_id: command.brief_id.clone(),
+        },
+        HubCommand::ReworkStage4(command) => SessionBinding::ImplementFlow {
+            brief_id: command.brief_id.clone(),
         },
         _ => SessionBinding::None,
     }
@@ -496,8 +499,8 @@ impl SessionBinding {
                 session.brief_id.as_deref() == Some(brief_id.as_str())
                     && session.proposal_round == Some(*proposal_round)
             }
-            (SessionBinding::Ticket { ticket_id }, SessionScope::ManagedTicket) => {
-                session.ticket_id.as_deref() == Some(ticket_id.as_str())
+            (SessionBinding::ImplementFlow { brief_id }, SessionScope::ManagedImplementFlow) => {
+                session.brief_id.as_deref() == Some(brief_id.as_str())
             }
             _ => false,
         }
@@ -564,7 +567,7 @@ pub async fn submit_events(
 /// [`WorkerGateway::ingest`] owns delivery, `(worker_id, seq_id)` deduplication *and* the durable
 /// ledger; the runtime owns what each event means ([`crate::web_api::WebRuntime::apply_pending`],
 /// which routes Stage 2 events to the [`crate::workflow_engine::WorkflowEngine`] and Stage 3/4
-/// events to the [`crate::web_api::TicketScheduler`]).
+/// events to the [`crate::web_api::ImplementFlowScheduler`]).
 ///
 /// This is the single application path: a fresh batch, a reconnect reconcile and a Hub boot all
 /// call it, so there is exactly one place where an ingested event becomes state and one place where
@@ -648,11 +651,11 @@ mod tests {
     use axum::http::{header, Request};
     use axum::response::Response;
     use axum::Router;
-    use panel_protocol::domain::{RequirementBrief, TicketSpec};
+    use panel_protocol::domain::RequirementBrief;
     use panel_protocol::state::AgentRunState;
     use panel_protocol::wire::{
-        AgentHeartbeatEvent, DispatchExploreCommand, DispatchTicketCommand, ScanBaselineCommand,
-        WorkerEvent, WorkerEventEnvelope,
+        AgentHeartbeatEvent, DispatchExploreCommand, DispatchImplementFlowCommand,
+        ScanBaselineCommand, WorkerEvent, WorkerEventEnvelope,
     };
     use serde::Serialize;
     use serde_json::Value;
@@ -898,23 +901,12 @@ mod tests {
         })
     }
 
-    fn dispatch_ticket(brief_id: &str, ticket_id: &str) -> HubCommand {
-        HubCommand::DispatchTicket(DispatchTicketCommand {
-            all_ticket_ids: vec![],
-            ticket: TicketSpec {
-                brief_id: brief_id.to_string(),
-                ticket_id: ticket_id.to_string(),
-                title: "wire envelopes".to_string(),
-                objective: "own the Hub and Worker envelopes".to_string(),
-                depends_on: vec![],
-                owned_paths: vec!["crates/panel-hub/src/worker_gateway.rs".to_string()],
-                shared_readonly_paths: vec![],
-                verify_cmds: vec!["cargo test -p panel-hub worker_gateway::".to_string()],
-                acceptance_criteria: vec!["directives are deduplicated".to_string()],
-                integration_branch: format!("panel/{brief_id}/integration"),
-                max_verify_retries: 2,
-            },
-            integration_head_sha: "c41031e".to_string(),
+    fn dispatch_ticket(brief_id: &str, _ticket_id: &str) -> HubCommand {
+        HubCommand::DispatchImplementFlow(DispatchImplementFlowCommand {
+            brief_id: brief_id.to_string(),
+            spec_path: format!(".scratch/{brief_id}/spec.md"),
+            integration_branch: format!("panel/{brief_id}/integration"),
+            target_branch: "main".to_string(),
             resume: None,
         })
     }
@@ -935,13 +927,13 @@ mod tests {
         }
     }
 
-    fn ticket_session(ticket_id: &str, session_id: &str) -> ActiveSessionReport {
+    fn implement_flow_session(brief_id: &str, session_id: &str) -> ActiveSessionReport {
         ActiveSessionReport {
             session_id: session_id.to_string(),
-            scope: SessionScope::ManagedTicket,
-            brief_id: None,
+            scope: SessionScope::ManagedImplementFlow,
+            brief_id: Some(brief_id.to_string()),
             proposal_round: None,
-            ticket_id: Some(ticket_id.to_string()),
+            ticket_id: None,
             state: AgentRunState::Running,
             started_at_ms: 1_732_000_000_000,
         }
@@ -1333,9 +1325,9 @@ mod tests {
                 &h,
                 vec![
                     stage2_session("brief-1", 1, "sess-round-1"),
-                    ticket_session("T9", "sess-t9"),
+                    implement_flow_session("brief-9", "sess-t9"),
                     stage2_session("brief-1", 2, "sess-round-2"),
-                    ticket_session("T1", "sess-t1"),
+                    implement_flow_session("brief-1", "sess-t1"),
                     unmanaged_session("sess-terminal"),
                 ],
             ),
@@ -1472,8 +1464,8 @@ mod tests {
         );
         assert_eq!(
             session_binding(&dispatch_ticket("brief-1", "T1")),
-            SessionBinding::Ticket {
-                ticket_id: "T1".to_string()
+            SessionBinding::ImplementFlow {
+                brief_id: "brief-1".to_string()
             }
         );
         assert_eq!(session_binding(&scan_baseline()), SessionBinding::None);

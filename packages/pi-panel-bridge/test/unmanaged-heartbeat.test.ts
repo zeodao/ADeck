@@ -54,14 +54,12 @@ function startProbe(options: {
 }
 
 const UNMANAGED_ENV: NodeJS.ProcessEnv = {
-  PANEL_PROFILE: "stage3_ticket",
-  PANEL_OWNED_PATHS: '["crates/panel-protocol/**"]',
+  PANEL_PROFILE: "implement_flow_orchestrator",
 };
 
 const MANAGED_ENV: NodeJS.ProcessEnv = {
   PANEL_SESSION_ID: "sess-managed-1",
-  PANEL_PROFILE: "stage3_ticket",
-  PANEL_OWNED_PATHS: '["crates/panel-protocol/**"]',
+  PANEL_PROFILE: "implement_flow_orchestrator",
 };
 
 test("a managed session posts nothing: the L2 driver is the only telemetry channel", async () => {
@@ -88,6 +86,27 @@ test("a managed session posts nothing: the L2 driver is the only telemetry chann
       `a managed session must send 0 heartbeats, saw ${JSON.stringify(server.requests.map((request) => request.path))}`,
     );
     assert.equal(probe.enabled, false);
+  } finally {
+    await server.stop();
+  }
+});
+
+test("a pi-subagents child process never enables unmanaged heartbeats, even without PANEL_SESSION_ID", async () => {
+  const server = await FakeIpcServer.start(() => ({
+    status: 200,
+    body: { type: "heartbeat_acknowledged", data: { session_id: "unmanaged-x", acknowledged_seq_id: 1 } },
+  }));
+  try {
+    const client = new PanelIpcClient({ baseUrl: server.baseUrl, token: "tok-abc" });
+    const probe = startProbe({
+      env: { PANEL_PROFILE: "implement_flow_orchestrator", PI_SUBAGENT_CHILD: "1" },
+      client,
+    });
+
+    probe.start();
+    await probe.stop("completed");
+    assert.equal(probe.enabled, false);
+    assert.equal(server.requests.length, 0);
   } finally {
     await server.stop();
   }

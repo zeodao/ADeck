@@ -917,4 +917,130 @@ describe("SpecStudio helpers", () => {
     await user.click(screen.getByLabelText("Yes"));
     expect(finishBtn).toBeEnabled();
   });
+
+  test("OpenQuestionPicker badges recommended option and supports custom answer when allow_custom_answer is true", async () => {
+    const user = userEvent.setup();
+    const { hub } = await mountStudio({
+      report: comparisonReport({
+        open_questions: [
+          {
+            question_id: "q-rec",
+            question: "Which cache?",
+            options: ["Redis", "In-memory"],
+            mandatory: true,
+            recommended: "In-memory",
+            allow_custom_answer: true,
+          },
+        ],
+      }),
+    });
+
+    const group = screen.getByRole("group", { name: /Which cache\?/i });
+    const recLabel = within(group).getByText("In-memory").closest("label");
+    expect(recLabel).toHaveAttribute("data-recommended", "true");
+    expect(within(group).getByText("Recommended")).toBeInTheDocument();
+
+    const approveBtn = screen.getByRole("button", { name: "Approve & Freeze Spec" });
+    expect(approveBtn).toBeDisabled();
+
+    const customInput = within(group).getByLabelText(/Custom answer for Which cache\?/i);
+    await user.type(customInput, "SQLite WAL");
+    expect(approveBtn).toBeEnabled();
+
+    await user.click(approveBtn);
+    await waitFor(() =>
+      expect(hub.requestsTo("POST", `${INBOX_PATH}/${GATE_CARD}/resolve`)).toHaveLength(1),
+    );
+    const body = hub.requestsTo("POST", `${INBOX_PATH}/${GATE_CARD}/resolve`)[0]
+      ?.body as ResolveCardRequest;
+    expect(body.open_question_answers).toEqual([
+      { question_id: "q-rec", answer: "SQLite WAL" },
+    ]);
+  });
+
+  test("SpecStudio renders DomainDocDraft previews, SpecQuery drawer, and full TicketDagEditor CRUD", async () => {
+    const user = userEvent.setup();
+    const { hub, sources } = await mountStudio({
+      report: comparisonReport({
+        open_questions: [],
+        domain_doc_draft: {
+          glossary_updates: [
+            { term: "SpecQuery", section: "Stage 2", definition: "Read-only pi query." },
+          ],
+          adr_drafts: [
+            {
+              filename: "0016-spec-query.md",
+              title: "ADR-0016: SpecQuery",
+              status: "Proposed",
+              context: "Need spec summaries.",
+              decision: "Use read-only pi.",
+              consequences: ["Zero round invalidation"],
+            },
+          ],
+        },
+      }),
+    });
+    hub.reply("POST", "/api/v1/briefs/brief-1/spec-query", {
+      query_id: "sq-1",
+      brief_id: "brief-1",
+      cmd_id: "cmd-sq-1",
+    });
+
+    // DomainDocDraft preview
+    const domainPanel = screen.getByTestId("domain-doc-draft-disclosure");
+    expect(within(domainPanel).getByText("SpecQuery")).toBeInTheDocument();
+    expect(within(domainPanel).getByText("ADR-0016: SpecQuery")).toBeInTheDocument();
+    expect(within(domainPanel).getByText("0016-spec-query.md")).toBeInTheDocument();
+
+    // SpecQuery drawer
+    await user.click(screen.getByTestId("toggle-spec-query"));
+    const drawer = screen.getByTestId("spec-query-drawer");
+    await user.click(within(drawer).getByRole("button", { name: "Summarize Spec" }));
+    await waitFor(() =>
+      expect(hub.requestsTo("POST", "/api/v1/briefs/brief-1/spec-query")).toHaveLength(1),
+    );
+    expect(await within(drawer).findByTestId("spec-query-pending")).toBeInTheDocument();
+
+    sources.latest?.emit("spec_query_answered", {
+      type: "spec_query_answered",
+      data: {
+        project_id: "project-1",
+        result: {
+          query_id: "sq-1",
+          brief_id: "brief-1",
+          question: "Summarize the current spec, ticket DAG, and domain doc updates.",
+          answer: "Spec defines 2 tickets and 1 ADR.",
+          cited_files: [".scratch/brief-1/spec.md", "GLOSSARY.md"],
+          answered_at_ms: 999,
+        },
+      },
+    });
+    expect(await within(drawer).findByTestId("spec-query-item-sq-1")).toHaveTextContent(
+      "Spec defines 2 tickets and 1 ADR.",
+    );
+    // Active round remains wait_decision (not invalidated).
+    expect(screen.getByTestId("stage2-state")).toHaveTextContent("Round 1 · Waiting for your decision");
+
+    // Full TicketDagEditor CRUD: edit title, add ticket, delete ticket, then freeze.
+    await user.clear(screen.getByLabelText("T1 title"));
+    await user.type(screen.getByLabelText("T1 title"), "Updated Auth Title");
+    await user.click(screen.getByTestId("add-ticket-button"));
+    expect(screen.getByTestId("ticket-draft-T-3")).toBeInTheDocument();
+    await user.type(screen.getByLabelText("T-3 title"), "Extra Ticket");
+    await user.type(screen.getByLabelText("T-3 verify_cmds"), "pnpm test");
+    await user.type(screen.getByLabelText("T-3 owned_paths"), "src/**");
+
+    await user.click(screen.getByLabelText("Delete T2"));
+    expect(screen.queryByTestId("ticket-draft-T2")).toBeNull();
+
+    await user.click(screen.getByRole("button", { name: "Approve & Freeze Spec" }));
+    await waitFor(() =>
+      expect(hub.requestsTo("POST", `${INBOX_PATH}/${GATE_CARD}/resolve`)).toHaveLength(1),
+    );
+    const freezeBody = hub.requestsTo("POST", `${INBOX_PATH}/${GATE_CARD}/resolve`)[0]
+      ?.body as ResolveCardRequest;
+    expect(freezeBody.ticket_dag?.tickets.map((t) => t.ticket_id)).toEqual(["T1", "T-3"]);
+    expect(freezeBody.ticket_dag?.tickets[0]?.title).toBe("Updated Auth Title");
+    expect(freezeBody.ticket_dag?.tickets[1]?.title).toBe("Extra Ticket");
+  });
 });

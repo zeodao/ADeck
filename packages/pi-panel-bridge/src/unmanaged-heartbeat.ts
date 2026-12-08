@@ -80,7 +80,7 @@ export class UnmanagedHeartbeatProbe {
 
   constructor(options: UnmanagedHeartbeatProbeOptions) {
     const { config } = options;
-    this.enabled = !isManagedSession(config) && options.client !== undefined;
+    this.enabled = !isManagedSession(config) && !config.isSubagentChild && options.client !== undefined;
     this.sessionId = `unmanaged-${randomUUID()}`;
     this.client = options.client;
     this.cwd = config.cwd;

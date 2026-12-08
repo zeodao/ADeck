@@ -187,12 +187,79 @@ const openQuestionSchema = Type.Object({
   mandatory: Type.Boolean({
     description: "When true, Approve & Freeze Spec stays blocked until answered.",
   }),
+  recommended: Type.Optional(
+    Type.Union([Type.String(), Type.Null()], {
+      default: null,
+      description: "Optional recommended option from the exploring agent.",
+    }),
+  ),
+  allow_custom_answer: Type.Optional(
+    Type.Boolean({
+      default: false,
+      description: "Whether the Commander may enter a custom free-text answer in addition to `options`.",
+    }),
+  ),
   answer: Type.Optional(
     Type.Union([Type.String(), Type.Null()], {
       description: "The Commander's answer, once given (null or omitted before answered).",
     }),
   ),
 });
+
+const glossaryEntryDraftSchema = Type.Object(
+  {
+    term: Type.String({ description: "Canonical domain term." }),
+    definition: Type.String({ description: "Concise definition for `GLOSSARY.md`." }),
+    section: Type.Optional(
+      Type.Union([Type.String(), Type.Null()], {
+        description: "Optional section heading in `GLOSSARY.md`.",
+      }),
+    ),
+  },
+  { description: "One proposed addition or update to `GLOSSARY.md` produced during Stage 2 `/grill-with-docs`." },
+);
+
+const adrDraftSchema = Type.Object(
+  {
+    filename: Type.String({
+      description: "Target filename under `docs/adr/` (e.g. `0016-short-slug.md`).",
+    }),
+    title: Type.String({ description: "Human-facing ADR title." }),
+    status: Type.Optional(
+      Type.String({
+        default: "",
+        description: "ADR status (e.g. `proposed` or `accepted`).",
+      }),
+    ),
+    context: Type.String({ description: "Context and problem statement." }),
+    decision: Type.String({ description: "Chosen decision." }),
+    consequences: Type.Optional(
+      Type.Array(Type.String(), {
+        default: [],
+        description: "Expected consequences.",
+      }),
+    ),
+  },
+  { description: "One proposed Architecture Decision Record (`docs/adr/NNNN-*.md`) drafted during Stage 2." },
+);
+
+const domainDocDraftSchema = Type.Object(
+  {
+    glossary_updates: Type.Optional(
+      Type.Array(glossaryEntryDraftSchema, {
+        default: [],
+        description: "Proposed additions or updates to `GLOSSARY.md`.",
+      }),
+    ),
+    adr_drafts: Type.Optional(
+      Type.Array(adrDraftSchema, {
+        default: [],
+        description: "Proposed Architecture Decision Records under `docs/adr/`.",
+      }),
+    ),
+  },
+  { description: "Stage 2 `/grill-with-docs` domain documentation updates (`GLOSSARY.md` + `docs/adr/`)." },
+);
 
 const comparisonReportSchema = Type.Object(
   {
@@ -237,8 +304,15 @@ const comparisonReportSchema = Type.Object(
     synthesized_proposal: proposalBodySchema,
     execution_plan: ticketDagDraftSchema,
     open_questions: Type.Array(openQuestionSchema, {
-      description: "Questions the Commander must answer before approval.",
+      description:
+        "Normally [] because requirement Q&A is completed in /grill-with-docs before comparison; only include items if a new critical ambiguity emerged during MCP comparison.",
     }),
+    domain_doc_draft: Type.Optional(
+      Type.Union([domainDocDraftSchema, Type.Null()], {
+        default: null,
+        description: "Optional `/grill-with-docs` domain doc updates (`GLOSSARY.md` + `docs/adr/`).",
+      }),
+    ),
   },
   { description: "The complete Stage 2 decision package submitted by the Worker." },
 );
@@ -254,13 +328,19 @@ const exploreParameters = Type.Object({
   grill_questions: Type.Optional(
     Type.Array(openQuestionSchema, {
       description:
-        "Optional /grill-with-docs questions for the Commander before proceeding to blind MCP / comparison.",
+        "/grill-with-docs questions for the Commander during the multi-round pre-spec Q&A session (pass [] if no open questions remain; Stage 2.1 still pauses for Commander review before blind MCP / comparison).",
     }),
   ),
   exposed_files: Type.Optional(
     Type.Array(Type.String(), {
       description:
         "Additional `<REPO_ROOT>/...` file paths inspected and exposed during this exploration round.",
+    }),
+  ),
+  domain_doc_draft: Type.Optional(
+    Type.Union([domainDocDraftSchema, Type.Null()], {
+      default: null,
+      description: "Optional `/grill-with-docs` domain doc updates (`GLOSSARY.md` + `docs/adr/`).",
     }),
   ),
 });
@@ -310,6 +390,9 @@ export function createSubmitExploreTool(
             ? { grill_questions: params.grill_questions }
             : {}),
           ...(params.exposed_files !== undefined ? { exposed_files: params.exposed_files } : {}),
+          ...(params.domain_doc_draft !== undefined
+            ? { domain_doc_draft: params.domain_doc_draft }
+            : {}),
         },
         successText:
           "The Worker accepted the exploration submission and scrubbed it for the Hub. Stage 2.1 is complete for this round: conclude Stage 2.1 now and end your turn — do not keep exploring and do not submit again unless the Worker reports a violation.",

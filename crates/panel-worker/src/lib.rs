@@ -26,14 +26,13 @@
 //! * [`daemon`] — the composition root: [`DaemonConfig`](daemon::DaemonConfig) reads the Hub URL,
 //!   the `Node Token` and the project/repository binding from the environment, and
 //!   [`Daemon`](daemon::Daemon) assembles `hub_link`, `local_ipc`, `worktree_mgr`, the Stage 2 runner
-//!   and the Stage 3/4 `verify_loop` over one `Sanitizer` and dispatches every `HubCommand` variant.
+//!   and the Stage 3/4 `implement_flow_runner` over one `Sanitizer` and dispatches every `HubCommand` variant.
 //! * [`explore_compare_runner`] — executes Stage 2.1 (`Stage2RoundKind::Explore`) and Stage 2.3
 //!   (`Stage2RoundKind::Compare`) inside such a snapshot and queues the scrubbed completion event.
-//! * [`verify_loop`] — Stage 3 and Stage 4: [`VerifyLoop`](verify_loop::VerifyLoop) opens
-//!   `panel/<brief_id>/integration`, implements each ticket in its own read-write worktree, runs
-//!   Phase A (`owned_paths` + `verify_cmds`) and Phase B (merge the integration head, re-run the
-//!   commands) under the [`IntegrationMergeLock`](verify_loop::IntegrationMergeLock) with automated
-//!   self-repair, and builds the sanitized Stage 4 `AcceptanceBundle`.
+//! * [`implement_flow_runner`] — Stage 3 and Stage 4: [`ImplementFlowRunner`](implement_flow_runner::ImplementFlowRunner)
+//!   performs Stage 2→3 pre-flight branch preparation, drives session-mode `/pi-matt-implement-flow`
+//!   with incremental ledger projection and two-channel human pause catching, runs `global_acceptance_cmds`,
+//!   and handles Stage 4 `FinalizeAcceptance` and `ReworkStage4`.
 //!
 //! The read-only-exploration profile is a *process-level* guarantee: `Stage2ReadOnly` spawns `pi`
 //! with `--tools read,grep,find,ls`, so `bash`, `edit`, and `write` do not exist inside the child
@@ -65,10 +64,8 @@
 //! explore_compare_runner::ExploreCompareRunner  Stage 2.1/2.3 execution loop
 //! explore_compare_runner::Stage2RunRequest      one round: kind, brief, round, HEAD, prompt
 //!
-//! verify_loop::VerifyLoop                Stage 3 ticket execution + Stage 4 acceptance
-//! verify_loop::IntegrationMergeLock      the per-requirement Phase B serialisation point
-//! verify_loop::TicketRunRequest          one dispatched ticket: the frozen TicketSpec
-//! verify_loop::Stage4Request             global acceptance commands + the expected ticket set
+//! implement_flow_runner::ImplementFlowRunner    Stage 3 /pi-matt-implement-flow + Stage 4 acceptance
+//! implement_flow_runner::Stage4Request          global acceptance commands for Stage 4 bundle
 //! ```
 
 #![forbid(unsafe_code)]
@@ -82,10 +79,10 @@ pub mod daemon;
 pub mod drivers;
 pub mod explore_compare_runner;
 pub mod hub_link;
+pub mod implement_flow_runner;
 pub mod local_ipc;
-pub mod owned_paths;
 pub mod sanitizer;
-pub mod verify_loop;
+pub mod spec_materializer;
 pub mod worktree_mgr;
 
 pub use baseline_scanner::{BaselineScanError, BaselineScanner};
@@ -101,18 +98,22 @@ pub use hub_link::{
     backoff_delay, EmitOutcome, HubLink, HubLinkConfig, HubLinkError, HubLinkState,
     OutboundEventQueue, OutboundEventSink, ProxyConfig, WorkerGatewayEndpoints,
 };
-pub use local_ipc::{
-    LocalIpcConfig, LocalIpcError, LocalIpcServer, RunningLocalIpc, Tier2Decision, Tier2Policy,
+pub use implement_flow_runner::{
+    acceptance_tag, implement_flow_session_id, AgentSpawnDefaults, FinalizeOutcome,
+    ImplementFlowError, ImplementFlowMode, ImplementFlowRunOutcome, ImplementFlowRunner,
+    PreFlightOutcome, Stage4Acceptance, Stage4Request, DEFAULT_IMPLEMENT_FLOW_TIMEOUT,
+    DEFAULT_LEDGER_POLL_INTERVAL, DEFAULT_LOG_TAIL_LINES, DEFAULT_VERIFY_CMD_TIMEOUT,
+    TIMED_OUT_EXIT_CODE,
 };
-pub use owned_paths::path_is_owned;
+pub use local_ipc::{LocalIpcConfig, LocalIpcError, LocalIpcServer, RunningLocalIpc};
 pub use sanitizer::{
     Sanitizer, SanitizerConfig, SanitizerError, SanitizerViolation, DEFAULT_MAX_IMPL_LINES,
     HOME_PLACEHOLDER, REPO_ROOT_PLACEHOLDER,
 };
-pub use verify_loop::{
-    acceptance_tag, retry_budget, stage3_prompt, AgentSpawnDefaults, FinalizeOutcome,
-    IntegrationMergeLock, Stage3Request, Stage3Start, Stage4Acceptance, Stage4Request,
-    TicketRunRequest, TicketVerification, VerifyLoop, VerifyLoopError, MAX_VERIFY_RETRIES,
+pub use spec_materializer::{
+    apply_domain_doc_draft, materialize_spec, materialize_stage2_artifacts, sync_ticket_dag,
+    AppliedDomainDocs, MaterializeError, MaterializedStage2, SpecQueryError, SpecQueryRunner,
+    DEFAULT_SPEC_QUERY_TIMEOUT,
 };
 pub use worktree_mgr::{
     detect_wsl_mnt_path, is_wsl_mnt_path, ReadOnlyWorktreeGuard, TicketWorktreeGuard,

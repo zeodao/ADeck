@@ -161,6 +161,9 @@ pub struct Stage2ExploreSubmitRequest {
     /// Additional `<REPO_ROOT>/...` file paths exposed during this exploration round.
     #[serde(default)]
     pub exposed_files: Vec<String>,
+    /// Optional `/grill-with-docs` domain doc updates (`GLOSSARY.md` + `docs/adr/`).
+    #[serde(default)]
+    pub domain_doc_draft: Option<crate::domain::DomainDocDraft>,
 }
 
 /// Stage 2.3 submission: the comparison report carrying the synthesized spec and ticket DAG.
@@ -720,6 +723,7 @@ mod tests {
                 }],
             },
             open_questions: vec![],
+            domain_doc_draft: None,
         }
     }
 
@@ -736,6 +740,7 @@ mod tests {
                     worker_proposal: sample_proposal(),
                     grill_questions: vec![],
                     exposed_files: vec![],
+                    domain_doc_draft: None,
                 }),
             ),
             (

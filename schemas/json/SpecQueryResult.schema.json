@@ -1,0 +1,44 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Sanitized answer returned by a read-only `SpecQuery` `pi` session.",
+  "properties": {
+    "answer": {
+      "description": "Sanitized markdown answer/summary from `pi`.",
+      "type": "string"
+    },
+    "answered_at_ms": {
+      "description": "Completion timestamp in Unix milliseconds.",
+      "format": "int64",
+      "type": "integer"
+    },
+    "brief_id": {
+      "description": "The requirement queried.",
+      "type": "string"
+    },
+    "cited_files": {
+      "default": [],
+      "description": "`<REPO_ROOT>/...` files cited in the answer.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "query_id": {
+      "description": "Stable query identifier.",
+      "type": "string"
+    },
+    "question": {
+      "description": "The question that was asked.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "query_id",
+    "brief_id",
+    "question",
+    "answer",
+    "answered_at_ms"
+  ],
+  "title": "SpecQueryResult",
+  "type": "object"
+}

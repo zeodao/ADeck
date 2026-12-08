@@ -28,8 +28,8 @@ use panel_e2e::support::gate::TcpGate;
 use panel_e2e::support::hub::HubServer;
 use panel_e2e::support::mcp::McpStand;
 use panel_e2e::support::pi_script::{
-    BriefScript, CompareScript, ExploreScript, PiScript, TicketScript, SCRIPT_FILE_NAME,
-    STATE_DIR_ENV, STATE_DIR_NAME,
+    BriefScript, CompareScript, ExploreScript, ImplementFlowScript, ImplementFlowTicketScript,
+    PiScript, TicketScript, SCRIPT_FILE_NAME, STATE_DIR_ENV, STATE_DIR_NAME,
 };
 use panel_e2e::support::repo::TempRepo;
 use panel_e2e::support::stack::{wait_for, NODE_TOKEN, STEP_TIMEOUT, WORKER_NAME};
@@ -37,7 +37,8 @@ use panel_e2e::support::worker::Worker;
 use panel_protocol::{
     ProposalBody, TicketDAGDraft, TicketDraftItem, CARD_OPTION_ACCEPT_AND_MERGE,
     CARD_OPTION_ACCEPT_AND_TAG, CARD_OPTION_APPROVE_AND_FREEZE,
-    CARD_OPTION_DEGRADE_TO_SINGLE_PROPOSAL, CARD_OPTION_REFINE_MCP_SOLUTION,
+    CARD_OPTION_DEGRADE_TO_SINGLE_PROPOSAL, CARD_OPTION_FINISH_GRILL,
+    CARD_OPTION_REFINE_MCP_SOLUTION,
 };
 use panel_worker::DaemonConfig;
 use serde_json::json;
@@ -120,14 +121,12 @@ fn brief_script(
     marker: &str,
     degraded: bool,
 ) -> BriefScript {
+    let alpha_content = format!("pub fn alpha_base() -> u32 {{\n    // {marker}\n    1\n}}\n");
     let mut tickets = BTreeMap::new();
     tickets.insert(
         "T1".to_string(),
         TicketScript {
-            writes: vec![(
-                "crates/alpha/src/lib.rs".to_string(),
-                format!("pub fn alpha_base() -> u32 {{\n    // {marker}\n    1\n}}\n"),
-            )],
+            writes: vec![("crates/alpha/src/lib.rs".to_string(), alpha_content.clone())],
             commit_message: format!("feat(alpha): {marker}"),
             ..TicketScript::default()
         },
@@ -146,7 +145,19 @@ fn brief_script(
             report: single_ticket_report(project_id, brief_id, head, marker, degraded),
             poison: None,
         },
+        implement_flow: ImplementFlowScript {
+            writes: vec![("crates/alpha/src/lib.rs".to_string(), alpha_content)],
+            commit_message: format!("feat(alpha): {marker}"),
+            ledger_tickets: vec![ImplementFlowTicketScript {
+                ticket_id: "T1".to_string(),
+                status: "done".to_string(),
+                review_status: "passed".to_string(),
+                notes: marker.to_string(),
+            }],
+            ..ImplementFlowScript::default()
+        },
         tickets,
+        ..BriefScript::default()
     }
 }
 
@@ -323,6 +334,44 @@ acceptance_cmds = ["bash scripts/check.sh crates/beta/src/lib.rs beta_base"]
         );
     }
 
+    // Finish Stage 2 grill for both briefs before blind solution-mcp runs.
+    wait_for(
+        "stage2_grill cards for both briefs",
+        STEP_TIMEOUT,
+        || async {
+            let inbox = commander.inbox().await;
+            let cards = inbox["cards"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+            let has_1 = cards
+                .iter()
+                .any(|c| c["kind"] == "stage2_grill" && c["brief_id"] == BRIEF_1);
+            let has_2 = cards
+                .iter()
+                .any(|c| c["kind"] == "stage2_grill" && c["brief_id"] == BRIEF_2);
+            has_1 && has_2
+        },
+    )
+    .await;
+    let grill_inbox = commander.inbox().await;
+    for brief_id in [BRIEF_1, BRIEF_2] {
+        let grill_id = grill_inbox["cards"]
+            .as_array()
+            .expect("cards")
+            .iter()
+            .find(|c| c["kind"] == "stage2_grill" && c["brief_id"] == brief_id)
+            .and_then(|c| c["card_id"].as_str())
+            .expect("grill card id");
+        let (status, res) = commander
+            .post(
+                &format!("/api/v1/attention-inbox/{grill_id}/resolve"),
+                json!({ "chosen_option_id": CARD_OPTION_FINISH_GRILL }),
+            )
+            .await;
+        assert!(
+            (200..300).contains(&status),
+            "finish_grill {brief_id}: {status} {res}"
+        );
+    }
+
     // Brief #2 hits solution-mcp failure -> degraded_recovery card -> Degrade to Single-Proposal.
     wait_for(
         "degraded_recovery card for brief-c2",
@@ -405,9 +454,9 @@ acceptance_cmds = ["bash scripts/check.sh crates/beta/src/lib.rs beta_base"]
         "degraded single-proposal spec gate must omit refine_mcp_solution: {gate_2_options:?}"
     );
 
-    for gate_id in [
-        gate_1["card_id"].as_str().expect("id 1"),
-        gate_2["card_id"].as_str().expect("id 2"),
+    for (brief_id, gate_id) in [
+        (BRIEF_1, gate_1["card_id"].as_str().expect("id 1")),
+        (BRIEF_2, gate_2["card_id"].as_str().expect("id 2")),
     ] {
         let (status, res) = commander
             .post(
@@ -422,9 +471,23 @@ acceptance_cmds = ["bash scripts/check.sh crates/beta/src/lib.rs beta_base"]
             (200..300).contains(&status),
             "approve gate {gate_id}: {status} {res}"
         );
+        // Wait for this brief's Stage 3 ImplementFlow on `repo1` to reach Stage 4 before starting
+        // the next brief's `PrepareImplementFlowBranch` on the same working tree.
+        wait_for(
+            &format!("stage4_sign_off card for {brief_id}"),
+            STEP_TIMEOUT,
+            || async {
+                let inbox = commander.inbox().await;
+                let cards = inbox["cards"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+                cards
+                    .iter()
+                    .any(|c| c["kind"] == "stage4_sign_off" && c["brief_id"] == brief_id)
+            },
+        )
+        .await;
     }
 
-    // 3. Wait for both briefs to land Stage 3 and open Stage 4 sign-off cards.
+    // 3. Verify both briefs' Stage 4 sign-off cards are open concurrently.
     wait_for(
         "stage4_sign_off cards for both briefs",
         STEP_TIMEOUT,

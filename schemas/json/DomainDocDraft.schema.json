@@ -1,0 +1,92 @@
+{
+  "$defs": {
+    "AdrDraft": {
+      "description": "One proposed Architecture Decision Record (`docs/adr/NNNN-*.md`) drafted during Stage 2.",
+      "properties": {
+        "consequences": {
+          "default": [],
+          "description": "Expected consequences.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "context": {
+          "description": "Context and problem statement.",
+          "type": "string"
+        },
+        "decision": {
+          "description": "Chosen decision.",
+          "type": "string"
+        },
+        "filename": {
+          "description": "Target filename under `docs/adr/` (e.g. `0016-short-slug.md`).",
+          "type": "string"
+        },
+        "status": {
+          "default": "",
+          "description": "ADR status (e.g. `proposed` or `accepted`).",
+          "type": "string"
+        },
+        "title": {
+          "description": "Human-facing ADR title.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "filename",
+        "title",
+        "context",
+        "decision"
+      ],
+      "type": "object"
+    },
+    "GlossaryEntryDraft": {
+      "description": "One proposed addition or update to `GLOSSARY.md` produced during Stage 2 `/grill-with-docs`.",
+      "properties": {
+        "definition": {
+          "description": "Concise definition for `GLOSSARY.md`.",
+          "type": "string"
+        },
+        "section": {
+          "description": "Optional section heading in `GLOSSARY.md`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "term": {
+          "description": "Canonical domain term.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "term",
+        "definition"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Stage 2 `/grill-with-docs` domain documentation updates (`GLOSSARY.md` + `docs/adr/`).",
+  "properties": {
+    "adr_drafts": {
+      "default": [],
+      "description": "Proposed Architecture Decision Records under `docs/adr/`.",
+      "items": {
+        "$ref": "#/$defs/AdrDraft"
+      },
+      "type": "array"
+    },
+    "glossary_updates": {
+      "default": [],
+      "description": "Proposed additions or updates to `GLOSSARY.md`.",
+      "items": {
+        "$ref": "#/$defs/GlossaryEntryDraft"
+      },
+      "type": "array"
+    }
+  },
+  "title": "DomainDocDraft",
+  "type": "object"
+}

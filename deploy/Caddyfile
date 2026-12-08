@@ -1,10 +1,10 @@
-# TLS-terminating reverse proxy for the Panel external control plane.
-# Replace {$PANEL_DOMAIN:panel.example.com} with your public hostname.
+# Panel 外网控制平面的 TLS 终结反向代理配置。
+# 请将 {$PANEL_DOMAIN:panel.example.com} 替换为你的公网域名。
 
 {$PANEL_DOMAIN:panel.example.com} {
 	encode zstd gzip
 
-	# SSE live event stream: disable response buffering (`flush_interval -1`).
+	# SSE 实时事件流：关闭响应缓冲（flush_interval -1）。
 	handle /api/v1/events/stream* {
 		reverse_proxy panel-hub:8080 {
 			flush_interval -1
@@ -14,8 +14,7 @@
 		}
 	}
 
-	# Worker 25s HTTPS long-poll: read_timeout >= 35s so the proxy never cuts
-	# the 25s poll prematurely.
+	# Worker 25s HTTPS 长轮询：设置 read_timeout >= 35s，防止代理提前掐断 25s 轮询连接。
 	handle /api/v1/worker/poll* {
 		reverse_proxy panel-hub:8080 {
 			transport http {
@@ -24,9 +23,8 @@
 		}
 	}
 
-	# Internal / protected MCP route (restrict to internal callers / VPN CIDR
-	# when exposing beyond the Docker network; `panel-hub` normally reaches
-	# `http://solution-mcp:8787/mcp` directly over the internal compose network).
+	# 内部 / 受保护的 MCP 路由（若暴露在 Docker 网络之外请限制为内网调用方 / VPN CIDR；
+	# 正常情况下 panel-hub 通过内部 compose 网络直接访问 http://solution-mcp:8787/mcp）。
 	handle /mcp* {
 		@external not remote_ip private_ranges
 		respond @external 403
@@ -37,8 +35,7 @@
 		}
 	}
 
-	# Health check & remaining REST API + same-origin SPA assets served by
-	# `panel-hub` (`PANEL_HUB_WEB_DIST`).
+	# 健康检查与其余 REST API + 由 panel-hub（PANEL_HUB_WEB_DIST）托管的同源 SPA 静态资源。
 	handle {
 		reverse_proxy panel-hub:8080 {
 			transport http {

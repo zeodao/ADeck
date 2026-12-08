@@ -34,7 +34,9 @@ use panel_e2e::support::fixtures::{
 use panel_e2e::support::pi_script::{
     read_records, ComparePoison, CompareScript, ExploreScript, PiScript, Poison, SubmissionRecord,
 };
-use panel_e2e::support::stack::{open_cards_of_kind, wait_for, Stack, STEP_TIMEOUT};
+use panel_e2e::support::stack::{
+    open_cards_of_kind, wait_and_finish_grill, wait_for, Stack, STEP_TIMEOUT,
+};
 use serde_json::json;
 
 /// The requirement this scenario drives.
@@ -223,6 +225,9 @@ async fn a_poisoned_stage2_submission_is_refused_and_repaired_in_the_same_turn()
         "the tool reports the artifact as accepted: {:?}",
         repaired.body
     );
+
+    // -- finish Stage 2 grill so Stage 2.3 runs -----------------------------
+    wait_and_finish_grill(&stack).await;
 
     // -- the 2.3 gate refuses and repairs in its own turn too --------------
     let compare = wait_for_submissions(&stack, "/ipc/v1/stage2/submit-compare", 2).await;

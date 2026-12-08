@@ -1,32 +1,32 @@
-//! Scenario 8 — in-place blocking Tier 2 approval and live mid-turn `InjectFeedback` (ADR-0013, D-H8).
+//! Scenario 8 — in-place blocking `ask_human_decision` (`DecisionInbox`) and live mid-turn
+//! `InjectFeedback` on `implement_flow_orchestrator` (ADR-0014).
 //!
 //! Proven here over the real Hub, real Worker (`Daemon::run`), real L1 `pi-panel-bridge`, and
 //! `scripted-pi`:
 //!
-//! 1. A gated Stage 3 Tier 2 bash command (`git push origin main`) holds `POST /ipc/v1/tier2/gate-check`
-//!    open in place while the Commander decides on the `tier2_approval_gate` card.
-//! 2. Approving the card with `tier2_approve` wakes the held request in place (`blocked == false`)
-//!    without restarting the managed session.
+//! 1. An `implement_flow_orchestrator` Stage 3 session calls L1 `ask_human_decision`, holding
+//!    `POST /ipc/v1/human/ask` open in place in `DecisionInbox` while the Commander decides on the
+//!    `stage3_blocked_question` card.
+//! 2. Resolving the card wakes the held `/ipc/v1/human/ask` request in place with the Commander's
+//!    `AttentionResolution` without restarting the managed session.
 //! 3. `POST /api/v1/sessions/{session_id}/feedback` delivers `HubCommand::InjectFeedback` to that
 //!    same live session on stdin as `streamingBehavior: "steer"`, and the session completes and
 //!    lands cleanly.
 
-use std::collections::BTreeMap;
 use std::time::Duration;
 
 use panel_e2e::support::fixtures::{
     comparison_report, mcp_proposal, requirement_brief, sanitized_repo_facts, worker_proposal,
 };
 use panel_e2e::support::pi_script::{
-    read_records, CompareScript, ExploreScript, GateProbeRecord, PiScript, SessionStart,
-    SteerRecord, TicketScript,
+    read_records, AskHumanDecisionScript, CompareScript, ExploreScript, ImplementFlowScript,
+    ImplementFlowTicketScript, PiScript, SessionStart, SteerRecord, SubmissionRecord,
 };
 use panel_e2e::support::stack::{
-    open_cards_of_kind, ticket_statuses, wait_for, Stack, STEP_TIMEOUT,
+    open_cards_of_kind, wait_and_finish_grill, wait_for, Stack, STEP_TIMEOUT,
 };
 use panel_protocol::{
-    TicketDAGDraft, TicketDraftItem, TicketStatus, CARD_OPTION_ACCEPT_AND_MERGE,
-    CARD_OPTION_APPROVE_AND_FREEZE, CARD_OPTION_TIER2_APPROVE,
+    TicketDAGDraft, TicketDraftItem, CARD_OPTION_ACCEPT_AND_MERGE, CARD_OPTION_APPROVE_AND_FREEZE,
 };
 use serde_json::json;
 
@@ -38,8 +38,8 @@ fn single_ticket_report(project_id: &str, head: &str) -> serde_json::Value {
         brief_id: BRIEF_ID.to_string(),
         tickets: vec![TicketDraftItem {
             ticket_id: "T1".to_string(),
-            title: "Alpha module update with Tier 2 gate".to_string(),
-            objective: "Update crates/alpha/src/lib.rs after Tier 2 approval and steer."
+            title: "Alpha module update with human decision and steer".to_string(),
+            objective: "Update crates/alpha/src/lib.rs after ask_human_decision and steer."
                 .to_string(),
             depends_on: Vec::new(),
             owned_paths: vec!["crates/alpha/src/**".to_string()],
@@ -54,25 +54,9 @@ fn single_ticket_report(project_id: &str, head: &str) -> serde_json::Value {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn tier2_gate_wakes_in_place_and_feedback_steers_live_session() {
+async fn human_ask_wakes_in_place_and_feedback_steers_live_session() {
     let mut stack = Stack::boot(mcp_proposal()).await;
     let head = stack.repo.head_sha();
-
-    let mut tickets = BTreeMap::new();
-    tickets.insert(
-        "T1".to_string(),
-        TicketScript {
-            writes: vec![(
-                "crates/alpha/src/lib.rs".to_string(),
-                "pub fn alpha_base() -> u32 {\n    0\n}\n\npub fn alpha_steered() -> u32 {\n    42\n}\n"
-                    .to_string(),
-            )],
-            commit_message: "feat(alpha): add alpha_steered".to_string(),
-            tier2_commands: vec!["git push origin main".to_string()],
-            await_steer_feedback: true,
-            ..TicketScript::default()
-        },
-    );
 
     stack.write_script(PiScript {
         repo_root: stack.repo.root().to_path_buf(),
@@ -90,7 +74,28 @@ async fn tier2_gate_wakes_in_place_and_feedback_steers_live_session() {
             report: single_ticket_report(&stack.project_id, &head),
             poison: None,
         },
-        tickets,
+        implement_flow: ImplementFlowScript {
+            writes: vec![(
+                "crates/alpha/src/lib.rs".to_string(),
+                "pub fn alpha_base() -> u32 {\n    0\n}\n\npub fn alpha_steered() -> u32 {\n    42\n}\n"
+                    .to_string(),
+            )],
+            commit_message: "feat(alpha): add alpha_steered".to_string(),
+            ledger_tickets: vec![ImplementFlowTicketScript {
+                ticket_id: "T1".to_string(),
+                status: "done".to_string(),
+                review_status: "passed".to_string(),
+                notes: "steered".to_string(),
+            }],
+            ask_human_decision: Some(AskHumanDecisionScript {
+                question: "Which alpha return value should we ship?".to_string(),
+                options: vec!["Use 42".to_string(), "Use 7".to_string()],
+                recommended_option: "Use 42".to_string(),
+                context: "In-place ask_human_decision verification".to_string(),
+            }),
+            await_steer_feedback: true,
+            ..ImplementFlowScript::default()
+        },
         ..PiScript::default()
     });
 
@@ -120,6 +125,8 @@ async fn tier2_gate_wakes_in_place_and_feedback_steers_live_session() {
         "freeze brief: {status} {created}"
     );
 
+    wait_and_finish_grill(&stack).await;
+
     wait_for("stage2_spec_gate card", STEP_TIMEOUT, || async {
         !open_cards_of_kind(&stack, "stage2_spec_gate")
             .await
@@ -140,7 +147,7 @@ async fn tier2_gate_wakes_in_place_and_feedback_steers_live_session() {
                 "open_question_answers": [
                     { "question_id": "q-delta-module", "answer": "yes" }
                 ],
-                "note": "approve for tier2 and steer test"
+                "note": "approve for human ask and steer test"
             }),
         )
         .await;
@@ -149,67 +156,68 @@ async fn tier2_gate_wakes_in_place_and_feedback_steers_live_session() {
         "approve spec gate: {status} {resolved}"
     );
 
-    // 1. Wait for the held Tier 2 approval card.
-    wait_for("tier2_approval_gate card", STEP_TIMEOUT, || async {
-        !open_cards_of_kind(&stack, "tier2_approval_gate")
+    // 1. Wait for the held ask_human_decision card (`stage3_blocked_question`).
+    wait_for("stage3_blocked_question card", STEP_TIMEOUT, || async {
+        !open_cards_of_kind(&stack, "stage3_blocked_question")
             .await
             .is_empty()
     })
     .await;
-    // Hold the gate open briefly so elapsed_ms proves in-place suspension.
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
 
     let stage3_sessions: Vec<SessionStart> =
         read_records::<SessionStart>(&stack.agent_state(), "sessions")
             .into_iter()
-            .filter(|s| s.profile == "stage3_ticket")
+            .filter(|s| s.profile == "implement_flow_orchestrator")
             .collect();
     assert_eq!(
         stage3_sessions.len(),
         1,
-        "exactly one Stage 3 session should be active while Tier 2 is held"
+        "exactly one Stage 3 session should be active while ask_human_decision is held"
     );
     let session_id = stage3_sessions[0].session_id.clone();
 
-    let tier2_card = open_cards_of_kind(&stack, "tier2_approval_gate")
+    let ask_card = open_cards_of_kind(&stack, "stage3_blocked_question")
         .await
         .into_iter()
         .next()
-        .expect("tier2 card");
+        .expect("stage3_blocked_question card");
     let (status, resolved) = stack
         .commander
         .post(
-            &format!("/api/v1/attention-inbox/{tier2_card}/resolve"),
+            &format!("/api/v1/attention-inbox/{ask_card}/resolve"),
             json!({
-                "chosen_option_id": CARD_OPTION_TIER2_APPROVE,
-                "note": "allow git push once"
+                "chosen_option_id": "Use 42",
+                "note": "ship 42"
             }),
         )
         .await;
     assert!(
         (200..300).contains(&status),
-        "approve tier2: {status} {resolved}"
+        "resolve stage3_blocked_question: {status} {resolved}"
     );
 
-    // Wait for the held gate-check call to wake in place and record its verdict.
-    wait_for("gate probe record", STEP_TIMEOUT, || async {
-        !read_records::<GateProbeRecord>(&stack.agent_state(), "gate_probes").is_empty()
-    })
+    // Wait for the held /ipc/v1/human/ask call to wake in place and record its resolution.
+    wait_for(
+        "ask_human_decision submission record",
+        STEP_TIMEOUT,
+        || async {
+            read_records::<SubmissionRecord>(&stack.agent_state(), "submissions")
+                .iter()
+                .any(|r| r.endpoint == "/ipc/v1/human/ask")
+        },
+    )
     .await;
-    let probes: Vec<GateProbeRecord> = read_records(&stack.agent_state(), "gate_probes");
-    assert_eq!(probes.len(), 1);
+    let ask_records: Vec<SubmissionRecord> =
+        read_records::<SubmissionRecord>(&stack.agent_state(), "submissions")
+            .into_iter()
+            .filter(|r| r.endpoint == "/ipc/v1/human/ask")
+            .collect();
+    assert_eq!(ask_records.len(), 1);
     assert!(
-        !probes[0].blocked,
-        "Tier 2 gate must wake with allow: {:?}",
-        probes[0]
-    );
-    assert_eq!(probes[0].tool_name, "bash");
-    assert_eq!(probes[0].target, "git push origin main");
-    assert_eq!(probes[0].session_id, session_id);
-    assert!(
-        probes[0].elapsed_ms >= 200,
-        "gate-check must have held open in place (>=200ms), got {}ms",
-        probes[0].elapsed_ms
+        !ask_records[0].is_error && ask_records[0].status == 200,
+        "ask_human_decision must wake with 200 resolution: {:?}",
+        ask_records[0]
     );
 
     // 2. Steer the same live session via POST /api/v1/sessions/{session_id}/feedback.
@@ -236,32 +244,23 @@ async fn tier2_gate_wakes_in_place_and_feedback_steers_live_session() {
     assert_eq!(steers[0].streaming_behavior, "steer");
     assert_eq!(steers[0].message, steer_msg);
 
-    // 3. Verify T1 completes and lands without restarting the session, and Stage 4 closes.
-    wait_for(
-        "T1 merged and stage4_sign_off open",
-        STEP_TIMEOUT,
-        || async {
-            let statuses = ticket_statuses(&stack, BRIEF_ID).await;
-            let merged = statuses
-                .iter()
-                .any(|(id, s)| id == "T1" && *s == TicketStatus::Succeeded);
-            let sign_off = !open_cards_of_kind(&stack, "stage4_sign_off")
-                .await
-                .is_empty();
-            merged && sign_off
-        },
-    )
+    // 3. Verify ImplementFlow completes without restarting the session, and Stage 4 closes.
+    wait_for("stage4_sign_off open", STEP_TIMEOUT, || async {
+        !open_cards_of_kind(&stack, "stage4_sign_off")
+            .await
+            .is_empty()
+    })
     .await;
 
     let all_stage3: Vec<SessionStart> =
         read_records::<SessionStart>(&stack.agent_state(), "sessions")
             .into_iter()
-            .filter(|s| s.profile == "stage3_ticket")
+            .filter(|s| s.profile == "implement_flow_orchestrator")
             .collect();
     assert_eq!(
         all_stage3.len(),
         1,
-        "session must never be restarted after Tier 2 wake-up or steer"
+        "session must never be restarted after ask_human_decision wake-up or steer"
     );
 
     let sign_off_card = open_cards_of_kind(&stack, "stage4_sign_off")

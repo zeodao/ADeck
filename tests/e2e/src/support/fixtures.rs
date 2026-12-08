@@ -291,6 +291,8 @@ pub fn comparison_report(
                 options: vec!["yes, add crates/delta".to_string(), "no".to_string()],
                 mandatory: true,
                 answer: None,
+                recommended: Some("yes, add crates/delta".to_string()),
+                allow_custom_answer: false,
             },
             OpenQuestion {
                 question_id: "q-marker-naming".to_string(),
@@ -298,8 +300,11 @@ pub fn comparison_report(
                 options: vec!["keep the suffix".to_string(), "rename".to_string()],
                 mandatory: false,
                 answer: None,
+                recommended: None,
+                allow_custom_answer: false,
             },
         ],
+        domain_doc_draft: None,
     }
 }
 

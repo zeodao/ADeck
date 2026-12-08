@@ -48,6 +48,12 @@ pub struct BriefScript {
     pub explore: ExploreScript,
     /// Stage 2.3 behaviour.
     pub compare: CompareScript,
+    /// Stateless `SpecQuery` behaviour.
+    #[serde(default)]
+    pub spec_query: SpecQueryScript,
+    /// Stage 3 `implement_flow_orchestrator` behaviour.
+    #[serde(default)]
+    pub implement_flow: ImplementFlowScript,
     /// Per-ticket Stage 3 behaviour, keyed by ticket id.
     pub tickets: std::collections::BTreeMap<String, TicketScript>,
 }
@@ -67,6 +73,12 @@ pub struct PiScript {
     pub explore: ExploreScript,
     /// Stage 2.3 behaviour (single-brief default).
     pub compare: CompareScript,
+    /// Stateless `SpecQuery` behaviour (single-brief default).
+    #[serde(default)]
+    pub spec_query: SpecQueryScript,
+    /// Stage 3 `implement_flow_orchestrator` behaviour (single-brief default).
+    #[serde(default)]
+    pub implement_flow: ImplementFlowScript,
     /// Per-ticket Stage 3 behaviour, keyed by ticket id (single-brief default).
     pub tickets: std::collections::BTreeMap<String, TicketScript>,
     /// Optional per-brief overrides keyed by `brief_id` (used by concurrent multi-brief scenarios).
@@ -235,6 +247,75 @@ pub enum RepairPhase {
     PhaseA,
     /// The integration branch could not be merged: absorb it with `conflict_writes`.
     PhaseB,
+}
+
+/// What a stateless `SpecQuery` (`--print --no-session --tools read,grep,find,ls`) invocation prints.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SpecQueryScript {
+    /// Markdown answer printed to stdout (may include `<REPO_ROOT>/...` citations).
+    pub answer: String,
+}
+
+/// What an `ask_human_decision` call asks the Commander during `implement_flow_orchestrator`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AskHumanDecisionScript {
+    /// Question presented to the Commander.
+    pub question: String,
+    /// Concrete choices offered.
+    pub options: Vec<String>,
+    /// Recommended option (must be in `options`).
+    pub recommended_option: String,
+    /// Repository context for the decision.
+    pub context: String,
+}
+
+/// One ticket row written to `.pi/matt-implement/<brief_id>/ledger.md`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ImplementFlowTicketScript {
+    /// Ticket identifier.
+    pub ticket_id: String,
+    /// Ticket status (`done`, `running`, `paused`, etc.).
+    pub status: String,
+    /// Optional reviewer status.
+    #[serde(default)]
+    pub review_status: String,
+    /// Optional notes.
+    #[serde(default)]
+    pub notes: String,
+}
+
+/// What a Stage 3 `implement_flow_orchestrator` session does.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ImplementFlowScript {
+    /// Files written and committed on `panel/<brief_id>/integration` during the main run.
+    #[serde(default)]
+    pub writes: Vec<(String, String)>,
+    /// Commit message for `writes`.
+    #[serde(default)]
+    pub commit_message: String,
+    /// Ticket rows written to `.pi/matt-implement/<brief_id>/ledger.md`.
+    #[serde(default)]
+    pub ledger_tickets: Vec<ImplementFlowTicketScript>,
+    /// Optional JSON lines appended to `.pi/matt-implement/<brief_id>/events.jsonl`.
+    #[serde(default)]
+    pub events_lines: Vec<serde_json::Value>,
+    /// Optional L1 `ask_human_decision` call made during the initial run.
+    #[serde(default)]
+    pub ask_human_decision: Option<AskHumanDecisionScript>,
+    /// When `Some(...)`, the first non-resume run writes `ledger.md` with `state: running` and
+    /// `notes.md` with this text, then ends the turn without `state: complete` — triggering
+    /// `ImplementFlowRunner`'s silent-pause fallback `HumanDecisionRequested` and Cold Resume.
+    #[serde(default)]
+    pub silent_pause_notes: Option<String>,
+    /// When true, the initial run waits mid-turn for a `streamingBehavior: "steer"` prompt on stdin.
+    #[serde(default)]
+    pub await_steer_feedback: bool,
+    /// Files written and committed when resumed for `Stage 4 Reject & Rework`.
+    #[serde(default)]
+    pub rework_writes: Vec<(String, String)>,
+    /// Commit message for `rework_writes`.
+    #[serde(default)]
+    pub rework_commit_message: String,
 }
 
 // ---------------------------------------------------------------------------

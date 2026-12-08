@@ -79,6 +79,14 @@ card_options! {
     CARD_OPTION_TIER2_APPROVE => "tier2_approve",
     /// Tier 2: refuse the gated operation.
     CARD_OPTION_TIER2_DENY => "tier2_deny",
+    /// Stage 2->3 pre-flight: commit all dirty files before creating the integration branch.
+    CARD_OPTION_PREFLIGHT_COMMIT_ALL => "commit_all",
+    /// Stage 2->3 pre-flight: stash unrelated dirty files and commit only brief domain docs.
+    CARD_OPTION_PREFLIGHT_STASH_UNRELATED_AND_COMMIT_DOCS => "stash_unrelated_and_commit_docs",
+    /// Stage 2->3 pre-flight: retry pre-flight check after manual cleanup.
+    CARD_OPTION_PREFLIGHT_RETRY_AFTER_MANUAL_CLEANUP => "retry_after_manual_cleanup",
+    /// Stage 4: reject the acceptance bundle and rework on `panel/<brief_id>/integration`.
+    CARD_OPTION_STAGE4_REJECT_AND_REWORK => "stage4_reject_and_rework",
 }
 
 #[cfg(test)]
@@ -114,6 +122,19 @@ mod tests {
                 ("CARD_OPTION_ACCEPT_AND_TAG", "accept_and_tag"),
                 ("CARD_OPTION_TIER2_APPROVE", "tier2_approve"),
                 ("CARD_OPTION_TIER2_DENY", "tier2_deny"),
+                ("CARD_OPTION_PREFLIGHT_COMMIT_ALL", "commit_all"),
+                (
+                    "CARD_OPTION_PREFLIGHT_STASH_UNRELATED_AND_COMMIT_DOCS",
+                    "stash_unrelated_and_commit_docs"
+                ),
+                (
+                    "CARD_OPTION_PREFLIGHT_RETRY_AFTER_MANUAL_CLEANUP",
+                    "retry_after_manual_cleanup"
+                ),
+                (
+                    "CARD_OPTION_STAGE4_REJECT_AND_REWORK",
+                    "stage4_reject_and_rework"
+                ),
             ]
         );
     }
@@ -153,7 +174,7 @@ mod tests {
             ids.push(option.option_id);
         }
 
-        assert_eq!(names.len(), 12, "the Hub routes twelve card options");
+        assert_eq!(names.len(), 16, "the Hub routes sixteen card options");
     }
 
     /// The exported name is the constant's own identifier, so the generated TypeScript cannot drift
@@ -173,6 +194,10 @@ mod tests {
             CARD_OPTION_ACCEPT_AND_TAG,
             CARD_OPTION_TIER2_APPROVE,
             CARD_OPTION_TIER2_DENY,
+            CARD_OPTION_PREFLIGHT_COMMIT_ALL,
+            CARD_OPTION_PREFLIGHT_STASH_UNRELATED_AND_COMMIT_DOCS,
+            CARD_OPTION_PREFLIGHT_RETRY_AFTER_MANUAL_CLEANUP,
+            CARD_OPTION_STAGE4_REJECT_AND_REWORK,
         ]) {
             assert_eq!(option.option_id, constant, "{}", option.name);
         }
@@ -182,7 +207,7 @@ mod tests {
             "the exported identifier is stringified from the constant itself"
         );
         assert_eq!(
-            CARD_OPTION_CONSTANTS[11].name, "CARD_OPTION_TIER2_DENY",
+            CARD_OPTION_CONSTANTS[15].name, "CARD_OPTION_STAGE4_REJECT_AND_REWORK",
             "the list ends where the declaration ends"
         );
     }

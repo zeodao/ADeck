@@ -214,7 +214,7 @@ export function quickBatch(overrides: Partial<QuickBatch> = {}): QuickBatch {
   return {
     batch_group_id: "batch_abc",
     project_id: "project-1",
-    kind: "tier2_approval_gate",
+    kind: "stage3_blocked_question",
     card_ids: ["card-1", "card-2"],
     ...overrides,
   };

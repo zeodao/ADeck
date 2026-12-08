@@ -20,9 +20,9 @@
 构建基于 Rust + Axum + SQLite WAL 的单二进制主控中心 `panel-hub`：
 1. **三域鉴权物理隔离（`auth` & `db`）**：Web 用户采用 Argon2id 密码哈希 + `HttpOnly; Secure; SameSite=Lax` Cookie Session（带 CSRF Token 与登录失败速率限制）；Worker 节点采用仅存储 SHA-256 哈希的独立 `Node Token`（支持面板一键吊销）；对 `solution-mcp` 的出站调用使用独立的 `MCP Bearer Token`。
 2. **企业代理友好的 `25s` Long-Polling 与幂等网关（`worker_gateway`）**：提供持久化 `outbox_commands` 队列，将轮询挂起上限固定为 **`25s`**（新指令入队时通过 `tokio::sync::Notify` 0 延迟唤醒）；对上报事件按 `(worker_id, seq_id)` 严格幂等去重；在 Worker 启动或重连时通过 `POST /api/v1/worker/reconcile` 双向对齐活跃会话与未完成指令。
-3. **四阶段工作流与 DAG 拓扑调度引擎（`workflow_engine` & `mcp_client`）**：
-   * 在 Stage 2 中通过编译期签名级隔离的 `BlindMcpClient` 驱动双盲方案流转（或 `fast_track` 单方案快车道），处理 `FailedDegraded` 降级与 `round + 1` 打回重跑（自动将旧轮次 `AttentionCard` 置为 `Superseded`）；
-   * 在 Stage 3 中，当人工批准 `SpecFrozen` 时自动将 `TicketDAGDraft` 实例化为持久化 `tickets` 图，并在收到上游工票 `TicketSucceeded` 事件后自动计算拓扑入度，将所有前置依赖已全部 `Succeeded` 的下游工票转为 `Ready` 并推入 Worker `outbox_commands`。
+3. **四阶段工作流与会话级 `ImplementFlow` 调度引擎（`workflow_engine`、`ImplementFlowScheduler` & `mcp_client`）**：
+   * 在 Stage 2 中通过编译期签名级隔离的 `BlindMcpClient` 驱动双盲方案流转（或 `fast_track` 单方案快车道），处理 `FailedDegraded` 降级与 `round + 1` 打回重跑（自动将旧轮次 `AttentionCard` 置为 `Superseded`），并支持无状态只读 `SpecQuery`（`POST /api/v1/briefs/{brief_id}/spec-query` → `RunSpecQuery` → `SpecQueryAnswered`）。
+   * 在 Stage 3 中（见 `docs/adr/0014-stage3-delegates-to-implement-flow-session.md`、`docs/adr/0015-stage2-domain-docs-land-locally-before-worktree-branch.md`），当人工批准 `SpecFrozen` 时 `ImplementFlowScheduler` 下发 `PrepareImplementFlowBranch`（若 Worker 上报 `PreFlightDirtyTree` 则创建 `AttentionKind::PreFlightDirtyTree` 卡等待清理策略），随后由 Worker 在 `panel/<brief_id>/integration` 提交 `GLOSSARY.md` / `docs/adr/` 并通过 `DispatchImplementFlow` 启动 `/pi-matt-implement-flow` 会话，实时投影 `ImplementFlowLedgerSnapshot` 并支持 Stage 4 `Reject & Rework`（`CARD_OPTION_STAGE4_REJECT_AND_REWORK` → `ReworkStage4`）。
 4. **Attention Ranker 与 Quick Batch 聚合器（`attention_ranker` & `web_api`）**：按确定性 ROI 公式实时计算每张 `Open` 状态 `AttentionCard` 的 `priority_score`，自动将同构 `Tier 1` 二元/枚举确认卡聚合为 `QuickBatch`，并通过 REST API 与 SSE 增量流实时推送给 `panel-web`。
 
 ---
@@ -42,10 +42,10 @@
 11. As a **Commander**, I want `panel-hub` to transition a brief to `Stage2SubState::FailedDegraded` and create a high-priority `DegradedRecovery` `AttentionCard` if `solution-mcp` fails or times out, allowing me to choose between retrying `McpSolving` or degrading to single-proposal `WorkerComparing`.
 12. As a **Commander**, I want `panel-hub` to validate incoming `ComparisonReport` payloads using `panel-protocol`'s `ComparisonReport::validate()` before transitioning to `WaitDecision` and creating the `Stage2SpecGate` `AttentionCard`.
 13. As a **Commander**, I want rejecting a Stage 2 report (`Reject & Re-Explore` or `Refine MCP Solution`) to increment `active_round` to `round + 1`, transition any open `AttentionCard` from `round` to `Superseded`, and immediately dispatch the new round's command, so that obsolete cards vanish from my Attention Inbox in real time.
-14. As a **Commander**, I want approving a Stage 2 `ComparisonReport` (with any inline `TicketDAGDraft` adjustments and `open_questions` resolutions) to freeze the spec (`SpecFrozen`), transition the project to `WorkflowStage::Implement`, instantiate all tickets in SQLite, and immediately enqueue `DispatchTicket` commands for every root ticket with `depends_on == []`.
-15. As a **Commander**, I want `panel-hub` to automatically re-evaluate downstream ticket readiness whenever a `TicketSucceeded` event arrives: any `Pending` ticket whose `depends_on` tickets are now all `Succeeded` must transition to `Ready` and be dispatched to the Worker immediately.
+14. As a **Commander**, I want approving a Stage 2 `ComparisonReport` (with any inline `TicketDAGDraft` edits, `DomainDocDraft`, and `open_questions` resolutions) to freeze the spec (`SpecFrozen`), transition the project to `WorkflowStage::Implement`, and enqueue `HubCommand::PrepareImplementFlowBranch` (pausing with `AttentionKind::PreFlightDirtyTree` if unrelated dirty files exist, otherwise committing domain docs onto `panel/<brief_id>/integration` and running `DispatchImplementFlow`).
+15. As a **Commander**, I want `POST /api/v1/briefs/{brief_id}/spec-query` to dispatch `HubCommand::RunSpecQuery` and persist/broadcast `SpecQueryAnswered`, and I want `ImplementFlowScheduler` to ingest `ImplementFlowLedgerUpdated`, `ImplementFlowCompleted`, and `HumanDecisionRequested` (opening `Stage3BlockedQuestion` and Cold-Resuming `DispatchImplementFlow` on reply), as well as handle Stage 4 `Reject & Rework` (`ReworkStage4`).
 16. As a **Commander**, I want the Attention Inbox API (`GET /api/v1/attention-inbox`) to rank open `AttentionCard` items by the deterministic ROI priority score formula (factoring in total transitive downstream tickets blocked $N_{\text{downstream}}$, stage weight, estimated decision speed, business priority, and wait time) and group homogeneous `Tier 1` cards under a shared `batch_group_id` for one-click Quick Batch resolution.
-17. As a **Commander**, I want `GET /api/v1/events/stream` (SSE) to push real-time incremental events whenever an `AttentionCard` is created/resolved/superseded, a `Stage2SubState` or `TicketStatus` transitions, or an agent heartbeat arrives, so `panel-web` stays live without polling.
+17. As a **Commander**, I want `GET /api/v1/events/stream` (SSE) to push real-time incremental events whenever an `AttentionCard` is created/resolved/superseded, a `Stage2SubState`, `TicketStatus`, `SpecQueryAnswered`, `ImplementFlowLedgerUpdated`, or `ImplementFlowCompleted` event arrives, or an agent heartbeat arrives, so `panel-web` stays live without polling.
 
 ---
 
@@ -60,7 +60,7 @@
   * Manages per-worker `tokio::sync::Notify` wake channels.
   * `poll`: Queries `outbox_commands WHERE worker_id = ? AND acked_at_ms IS NULL ORDER BY created_at_ms ASC`. If non-empty, marks `dispatched_at_ms` and returns `200 OK`. If empty, waits on `tokio::time::timeout(Duration::from_secs(25), notify.notified())`; returns `200 OK` if woken with commands or `204 No Content` on timeout.
   * `events`: Ingests a `WorkerEventBatch` and defers its effects to a durable ledger (see `docs/adr/0001-ingested-events-are-applied-through-a-durable-ledger.md`, which supersedes the earlier reading of this paragraph). One transaction marks `ack_cmd_ids` as acknowledged, skips any `event.seq_id <= worker.last_ack_seq_id`, writes one `worker_event_log` row per newly applied event, and advances `worker.last_ack_seq_id`; `WebRuntime::apply_pending` then applies those rows in `(worker_id, seq_id)` order, closes each row only after its state-machine effect committed, and broadcasts the SSE frames. An event whose effect fails keeps its row, so it is retried after the next batch, on reconcile and at boot rather than lost.
-  * `reconcile`: Compares `ReconcileSnapshot.active_sessions` with Hub's expected in-flight Stage 2 round or Stage 3 running tickets; returns `ReconcileDirective { abort_session_ids, reenqueue_commands }`.
+  * `reconcile`: Compares `ReconcileSnapshot.active_sessions` with Hub's expected in-flight Stage 2 round or Stage 3 `DispatchImplementFlow` / `ReworkStage4` session; returns `ReconcileDirective { abort_session_ids, reenqueue_commands }`.
 * **`mcp_client` (`BlindMcpClient`)**:
   * Struct physically isolated from `WorkerProposal`:
     ```rust
@@ -73,9 +73,10 @@
     }
     ```
   * Spawns a background polling/await task for `get_solution_status` with configurable retry and timeout budget; transitions the brief to `WorkerComparing` on success or `FailedDegraded` on timeout/error.
-* **`workflow_engine`**:
+* **`workflow_engine` & `ImplementFlowScheduler`**:
   * Enforces all transitions through `panel_protocol::state` guards (`Stage2SubState::can_transition_to`, `TicketStatus::can_transition_to`).
   * Computes transitive downstream blocked count $N_{\text{downstream}}$ for any ticket or Stage 2 gate from the DAG adjacency list.
+  * `ImplementFlowScheduler` (`crates/panel-hub/src/web_api.rs`, replacing per-ticket `TicketScheduler` per ADR-0014): enqueues `PrepareImplementFlowBranch`, `DispatchImplementFlow`, `ReworkStage4`, and `FinalizeAcceptance`; handles `PreFlightDirtyTree` cards, `SpecQueryAnswered` persistence + `spec_query_answered` SSE, `ImplementFlowLedgerUpdated` / `ImplementFlowCompleted` projections, `Stage3BlockedQuestion` Cold Resume (`DispatchImplementFlow { resume: Some(...) }`), and `Stage4Rework` (`Accept -> Implement`).
 * **`attention_ranker` & `web_api`**:
   * Evaluates the deterministic priority score. The shipped form is an **additive weighted sum with a capped wait-age term**:
     $$\text{Score} = W_{\text{block}} \cdot N_{\text{downstream}} + W_{\text{stage}} \cdot \text{stage\_weight} + W_{\text{quick}} \cdot \text{quick\_win\_speed} + W_{\text{biz}} \cdot \text{business\_priority} + \min(W_{\text{age\_max}},\; \alpha \cdot T_{\text{wait\_min}})$$
@@ -88,7 +89,8 @@
 * **`web_sessions`** (`session_id_sha256`, `user_id`, `csrf_token`, `expires_at_ms`, `created_at_ms`)
 * **`workers`** (`worker_id`, `name`, `token_sha256`, `last_seen_at_ms`, `last_ack_seq_id`, `status`, `revoked_at_ms`)
 * **`projects`** (`project_id`, `name`, `worker_id`, `current_stage`, `baseline_facts_json`, `baseline_commit_sha`)
-* **`briefs`** (`brief_id`, `project_id`, `requirement_json`, `fast_track`, `stage2_substate`, `active_round`, `frozen_spec_json`, `acceptance_bundle_json`)
+* **`briefs`** (`brief_id`, `project_id`, `requirement_json`, `fast_track`, `stage2_substate`, `active_round`, `frozen_spec_json`, `acceptance_bundle_json`, `implement_flow_ledger_json`)
+* **`spec_queries`** (`query_id`, `brief_id`, `question`, `answer`, `asked_at_ms`, `answered_at_ms`)
 * **`stage2_rounds`** (`brief_id`, `round`, `head_commit_sha`, `repo_facts_json`, `worker_proposal_json`, `mcp_task_id`, `mcp_proposal_json`, `comparison_report_json`, PRIMARY KEY `(brief_id, round)`)
 * **`tickets`** (`ticket_id`, `brief_id`, `depends_on_json`, `spec_json`, `status`, `retry_count`, `verify_report_json`, `integration_commit_sha`, PRIMARY KEY `(brief_id, ticket_id)`)
 * **`outbox_commands`** (`cmd_id`, `worker_id`, `project_id`, `payload_json`, `created_at_ms`, `dispatched_at_ms`, `acked_at_ms`)
@@ -206,6 +208,8 @@ Deliver the Stage 1 → Stage 2 workflow state machine in `panel-hub`, including
 - [ ] Triggering `Reject & Re-Explore` or `Refine MCP Solution` increments `active_round` to `round + 1`, marks the `round` `AttentionCard` as `Superseded`, and enqueues the corresponding `round + 1` command.
 
 ---
+
+> **ADR-0014 / ADR-0015 更新说明**：原 `M2-T4` 中的逐票 `TicketScheduler`（`DispatchTicket`）已被 `ImplementFlowScheduler`（`PrepareImplementFlowBranch`、`DispatchImplementFlow`、`ReworkStage4`）与 `POST /api/v1/briefs/{brief_id}/spec-query`（`RunSpecQuery` → `SpecQueryAnswered`）取代，详见 `docs/adr/0014-stage3-delegates-to-implement-flow-session.md` 与 `docs/adr/0015-stage2-domain-docs-land-locally-before-worktree-branch.md`。
 
 ### Ticket `M2-T4` (Global `#07`): Stage 3 Ticket DAG Topological Scheduler, Attention Ranker & Web REST/SSE API
 

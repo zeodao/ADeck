@@ -56,24 +56,22 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
 use panel_protocol::{
-    AgentHeartbeatEvent, AttentionResolution, AttentionResolutionKind, HeartbeatAcknowledged,
-    HumanAskAnswer, HumanAskIdentity, HumanAskRequest, HumanDecisionRequestedEvent,
-    IpcValidationErrorResponse, LocalIpcProtocol, LocalIpcRequest, LocalIpcResponse,
-    SanitizedRepoFacts, Stage2CompareAccepted, Stage2CompareSubmitRequest, Stage2ExploreAccepted,
-    Stage2ExploreSubmitRequest, Tier2ApprovalRequestedEvent, Tier2ApprovalTarget,
-    Tier2GateCheckRequest, Tier2GateDecision, UnmanagedHeartbeatRequest, ViolationEntry,
-    ViolationSource, WorkerEvent, WorkerEventEnvelope,
+    AgentHeartbeatEvent, AttentionResolution, AttentionResolutionKind, DomainDocDraft,
+    HeartbeatAcknowledged, HumanAskAnswer, HumanAskIdentity, HumanAskRequest,
+    HumanDecisionRequestedEvent, IpcValidationErrorResponse, LocalIpcProtocol, LocalIpcRequest,
+    LocalIpcResponse, SanitizedRepoFacts, Stage2CompareAccepted, Stage2CompareSubmitRequest,
+    Stage2ExploreAccepted, Stage2ExploreSubmitRequest, Tier2Decision, Tier2GateDecision,
+    UnmanagedHeartbeatRequest, ViolationEntry, ViolationSource, WorkerEvent, WorkerEventEnvelope,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, oneshot};
 
-pub use panel_protocol::Tier2Decision;
-
 pub use panel_protocol::IPC_TOKEN_HEADER;
 
 use crate::hub_link::{HubLinkError, OutboundEventSink};
 use crate::sanitizer::{Sanitizer, SanitizerError};
+use crate::spec_materializer::validate_adr_filename;
 use crate::{now_unix_millis, panel_home_dir};
 
 /// The file name of the IPC token inside `~/.panel`.
@@ -101,9 +99,6 @@ pub const PANEL_DIR_MODE: u32 = 0o700;
 
 /// How long `POST /ipc/v1/human/ask` waits for the Commander before it gives up.
 pub const DEFAULT_HUMAN_ASK_TIMEOUT: Duration = Duration::from_secs(600);
-
-/// How long `POST /ipc/v1/tier2/gate-check` holds the live `tool_call` open for the Commander.
-pub const DEFAULT_TIER2_GATE_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// The largest `SanitizedRepoFacts` payload Stage 2.1 may submit (24 KB, per `GLOSSARY.md` §3).
 pub const MAX_SANITIZED_FACTS_BYTES: usize = 24 * 1024;
@@ -305,483 +300,14 @@ pub fn read_token_file(path: &Path) -> Result<String, LocalIpcError> {
 }
 
 // ---------------------------------------------------------------------------
-// Tier 2 policy
+// Decision inbox: the /ipc/v1/human/ask rendezvous
 // ---------------------------------------------------------------------------
 
-/// The deterministic Tier 2 policy consulted from the bridge's `tool_call` hook.
-///
-/// Both lists are matched against one canonical form per operation (`operation_form`), so the
-/// spelling an agent types cannot sidestep a pattern: git's global flags (`git -C . push`), `rm`'s
-/// reordered or long flags (`rm -Rf /`, `rm --recursive --force /`), and a command hidden inside a
-/// shell wrapper (`sh -c '…'`, `eval '…'`, `python3 -c '…'`, `node -e '…'`) all grade like the plain
-/// spelling.
-///
-/// Every rule is a fixed pattern list, never a model call: the gate has to answer inside the
-/// agent's turn. The one input beyond the request and these lists is the Commander's one-shot
-/// approvals ([`Tier2Approvals`]), and it can only ever turn an `await_human_approval` into an
-/// `allow` once, for the operation that was approved.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Tier2Policy {
-    /// Command substrings that may only run with an explicit Commander approval.
-    pub approval_commands: Vec<String>,
-    /// Command substrings that are never allowed, approval or not.
-    pub forbidden_commands: Vec<String>,
-}
-
-impl Default for Tier2Policy {
-    fn default() -> Self {
-        Self {
-            approval_commands: [
-                "git push",
-                "git reset --hard",
-                "git checkout",
-                "git switch",
-                "git worktree",
-                "git remote",
-                "git config",
-                "git tag -d",
-                ".git/config",
-                "curl ",
-                "wget ",
-                "ssh ",
-                "scp ",
-                "rsync ",
-                "nc ",
-                "ncat ",
-            ]
-            .iter()
-            .map(|pattern| (*pattern).to_string())
-            .collect(),
-            forbidden_commands: ["rm -rf /", "rm -rf ~", "sudo ", "mkfs", "chmod 777 /"]
-                .iter()
-                .map(|pattern| (*pattern).to_string())
-                .collect(),
-        }
-    }
-}
-
-impl Tier2Policy {
-    /// A policy with no rules at all; only the `owned_paths` boundary still applies.
-    pub fn permissive() -> Self {
-        Self {
-            approval_commands: Vec::new(),
-            forbidden_commands: Vec::new(),
-        }
-    }
-
-    /// The verdict for one pre-execution gate check, with the Commander's one-shot approvals applied.
-    ///
-    /// The pattern lists are fixed, so the same request produces the same verdict — except when the
-    /// Commander has already allowed **that exact operation for that ticket**, in which case the grant
-    /// is spent here and the verdict is `allow`. That is what makes an approval executable *after*
-    /// the fact: a gate that timed out (or a Worker that restarted) has already refused the call, so
-    /// the Commander's decision reaches the Worker on the resolution that resumes the ticket and the
-    /// resumed session re-issues the identical command
-    /// (`docs/adr/0009-a-tier2-approval-is-a-one-shot-grant.md`). The primary path does not need this
-    /// ledger at all: `POST /ipc/v1/tier2/gate-check` blocks in place and answers `allow` directly
-    /// (`docs/adr/0013-…`). Every other command, and the same command a second time, still gates.
-    ///
-    /// The forbidden list is consulted first: a grant can only ever be issued for a command that
-    /// needed approval, so a pattern that is never allowed stays blocked even if it appears in the
-    /// same command line as an approved one.
-    pub fn evaluate(
-        &self,
-        request: &Tier2GateCheckRequest,
-        approvals: &Tier2Approvals,
-    ) -> Tier2Verdict {
-        let tool = request.tool_name.trim().to_ascii_lowercase();
-        let target = request.target.trim();
-
-        if SHELL_TOOLS.contains(&tool.as_str()) {
-            // One form for the pattern match, the reason and the grant key. `normalize_command`
-            // drops shell quoting and collapses whitespace; `operation_form` goes one step further
-            // and rewrites the spellings that mean the same operation — `git -C . push`,
-            // `git --no-pager reset --hard`, `git --git-dir=… checkout`, `rm -Rf /`, `rm -fr /`,
-            // `rm --recursive --force /`. Without that normalization a re-typed command sidesteps the
-            // patterns *and* the approval they granted.
-            //
-            // Normalization happens exactly once, here: the grant key is built from the form passed
-            // down, so an escaped character (`\`, `"`) cannot be eaten by a second pass.
-            let command = normalize_command(target);
-            let operation = operation_form(&command);
-            if let Some(pattern) = self
-                .forbidden_commands
-                .iter()
-                .find(|pattern| operation.contains(pattern.as_str()))
-            {
-                return Tier2Verdict::blocked(format!(
-                    "the command matches the forbidden Tier 2 pattern {pattern:?}; it is never allowed"
-                ));
-            }
-            if let Some(pattern) = self
-                .approval_commands
-                .iter()
-                .find(|pattern| operation.contains(pattern.as_str()))
-            {
-                let ticket_id = request.ticket_id.as_deref().unwrap_or(UNBOUND_TICKET);
-                if approvals.consume(request.brief_id.as_deref(), ticket_id, &tool, &operation) {
-                    return Tier2Verdict::allowed(format!(
-                        "the Commander allowed `{command}` once for ticket `{ticket_id}` (Tier 2 pattern {pattern:?}); this gate check spends that approval"
-                    ));
-                }
-                return Tier2Verdict::await_human(format!(
-                    "the command matches the Tier 2 pattern {pattern:?} and needs Commander approval"
-                ));
-            }
-            return Tier2Verdict::allowed("the command matches no Tier 2 pattern");
-        }
-
-        if WRITE_TOOLS.contains(&tool.as_str()) {
-            if request.owned_paths.is_empty() {
-                return Tier2Verdict::blocked(format!(
-                    "{tool} would write {target:?} but the session declared no owned_paths"
-                ));
-            }
-            if !crate::owned_paths::path_is_owned(&request.owned_paths, target) {
-                return Tier2Verdict::blocked(format!(
-                    "{target:?} is outside the ticket's owned_paths ({}); Phase A would reject it",
-                    request.owned_paths.join(", ")
-                ));
-            }
-            return Tier2Verdict::allowed(format!("{target:?} is inside the ticket's owned_paths"));
-        }
-
-        Tier2Verdict::allowed(format!("{tool} is not a write or shell tool"))
-    }
-}
-
-/// One Tier 2 verdict: the decision wire value plus the reason handed back to the agent.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Tier2Verdict {
-    /// What the bridge must do.
-    pub decision: Tier2Decision,
-    /// Why, phrased so the agent can rephrase or stop.
-    pub reason: String,
-}
-
-impl Tier2Verdict {
-    fn allowed(reason: impl Into<String>) -> Self {
-        Self {
-            decision: Tier2Decision::Allow,
-            reason: reason.into(),
-        }
-    }
-
-    fn blocked(reason: impl Into<String>) -> Self {
-        Self {
-            decision: Tier2Decision::Block,
-            reason: reason.into(),
-        }
-    }
-
-    fn await_human(reason: impl Into<String>) -> Self {
-        Self {
-            decision: Tier2Decision::AwaitHumanApproval,
-            reason: reason.into(),
-        }
-    }
-
-    /// True when the Commander must be asked before the operation may run.
-    pub fn needs_approval(&self) -> bool {
-        self.decision == Tier2Decision::AwaitHumanApproval
-    }
-}
-
-/// The Commander's one-shot Tier 2 approvals, keyed by
-/// `(brief_id, ticket_id, tool_name, normalized command)`.
-///
-/// This ledger is the **fallback**, not the primary path. A gate that blocks in place answers from the
-/// Commander's `DecisionReply` directly (`docs/adr/0013-…`), so a grant only has to be spent when that
-/// wait expired or the Worker restarted before an answer arrived: the approval then travels on the
-/// resolution the Hub resumes the ticket with
-/// ([`panel_protocol::domain::AttentionResolution::tier2_approval`],
-/// `docs/adr/0009-a-tier2-approval-is-a-one-shot-grant.md`). Holding the grants beside the loopback
-/// surface the gate is consulted through is what makes that late approval executable: the resumed
-/// session re-issues the identical command, this ledger answers it `allow` once, and any other
-/// command — or the same command a second time — still gates. It is a `Mutex` over a `BTreeMap` because a directive
-/// and a gate check are two tasks racing for one ticket, and a grant must never be spendable twice.
-#[derive(Debug, Default)]
-pub struct Tier2Approvals {
-    grants: Mutex<std::collections::BTreeMap<(String, String, String, String), ()>>,
-}
-
-impl Tier2Approvals {
-    /// Records `target` as approved once, replacing an unspent grant of the same operation.
-    ///
-    /// Returns `true` when this is a new grant, so a caller can tell a first approval from a duplicate
-    /// directive without reading the ledger's size.
-    pub fn grant(&self, target: &Tier2ApprovalTarget) -> bool {
-        let operation = operation_form(&normalize_command(&target.target));
-        self.lock()
-            .insert(
-                tier2_grant_key(
-                    target.brief_id.as_deref(),
-                    &target.ticket_id,
-                    &target.tool_name,
-                    &operation,
-                ),
-                (),
-            )
-            .is_none()
-    }
-
-    /// Spends the grant for one gate check, if the Commander issued one for exactly this operation.
-    ///
-    /// `operation` is already in [`operation_form`]: normalizing twice here was the bug that made an
-    /// approved command unfindable when it carried an escaped character, because the second pass ate
-    /// the backslash the first pass had preserved.
-    fn consume(
-        &self,
-        brief_id: Option<&str>,
-        ticket_id: &str,
-        tool_name: &str,
-        operation: &str,
-    ) -> bool {
-        self.lock()
-            .remove(&tier2_grant_key(brief_id, ticket_id, tool_name, operation))
-            .is_some()
-    }
-
-    /// How many approvals are outstanding; the daemon's diagnostics and the gate's tests read it.
-    pub fn pending(&self) -> usize {
-        self.lock().len()
-    }
-
-    fn lock(
-        &self,
-    ) -> std::sync::MutexGuard<'_, std::collections::BTreeMap<(String, String, String, String), ()>>
-    {
-        self.grants
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-}
-
-/// The identity a Tier 2 approval is spent against: its brief, its ticket, and the operation.
-///
-/// The operation is the tool name (lower-cased) plus the command in [`operation_form`] — the same form
-/// the policy matches patterns against, so an approval cannot be granted for one spelling of a
-/// command and spent on another. `brief_id` scopes the grant to one requirement: two concurrent briefs
-/// that happen to declare the same `ticket_id` must never share an approval
-/// (`docs/adr/0011-…`, `docs/adr/0013-…`).
-fn tier2_grant_key(
-    brief_id: Option<&str>,
-    ticket_id: &str,
-    tool_name: &str,
-    operation: &str,
-) -> (String, String, String, String) {
-    (
-        brief_id.unwrap_or_default().to_string(),
-        ticket_id.to_string(),
-        tool_name.trim().to_ascii_lowercase(),
-        operation.to_string(),
-    )
-}
-
-/// A command line in the form the Tier 2 gate compares patterns against and keys grants by.
-///
-/// A command line is re-typed by an agent and reaches the gate as typed, so one operation has many
-/// spellings: `git push`, `git   push`, `git\tpush`, `git\ push` and `git "push"` are all the same
-/// push. The gate therefore drops shell quoting — quote characters and backslashes, keeping a
-/// backslash-escaped space as a space — and collapses every whitespace run to one space, so the
-/// pattern match, the reason and the grant key all see one form.
-///
-/// Dropping quoting can only make the match *less* precise (a quoted `'rm -rf /'` inside an `echo`
-/// is gated too), which is the fail-closed direction: over-asking the Commander, never under-asking.
-///
-/// `packages/pi-panel-bridge/src/tool-call-guard.ts::normalizeCommand` is this same function, and
-/// its test asserts the same fixture table. The bridge decides only *whether to ask* and the Worker
-/// decides the answer, so the two must agree on what counts as the same command — otherwise the
-/// bridge gates a spelling the Worker grades `allow` and no card is ever opened.
-fn normalize_command(target: &str) -> String {
-    let mut unquoted = String::with_capacity(target.len());
-    let mut escaped = false;
-    for ch in target.chars() {
-        if escaped {
-            unquoted.push(ch);
-            escaped = false;
-            continue;
-        }
-        match ch {
-            '\\' => escaped = true,
-            '"' | '\'' => {}
-            ch => unquoted.push(ch),
-        }
-    }
-    unquoted.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-/// `git` global options that sit between `git` and the subcommand without changing the operation.
-const GIT_GLOBAL_FLAGS: &[&str] = &[
-    "-p",
-    "--paginate",
-    "--no-pager",
-    "--bare",
-    "--no-replace-objects",
-    "--literal-pathspecs",
-    "--no-optional-locks",
-    "--no-advice",
-];
-
-/// `git` global options that consume the following token as their value.
-const GIT_GLOBAL_VALUE_FLAGS: &[&str] = &[
-    "-C",
-    "-c",
-    "--git-dir",
-    "--work-tree",
-    "--namespace",
-    "--exec-path",
-    "--config-env",
-    "--super-prefix",
-];
-
-/// `git` global options whose value may be **attached** to the flag instead of separate.
-///
-/// git accepts `-C<path>` and `-c<name>=<value>` exactly like `-C <path>` and `-c name=value`, so
-/// `git -C. push` and `git -cuser.name=x push` are the same operation as `git push`. Leaving the
-/// attached spelling in the operation form would make both bypass the approval patterns.
-const GIT_ATTACHED_VALUE_FLAGS: &[&str] = &["-C", "-c"];
-
-/// The operation a normalized command line really performs, for pattern matching and grant keys.
-///
-/// [`normalize_command`] already collapses one operation's whitespace and quoting variants. This adds
-/// the *flag* variants, which are the ones an agent reaches for when a plain spelling is refused:
-///
-/// * `git -C . push`, `git -C. push`, `git -cuser.name=x push`, `git --no-pager reset --hard`,
-///   `git --git-dir=… checkout`: git's global flags sit between `git` and the subcommand, so the
-///   pattern `git push` never appeared in the command;
-/// * `rm -Rf /`, `rm -fr /`, `rm -r -f /`, `rm --recursive --force /`: one flag set has many
-///   spellings, so a recursive-and-force `rm` is rewritten to `rm -rf …`;
-/// * `sh -c '…'`, `bash -c '…'`, `eval '…'`, `python3 -c '…'`, `node -e '…'`: once quoting is
-///   dropped the inner command is part of the same line, so the patterns grade it too.
-fn operation_form(command: &str) -> String {
-    let tokens: Vec<&str> = command
-        .split(' ')
-        .filter(|token| !token.is_empty())
-        .collect();
-    let mut out: Vec<String> = Vec::new();
-    let mut index = 0usize;
-    while index < tokens.len() {
-        let token = tokens[index];
-        let bare = command_word(token);
-        if bare == "git" {
-            out.push("git".to_string());
-            index += 1;
-            while index < tokens.len() {
-                let option = tokens[index];
-                if GIT_GLOBAL_VALUE_FLAGS.contains(&option) {
-                    index += 2;
-                    continue;
-                }
-                // `--git-dir=/x` (inline long form) and `-C/x`, `-cuser.name=x` (attached short
-                // form) are the same global option with the value glued on.
-                let inline_value = GIT_GLOBAL_VALUE_FLAGS
-                    .iter()
-                    .any(|flag| option.starts_with(&format!("{flag}=")));
-                let attached_value = GIT_ATTACHED_VALUE_FLAGS
-                    .iter()
-                    .any(|flag| option.len() > flag.len() && option.starts_with(flag));
-                if GIT_GLOBAL_FLAGS.contains(&option) || inline_value || attached_value {
-                    index += 1;
-                    continue;
-                }
-                break;
-            }
-            continue;
-        }
-        if bare == "rm" {
-            let (recursive, force, next) = scan_rm_flags(&tokens, index + 1);
-            out.push("rm".to_string());
-            if recursive && force {
-                out.push("-rf".to_string());
-            } else {
-                out.extend(
-                    tokens[index + 1..next]
-                        .iter()
-                        .map(|flag| (*flag).to_string()),
-                );
-            }
-            index = next;
-            continue;
-        }
-        out.push(token.to_string());
-        index += 1;
-    }
-    out.join(" ")
-}
-
-/// The command word inside one token: the last path segment, with the shell punctuation that wraps a
-/// nested command stripped off.
-///
-/// A wrapper hands an interpreter a string (`os.system("rm -fr /")`), so after quoting is dropped the
-/// command word sits inside the token — `os.system(rm`. Reading it out of the token is what lets the
-/// nested command be graded exactly like a top-level one.
-fn command_word(token: &str) -> &str {
-    let innermost = token
-        .rsplit(['(', ')', ';', '&', '|', '`', '"', '\''])
-        .find(|segment| !segment.is_empty())
-        .unwrap_or(token);
-    innermost
-        .rsplit('/')
-        .next()
-        .unwrap_or(innermost)
-        .trim_matches(|c: char| matches!(c, '[' | ']' | '{' | '}' | ',' | ':'))
-}
-
-/// Reads the flag tokens of one `rm` invocation, reporting whether it is recursive and forced.
-///
-/// Returns `(recursive, force, index_after_flags)`. Long forms (`--recursive`, `--force`,
-/// `--recursive=true`) and short clusters (`-rf`, `-fr`, `-Rf`, `-r -f`) are both understood.
-fn scan_rm_flags(tokens: &[&str], start: usize) -> (bool, bool, usize) {
-    let mut recursive = false;
-    let mut force = false;
-    let mut index = start;
-    while index < tokens.len() {
-        let token = tokens[index];
-        if !token.starts_with('-') || token == "-" || token == "--" {
-            break;
-        }
-        if let Some(long) = token.strip_prefix("--") {
-            let name = long.split('=').next().unwrap_or(long);
-            match name {
-                "recursive" => recursive = true,
-                "force" => force = true,
-                _ => {}
-            }
-        } else {
-            for flag in token.chars().skip(1) {
-                match flag {
-                    'r' | 'R' => recursive = true,
-                    'f' => force = true,
-                    _ => {}
-                }
-            }
-        }
-        index += 1;
-    }
-    (recursive, force, index)
-}
-
-// ---------------------------------------------------------------------------
-// Decisions
-// ---------------------------------------------------------------------------
-
-/// The rendezvous between waiting `/ipc/v1/human/ask` requests and the Commander's
-/// `DecisionReply`.
-///
-/// Waiters are keyed by an ask id, not by session, so a second ask from one session cannot
-/// silently replace the first waiter. The ask id travels to the Hub on the card
-/// ([`HumanAskIdentity`]) and comes back on the `AttentionResolution`, which is what makes an
-/// answer deliverable: the Hub's own `card_id` is generated there and the Worker has never seen it.
-///
-/// A resolution that names only its session (a Tier 2 gate has no registered ask) goes to that
-/// session's oldest open ask, which keeps the FIFO behaviour for the gates that cannot identify
-/// themselves precisely. Ask ids are zero-padded, so `BTreeMap` order *is* registration order.
+/// Correlates `/ipc/v1/human/ask` requests with incoming `HubCommand::DecisionReply` answers.
 #[derive(Debug)]
 struct DecisionInbox {
     pending: Mutex<DecisionPending>,
     ask_events: broadcast::Sender<String>,
-    gate_events: broadcast::Sender<String>,
 }
 
 #[derive(Debug, Default)]
@@ -790,22 +316,8 @@ struct DecisionPending {
     waiters: std::collections::BTreeMap<String, Waiter>,
 }
 
-/// Which request a registered waiter belongs to.
-///
-/// The kind is a field, not a spelling of the id: the session-scoped fallback in
-/// [`DecisionInbox::resolve`] must be able to skip every Tier 2 gate, and an id prefix would make that
-/// rule depend on string formatting.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WaiterKind {
-    /// `POST /ipc/v1/human/ask`.
-    Ask,
-    /// `POST /ipc/v1/tier2/gate-check`, holding a live `tool_call` open.
-    Gate,
-}
-
 #[derive(Debug)]
 struct Waiter {
-    kind: WaiterKind,
     session_id: String,
     sender: oneshot::Sender<AttentionResolution>,
 }
@@ -815,71 +327,30 @@ impl Default for DecisionInbox {
         Self {
             pending: Mutex::new(DecisionPending::default()),
             ask_events: broadcast::channel(HUMAN_ASK_CHANNEL_CAPACITY).0,
-            gate_events: broadcast::channel(HUMAN_ASK_CHANNEL_CAPACITY).0,
         }
     }
 }
 
 impl DecisionInbox {
     fn register(&self, session_id: &str) -> (String, oneshot::Receiver<AttentionResolution>) {
-        self.register_with(WaiterKind::Ask, session_id, |inbox, id| {
-            let _ = inbox.ask_events.send(id.to_string());
-        })
-    }
-
-    /// Registers one Tier 2 gate waiter, returning its process-unique `gate_id`.
-    ///
-    /// The gate id travels on [`Tier2ApprovalRequestedEvent::gate_id`], the Hub puts it on the card as
-    /// `answer_to.ask_id`, and the Commander's `DecisionReply` comes back addressed to it — which is
-    /// what lets this exactly-one request be woken out of many (`docs/adr/0013-…`).
-    fn register_gate(&self, session_id: &str) -> (String, oneshot::Receiver<AttentionResolution>) {
-        self.register_with(WaiterKind::Gate, session_id, |inbox, id| {
-            let _ = inbox.gate_events.send(id.to_string());
-        })
-    }
-
-    fn register_with(
-        &self,
-        kind: WaiterKind,
-        session_id: &str,
-        announce: impl FnOnce(&Self, &str),
-    ) -> (String, oneshot::Receiver<AttentionResolution>) {
         let (sender, receiver) = oneshot::channel();
         let ask_id = {
             let mut pending = self.lock();
             pending.next_ask_id += 1;
-            let prefix = match kind {
-                WaiterKind::Ask => "ask",
-                WaiterKind::Gate => "gate",
-            };
-            let ask_id = format!("{prefix}-{:06}", pending.next_ask_id);
+            let ask_id = format!("ask-{:06}", pending.next_ask_id);
             pending.waiters.insert(
                 ask_id.clone(),
                 Waiter {
-                    kind,
                     session_id: session_id.to_string(),
                     sender,
                 },
             );
             ask_id
         };
-        // Announced outside the lock: a receiver must never be able to re-enter this type.
-        announce(self, &ask_id);
+        let _ = self.ask_events.send(ask_id.clone());
         (ask_id, receiver)
     }
 
-    /// Delivers `resolution` to the ask `identity` names.
-    ///
-    /// An exact `ask_id` wins: that is the waiter the card was addressed to, and it is the only
-    /// delivery rule a Tier 2 gate accepts — its `gate_id` is what tells several gates of one session
-    /// apart (`docs/adr/0013-…`).
-    ///
-    /// Without an `ask_id` the resolution goes to the session's oldest open **ask**, never to a gate:
-    /// a legacy `/ipc/v1/human/ask` card may arrive without one
-    /// (`docs/adr/0006-decisions-are-delivered-by-the-ask-identity.md`), while a gate that cannot name
-    /// itself has no safe receiver — answering it from a session-scoped resolution would run a gated
-    /// command the Commander never saw. A resolution with no identity at all matches nothing, because
-    /// guessing would deliver one Commander's answer to another agent's question.
     fn resolve(
         &self,
         identity: Option<&HumanAskIdentity>,
@@ -891,21 +362,15 @@ impl DecisionInbox {
         let waiter = {
             let mut pending = self.lock();
             let ask_id = match &identity.ask_id {
-                // Both halves must agree: an ask id is process-unique, so a mismatched session means
-                // the card and this inbox are talking about different asks.
                 Some(ask_id) => pending
                     .waiters
                     .get(ask_id)
                     .is_some_and(|waiter| waiter.session_id == identity.session_id)
                     .then(|| ask_id.clone()),
-                // The session-scoped fallback is ask-only: a gate that cannot name itself must not be
-                // answered from a card that never saw it (`docs/adr/0013-…`).
                 None => pending
                     .waiters
                     .iter()
-                    .find(|(_, waiter)| {
-                        waiter.kind == WaiterKind::Ask && waiter.session_id == identity.session_id
-                    })
+                    .find(|(_, waiter)| waiter.session_id == identity.session_id)
                     .map(|(ask_id, _)| ask_id.clone()),
             };
             ask_id.and_then(|ask_id| pending.waiters.remove(&ask_id))
@@ -920,30 +385,12 @@ impl DecisionInbox {
         self.lock().waiters.remove(ask_id);
     }
 
-    /// How many `/ipc/v1/human/ask` requests are waiting (Tier 2 gates are counted separately).
     fn waiting_asks(&self) -> usize {
-        self.waiting(WaiterKind::Ask)
-    }
-
-    /// How many `/ipc/v1/tier2/gate-check` requests are holding a `tool_call` open.
-    fn waiting_gates(&self) -> usize {
-        self.waiting(WaiterKind::Gate)
-    }
-
-    fn waiting(&self, kind: WaiterKind) -> usize {
-        self.lock()
-            .waiters
-            .values()
-            .filter(|waiter| waiter.kind == kind)
-            .count()
+        self.lock().waiters.len()
     }
 
     fn subscribe(&self) -> broadcast::Receiver<String> {
         self.ask_events.subscribe()
-    }
-
-    fn subscribe_gates(&self) -> broadcast::Receiver<String> {
-        self.gate_events.subscribe()
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, DecisionPending> {
@@ -1028,7 +475,12 @@ impl HeartbeatLedger {
 #[derive(Debug, Clone, PartialEq)]
 pub enum AcceptedStage2Artifact {
     /// Stage 2.1 exploration output.
-    Explore(Arc<Stage2ExploreAccepted>),
+    Explore {
+        /// The scrubbed response returned to the submitting session.
+        accepted: Arc<Stage2ExploreAccepted>,
+        /// Optional scrubbed `/grill-with-docs` domain doc updates forwarded to the event.
+        domain_doc_draft: Option<DomainDocDraft>,
+    },
     /// Stage 2.3 comparison output.
     Compare(Arc<Stage2CompareAccepted>),
 }
@@ -1048,16 +500,12 @@ pub struct LocalIpcConfig {
     pub addr_path: PathBuf,
     /// The outbound sanitizer applied to every submitted artifact.
     pub sanitizer: Sanitizer,
-    /// The Tier 2 command and boundary policy.
-    pub tier2_policy: Tier2Policy,
     /// How long `/ipc/v1/human/ask` waits for the Commander.
     pub human_ask_timeout: Duration,
-    /// How long `/ipc/v1/tier2/gate-check` holds a gated `tool_call` open for the Commander.
-    pub tier2_gate_timeout: Duration,
 }
 
 impl LocalIpcConfig {
-    /// A config on `127.0.0.1:0` with the default Tier 2 policy.
+    /// A config on `127.0.0.1:0`.
     pub fn new(
         token_path: impl Into<PathBuf>,
         repo_root: impl Into<PathBuf>,
@@ -1074,9 +522,7 @@ impl LocalIpcConfig {
             token_path,
             addr_path,
             sanitizer: Sanitizer::new(crate::sanitizer::SanitizerConfig::new(repo_root, home_dir)),
-            tier2_policy: Tier2Policy::default(),
             human_ask_timeout: DEFAULT_HUMAN_ASK_TIMEOUT,
-            tier2_gate_timeout: DEFAULT_TIER2_GATE_TIMEOUT,
         }
     }
 
@@ -1106,9 +552,6 @@ impl LocalIpcConfig {
     }
 
     /// Replaces the sanitizer every submitted artifact is scrubbed and validated with.
-    ///
-    /// The daemon passes the *same* instance `hub_link` and `verify_loop` use, so the process has one
-    /// `<REPO_ROOT>`/`<HOME>` policy rather than one per module.
     pub fn with_sanitizer(mut self, sanitizer: Sanitizer) -> Self {
         self.sanitizer = sanitizer;
         self
@@ -1120,21 +563,9 @@ impl LocalIpcConfig {
         self
     }
 
-    /// Overrides the Tier 2 policy.
-    pub fn with_tier2_policy(mut self, tier2_policy: Tier2Policy) -> Self {
-        self.tier2_policy = tier2_policy;
-        self
-    }
-
     /// Overrides where the discovered base URL is written.
     pub fn with_addr_path(mut self, addr_path: impl Into<PathBuf>) -> Self {
         self.addr_path = addr_path.into();
-        self
-    }
-
-    /// Overrides how long a Tier 2 gate holds the `tool_call` open (a short window in tests).
-    pub fn with_tier2_gate_timeout(mut self, tier2_gate_timeout: Duration) -> Self {
-        self.tier2_gate_timeout = tier2_gate_timeout;
         self
     }
 }
@@ -1148,14 +579,12 @@ impl LocalIpcConfig {
 struct IpcState {
     token: Arc<String>,
     sanitizer: Sanitizer,
-    policy: Tier2Policy,
-    approvals: Arc<Tier2Approvals>,
     outbound: Arc<dyn OutboundEventSink>,
     decisions: Arc<DecisionInbox>,
     accepted: broadcast::Sender<AcceptedStage2Artifact>,
     heartbeats: Arc<Mutex<HeartbeatLedger>>,
+    session_briefs: Arc<Mutex<HashMap<String, String>>>,
     human_ask_timeout: Duration,
-    tier2_gate_timeout: Duration,
 }
 
 /// A running IPC server: its address, its token, and its shutdown handle.
@@ -1165,8 +594,8 @@ pub struct RunningLocalIpc {
     token_path: PathBuf,
     addr_path: PathBuf,
     decisions: Arc<DecisionInbox>,
-    approvals: Arc<Tier2Approvals>,
     heartbeats: Arc<Mutex<HeartbeatLedger>>,
+    session_briefs: Arc<Mutex<HashMap<String, String>>>,
     accepted: broadcast::Sender<AcceptedStage2Artifact>,
     shutdown: Option<oneshot::Sender<()>>,
     join: tokio::task::JoinHandle<()>,
@@ -1221,29 +650,30 @@ impl RunningLocalIpc {
         self.decisions.resolve(identity.as_ref(), resolution)
     }
 
-    /// Records the Commander's approval of one Tier 2 operation, so the **next** identical gate check
-    /// for that ticket is allowed and any other command keeps gating.
-    ///
-    /// The resolution that carries it names the operation only when the Commander allowed it, so a
-    /// refusal grants nothing (`docs/adr/0009-a-tier2-approval-is-a-one-shot-grant.md`). Returns
-    /// whether an unspent approval of the same operation already existed.
-    pub fn approve_tier2_command(&self, target: &Tier2ApprovalTarget) -> bool {
-        self.approvals.grant(target)
+    /// Registers a managed session's `brief_id` so `/ipc/v1/human/ask` stamps it on
+    /// `HumanDecisionRequestedEvent` even when `ticket_id` is absent (`implement_flow_orchestrator`).
+    pub fn register_session_brief(
+        &self,
+        session_id: impl Into<String>,
+        brief_id: impl Into<String>,
+    ) {
+        self.session_briefs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(session_id.into(), brief_id.into());
     }
 
-    /// How many Tier 2 approvals the Commander has given and the gate has not spent yet.
-    pub fn pending_tier2_approvals(&self) -> usize {
-        self.approvals.pending()
+    /// Removes a session's `brief_id` registration when the session ends.
+    pub fn unregister_session_brief(&self, session_id: &str) {
+        self.session_briefs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(session_id);
     }
 
     /// How many `/ipc/v1/human/ask` requests are currently waiting for a Commander.
     pub fn pending_human_asks(&self) -> usize {
         self.decisions.waiting_asks()
-    }
-
-    /// How many `/ipc/v1/tier2/gate-check` requests are currently holding a `tool_call` open.
-    pub fn pending_tier2_gates(&self) -> usize {
-        self.decisions.waiting_gates()
     }
 
     /// How many unmanaged sessions the heartbeat ledger currently tracks.
@@ -1263,15 +693,6 @@ impl RunningLocalIpc {
     /// deterministically instead of polling `pending_human_asks`.
     pub fn subscribe_human_asks(&self) -> broadcast::Receiver<String> {
         self.decisions.subscribe()
-    }
-
-    /// Subscribes to the ids of newly registered Tier 2 gate waiters.
-    ///
-    /// The daemon logs them; a test uses it to answer a blocking gate deterministically instead of
-    /// polling (the `gate_id` is also on the `Tier2ApprovalRequested` event, but the request is
-    /// already blocked by the time a test could read the sink).
-    pub fn subscribe_tier2_gates(&self) -> broadcast::Receiver<String> {
-        self.decisions.subscribe_gates()
     }
 
     /// Subscribes to the accepted Stage 2 artifacts, for `explore_compare_runner`.
@@ -1326,19 +747,17 @@ impl LocalIpcServer {
 
         let (accepted_tx, _) = broadcast::channel(ACCEPTED_ARTIFACT_CHANNEL_CAPACITY);
         let decisions = Arc::new(DecisionInbox::default());
-        let approvals = Arc::new(Tier2Approvals::default());
         let heartbeats = Arc::new(Mutex::new(HeartbeatLedger::default()));
+        let session_briefs = Arc::new(Mutex::new(HashMap::new()));
         let state = IpcState {
             token: Arc::new(token.clone()),
             sanitizer: config.sanitizer,
-            policy: config.tier2_policy,
-            approvals: Arc::clone(&approvals),
             outbound,
             decisions: Arc::clone(&decisions),
             accepted: accepted_tx.clone(),
             heartbeats: Arc::clone(&heartbeats),
+            session_briefs: Arc::clone(&session_briefs),
             human_ask_timeout: config.human_ask_timeout,
-            tier2_gate_timeout: config.tier2_gate_timeout,
         };
 
         let router = ipc_router(state);
@@ -1357,8 +776,8 @@ impl LocalIpcServer {
             token_path: config.token_path,
             addr_path: config.addr_path,
             decisions,
-            approvals,
             heartbeats,
+            session_briefs,
             accepted: accepted_tx,
             shutdown: Some(shutdown_tx),
             join,
@@ -1472,7 +891,12 @@ async fn handle_ipc(
     match request {
         LocalIpcRequest::Stage2SubmitExplore(request) => handle_explore(state, request).await,
         LocalIpcRequest::Stage2SubmitCompare(request) => handle_compare(state, request).await,
-        LocalIpcRequest::Tier2GateCheck(request) => handle_gate_check(state, request).await,
+        LocalIpcRequest::Tier2GateCheck(_) => {
+            ipc_response(LocalIpcResponse::Tier2GateResolved(Tier2GateDecision {
+                decision: Tier2Decision::Block,
+                reason: "Tier 2 gate check retired in ADR-0014".to_string(),
+            }))
+        }
         LocalIpcRequest::HumanAsk(request) => handle_human_ask(state, request).await,
         LocalIpcRequest::UnmanagedHeartbeat(request) => handle_heartbeat(state, request).await,
     }
@@ -1492,15 +916,22 @@ struct RequestSchemaValidators {
 fn schema_validators() -> &'static RequestSchemaValidators {
     static VALIDATORS: std::sync::OnceLock<RequestSchemaValidators> = std::sync::OnceLock::new();
     VALIDATORS.get_or_init(|| {
-        let mut root_schema: serde_json::Value = serde_json::from_str(LOCAL_IPC_REQUEST_SCHEMA_JSON)
-            .expect("committed LocalIpcRequest.schema.json is valid JSON");
+        let mut root_schema: serde_json::Value =
+            serde_json::from_str(LOCAL_IPC_REQUEST_SCHEMA_JSON)
+                .expect("committed LocalIpcRequest.schema.json is valid JSON");
         let root = jsonschema::validator_for(&root_schema)
             .expect("committed LocalIpcRequest.schema.json compiles");
 
         let mut by_kind = HashMap::new();
         let kind_defs = [
-            ("stage2_submit_explore", "#/$defs/Stage2ExploreSubmitRequest"),
-            ("stage2_submit_compare", "#/$defs/Stage2CompareSubmitRequest"),
+            (
+                "stage2_submit_explore",
+                "#/$defs/Stage2ExploreSubmitRequest",
+            ),
+            (
+                "stage2_submit_compare",
+                "#/$defs/Stage2CompareSubmitRequest",
+            ),
             ("tier2_gate_check", "#/$defs/Tier2GateCheckRequest"),
             ("human_ask", "#/$defs/HumanAskRequest"),
             ("unmanaged_heartbeat", "#/$defs/UnmanagedHeartbeatRequest"),
@@ -1748,6 +1179,11 @@ async fn handle_explore(state: IpcState, request: Stage2ExploreSubmitRequest) ->
     let mut proposal = request.worker_proposal.clone();
     let mut grill_questions = request.grill_questions.clone();
     let mut exposed_files = request.exposed_files.clone();
+    let mut domain_doc_draft = request.domain_doc_draft.clone();
+    violations.extend(validate_domain_doc_draft(
+        "domain_doc_draft",
+        domain_doc_draft.as_ref(),
+    ));
     violations.extend(scrub_artifact(
         &state.sanitizer,
         "repo_facts",
@@ -1768,6 +1204,11 @@ async fn handle_explore(state: IpcState, request: Stage2ExploreSubmitRequest) ->
         "exposed_files",
         &mut exposed_files,
     ));
+    violations.extend(scrub_artifact(
+        &state.sanitizer,
+        "domain_doc_draft",
+        &mut domain_doc_draft,
+    ));
     violations.extend(facts_size_violation(&repo_facts));
 
     if !violations.is_empty() {
@@ -1783,7 +1224,10 @@ async fn handle_explore(state: IpcState, request: Stage2ExploreSubmitRequest) ->
     };
     if let Err(response) = publish_accepted(
         &state,
-        AcceptedStage2Artifact::Explore(Arc::new(accepted.clone())),
+        AcceptedStage2Artifact::Explore {
+            accepted: Arc::new(accepted.clone()),
+            domain_doc_draft,
+        },
     ) {
         return *response;
     }
@@ -1826,6 +1270,50 @@ fn validate_explore_envelope(request: &Stage2ExploreSubmitRequest) -> Vec<Violat
     violations
 }
 
+fn validate_domain_doc_draft(prefix: &str, draft: Option<&DomainDocDraft>) -> Vec<ViolationEntry> {
+    let Some(draft) = draft else {
+        return Vec::new();
+    };
+    let mut violations = Vec::new();
+    for (idx, entry) in draft.glossary_updates.iter().enumerate() {
+        if entry.term.trim().is_empty() {
+            violations.push(schema_violation(
+                format!("{prefix}.glossary_updates[{idx}].term"),
+                "stage2.empty_glossary_term",
+                "glossary entry term must not be blank",
+                "provide the canonical domain term for GLOSSARY.md",
+            ));
+        }
+        if entry.definition.trim().is_empty() {
+            violations.push(schema_violation(
+                format!("{prefix}.glossary_updates[{idx}].definition"),
+                "stage2.empty_glossary_definition",
+                "glossary entry definition must not be blank",
+                "provide a concise definition for the glossary term",
+            ));
+        }
+    }
+    for (idx, adr) in draft.adr_drafts.iter().enumerate() {
+        if let Err(err) = validate_adr_filename(&adr.filename) {
+            violations.push(schema_violation(
+                format!("{prefix}.adr_drafts[{idx}].filename"),
+                "stage2.invalid_adr_filename",
+                err.to_string(),
+                "use a safe filename like 0016-short-slug.md with no slashes or '..'",
+            ));
+        }
+        if adr.title.trim().is_empty() {
+            violations.push(schema_violation(
+                format!("{prefix}.adr_drafts[{idx}].title"),
+                "stage2.empty_adr_title",
+                "ADR draft title must not be blank",
+                "provide a human-facing ADR title",
+            ));
+        }
+    }
+    violations
+}
+
 fn facts_size_violation(facts: &SanitizedRepoFacts) -> Vec<ViolationEntry> {
     let size = serde_json::to_string(facts)
         .map(|json| json.len())
@@ -1859,6 +1347,10 @@ async fn handle_compare(state: IpcState, request: Stage2CompareSubmitRequest) ->
     if let Err(error) = report.validate() {
         violations.push(ViolationEntry::from_report_error(&error));
     }
+    violations.extend(validate_domain_doc_draft(
+        "domain_doc_draft",
+        report.domain_doc_draft.as_ref(),
+    ));
     violations.extend(scrub_artifact(&state.sanitizer, "", &mut report));
 
     if !violations.is_empty() {
@@ -1881,152 +1373,6 @@ async fn handle_compare(state: IpcState, request: Stage2CompareSubmitRequest) ->
 // ---------------------------------------------------------------------------
 // Tier 2 gate check
 // ---------------------------------------------------------------------------
-
-async fn handle_gate_check(state: IpcState, request: Tier2GateCheckRequest) -> Response {
-    let violations = require_text(&[
-        RequiredText::new(
-            "session_id",
-            &request.session_id,
-            "tier2.empty_session_id",
-            "the gate check carries no PANEL_SESSION_ID",
-            "echo the PANEL_SESSION_ID the Worker injected into this session",
-        ),
-        RequiredText::new(
-            "tool_name",
-            &request.tool_name,
-            "tier2.empty_tool_name",
-            "the gate check names no tool",
-            "set tool_name to the tool the hook is about to run, e.g. bash or edit",
-        ),
-        RequiredText::new(
-            "target",
-            &request.target,
-            "tier2.empty_target",
-            "the gate check names no command or path",
-            "set target to the command line or repository-relative path the tool wants",
-        ),
-    ]);
-    if !violations.is_empty() {
-        return validation_response(Some(request.session_id), violations);
-    }
-
-    // The gate check is a policy *decision*, not a submission, so a command that carries a
-    // credential or a private-network fingerprint is blocked outright (it must never become an
-    // outbound event). Paths are still scrubbed first: `owned_paths::path_is_owned` strips the
-    // `<REPO_ROOT>` placeholder again, so an in-repo absolute path keeps matching the ticket's
-    // globs instead of being reported as out of bounds.
-    let mut scrubbed = request.clone();
-    let leaks = scrub_artifact(&state.sanitizer, "", &mut scrubbed);
-    if !leaks.is_empty() {
-        let verdict = Tier2Verdict::blocked(format!(
-            "the command carries {} sanitizer violation(s) ({}) and must not be forwarded to the Hub",
-            leaks.len(),
-            leaks
-                .iter()
-                .map(|leak| leak.code.clone())
-                .collect::<Vec<_>>()
-                .join(", ")
-        ));
-        return gate_decision(verdict.decision, verdict.reason);
-    }
-
-    let verdict = state.policy.evaluate(&scrubbed, &state.approvals);
-    if !verdict.needs_approval() {
-        return gate_decision(verdict.decision, verdict.reason);
-    }
-
-    await_tier2_decision(&state, &scrubbed, verdict.reason).await
-}
-
-/// Hold one gated `tool_call` open until the Commander decides, and answer from that decision.
-///
-/// Split out of [`handle_gate_check`] so the three exits read as one decision point: approved, refused,
-/// and failed-closed on timeout. The card is emitted **before** the wait, because a card the Hub never
-/// received can never be answered and holding the call open would only stall the agent.
-async fn await_tier2_decision(
-    state: &IpcState,
-    request: &Tier2GateCheckRequest,
-    reason: String,
-) -> Response {
-    // ADR-0013: the Commander's answer arrives as a `DecisionReply` addressed to this exact `gate_id`,
-    // so exactly one tool call wakes up.
-    let (gate_id, receiver) = state.decisions.register_gate(&request.session_id);
-    let event = WorkerEvent::Tier2ApprovalRequested(Tier2ApprovalRequestedEvent {
-        brief_id: request.brief_id.clone(),
-        gate_id: Some(gate_id.clone()),
-        session_id: request.session_id.clone(),
-        ticket_id: request
-            .ticket_id
-            .clone()
-            .unwrap_or_else(|| UNBOUND_TICKET.to_string()),
-        tool_name: request.tool_name.clone(),
-        target: request.target.clone(),
-        reason,
-    });
-    if let Err(response) = enqueue_sanitized(state, event) {
-        state.decisions.forget(&gate_id);
-        return *response;
-    }
-
-    let resolution = match tokio::time::timeout(state.tier2_gate_timeout, receiver).await {
-        Ok(Ok(resolution)) => resolution,
-        Ok(Err(_)) | Err(_) => {
-            state.decisions.forget(&gate_id);
-            // Fail closed: no answer is a refusal, never an approval. The card may still be decided
-            // later, and that late approval reaches the resumed session through the one-shot
-            // `Tier2Approvals` ledger (`docs/adr/0009-…`, `docs/adr/0013-…` §2).
-            return gate_decision(
-                Tier2Decision::Block,
-                format!(
-                    "no Commander decision on gate {gate_id} for `{}` within {}s, so the call is refused (fail-closed); if the Commander approves later, the approval reaches the resumed session",
-                    request.target,
-                    state.tier2_gate_timeout.as_secs()
-                ),
-            );
-        }
-    };
-
-    if commander_approved(&resolution) {
-        return gate_decision(
-            Tier2Decision::Allow,
-            format!(
-                "the Commander approved `{}` for this call (gate {gate_id}); it may run now",
-                request.target
-            ),
-        );
-    }
-    gate_decision(
-        Tier2Decision::Block,
-        format!(
-            "the Commander refused `{}` (gate {gate_id}){}",
-            request.target,
-            if resolution.note.trim().is_empty() {
-                String::new()
-            } else {
-                format!(": {}", resolution.note.trim())
-            }
-        ),
-    )
-}
-
-/// True when the Commander's resolution allows the gated operation.
-///
-/// An approval is either the Tier 2 card's `tier2_approve` option or a `tier2_approval` payload the
-/// Hub replayed from the card. A `Superseded` card approves nothing, so it can never unlock a call.
-fn commander_approved(resolution: &AttentionResolution) -> bool {
-    if resolution.resolution_kind != AttentionResolutionKind::Resolved {
-        return false;
-    }
-    resolution.tier2_approval.is_some()
-        || resolution.chosen_option_id.as_deref() == Some(panel_protocol::CARD_OPTION_TIER2_APPROVE)
-}
-
-fn gate_decision(decision: Tier2Decision, reason: String) -> Response {
-    ipc_response(LocalIpcResponse::Tier2GateResolved(Tier2GateDecision {
-        decision,
-        reason,
-    }))
-}
 
 /// Hands an accepted Stage 2 artifact to the waiting `explore_compare_runner`.
 ///
@@ -2133,8 +1479,14 @@ async fn handle_human_ask(state: IpcState, request: HumanAskRequest) -> Response
     }
 
     let (ask_id, receiver) = state.decisions.register(&scrubbed.session_id);
+    let brief_id = state
+        .session_briefs
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&scrubbed.session_id)
+        .cloned();
     let event = WorkerEvent::HumanDecisionRequested(HumanDecisionRequestedEvent {
-        brief_id: None,
+        brief_id,
         session_id: scrubbed.session_id.clone(),
         ask_id: ask_id.clone(),
         ticket_id: scrubbed
@@ -2393,6 +1745,7 @@ mod tests {
             synthesized_proposal: sample_proposal(),
             execution_plan: sample_dag(),
             open_questions: Vec::new(),
+            domain_doc_draft: None,
         }
     }
 
@@ -2406,6 +1759,7 @@ mod tests {
             worker_proposal: sample_proposal(),
             grill_questions: vec![],
             exposed_files: vec![],
+            domain_doc_draft: None,
         })
     }
 
@@ -2417,71 +1771,6 @@ mod tests {
             head_commit_sha: "c41031e".to_string(),
             report,
         })
-    }
-
-    fn gate_check(tool_name: &str, target: &str, owned_paths: Vec<&str>) -> LocalIpcRequest {
-        LocalIpcRequest::Tier2GateCheck(Tier2GateCheckRequest {
-            brief_id: None,
-            session_id: SESSION_ID.to_string(),
-            ticket_id: Some("T1".to_string()),
-            tool_name: tool_name.to_string(),
-            target: target.to_string(),
-            owned_paths: owned_paths.into_iter().map(str::to_string).collect(),
-        })
-    }
-
-    /// The gate check a resumed session sends: the same command, for the same ticket.
-    fn gate_check_for(ticket_id: &str, tool_name: &str, target: &str) -> LocalIpcRequest {
-        LocalIpcRequest::Tier2GateCheck(Tier2GateCheckRequest {
-            brief_id: None,
-            session_id: SESSION_ID.to_string(),
-            ticket_id: Some(ticket_id.to_string()),
-            tool_name: tool_name.to_string(),
-            target: target.to_string(),
-            owned_paths: Vec::new(),
-        })
-    }
-
-    /// A gate check whose session is scoped to `brief_id`, i.e. a real Stage 3 session.
-    fn gate_check_in_brief(
-        brief_id: Option<&str>,
-        ticket_id: &str,
-        tool_name: &str,
-        target: &str,
-    ) -> LocalIpcRequest {
-        LocalIpcRequest::Tier2GateCheck(Tier2GateCheckRequest {
-            brief_id: brief_id.map(str::to_string),
-            session_id: SESSION_ID.to_string(),
-            ticket_id: Some(ticket_id.to_string()),
-            tool_name: tool_name.to_string(),
-            target: target.to_string(),
-            owned_paths: Vec::new(),
-        })
-    }
-
-    /// The operation a Tier 2 card's approval names, when the session is brief-scoped.
-    fn approved_in_brief(
-        brief_id: Option<&str>,
-        ticket_id: &str,
-        tool_name: &str,
-        target: &str,
-    ) -> Tier2ApprovalTarget {
-        Tier2ApprovalTarget {
-            brief_id: brief_id.map(str::to_string),
-            ticket_id: ticket_id.to_string(),
-            tool_name: tool_name.to_string(),
-            target: target.to_string(),
-        }
-    }
-
-    /// The operation a Tier 2 card's approval names, as the Hub sends it back on the resolution.
-    fn approved(ticket_id: &str, tool_name: &str, target: &str) -> Tier2ApprovalTarget {
-        Tier2ApprovalTarget {
-            brief_id: None,
-            ticket_id: ticket_id.to_string(),
-            tool_name: tool_name.to_string(),
-            target: target.to_string(),
-        }
     }
 
     fn human_ask(question: &str, context: &str) -> LocalIpcRequest {
@@ -2559,12 +1848,8 @@ mod tests {
     }
 
     impl TestIpc {
-        /// How long an *unanswered* Tier 2 gate waits in these tests. Production holds the call for
-        /// `600s`; a test that fails closed wants the refusal, not the wait.
-        const GATE_WINDOW: Duration = Duration::from_millis(120);
-
         async fn start() -> Self {
-            Self::start_with(|config| config.with_tier2_gate_timeout(Self::GATE_WINDOW)).await
+            Self::start_with(|config| config).await
         }
 
         async fn start_with(tune: impl FnOnce(LocalIpcConfig) -> LocalIpcConfig) -> Self {
@@ -2809,11 +2094,7 @@ mod tests {
     #[tokio::test]
     async fn rejects_a_request_without_or_with_a_wrong_token() {
         let ipc = TestIpc::start().await;
-        let request = gate_check(
-            "edit",
-            "crates/panel-worker/src/local_ipc.rs",
-            vec!["crates/panel-worker/src/**"],
-        );
+        let request = heartbeat(1, &format!("{}/services/api", ipc.repo_root.display()));
 
         let (status, body) = ipc.post_with_token(&request, None).await;
         assert_eq!(status, 401);
@@ -2862,7 +2143,7 @@ mod tests {
 
         let artifact = subscriber.try_recv().expect("the runner is signalled");
         match artifact {
-            AcceptedStage2Artifact::Explore(accepted) => {
+            AcceptedStage2Artifact::Explore { accepted, .. } => {
                 assert_eq!(accepted.session_id, SESSION_ID);
                 assert_eq!(
                     accepted.scrubbed_repo_facts.constraints_and_debt[0],
@@ -3093,9 +2374,18 @@ mod tests {
             "expected all 3 schema violations in one response, got: {violations:#?}"
         );
         let joined = serde_json::to_string(violations).unwrap();
-        assert!(joined.contains("assumption"), "missing assumption violation: {joined}");
-        assert!(joined.contains("verdict"), "missing verdict violation: {joined}");
-        assert!(joined.contains("ticket_id"), "missing ticket_id violation: {joined}");
+        assert!(
+            joined.contains("assumption"),
+            "missing assumption violation: {joined}"
+        );
+        assert!(
+            joined.contains("verdict"),
+            "missing verdict violation: {joined}"
+        );
+        assert!(
+            joined.contains("ticket_id"),
+            "missing ticket_id violation: {joined}"
+        );
     }
 
     #[tokio::test]
@@ -3124,645 +2414,6 @@ mod tests {
 
     // -- Tier 2 gate checks ------------------------------------------------
 
-    #[tokio::test]
-    async fn tier2_gate_check_enforces_the_owned_paths_boundary() {
-        let ipc = TestIpc::start().await;
-
-        let (status, body) = ipc
-            .post(&gate_check(
-                "edit",
-                "crates/panel-worker/src/local_ipc.rs",
-                vec!["crates/panel-worker/src/local_ipc.rs"],
-            ))
-            .await;
-        assert_eq!(status, 200);
-        assert_eq!(body["data"]["decision"], "allow");
-
-        let (status, body) = ipc
-            .post(&gate_check(
-                "write",
-                "crates/panel-hub/src/worker_gateway.rs",
-                vec!["crates/panel-worker/src/**"],
-            ))
-            .await;
-        assert_eq!(status, 200);
-        assert_eq!(body["data"]["decision"], "block");
-        assert!(
-            body["data"]["reason"]
-                .as_str()
-                .unwrap_or_default()
-                .contains("owned_paths"),
-            "the reason names the boundary: {body}"
-        );
-
-        let (status, body) = ipc
-            .post(&gate_check(
-                "edit",
-                "crates/panel-worker/src/lib.rs",
-                vec![],
-            ))
-            .await;
-        assert_eq!(status, 200);
-        assert_eq!(
-            body["data"]["decision"], "block",
-            "a session with no owned_paths may not write"
-        );
-
-        assert!(
-            ipc.sink.events().is_empty(),
-            "only an approval request is forwarded to the Hub"
-        );
-    }
-
-    /// A gated command is *held open*, not refused: the request blocks on the Commander's decision
-    /// and, with nobody answering inside the window, fails closed with a `block` (`docs/adr/0013-…`).
-    #[tokio::test]
-    async fn tier2_gate_check_escalates_high_risk_commands_and_buffers_an_event() {
-        let ipc = TestIpc::start().await;
-
-        let (status, body) = ipc
-            .post(&gate_check("bash", "git push origin main", vec![]))
-            .await;
-        assert_eq!(status, 200);
-        assert_eq!(
-            body["data"]["decision"], "block",
-            "no answer inside the window is a refusal, never an approval: {body}"
-        );
-        assert!(
-            body["data"]["reason"]
-                .as_str()
-                .unwrap_or_default()
-                .contains("fail-closed"),
-            "the reason says why nothing ran: {body}"
-        );
-
-        let events = ipc.sink.events();
-        assert_eq!(
-            events.len(),
-            1,
-            "the approval request is buffered: {events:?}"
-        );
-        match &events[0] {
-            WorkerEvent::Tier2ApprovalRequested(approval) => {
-                assert_eq!(approval.session_id, SESSION_ID);
-                assert_eq!(approval.ticket_id, "T1");
-                assert_eq!(approval.tool_name, "bash");
-                assert_eq!(approval.target, "git push origin main");
-                assert!(approval.reason.contains("Tier 2"));
-                assert!(
-                    approval
-                        .gate_id
-                        .as_deref()
-                        .is_some_and(|gate_id| gate_id.starts_with("gate-")),
-                    "the card has to name the waiter that is holding the call: {approval:?}"
-                );
-            }
-            other => panic!("unexpected event: {other:?}"),
-        }
-        assert_eq!(
-            ipc.server.pending_tier2_gates(),
-            0,
-            "the timed-out waiter is forgotten, not leaked"
-        );
-
-        let (status, body) = ipc
-            .post(&gate_check("bash", "rm -rf / --no-preserve-root", vec![]))
-            .await;
-        assert_eq!(status, 200);
-        assert_eq!(body["data"]["decision"], "block");
-        assert_eq!(
-            ipc.sink.events().len(),
-            1,
-            "a forbidden command never becomes a Hub event"
-        );
-    }
-
-    /// The Commander's approval is executable exactly once, for exactly the operation that was
-    /// approved. Without the grant the resumed session's identical command was graded
-    /// `await_human_approval` again and opened a second card, so a Tier 2 approval ran on no path
-    /// (`docs/adr/0009-a-tier2-approval-is-a-one-shot-grant.md`, m6 US8).
-    #[tokio::test]
-    async fn an_approved_tier2_command_runs_once_and_every_other_still_gates() {
-        let ipc = TestIpc::start().await;
-
-        // The turn that asked: gated, and one card is on its way to the Hub. Nobody answers, so the
-        // call is refused when the window expires and the approval has to arrive later.
-        let (status, body) = ipc
-            .post(&gate_check("bash", "git push origin main", vec![]))
-            .await;
-        assert_eq!(status, 200);
-        assert_eq!(body["data"]["decision"], "block");
-        assert_eq!(ipc.sink.events().len(), 1, "the first gate opens a card");
-
-        // The Commander allows it, and the approval arrives with the resolution that resumes the
-        // ticket (`panel_worker::daemon::Daemon::grant_tier2_approval`).
-        assert!(
-            ipc.server
-                .approve_tier2_command(&approved("T1", "bash", "git push origin main")),
-            "a first approval of that operation is a new grant"
-        );
-        assert_eq!(ipc.server.pending_tier2_approvals(), 1);
-
-        // The resumed session re-issues the same command, typed with different whitespace: the
-        // grant is spent on it and no second card is opened.
-        let (status, body) = ipc
-            .post(&gate_check_for("T1", "bash", "git  push   origin main"))
-            .await;
-        assert_eq!(status, 200);
-        assert_eq!(
-            body["data"]["decision"], "allow",
-            "the approved command runs in the resumed session: {body}"
-        );
-        assert!(
-            body["data"]["reason"]
-                .as_str()
-                .unwrap_or_default()
-                .contains("Commander allowed"),
-            "the reason says which approval was spent: {body}"
-        );
-        assert_eq!(
-            ipc.sink.events().len(),
-            1,
-            "an approved command opens no second card"
-        );
-        assert_eq!(
-            ipc.server.pending_tier2_approvals(),
-            0,
-            "the approval is one-shot"
-        );
-
-        // The same command a second time is a second operation: it gates again.
-        let (status, body) = ipc
-            .post(&gate_check("bash", "git push origin main", vec![]))
-            .await;
-        assert_eq!(status, 200);
-        assert_eq!(body["data"]["decision"], "block");
-        assert_eq!(
-            ipc.sink.events().len(),
-            2,
-            "a second attempt needs its own approval"
-        );
-
-        // A different command was never approved, and neither was the same command on another
-        // ticket: the grant is keyed by `(ticket_id, command signature)`.
-        ipc.server
-            .approve_tier2_command(&approved("T1", "bash", "git push origin main"));
-        let (status, body) = ipc
-            .post(&gate_check_for("T1", "bash", "git checkout main"))
-            .await;
-        assert_eq!(status, 200);
-        assert_eq!(
-            body["data"]["decision"], "block",
-            "only the approved command runs: {body}"
-        );
-        let (status, body) = ipc
-            .post(&gate_check_for("T2", "bash", "git push origin main"))
-            .await;
-        assert_eq!(status, 200);
-        assert_eq!(
-            body["data"]["decision"], "block",
-            "an approval belongs to its ticket: {body}"
-        );
-        assert_eq!(
-            ipc.server.pending_tier2_approvals(),
-            1,
-            "neither near miss spent the grant"
-        );
-    }
-
-    /// A refused command is not an approved one: with no grant the identical command keeps gating and
-    /// keeps opening cards, which is the fail-closed half of the same rule.
-    #[tokio::test]
-    async fn a_refused_tier2_command_keeps_gating() {
-        let ipc = TestIpc::start().await;
-
-        for _ in 0..2 {
-            let (status, body) = ipc
-                .post(&gate_check("bash", "git push origin main", vec![]))
-                .await;
-            assert_eq!(status, 200);
-            assert_eq!(body["data"]["decision"], "block");
-        }
-        assert_eq!(
-            ipc.sink.events().len(),
-            2,
-            "a refusal grants nothing, so each attempt still asks"
-        );
-        assert_eq!(ipc.server.pending_tier2_approvals(), 0);
-    }
-
-    /// The gate reads commands in one normal form, so one operation has one spelling for the pattern
-    /// match and for the grant key alike (`normalize_command`). Every entry is a form an agent can
-    /// type for the same command; the bridge's `normalizeCommand` test asserts this same table.
-    #[test]
-    fn the_tier2_normal_form_covers_every_spelling_of_one_command() {
-        let cases = [
-            ("git push", "git push"),
-            ("git  push", "git push"),
-            ("git\tpush", "git push"),
-            ("git\npush", "git push"),
-            ("git\u{a0}push", "git push"),
-            ("  git   push   origin main ", "git push origin main"),
-            ("git\\ push", "git push"),
-            ("git \\ push", "git push"),
-            ("git \"push\"", "git push"),
-            ("git 'push'", "git push"),
-            ("rm  -rf   /", "rm -rf /"),
-            ("\"rm -rf /\"", "rm -rf /"),
-            ("cargo test -p panel-worker", "cargo test -p panel-worker"),
-        ];
-        for (typed, normalized) in cases {
-            assert_eq!(normalize_command(typed), normalized, "{typed:?}");
-        }
-    }
-
-    /// A high-risk command is gated whatever its whitespace or quoting: the bridge asks the gate
-    /// about every one of these spellings, so the gate must answer `await_human_approval` and open
-    /// the card, not `allow`. This is the Worker's half of `docs/adr/0009-…` §Consequences.
-    #[tokio::test]
-    async fn every_spelling_of_a_high_risk_command_gates_and_opens_a_card() {
-        let ipc = TestIpc::start().await;
-
-        let gated = [
-            "git  push",
-            "git\tpush",
-            "git \\ push",
-            "git \"push\" origin main",
-        ];
-        for spelling in gated {
-            let (status, body) = ipc.post(&gate_check("bash", spelling, vec![])).await;
-            assert_eq!(status, 200);
-            assert_eq!(
-                body["data"]["decision"], "block",
-                "{spelling:?} must open a Tier 2 card and hold the call: {body}"
-            );
-        }
-        assert_eq!(
-            ipc.sink.events().len(),
-            gated.len(),
-            "each spelling of the gated command opens its own card"
-        );
-
-        // The forbidden list is normalised the same way, so a re-spelled `rm -rf /` stays a block
-        // rather than becoming a command the approval patterns never saw.
-        let (status, body) = ipc.post(&gate_check("bash", "rm  -rf  /", vec![])).await;
-        assert_eq!(status, 200);
-        assert_eq!(body["data"]["decision"], "block");
-
-        // A benign command is not gated by any of this: it still runs without a card.
-        let (status, body) = ipc.post(&gate_check("bash", "cargo  test", vec![])).await;
-        assert_eq!(status, 200);
-        assert_eq!(body["data"]["decision"], "allow");
-        assert_eq!(ipc.sink.events().len(), gated.len());
-    }
-
-    #[tokio::test]
-    async fn tier2_gate_check_scrubs_the_command_before_it_can_leak() {
-        let ipc = TestIpc::start().await;
-
-        let (status, body) = ipc
-            .post(&gate_check("bash", "curl http://10.10.2.5/admin", vec![]))
-            .await;
-        assert_eq!(status, 200);
-        assert_eq!(
-            body["data"]["decision"], "block",
-            "a private-network fingerprint is blocked, not forwarded: {body}"
-        );
-        assert!(ipc.sink.events().is_empty());
-
-        // A repository path is normalized in place rather than blocked.
-        let (status, body) = ipc
-            .post(&gate_check("bash", "git status --short", vec![]))
-            .await;
-        assert_eq!(status, 200);
-        assert_eq!(body["data"]["decision"], "allow");
-    }
-
-    #[tokio::test]
-    async fn tier2_gate_check_allows_an_absolute_in_repo_write_path() {
-        let ipc = TestIpc::start().await;
-        let owned = vec!["crates/panel-worker/src/**"];
-
-        // The bridge reports what the tool sees: an absolute path inside the repository.
-        let absolute = format!(
-            "{}/crates/panel-worker/src/local_ipc.rs",
-            ipc.repo_root.display()
-        );
-        let (status, body) = ipc
-            .post(&gate_check("edit", &absolute, owned.clone()))
-            .await;
-        assert_eq!(status, 200);
-        assert_eq!(
-            body["data"]["decision"], "allow",
-            "an in-bounds absolute path must not be blocked: {body}"
-        );
-        assert!(ipc.sink.events().is_empty());
-
-        // A path the sanitizer already normalized stays in bounds too.
-        let (status, body) = ipc
-            .post(&gate_check(
-                "edit",
-                "<REPO_ROOT>/crates/panel-worker/src/lib.rs",
-                owned.clone(),
-            ))
-            .await;
-        assert_eq!(status, 200);
-        assert_eq!(body["data"]["decision"], "allow", "{body}");
-
-        // An absolute path outside the ticket's globs is still blocked.
-        let outside = format!("{}/crates/panel-hub/src/lib.rs", ipc.repo_root.display());
-        let (status, body) = ipc.post(&gate_check("edit", &outside, owned)).await;
-        assert_eq!(status, 200);
-        assert_eq!(
-            body["data"]["decision"], "block",
-            "an absolute path outside owned_paths is still out of bounds: {body}"
-        );
-    }
-
-    // -- the blocking Tier 2 gate (ADR-0013) --------------------------------
-
-    /// ADR-0013's primary path: the gate holds the live `tool_call` open, the Commander's approval
-    /// arrives addressed to the exact `gate_id`, and the call proceeds in place.
-    #[tokio::test]
-    async fn a_tier2_gate_holds_the_tool_call_open_until_the_commander_approves() {
-        let ipc =
-            TestIpc::start_with(|config| config.with_tier2_gate_timeout(Duration::from_secs(10)))
-                .await;
-        let mut gates = ipc.server.subscribe_tier2_gates();
-
-        let call = spawn_post(&ipc, &gate_check("bash", "git push origin main", vec![]));
-        let gate_id = gates.recv().await.expect("the gate registers its waiter");
-        assert!(gate_id.starts_with("gate-"), "gate id: {gate_id}");
-        assert_eq!(
-            ipc.server.pending_tier2_gates(),
-            1,
-            "the tool call is blocked, not refused"
-        );
-
-        let events = ipc.sink.events();
-        match &events[0] {
-            WorkerEvent::Tier2ApprovalRequested(approval) => {
-                assert_eq!(
-                    approval.gate_id.as_deref(),
-                    Some(gate_id.as_str()),
-                    "the card names the waiter that is holding the call"
-                );
-                assert_eq!(approval.tool_name, "bash");
-            }
-            other => panic!("expected Tier2ApprovalRequested, got {other:?}"),
-        }
-        assert!(
-            !call.is_finished(),
-            "the response is suspended while the Commander decides"
-        );
-
-        // The Commander picks `tier2_approve` on the card; the Hub echoes the gate id back.
-        assert!(
-            ipc.server.resolve_human_ask(commander_resolution(
-                Some(ask_identity(SESSION_ID, &gate_id)),
-                panel_protocol::CARD_OPTION_TIER2_APPROVE,
-            )),
-            "the resolution is delivered to the waiting gate"
-        );
-
-        let (status, body) = tokio::time::timeout(Duration::from_secs(5), call)
-            .await
-            .expect("the gate wakes up")
-            .expect("the request completed");
-        assert_eq!(status, 200);
-        assert_eq!(
-            body["data"]["decision"], "allow",
-            "an approval lets the live call proceed in place: {body}"
-        );
-        assert_eq!(
-            ipc.server.pending_tier2_gates(),
-            0,
-            "the answered waiter is retired"
-        );
-        assert_eq!(
-            ipc.sink.events().len(),
-            1,
-            "an in-place approval opens exactly one card"
-        );
-    }
-
-    /// A refusal blocks the call immediately; nothing about it is remembered as an approval.
-    #[tokio::test]
-    async fn a_refused_tier2_gate_denies_the_live_call() {
-        let ipc =
-            TestIpc::start_with(|config| config.with_tier2_gate_timeout(Duration::from_secs(10)))
-                .await;
-        let mut gates = ipc.server.subscribe_tier2_gates();
-
-        let call = spawn_post(&ipc, &gate_check("bash", "git reset --hard HEAD~1", vec![]));
-        let gate_id = gates.recv().await.expect("the gate registers");
-
-        assert!(ipc.server.resolve_human_ask(commander_resolution(
-            Some(ask_identity(SESSION_ID, &gate_id)),
-            panel_protocol::CARD_OPTION_TIER2_DENY,
-        )));
-
-        let (status, body) = tokio::time::timeout(Duration::from_secs(5), call)
-            .await
-            .expect("the gate wakes up")
-            .expect("the request completed");
-        assert_eq!(status, 200);
-        assert_eq!(body["data"]["decision"], "block", "{body}");
-        assert!(
-            body["data"]["reason"]
-                .as_str()
-                .unwrap_or_default()
-                .contains("refused"),
-            "the reason names the refusal: {body}"
-        );
-
-        // A refusal grants nothing: the identical command gates again (its card is what proves it,
-        // so the test does not have to sit out a second window).
-        let second = spawn_post(&ipc, &gate_check("bash", "git reset --hard HEAD~1", vec![]));
-        let _second_gate = gates
-            .recv()
-            .await
-            .expect("a refused operation leaves no grant behind");
-        assert_eq!(ipc.server.pending_tier2_approvals(), 0);
-        assert_eq!(ipc.sink.events().len(), 2, "the second attempt asks again");
-        second.abort();
-    }
-
-    /// ADR-0013 §2: a timed-out gate fails closed, and a Commander who approves afterwards still gets
-    /// the command run — once, by the resumed session, through the one-shot ledger.
-    #[tokio::test]
-    async fn a_timed_out_gate_fails_closed_and_the_late_approval_runs_once() {
-        let ipc = TestIpc::start_with(|config| {
-            config.with_tier2_gate_timeout(Duration::from_millis(120))
-        })
-        .await;
-
-        let (status, body) = ipc
-            .post(&gate_check("bash", "git push origin main", vec![]))
-            .await;
-        assert_eq!(status, 200);
-        assert_eq!(
-            body["data"]["decision"], "block",
-            "a gate nobody answered runs nothing: {body}"
-        );
-        assert_eq!(ipc.server.pending_tier2_gates(), 0);
-
-        // The Commander approves the still-open card; the Hub resumes the ticket with the grant.
-        assert!(ipc
-            .server
-            .approve_tier2_command(&approved("T1", "bash", "git push origin main")));
-        let (status, body) = ipc
-            .post(&gate_check("bash", "git push origin main", vec![]))
-            .await;
-        assert_eq!(status, 200);
-        assert_eq!(
-            body["data"]["decision"], "allow",
-            "the late approval is executable exactly once: {body}"
-        );
-        assert_eq!(ipc.server.pending_tier2_approvals(), 0);
-
-        let (status, body) = ipc
-            .post(&gate_check("bash", "git push origin main", vec![]))
-            .await;
-        assert_eq!(status, 200);
-        assert_eq!(
-            body["data"]["decision"], "block",
-            "the grant is spent, so the next attempt gates again: {body}"
-        );
-        assert_eq!(
-            ipc.sink.events().len(),
-            2,
-            "two refusals, two cards: the approval produced none of its own"
-        );
-    }
-
-    /// A resolution that names only its session is a legacy Stage 3 ask, never a Tier 2 gate: the gate
-    /// must be answered by its own `gate_id`, or a session-scoped card would approve a command the
-    /// Commander never saw (`docs/adr/0013-…`).
-    #[tokio::test]
-    async fn a_session_scoped_resolution_never_wakes_a_tier2_gate() {
-        let ipc = TestIpc::start_with(|config| {
-            config
-                .with_tier2_gate_timeout(Duration::from_secs(10))
-                .with_human_ask_timeout(Duration::from_secs(10))
-        })
-        .await;
-        let mut gates = ipc.server.subscribe_tier2_gates();
-        let mut asks = ipc.server.subscribe_human_asks();
-
-        let gate_call = spawn_post(&ipc, &gate_check("bash", "git push origin main", vec![]));
-        let gate_id = gates.recv().await.expect("the gate registers");
-        let ask_call = spawn_post(
-            &ipc,
-            &human_ask("Reuse the glob helper?", "it normalises both"),
-        );
-        let ask_id = asks.recv().await.expect("the ask registers");
-        assert_ne!(ask_id, gate_id);
-        assert_eq!(ipc.server.pending_tier2_gates(), 1);
-        assert_eq!(ipc.server.pending_human_asks(), 1);
-
-        // Only the session, no ask id: the oldest *ask* takes it.
-        assert!(ipc.server.resolve_human_ask(commander_resolution(
-            Some(HumanAskIdentity {
-                session_id: SESSION_ID.to_string(),
-                ask_id: None,
-            }),
-            "reuse",
-        )));
-
-        let (status, body) = tokio::time::timeout(Duration::from_secs(5), ask_call)
-            .await
-            .expect("the ask wakes up")
-            .expect("the ask completed");
-        assert_eq!(status, 200);
-        assert_eq!(body["data"]["resolution"]["chosen_option_id"], "reuse");
-        assert_eq!(
-            ipc.server.pending_tier2_gates(),
-            1,
-            "the gate is still waiting: a session-scoped resolution is not an approval"
-        );
-        assert!(!gate_call.is_finished());
-
-        assert!(ipc.server.resolve_human_ask(commander_resolution(
-            Some(ask_identity(SESSION_ID, &gate_id)),
-            panel_protocol::CARD_OPTION_TIER2_APPROVE,
-        )));
-        let (status, body) = tokio::time::timeout(Duration::from_secs(5), gate_call)
-            .await
-            .expect("the gate wakes up")
-            .expect("the gate completed");
-        assert_eq!(status, 200);
-        assert_eq!(body["data"]["decision"], "allow");
-    }
-
-    /// Two concurrent briefs may declare the same `ticket_id`, so an approval is scoped by the brief
-    /// that asked (`docs/adr/0011-…`).
-    #[tokio::test]
-    async fn a_tier2_approval_is_scoped_by_brief_and_ticket() {
-        let ipc = TestIpc::start().await;
-
-        assert!(ipc.server.approve_tier2_command(&approved_in_brief(
-            Some("brief_a"),
-            "T1",
-            "bash",
-            "git push origin main"
-        )));
-
-        let (status, body) = ipc
-            .post(&gate_check_in_brief(
-                Some("brief_b"),
-                "T1",
-                "bash",
-                "git push origin main",
-            ))
-            .await;
-        assert_eq!(status, 200);
-        assert_eq!(
-            body["data"]["decision"], "block",
-            "another brief's grant must not spend here: {body}"
-        );
-
-        let (status, body) = ipc
-            .post(&gate_check_in_brief(
-                Some("brief_a"),
-                "T1",
-                "bash",
-                "git push origin main",
-            ))
-            .await;
-        assert_eq!(status, 200);
-        assert_eq!(
-            body["data"]["decision"], "allow",
-            "the brief that asked owns the approval: {body}"
-        );
-    }
-
-    /// The gate check reports the brief on the card too, so the Hub scopes the attention card by the
-    /// same identity the approval is keyed by.
-    #[tokio::test]
-    async fn the_approval_request_carries_the_brief_and_the_awaiting_gate() {
-        let ipc = TestIpc::start().await;
-        let (status, _) = ipc
-            .post(&gate_check_in_brief(
-                Some("brief_a"),
-                "T1",
-                "bash",
-                "git push origin main",
-            ))
-            .await;
-        assert_eq!(status, 200);
-
-        let events = ipc.sink.events();
-        let WorkerEvent::Tier2ApprovalRequested(approval) = &events[0] else {
-            panic!("expected Tier2ApprovalRequested, got {:?}", events[0]);
-        };
-        assert_eq!(approval.brief_id.as_deref(), Some("brief_a"));
-        assert!(approval.gate_id.is_some());
-    }
-
-    // -- human ask ---------------------------------------------------------
-
-    /// The identity a waiting ask registers, in the shape the Hub echoes back.
     fn ask_identity(session_id: &str, ask_id: &str) -> HumanAskIdentity {
         HumanAskIdentity {
             session_id: session_id.to_string(),
@@ -4207,13 +2858,11 @@ mod tests {
             "the default bind is loopback"
         );
         assert_eq!(config.human_ask_timeout, DEFAULT_HUMAN_ASK_TIMEOUT);
-        assert_eq!(config.tier2_gate_timeout, DEFAULT_TIER2_GATE_TIMEOUT);
         assert_eq!(
             config.addr_path,
             PathBuf::from("/home/dev/.panel").join(IPC_ADDR_FILE),
             "the discovery file sits beside the token"
         );
-        assert_eq!(config.tier2_policy, Tier2Policy::default());
     }
 
     #[tokio::test]
@@ -4283,354 +2932,134 @@ mod tests {
 
     // -- the pure pieces ---------------------------------------------------
 
-    /// The L1 gate answers from the one shared matcher: a write inside the boundary is allowed, a
-    /// write outside it (or into a session that declared no boundary) is blocked before it happens.
-    #[test]
-    fn the_tier2_gate_enforces_the_shared_owned_paths_boundary() {
-        let policy = Tier2Policy::default();
-        let approvals = Tier2Approvals::default();
-        let check = |target: &str, owned_paths: Vec<String>| {
-            policy.evaluate(
-                &Tier2GateCheckRequest {
-                    brief_id: None,
-                    session_id: SESSION_ID.to_string(),
-                    ticket_id: None,
-                    tool_name: "edit".to_string(),
-                    target: target.to_string(),
-                    owned_paths,
-                },
-                &approvals,
-            )
-        };
-        let boundary = vec!["crates/panel-worker/src/**".to_string()];
+    #[tokio::test]
+    async fn submit_explore_scrubs_and_forwards_open_question_recommended_and_domain_doc_draft() {
+        let ipc = TestIpc::start().await;
+        let mut subscriber = ipc.server.subscribe();
+        let repo_root = ipc.repo_root.display().to_string();
 
-        assert_eq!(
-            check(
-                "<REPO_ROOT>/crates/panel-worker/src/lib.rs",
-                boundary.clone()
-            )
-            .decision,
-            Tier2Decision::Allow,
-            "the sanitizer's spelling of an in-bounds path is still in bounds"
-        );
-        let outside = check("crates/panel-hub/src/lib.rs", boundary.clone());
-        assert_eq!(outside.decision, Tier2Decision::Block);
+        let request = LocalIpcRequest::Stage2SubmitExplore(Stage2ExploreSubmitRequest {
+            session_id: SESSION_ID.to_string(),
+            brief_id: "brief-42".to_string(),
+            proposal_round: 1,
+            head_commit_sha: "c41031e".to_string(),
+            repo_facts: SanitizedRepoFacts {
+                brief_id: "brief-42".to_string(),
+                head_commit_sha: "c41031e".to_string(),
+                public_contracts: vec![],
+                constraints_and_debt: vec![],
+            },
+            worker_proposal: sample_proposal(),
+            grill_questions: vec![panel_protocol::OpenQuestion {
+                question_id: "q1".to_string(),
+                question: "Which path?".to_string(),
+                options: vec!["A".to_string(), "B".to_string()],
+                mandatory: true,
+                answer: None,
+                recommended: Some(format!("Use {repo_root}/GLOSSARY.md")),
+                allow_custom_answer: true,
+            }],
+            exposed_files: vec![],
+            domain_doc_draft: Some(DomainDocDraft {
+                glossary_updates: vec![panel_protocol::GlossaryEntryDraft {
+                    term: "Spec Query".to_string(),
+                    definition: format!("Reads {repo_root}/.scratch/brief-42/spec.md"),
+                    section: None,
+                }],
+                adr_drafts: vec![panel_protocol::AdrDraft {
+                    filename: "0016-spec-query.md".to_string(),
+                    title: "ADR 0016".to_string(),
+                    status: "proposed".to_string(),
+                    context: format!("See {repo_root}/docs/adr/"),
+                    decision: "Run stateless pi.".to_string(),
+                    consequences: vec![],
+                }],
+            }),
+        });
+
+        let (status, _) = ipc.post(&request).await;
+        assert_eq!(status, 200);
+
+        match subscriber.try_recv().expect("accepted") {
+            AcceptedStage2Artifact::Explore {
+                accepted,
+                domain_doc_draft,
+            } => {
+                assert_eq!(
+                    accepted.scrubbed_grill_questions[0].recommended.as_deref(),
+                    Some("Use <REPO_ROOT>/GLOSSARY.md")
+                );
+                let draft = domain_doc_draft.expect("forwarded domain_doc_draft");
+                assert_eq!(
+                    draft.glossary_updates[0].definition,
+                    "Reads <REPO_ROOT>/.scratch/brief-42/spec.md"
+                );
+                assert_eq!(draft.adr_drafts[0].context, "See <REPO_ROOT>/docs/adr/");
+            }
+            other => panic!("unexpected artifact: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn submit_explore_rejects_secret_in_recommended_and_traversal_in_adr_filename() {
+        let ipc = TestIpc::start().await;
+        let _subscriber = ipc.server.subscribe();
+
+        let request = LocalIpcRequest::Stage2SubmitExplore(Stage2ExploreSubmitRequest {
+            session_id: SESSION_ID.to_string(),
+            brief_id: "brief-42".to_string(),
+            proposal_round: 1,
+            head_commit_sha: "c41031e".to_string(),
+            repo_facts: SanitizedRepoFacts {
+                brief_id: "brief-42".to_string(),
+                head_commit_sha: "c41031e".to_string(),
+                public_contracts: vec![],
+                constraints_and_debt: vec![],
+            },
+            worker_proposal: sample_proposal(),
+            grill_questions: vec![panel_protocol::OpenQuestion {
+                question_id: "q1".to_string(),
+                question: "Which token?".to_string(),
+                options: vec!["A".to_string()],
+                mandatory: true,
+                answer: None,
+                recommended: Some("ghp_1234567890abcdef1234567890abcdef1234".to_string()),
+                allow_custom_answer: false,
+            }],
+            exposed_files: vec![],
+            domain_doc_draft: Some(DomainDocDraft {
+                glossary_updates: vec![],
+                adr_drafts: vec![panel_protocol::AdrDraft {
+                    filename: "../escape.md".to_string(),
+                    title: "Bad".to_string(),
+                    status: "proposed".to_string(),
+                    context: "10.0.0.1".to_string(),
+                    decision: "No".to_string(),
+                    consequences: vec![],
+                }],
+            }),
+        });
+
+        let (status, body) = ipc.post(&request).await;
+        assert_eq!(status, 422, "expected 422, got {body}");
+        let violations = body["data"]["violations"].as_array().expect("violations");
         assert!(
-            outside.reason.contains("outside the ticket's owned_paths"),
-            "{outside:?}"
+            violations
+                .iter()
+                .any(|v| v["code"] == "stage2.invalid_adr_filename"),
+            "expected invalid_adr_filename in {violations:?}"
         );
-        assert_eq!(
-            check("crates/panel-worker/src/lib.rs", Vec::new()).decision,
-            Tier2Decision::Block,
-            "a session that declared no boundary may write nothing"
+        assert!(
+            violations
+                .iter()
+                .any(|v| v["code"] == "sanitizer.secret_detected"),
+            "expected secret_detected in {violations:?}"
         );
-    }
-
-    #[test]
-    fn the_default_tier2_policy_classifies_commands() {
-        let policy = Tier2Policy::default();
-        let approvals = Tier2Approvals::default();
-        let check = |tool: &str, target: &str| {
-            policy.evaluate(
-                &Tier2GateCheckRequest {
-                    brief_id: None,
-                    session_id: SESSION_ID.to_string(),
-                    ticket_id: None,
-                    tool_name: tool.to_string(),
-                    target: target.to_string(),
-                    owned_paths: vec!["crates/panel-worker/src/**".to_string()],
-                },
-                &approvals,
-            )
-        };
-
-        assert_eq!(
-            check("read", "crates/panel-worker/src/lib.rs").decision,
-            Tier2Decision::Allow
+        assert!(
+            violations
+                .iter()
+                .any(|v| v["code"] == "sanitizer.private_network_leak"),
+            "expected private_network_leak in {violations:?}"
         );
-        assert_eq!(
-            check("bash", "cargo test -p panel-worker").decision,
-            Tier2Decision::Allow
-        );
-        assert_eq!(
-            check("bash", "git push origin main").decision,
-            Tier2Decision::AwaitHumanApproval
-        );
-        assert_eq!(
-            check("bash", "git reset --hard HEAD~1").decision,
-            Tier2Decision::AwaitHumanApproval
-        );
-        assert_eq!(
-            check("bash", "ssh deploy@host").decision,
-            Tier2Decision::AwaitHumanApproval
-        );
-        assert_eq!(check("bash", "rm -rf /").decision, Tier2Decision::Block);
-        assert_eq!(
-            check("bash", "sudo apt install curl").decision,
-            Tier2Decision::Block
-        );
-        assert_eq!(
-            check("edit", "crates/panel-hub/src/lib.rs").decision,
-            Tier2Decision::Block
-        );
-        assert_eq!(
-            check("edit", "crates/panel-worker/src/lib.rs").decision,
-            Tier2Decision::Allow
-        );
-
-        let permissive = Tier2Policy::permissive();
-        assert_eq!(
-            permissive
-                .evaluate(
-                    &Tier2GateCheckRequest {
-                        brief_id: None,
-                        session_id: SESSION_ID.to_string(),
-                        ticket_id: None,
-                        tool_name: "bash".to_string(),
-                        target: "git push origin main".to_string(),
-                        owned_paths: Vec::new(),
-                    },
-                    &approvals,
-                )
-                .decision,
-            Tier2Decision::Allow,
-            "a permissive policy keeps only the owned_paths boundary"
-        );
-    }
-
-    /// One operation has many command-line spellings, and the ones an agent reaches for after a
-    /// refusal are exactly the flag variants: `git -C . push`, `git --no-pager reset --hard`,
-    /// `git --git-dir=… checkout`, `rm -Rf /`, `rm -fr /`, `rm -r -f /`, `rm --recursive --force /`.
-    /// Every one of them is graded like the plain spelling, for the approval list and the forbidden
-    /// list alike.
-    #[test]
-    fn git_global_flags_and_rm_flag_spellings_are_graded_as_one_operation() {
-        let policy = Tier2Policy::default();
-        let approvals = Tier2Approvals::default();
-        let check = |tool: &str, target: &str| {
-            policy
-                .evaluate(
-                    &Tier2GateCheckRequest {
-                        brief_id: None,
-                        session_id: SESSION_ID.to_string(),
-                        ticket_id: Some("T1".to_string()),
-                        tool_name: tool.to_string(),
-                        target: target.to_string(),
-                        owned_paths: Vec::new(),
-                    },
-                    &approvals,
-                )
-                .decision
-        };
-
-        for target in [
-            "git push origin main",
-            "git -C . push origin main",
-            "git --no-pager push origin main",
-            "git --git-dir=/tmp/repo.git push origin main",
-            "git -c user.name=panel push origin main",
-            "git --work-tree=/tmp/wt push origin main",
-        ] {
-            assert_eq!(
-                check("bash", target),
-                Tier2Decision::AwaitHumanApproval,
-                "{target} is a push"
-            );
-        }
-
-        for target in [
-            "git reset --hard HEAD~1",
-            "git --no-pager reset --hard HEAD~1",
-            "git -C . reset --hard HEAD~1",
-            "git checkout main",
-            "git --git-dir=.git checkout main",
-            "git config user.email dev@example.com",
-            "git -C . config --unset user.email",
-        ] {
-            assert_eq!(
-                check("bash", target),
-                Tier2Decision::AwaitHumanApproval,
-                "{target} needs the Commander"
-            );
-        }
-
-        for target in [
-            "rm -rf /",
-            "rm -Rf /",
-            "rm -fr /",
-            "rm -r -f /",
-            "rm --recursive --force /",
-            "rm -rf ~",
-            "rm -R -f ~",
-        ] {
-            assert_eq!(
-                check("bash", target),
-                Tier2Decision::Block,
-                "{target} is the forbidden wipe"
-            );
-        }
-
-        // POSIX `--` terminates option parsing: deleting a file literally named `-rf` is not `rm -rf`.
-        assert_eq!(
-            check("bash", "rm -- -rf"),
-            Tier2Decision::Allow,
-            "tokens after `--` are operands, not flags"
-        );
-
-        // git also accepts the value *attached* to a short global flag: `-C.`, `-C/tmp`,
-        // `-cuser.name=x`. Those are the same operation and must not slip past the patterns.
-        for target in [
-            "git -C. push origin main",
-            "git -C/tmp push origin main",
-            "git -cuser.name=x push origin main",
-            "git -C. --no-pager reset --hard HEAD~1",
-        ] {
-            assert_eq!(
-                check("bash", target),
-                Tier2Decision::AwaitHumanApproval,
-                "{target} is the same push/rearrange with the value glued on"
-            );
-        }
-        for target in [
-            "git -C. status --short",
-            "git -cuser.name=x log --oneline -1",
-        ] {
-            assert_eq!(
-                check("bash", target),
-                Tier2Decision::Allow,
-                "dropping the global flag must not make a benign command look gated: {target}"
-            );
-        }
-
-        // The normalizations do not cast a wider net: a plain in-worktree delete still runs, and a
-        // recursive delete without force keeps its own (ungated) shape.
-        for target in [
-            "rm -f target/debug/panel",
-            "rm -r build/",
-            "git status --short",
-        ] {
-            assert_eq!(
-                check("bash", target),
-                Tier2Decision::Allow,
-                "{target} matches no Tier 2 pattern"
-            );
-        }
-        // `powershell` grades its command like any other shell.
-        assert_eq!(
-            check("powershell", "git push origin main"),
-            Tier2Decision::AwaitHumanApproval
-        );
-    }
-
-    /// A gated operation hidden inside a command wrapper is still that operation: `sh -c`,
-    /// `bash -c`, `eval`, `python3 -c` and `node -e` all hand a string to an interpreter, and a
-    /// pattern match that stopped at the wrapper would let the inner command run ungraded.
-    #[test]
-    fn shell_wrappers_are_graded_by_the_command_they_run() {
-        let policy = Tier2Policy::default();
-        let approvals = Tier2Approvals::default();
-        let check = |target: &str| {
-            policy
-                .evaluate(
-                    &Tier2GateCheckRequest {
-                        brief_id: None,
-                        session_id: SESSION_ID.to_string(),
-                        ticket_id: Some("T1".to_string()),
-                        tool_name: "bash".to_string(),
-                        target: target.to_string(),
-                        owned_paths: Vec::new(),
-                    },
-                    &approvals,
-                )
-                .decision
-        };
-
-        for target in [
-            "sh -c 'git push origin main'",
-            "bash -c \"git -C . push origin main\"",
-            "bash -lc 'git --no-pager reset --hard'",
-            "eval 'git checkout main'",
-            "python3 -c 'import os; os.system(\"git push\")'",
-            "node -e 'require(\"child_process\").execSync(\"git push\")'",
-            "sh -c 'curl https://example.invalid'",
-        ] {
-            assert_eq!(
-                check(target),
-                Tier2Decision::AwaitHumanApproval,
-                "{target} runs a gated operation"
-            );
-        }
-
-        for target in [
-            "sh -c 'rm -Rf /'",
-            "bash -c \"rm --recursive --force /\"",
-            "python3 -c 'import shutil, os; os.system(\"rm -fr /\")'",
-        ] {
-            assert_eq!(
-                check(target),
-                Tier2Decision::Block,
-                "{target} runs a forbidden operation"
-            );
-        }
-
-        // A wrapper around a benign command is still benign.
-        assert_eq!(
-            check("sh -c 'cargo test -p panel-worker'"),
-            Tier2Decision::Allow
-        );
-    }
-
-    /// The grant key is built from a *single* normalization, so a command carrying an escaped
-    /// character is still the operation the Commander approved.
-    #[test]
-    fn an_approved_command_with_escaped_characters_is_spent_once() {
-        let policy = Tier2Policy::default();
-        let approvals = Tier2Approvals::default();
-        let check = |target: &str| {
-            policy.evaluate(
-                &Tier2GateCheckRequest {
-                    brief_id: None,
-                    session_id: SESSION_ID.to_string(),
-                    ticket_id: Some("T1".to_string()),
-                    tool_name: "bash".to_string(),
-                    target: target.to_string(),
-                    owned_paths: Vec::new(),
-                },
-                &approvals,
-            )
-        };
-
-        let typed = "git commit -m \"a \\\\ b\" && git push origin main";
-        assert_eq!(check(typed).decision, Tier2Decision::AwaitHumanApproval);
-        assert!(approvals.grant(&Tier2ApprovalTarget {
-            brief_id: None,
-            ticket_id: "T1".to_string(),
-            tool_name: "bash".to_string(),
-            target: typed.to_string(),
-        }));
-        assert_eq!(
-            check(typed).decision,
-            Tier2Decision::Allow,
-            "the approved spelling is the same operation: one normalization, not two"
-        );
-        assert_eq!(
-            check(typed).decision,
-            Tier2Decision::AwaitHumanApproval,
-            "the grant is one-shot"
-        );
-    }
-
-    #[test]
-    fn the_tier2_decision_wire_names_are_stable() {
-        for (decision, wire) in [
-            (Tier2Decision::Allow, "allow"),
-            (Tier2Decision::Block, "block"),
-            (Tier2Decision::AwaitHumanApproval, "await_human_approval"),
-        ] {
-            assert_eq!(
-                serde_json::to_value(decision).expect("serialize"),
-                serde_json::json!(wire)
-            );
-        }
     }
 }

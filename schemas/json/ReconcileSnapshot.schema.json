@@ -96,6 +96,11 @@
           "type": "string"
         },
         {
+          "const": "managed_implement_flow",
+          "description": "Managed Stage 3 `/pi-matt-implement-flow` orchestrator session, bound to `brief_id`.",
+          "type": "string"
+        },
+        {
           "const": "managed_ticket",
           "description": "Managed Stage 3 ticket session, bound to a `ticket_id`.",
           "type": "string"

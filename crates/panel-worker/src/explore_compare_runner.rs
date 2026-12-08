@@ -49,7 +49,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use panel_protocol::{
-    Stage2CompareAccepted, Stage2CompareCompletedEvent, Stage2ExploreAccepted,
+    DomainDocDraft, Stage2CompareAccepted, Stage2CompareCompletedEvent, Stage2ExploreAccepted,
     Stage2ExploreCompletedEvent, Stage2FailedEvent, Stage2SubState, WorkerEvent,
     WorkerEventEnvelope,
 };
@@ -602,11 +602,18 @@ impl ExploreCompareRunner {
                 tokio::select! {
                     biased;
                     artifact = accepted.recv() => match artifact {
-                        Ok(AcceptedStage2Artifact::Explore(artifact))
+                        Ok(AcceptedStage2Artifact::Explore {
+                            accepted: artifact,
+                            domain_doc_draft,
+                        })
                             if kind == Stage2RoundKind::Explore
                                 && artifact.session_id == session_id =>
                         {
-                            return Ok(explore_completed_event(request, &artifact));
+                            return Ok(explore_completed_event(
+                                request,
+                                &artifact,
+                                domain_doc_draft,
+                            ));
                         }
                         Ok(AcceptedStage2Artifact::Compare(artifact))
                             if kind == Stage2RoundKind::Compare
@@ -676,6 +683,7 @@ impl std::fmt::Debug for ExploreCompareRunner {
 fn explore_completed_event(
     request: &Stage2RunRequest,
     accepted: &Stage2ExploreAccepted,
+    domain_doc_draft: Option<DomainDocDraft>,
 ) -> WorkerEvent {
     let mut repo_facts = accepted.scrubbed_repo_facts.clone();
     // Stamp the authoritative brief identity from the run request so LLM-abbreviated or
@@ -688,6 +696,7 @@ fn explore_completed_event(
         worker_proposal: accepted.scrubbed_worker_proposal.clone(),
         grill_questions: accepted.scrubbed_grill_questions.clone(),
         exposed_files: accepted.scrubbed_exposed_files.clone(),
+        domain_doc_draft,
     })
 }
 
@@ -892,6 +901,7 @@ mod tests {
                 }],
             },
             open_questions: Vec::new(),
+            domain_doc_draft: None,
         }
     }
 
@@ -1264,6 +1274,7 @@ mod tests {
                 worker_proposal: sample_proposal(),
                 grill_questions: vec![],
                 exposed_files: vec![],
+                domain_doc_draft: None,
             })
         }
 
@@ -1937,18 +1948,28 @@ mod tests {
             scrubbed_grill_questions: vec![],
             scrubbed_exposed_files: vec![],
         };
+        let draft = DomainDocDraft {
+            glossary_updates: vec![panel_protocol::GlossaryEntryDraft {
+                term: "Spec Query".into(),
+                definition: "Read-only pi query".into(),
+                section: None,
+            }],
+            adr_drafts: vec![],
+        };
         let WorkerEvent::Stage2ExploreCompleted(explore_event) =
-            explore_completed_event(&explore_req, &explore_accepted)
+            explore_completed_event(&explore_req, &explore_accepted, Some(draft.clone()))
         else {
             panic!("expected Stage2ExploreCompleted");
         };
         assert_eq!(explore_event.brief_id, BRIEF_ID);
         assert_eq!(explore_event.proposal_round, 2);
         assert_eq!(explore_event.repo_facts.brief_id, BRIEF_ID);
+        assert_eq!(explore_event.domain_doc_draft, Some(draft.clone()));
 
         let compare_req = Stage2RunRequest::compare(PROJECT_ID, BRIEF_ID, 3, head, "compare");
         let mut drifted_report = sample_report("wrong-brief", 99, head);
         drifted_report.project_id = "wrong-project".into();
+        drifted_report.domain_doc_draft = Some(draft.clone());
         let compare_accepted = Stage2CompareAccepted {
             session_id: "sess-compare".into(),
             scrubbed_report: drifted_report,
@@ -1963,5 +1984,6 @@ mod tests {
         assert_eq!(compare_event.report.project_id, PROJECT_ID);
         assert_eq!(compare_event.report.brief_id, BRIEF_ID);
         assert_eq!(compare_event.report.proposal_round, 3);
+        assert_eq!(compare_event.report.domain_doc_draft, Some(draft));
     }
 }

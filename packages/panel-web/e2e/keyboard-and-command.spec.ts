@@ -74,7 +74,7 @@ test.describe("Phase 2: Global Cmd+K Command Palette & Inbox Keyboard Flow", () 
     const tier2 = attentionCard({
       card_id: "card-t2",
       tier: "tier_2",
-      kind: "tier2_approval_gate",
+      kind: "stage3_blocked_question",
       priority_score: 95,
       title: "Tier 2 blocking gate: git push",
       question: "Allow `git push origin panel/brief-1/integration`?",

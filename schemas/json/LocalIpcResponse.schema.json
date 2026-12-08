@@ -18,6 +18,47 @@
       ],
       "type": "object"
     },
+    "AdrDraft": {
+      "description": "One proposed Architecture Decision Record (`docs/adr/NNNN-*.md`) drafted during Stage 2.",
+      "properties": {
+        "consequences": {
+          "default": [],
+          "description": "Expected consequences.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "context": {
+          "description": "Context and problem statement.",
+          "type": "string"
+        },
+        "decision": {
+          "description": "Chosen decision.",
+          "type": "string"
+        },
+        "filename": {
+          "description": "Target filename under `docs/adr/` (e.g. `0016-short-slug.md`).",
+          "type": "string"
+        },
+        "status": {
+          "default": "",
+          "description": "ADR status (e.g. `proposed` or `accepted`).",
+          "type": "string"
+        },
+        "title": {
+          "description": "Human-facing ADR title.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "filename",
+        "title",
+        "context",
+        "decision"
+      ],
+      "type": "object"
+    },
     "AssumptionProvenance": {
       "description": "How a proposal premise was established.",
       "oneOf": [
@@ -139,6 +180,18 @@
           "default": false,
           "description": "Set when Stage 2 fell back to the Worker's proposal alone because the external proposal\nnever arrived.\n\nThis is **not** fast-track mode: the Commander asked for a comparison and the external half\nfailed, so the round is degraded rather than exempt by design. It is what lets\n[`ComparisonReport::validate`](crate::validation::ComparisonReport::validate) accept a\nreport with no `mcp_proposal` and therefore no external evidence lists (P0-8).",
           "type": "boolean"
+        },
+        "domain_doc_draft": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DomainDocDraft"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional `/grill-with-docs` domain doc updates (`GLOSSARY.md` + `docs/adr/`)."
         },
         "execution_plan": {
           "$ref": "#/$defs/TicketDAGDraft",
@@ -271,6 +324,28 @@
         }
       ]
     },
+    "DomainDocDraft": {
+      "description": "Stage 2 `/grill-with-docs` domain documentation updates (`GLOSSARY.md` + `docs/adr/`).",
+      "properties": {
+        "adr_drafts": {
+          "default": [],
+          "description": "Proposed Architecture Decision Records under `docs/adr/`.",
+          "items": {
+            "$ref": "#/$defs/AdrDraft"
+          },
+          "type": "array"
+        },
+        "glossary_updates": {
+          "default": [],
+          "description": "Proposed additions or updates to `GLOSSARY.md`.",
+          "items": {
+            "$ref": "#/$defs/GlossaryEntryDraft"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
     "EstimatedScope": {
       "description": "The expected size of a proposed change.",
       "properties": {
@@ -296,6 +371,31 @@
         "complexity",
         "modules_touched",
         "estimated_ticket_count"
+      ],
+      "type": "object"
+    },
+    "GlossaryEntryDraft": {
+      "description": "One proposed addition or update to `GLOSSARY.md` produced during Stage 2 `/grill-with-docs`.",
+      "properties": {
+        "definition": {
+          "description": "Concise definition for `GLOSSARY.md`.",
+          "type": "string"
+        },
+        "section": {
+          "description": "Optional section heading in `GLOSSARY.md`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "term": {
+          "description": "Canonical domain term.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "term",
+        "definition"
       ],
       "type": "object"
     },
@@ -387,6 +487,11 @@
     "OpenQuestion": {
       "description": "A question the Commander must answer before the spec can be frozen.",
       "properties": {
+        "allow_custom_answer": {
+          "default": false,
+          "description": "Whether the Commander may enter a custom free-text answer in addition to `options`.",
+          "type": "boolean"
+        },
         "answer": {
           "description": "The Commander's answer, once given.",
           "type": [
@@ -412,6 +517,14 @@
         "question_id": {
           "description": "Question identifier, stable across rounds for the same brief.",
           "type": "string"
+        },
+        "recommended": {
+          "default": null,
+          "description": "Optional recommended option from the exploring agent.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [

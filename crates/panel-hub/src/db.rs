@@ -33,8 +33,9 @@ use sqlx::{Row, SqlitePool};
 
 use panel_protocol::domain::{
     AcceptanceBundle, AttentionCard, AttentionResolution, AttentionStatus, ComparisonReport,
-    OpenQuestion, ProposalBody, RepoBaselineFacts, RequirementBrief, SanitizedRepoFacts,
-    Stage2GrillLedger, TicketDAGDraft, TicketSpec, VerifyReport,
+    DomainDocDraft, ImplementFlowLedgerSnapshot, OpenQuestion, ProposalBody, RepoBaselineFacts,
+    RequirementBrief, SanitizedRepoFacts, SpecQueryResult, Stage2GrillLedger, TicketDAGDraft,
+    TicketSpec, VerifyReport,
 };
 use panel_protocol::state::{AgentRunState, Stage2SubState, TicketStatus, WorkflowStage};
 use panel_protocol::wire::{WorkerEvent, WorkerEventEnvelope};
@@ -126,7 +127,7 @@ pub const CORE_TABLES: [&str; 11] = [
 /// additive schema change is listed here as `(table, column, ddl)` and [`Db::init`] applies the ones
 /// the file is still missing. A fresh file already has the column from [`SCHEMA_SQL`] and the entry
 /// becomes a no-op, which is what makes the migration idempotent.
-const MIGRATIONS: [(&str, &str, &str); 7] = [
+const MIGRATIONS: [(&str, &str, &str); 9] = [
     (
         "briefs",
         "stage",
@@ -163,6 +164,16 @@ const MIGRATIONS: [(&str, &str, &str); 7] = [
         "stage2_rounds",
         "grill_ledger_json",
         "ALTER TABLE stage2_rounds ADD COLUMN grill_ledger_json TEXT",
+    ),
+    (
+        "stage2_rounds",
+        "domain_doc_draft_json",
+        "ALTER TABLE stage2_rounds ADD COLUMN domain_doc_draft_json TEXT",
+    ),
+    (
+        "briefs",
+        "implement_flow_ledger_json",
+        "ALTER TABLE briefs ADD COLUMN implement_flow_ledger_json TEXT",
     ),
 ];
 
@@ -248,15 +259,16 @@ CREATE TABLE IF NOT EXISTS projects (
 );
 
 CREATE TABLE IF NOT EXISTS briefs (
-    brief_id               TEXT PRIMARY KEY,
-    project_id             TEXT NOT NULL REFERENCES projects(project_id),
-    requirement_json       TEXT NOT NULL,
-    fast_track             INTEGER NOT NULL,
-    stage2_substate        TEXT NOT NULL,
-    active_round           INTEGER NOT NULL,
-    frozen_spec_json       TEXT,
-    acceptance_bundle_json TEXT,
-    stage                  TEXT NOT NULL
+    brief_id                   TEXT PRIMARY KEY,
+    project_id                 TEXT NOT NULL REFERENCES projects(project_id),
+    requirement_json           TEXT NOT NULL,
+    fast_track                 INTEGER NOT NULL,
+    stage2_substate            TEXT NOT NULL,
+    active_round               INTEGER NOT NULL,
+    frozen_spec_json           TEXT,
+    acceptance_bundle_json     TEXT,
+    implement_flow_ledger_json TEXT,
+    stage                      TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS stage2_rounds (
@@ -271,8 +283,21 @@ CREATE TABLE IF NOT EXISTS stage2_rounds (
     grill_round            INTEGER NOT NULL DEFAULT 1,
     grill_questions_json   TEXT,
     grill_ledger_json      TEXT,
+    domain_doc_draft_json  TEXT,
     PRIMARY KEY (brief_id, round)
 );
+
+CREATE TABLE IF NOT EXISTS spec_queries (
+    query_id         TEXT PRIMARY KEY,
+    brief_id         TEXT NOT NULL REFERENCES briefs(brief_id) ON DELETE CASCADE,
+    question         TEXT NOT NULL,
+    answer           TEXT NOT NULL,
+    cited_files_json TEXT NOT NULL,
+    answered_at_ms   INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_spec_queries_brief
+    ON spec_queries (brief_id, answered_at_ms);
 
 CREATE TABLE IF NOT EXISTS tickets (
     ticket_id              TEXT NOT NULL,
@@ -569,6 +594,8 @@ pub struct Stage2RoundRow {
     pub grill_questions: Vec<OpenQuestion>,
     /// Accumulated exposed files, Q&A history, and notes across grill rounds.
     pub grill_ledger: Option<Stage2GrillLedger>,
+    /// Optional `/grill-with-docs` domain doc updates (`GLOSSARY.md` + `docs/adr/`).
+    pub domain_doc_draft: Option<DomainDocDraft>,
 }
 
 /// Who recorded one round's Stage 2.1 artifacts; the verdict of
@@ -718,6 +745,8 @@ pub struct Stage2ExploreClaim<'a> {
     pub worker_proposal: &'a ProposalBody,
     /// Optional accumulated grill ledger (e.g. exposed files from this exploration).
     pub grill_ledger: Option<&'a Stage2GrillLedger>,
+    /// Optional domain doc draft produced during Stage 2 exploration.
+    pub domain_doc_draft: Option<&'a DomainDocDraft>,
 }
 
 /// Stage 2.1 artifacts carried into the next round by `Refine MCP Solution`.
@@ -1900,6 +1929,15 @@ impl Db {
                 })
             })
             .transpose()?;
+        let domain_doc_draft_json = claim
+            .domain_doc_draft
+            .map(|draft| {
+                serde_json::to_string(draft).map_err(|source| DbError::Json {
+                    column: "stage2_rounds.domain_doc_draft_json",
+                    source,
+                })
+            })
+            .transpose()?;
         let next_substate = if claim.fast_track {
             Stage2SubState::WorkerExploring
         } else {
@@ -1910,12 +1948,14 @@ impl Db {
         let claimed = sqlx::query(
             "UPDATE stage2_rounds \
              SET repo_facts_json = ?, worker_proposal_json = ?, grill_questions_json = NULL, \
-                 grill_ledger_json = COALESCE(?, grill_ledger_json) \
+                 grill_ledger_json = COALESCE(?, grill_ledger_json), \
+                 domain_doc_draft_json = COALESCE(?, domain_doc_draft_json) \
              WHERE brief_id = ? AND round = ? AND worker_proposal_json IS NULL",
         )
         .bind(facts_json)
         .bind(proposal_json)
         .bind(ledger_json)
+        .bind(domain_doc_draft_json)
         .bind(claim.brief_id)
         .bind(i64::from(claim.round))
         .execute(&mut *tx)
@@ -1969,6 +2009,7 @@ impl Db {
 
     /// Stage 2.1 surfaced `/grill-with-docs` questions: record the round's facts, proposal,
     /// questions, and updated ledger, move the brief to `WaitGrillAnswer`, and open the grill card.
+    #[allow(clippy::too_many_arguments)]
     pub async fn record_stage2_grill_round(
         &self,
         brief_id: &str,
@@ -1977,6 +2018,7 @@ impl Db {
         worker_proposal: &ProposalBody,
         grill_questions: &[OpenQuestion],
         grill_ledger: &Stage2GrillLedger,
+        domain_doc_draft: Option<&DomainDocDraft>,
         card: &AttentionCard,
     ) -> Result<bool> {
         let facts_json = serde_json::to_string(repo_facts).map_err(|source| DbError::Json {
@@ -1997,15 +2039,29 @@ impl Db {
             column: "stage2_rounds.grill_ledger_json",
             source,
         })?;
+        let domain_doc_draft_json = domain_doc_draft
+            .map(|draft| {
+                serde_json::to_string(draft).map_err(|source| DbError::Json {
+                    column: "stage2_rounds.domain_doc_draft_json",
+                    source,
+                })
+            })
+            .transpose()?;
 
         let mut tx = self.pool.begin().await?;
         let advanced = sqlx::query(
             "UPDATE briefs SET stage2_substate = ? \
              WHERE brief_id = ? AND stage2_substate = ? AND active_round = ?",
         )
-        .bind(wire(&Stage2SubState::WaitGrillAnswer, "briefs.stage2_substate")?)
+        .bind(wire(
+            &Stage2SubState::WaitGrillAnswer,
+            "briefs.stage2_substate",
+        )?)
         .bind(brief_id)
-        .bind(wire(&Stage2SubState::WorkerExploring, "briefs.stage2_substate")?)
+        .bind(wire(
+            &Stage2SubState::WorkerExploring,
+            "briefs.stage2_substate",
+        )?)
         .bind(i64::from(round))
         .execute(&mut *tx)
         .await?
@@ -2019,13 +2075,15 @@ impl Db {
         sqlx::query(
             "UPDATE stage2_rounds \
              SET repo_facts_json = ?, worker_proposal_json = ?, grill_questions_json = ?, \
-                 grill_ledger_json = ? \
+                 grill_ledger_json = ?, \
+                 domain_doc_draft_json = COALESCE(?, domain_doc_draft_json) \
              WHERE brief_id = ? AND round = ?",
         )
         .bind(facts_json)
         .bind(proposal_json)
         .bind(questions_json)
         .bind(ledger_json)
+        .bind(domain_doc_draft_json)
         .bind(brief_id)
         .bind(i64::from(round))
         .execute(&mut *tx)
@@ -2056,9 +2114,15 @@ impl Db {
             "UPDATE briefs SET stage2_substate = ? \
              WHERE brief_id = ? AND stage2_substate = ? AND active_round = ?",
         )
-        .bind(wire(&Stage2SubState::WorkerExploring, "briefs.stage2_substate")?)
+        .bind(wire(
+            &Stage2SubState::WorkerExploring,
+            "briefs.stage2_substate",
+        )?)
         .bind(brief_id)
-        .bind(wire(&Stage2SubState::WaitGrillAnswer, "briefs.stage2_substate")?)
+        .bind(wire(
+            &Stage2SubState::WaitGrillAnswer,
+            "briefs.stage2_substate",
+        )?)
         .bind(i64::from(round))
         .execute(&mut *tx)
         .await?
@@ -2109,7 +2173,10 @@ impl Db {
         )
         .bind(wire(&next, "briefs.stage2_substate")?)
         .bind(brief_id)
-        .bind(wire(&Stage2SubState::WaitGrillAnswer, "briefs.stage2_substate")?)
+        .bind(wire(
+            &Stage2SubState::WaitGrillAnswer,
+            "briefs.stage2_substate",
+        )?)
         .bind(i64::from(round))
         .execute(&mut *tx)
         .await?
@@ -2367,11 +2434,24 @@ impl Db {
                 column: "stage2_rounds.comparison_report_json",
                 source,
             })?;
+            let domain_doc_draft_json = report
+                .domain_doc_draft
+                .as_ref()
+                .map(|draft| {
+                    serde_json::to_string(draft).map_err(|source| DbError::Json {
+                        column: "stage2_rounds.domain_doc_draft_json",
+                        source,
+                    })
+                })
+                .transpose()?;
             sqlx::query(
-                "UPDATE stage2_rounds SET comparison_report_json = ? \
+                "UPDATE stage2_rounds \
+                 SET comparison_report_json = ?, \
+                     domain_doc_draft_json = COALESCE(?, domain_doc_draft_json) \
                  WHERE brief_id = ? AND round = ?",
             )
             .bind(report_json)
+            .bind(domain_doc_draft_json)
             .bind(write.brief_id)
             .bind(i64::from(write.round))
             .execute(&mut *tx)
@@ -2409,7 +2489,7 @@ impl Db {
         let row = sqlx::query(
             "SELECT brief_id, round, head_commit_sha, repo_facts_json, worker_proposal_json, \
                     mcp_task_id, mcp_proposal_json, comparison_report_json, \
-                    grill_round, grill_questions_json, grill_ledger_json \
+                    grill_round, grill_questions_json, grill_ledger_json, domain_doc_draft_json \
              FROM stage2_rounds WHERE brief_id = ? AND round = ?",
         )
         .bind(brief_id)
@@ -2805,6 +2885,109 @@ impl Db {
             row.get("acceptance_bundle_json"),
         )
     }
+
+    /// The frozen `TicketDAGDraft` persisted on `briefs.frozen_spec_json`, if any.
+    pub async fn frozen_spec(&self, brief_id: &str) -> Result<Option<TicketDAGDraft>> {
+        let row = sqlx::query("SELECT frozen_spec_json FROM briefs WHERE brief_id = ?")
+            .bind(brief_id)
+            .fetch_optional(&self.pool)
+            .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        optional_json_column("briefs.frozen_spec_json", row.get("frozen_spec_json"))
+    }
+
+    /// Persist the latest `ImplementFlowLedgerSnapshot` on `briefs`.
+    pub async fn save_implement_flow_ledger(
+        &self,
+        brief_id: &str,
+        snapshot: &ImplementFlowLedgerSnapshot,
+    ) -> Result<bool> {
+        let json = serde_json::to_string(snapshot).map_err(|source| DbError::Json {
+            column: "briefs.implement_flow_ledger_json",
+            source,
+        })?;
+        let rows =
+            sqlx::query("UPDATE briefs SET implement_flow_ledger_json = ? WHERE brief_id = ?")
+                .bind(json)
+                .bind(brief_id)
+                .execute(&self.pool)
+                .await?
+                .rows_affected();
+        Ok(rows > 0)
+    }
+
+    /// Load the persisted `ImplementFlowLedgerSnapshot` for `brief_id`, if any.
+    pub async fn implement_flow_ledger(
+        &self,
+        brief_id: &str,
+    ) -> Result<Option<ImplementFlowLedgerSnapshot>> {
+        let row = sqlx::query("SELECT implement_flow_ledger_json FROM briefs WHERE brief_id = ?")
+            .bind(brief_id)
+            .fetch_optional(&self.pool)
+            .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        optional_json_column(
+            "briefs.implement_flow_ledger_json",
+            row.get("implement_flow_ledger_json"),
+        )
+    }
+
+    /// Persist (idempotently) a `SpecQueryResult` for `result.brief_id`.
+    pub async fn upsert_spec_query_result(&self, result: &SpecQueryResult) -> Result<()> {
+        let cited_files_json =
+            serde_json::to_string(&result.cited_files).map_err(|source| DbError::Json {
+                column: "spec_queries.cited_files_json",
+                source,
+            })?;
+        sqlx::query(
+            "INSERT INTO spec_queries \
+             (query_id, brief_id, question, answer, cited_files_json, answered_at_ms) \
+             VALUES (?, ?, ?, ?, ?, ?) \
+             ON CONFLICT(query_id) DO UPDATE SET \
+                 question = excluded.question, \
+                 answer = excluded.answer, \
+                 cited_files_json = excluded.cited_files_json, \
+                 answered_at_ms = excluded.answered_at_ms",
+        )
+        .bind(&result.query_id)
+        .bind(&result.brief_id)
+        .bind(&result.question)
+        .bind(&result.answer)
+        .bind(cited_files_json)
+        .bind(result.answered_at_ms)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// All persisted `SpecQueryResult` entries for `brief_id`, oldest first.
+    pub async fn spec_queries(&self, brief_id: &str) -> Result<Vec<SpecQueryResult>> {
+        let rows = sqlx::query(
+            "SELECT query_id, brief_id, question, answer, cited_files_json, answered_at_ms \
+             FROM spec_queries WHERE brief_id = ? ORDER BY answered_at_ms ASC, query_id ASC",
+        )
+        .bind(brief_id)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                let cited_files_json: String = row.get("cited_files_json");
+                let cited_files = json_column("spec_queries.cited_files_json", &cited_files_json)?;
+                Ok(SpecQueryResult {
+                    query_id: row.get("query_id"),
+                    brief_id: row.get("brief_id"),
+                    question: row.get("question"),
+                    answer: row.get("answer"),
+                    cited_files,
+                    answered_at_ms: row.get("answered_at_ms"),
+                })
+            })
+            .collect()
+    }
 }
 
 /// Insert one attention card inside `tx`.
@@ -3053,6 +3236,10 @@ fn round_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<Stage2RoundRow> {
         grill_ledger: optional_json_column(
             "stage2_rounds.grill_ledger_json",
             row.get("grill_ledger_json"),
+        )?,
+        domain_doc_draft: optional_json_column(
+            "stage2_rounds.domain_doc_draft_json",
+            row.get("domain_doc_draft_json"),
         )?,
     })
 }
@@ -3439,6 +3626,7 @@ mod tests {
                 repo_facts: &facts,
                 worker_proposal: &proposal,
                 grill_ledger: None,
+                domain_doc_draft: None,
             })
             .await
             .expect("claim"),
@@ -3485,6 +3673,7 @@ mod tests {
             repo_facts: &facts,
             worker_proposal: &proposal,
             grill_ledger: None,
+            domain_doc_draft: None,
         };
 
         // A fast-track claim leaves the sub-state alone, so only the artifact write can tell a
@@ -3564,6 +3753,7 @@ mod tests {
                         tickets: vec![],
                     },
                     open_questions: vec![],
+                    domain_doc_draft: None,
                 },
                 &card,
             )

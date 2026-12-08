@@ -17,6 +17,10 @@ export const CARD_OPTION_ACCEPT_AND_MERGE = "accept_and_merge";
 export const CARD_OPTION_ACCEPT_AND_TAG = "accept_and_tag";
 export const CARD_OPTION_TIER2_APPROVE = "tier2_approve";
 export const CARD_OPTION_TIER2_DENY = "tier2_deny";
+export const CARD_OPTION_PREFLIGHT_COMMIT_ALL = "commit_all";
+export const CARD_OPTION_PREFLIGHT_STASH_UNRELATED_AND_COMMIT_DOCS = "stash_unrelated_and_commit_docs";
+export const CARD_OPTION_PREFLIGHT_RETRY_AFTER_MANUAL_CLEANUP = "retry_after_manual_cleanup";
+export const CARD_OPTION_STAGE4_REJECT_AND_REWORK = "stage4_reject_and_rework";
 
 export interface AbortSessionCommand {
   reason: string;
@@ -59,6 +63,15 @@ export interface ActiveSessionReport {
 export interface AdoptedIdea {
   idea: string;
   rationale: string;
+}
+
+export interface AdrDraft {
+  consequences?: Array<string>;
+  context: string;
+  decision: string;
+  filename: string;
+  status?: string;
+  title: string;
 }
 
 export interface AgentHeartbeatEvent {
@@ -106,8 +119,8 @@ export interface AttentionCard {
 export type AttentionKind =
   | "stage2_grill"
   | "stage2_spec_gate"
+  | "pre_flight_dirty_tree"
   | "stage3_blocked_question"
-  | "tier2_approval_gate"
   | "stage4_sign_off"
   | "degraded_recovery";
 
@@ -158,6 +171,7 @@ export interface ComparisonReport {
   adopted_from_mcp: Array<AdoptedIdea>;
   brief_id: string;
   degraded_single_proposal?: boolean;
+  domain_doc_draft?: DomainDocDraft | null;
   execution_plan: TicketDAGDraft;
   fast_track: boolean;
   head_commit_sha: string;
@@ -214,11 +228,17 @@ export interface DispatchExploreCommand {
   proposal_round: number;
 }
 
-export interface DispatchTicketCommand {
-  all_ticket_ids?: Array<string>;
-  integration_head_sha: string;
+export interface DispatchImplementFlowCommand {
+  brief_id: string;
+  integration_branch: string;
   resume?: AttentionResolution | null;
-  ticket: TicketSpec;
+  spec_path: string;
+  target_branch: string;
+}
+
+export interface DomainDocDraft {
+  adr_drafts?: Array<AdrDraft>;
+  glossary_updates?: Array<GlossaryEntryDraft>;
 }
 
 export interface EstimatedScope {
@@ -265,6 +285,12 @@ export interface GetSolutionStatusResult {
   task_id: string;
 }
 
+export interface GlossaryEntryDraft {
+  definition: string;
+  section?: string | null;
+  term: string;
+}
+
 export interface HeartbeatAcknowledged {
   acknowledged_seq_id: number;
   session_id: string;
@@ -274,7 +300,10 @@ export type HubCommand =
   | { type: "scan_baseline"; data: ScanBaselineCommand }
   | { type: "dispatch_explore"; data: DispatchExploreCommand }
   | { type: "dispatch_compare"; data: DispatchCompareCommand }
-  | { type: "dispatch_ticket"; data: DispatchTicketCommand }
+  | { type: "run_spec_query"; data: RunSpecQueryCommand }
+  | { type: "prepare_implement_flow_branch"; data: PrepareImplementFlowBranchCommand }
+  | { type: "dispatch_implement_flow"; data: DispatchImplementFlowCommand }
+  | { type: "rework_stage4"; data: ReworkStage4Command }
   | { type: "decision_reply"; data: DecisionReplyCommand }
   | { type: "abort_session"; data: AbortSessionCommand }
   | { type: "finalize_acceptance"; data: FinalizeAcceptanceCommand }
@@ -317,6 +346,45 @@ export interface HumanDecisionRequestedEvent {
   ticket_id: string;
 }
 
+export interface ImplementFlowCompletedEvent {
+  brief_id: string;
+  head_commit_sha: string;
+  integration_branch: string;
+  project_id: string;
+  snapshot: ImplementFlowLedgerSnapshot;
+}
+
+export interface ImplementFlowLedgerSnapshot {
+  active_summary?: string;
+  brief_id: string;
+  final_review_status?: string | null;
+  integration_branch: string;
+  notes_excerpt?: string;
+  state: ImplementFlowRunState;
+  tickets?: Array<ImplementFlowTicketRow>;
+  updated_at_ms: number;
+}
+
+export interface ImplementFlowLedgerUpdatedEvent {
+  project_id: string;
+  snapshot: ImplementFlowLedgerSnapshot;
+}
+
+export type ImplementFlowRunState =
+  | "running"
+  | "paused"
+  | "complete"
+  | "failed";
+
+export interface ImplementFlowTicketRow {
+  note?: string | null;
+  reviewer_verdict?: string | null;
+  status: string;
+  ticket_id: string;
+  title?: string;
+  wave?: number | null;
+}
+
 export interface InjectFeedbackCommand {
   message: string;
   session_id: string;
@@ -356,11 +424,31 @@ export interface ModuleTopologyEntry {
 }
 
 export interface OpenQuestion {
+  allow_custom_answer?: boolean;
   answer?: string | null;
   mandatory: boolean;
   options: Array<string>;
   question: string;
   question_id: string;
+  recommended?: string | null;
+}
+
+export interface PreFlightDirtyTreeEvent {
+  brief_id: string;
+  dirty_paths: Array<string>;
+  integration_branch: string;
+  project_id: string;
+  summary: string;
+  target_branch: string;
+}
+
+export interface PrepareImplementFlowBranchCommand {
+  brief_id: string;
+  execution_plan: TicketDAGDraft;
+  integration_branch: string;
+  project_id: string;
+  resolution?: AttentionResolution | null;
+  target_branch: string;
 }
 
 export interface ProjectSyncEvent {
@@ -461,9 +549,24 @@ export interface RequirementBrief {
   title: string;
 }
 
+export interface ReworkStage4Command {
+  brief_id: string;
+  feedback: string;
+  integration_branch: string;
+  project_id: string;
+  spec_path: string;
+  target_branch: string;
+}
+
 export interface RiskMitigation {
   mitigation: string;
   risk: string;
+}
+
+export interface RunSpecQueryCommand {
+  project_id: string;
+  query_id: string;
+  request: SpecQueryRequest;
 }
 
 export interface SanitizedRepoFacts {
@@ -490,8 +593,29 @@ export interface SessionEndedEvent {
 
 export type SessionScope =
   | "managed_stage2"
+  | "managed_implement_flow"
   | "managed_ticket"
   | "unmanaged";
+
+export interface SpecQueryAnsweredEvent {
+  project_id: string;
+  result: SpecQueryResult;
+}
+
+export interface SpecQueryRequest {
+  brief_id: string;
+  proposal_round?: number | null;
+  question: string;
+}
+
+export interface SpecQueryResult {
+  answer: string;
+  answered_at_ms: number;
+  brief_id: string;
+  cited_files?: Array<string>;
+  query_id: string;
+  question: string;
+}
 
 export interface Stage2CompareAccepted {
   scrubbed_report: ComparisonReport;
@@ -522,6 +646,7 @@ export interface Stage2ExploreAccepted {
 
 export interface Stage2ExploreCompletedEvent {
   brief_id: string;
+  domain_doc_draft?: DomainDocDraft | null;
   exposed_files?: Array<string>;
   grill_questions?: Array<OpenQuestion>;
   proposal_round: number;
@@ -531,6 +656,7 @@ export interface Stage2ExploreCompletedEvent {
 
 export interface Stage2ExploreSubmitRequest {
   brief_id: string;
+  domain_doc_draft?: DomainDocDraft | null;
   exposed_files?: Array<string>;
   grill_questions?: Array<OpenQuestion>;
   head_commit_sha: string;
@@ -642,16 +768,6 @@ export interface TicketSucceededEvent {
   verify_report: VerifyReport;
 }
 
-export interface Tier2ApprovalRequestedEvent {
-  brief_id?: string | null;
-  gate_id?: string | null;
-  reason: string;
-  session_id: string;
-  target: string;
-  ticket_id: string;
-  tool_name: string;
-}
-
 export interface Tier2ApprovalTarget {
   brief_id?: string | null;
   target: string;
@@ -729,7 +845,10 @@ export type WorkerEvent =
   | { type: "ticket_status_changed"; data: TicketStatusChangedEvent }
   | { type: "ticket_succeeded"; data: TicketSucceededEvent }
   | { type: "ticket_failed"; data: TicketFailedEvent }
-  | { type: "tier2_approval_requested"; data: Tier2ApprovalRequestedEvent }
+  | { type: "pre_flight_dirty_tree"; data: PreFlightDirtyTreeEvent }
+  | { type: "spec_query_answered"; data: SpecQueryAnsweredEvent }
+  | { type: "implement_flow_ledger_updated"; data: ImplementFlowLedgerUpdatedEvent }
+  | { type: "implement_flow_completed"; data: ImplementFlowCompletedEvent }
   | { type: "human_decision_requested"; data: HumanDecisionRequestedEvent }
   | { type: "acceptance_bundle_ready"; data: AcceptanceBundleReadyEvent }
   | { type: "agent_heartbeat"; data: AgentHeartbeatEvent }

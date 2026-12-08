@@ -9,6 +9,7 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { Check, Errors } from "typebox/schema";
 
 import { PanelIpcClient } from "../src/ipc-client.ts";
 import type { ToolExecutionResult } from "../src/pi-api.ts";
@@ -381,4 +382,144 @@ test("TypeBox schemas for submit_stage2_explore and submit_stage2_compare match 
     comparisonSchema.$defs ?? {},
     "ComparisonReport",
   );
+
+  const localIpcSchema = loadSchema("LocalIpcRequest");
+  const localIpcDefs = localIpcSchema.$defs ?? {};
+  const exploreRequestSchema = localIpcDefs["Stage2ExploreSubmitRequest"]!;
+  const exploreParamsNode = exploreTool.parameters as unknown as JsonSchemaNode;
+  // `session_id` is injected from `PANEL_SESSION_ID` by `createSubmitExploreTool.execute`, not passed by the LLM.
+  assertObjectSchemaParity(
+    {
+      ...exploreParamsNode,
+      properties: { session_id: { type: "string" } as JsonSchemaNode, ...exploreParamsNode.properties },
+      required: ["session_id", ...(exploreParamsNode.required ?? [])],
+    },
+    exploreRequestSchema,
+    localIpcDefs,
+    "Stage2ExploreSubmitRequest",
+  );
+
+  const compareRequestSchema = localIpcDefs["Stage2CompareSubmitRequest"]!;
+  const compareParamsNode = compareTool.parameters as unknown as JsonSchemaNode;
+  assertObjectSchemaParity(
+    {
+      ...compareParamsNode,
+      properties: { session_id: { type: "string" } as JsonSchemaNode, ...compareParamsNode.properties },
+      required: ["session_id", ...(compareParamsNode.required ?? [])],
+    },
+    compareRequestSchema,
+    localIpcDefs,
+    "Stage2CompareSubmitRequest",
+  );
+});
+
+test("Stage 2 explore and compare payloads with OpenQuestion extras and DomainDocDraft validate against JSON Schemas", async () => {
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
+  const loadSchema = (name: string): Record<string, unknown> =>
+    JSON.parse(readFileSync(path.join(repoRoot, "schemas/json", `${name}.schema.json`), "utf8")) as Record<
+      string,
+      unknown
+    >;
+
+  const localIpcSchema = loadSchema("LocalIpcRequest");
+  const comparisonReportSchema = loadSchema("ComparisonReport");
+
+  const posted: unknown[] = [];
+  const server = await FakeIpcServer.start((request) => {
+    posted.push(request.body);
+    return { status: 200, body: { type: "stage2_accepted", data: {} } };
+  });
+
+  try {
+    const client = new PanelIpcClient({ baseUrl: server.baseUrl, token: "tok" });
+    const exploreTool = createSubmitExploreTool({ client, sessionId: SESSION_ID });
+    const compareTool = createSubmitCompareTool({ client, sessionId: SESSION_ID });
+
+    const sampleQuestion = {
+      question_id: "q-1",
+      question: "Which isolation mode should Stage 3 use?",
+      options: ["session_implement_flow", "native_dag"],
+      mandatory: true,
+      recommended: "session_implement_flow",
+      allow_custom_answer: true,
+      answer: null,
+    };
+
+    const sampleDomainDocDraft = {
+      glossary_updates: [
+        {
+          term: "ImplementFlow",
+          definition: "Session-mode Stage 3 execution delegated to /pi-matt-implement-flow.",
+          section: "Stage 3",
+        },
+      ],
+      adr_drafts: [
+        {
+          filename: "0014-stage3-delegates-to-implement-flow-session.md",
+          title: "Stage 3 delegates to implement-flow",
+          status: "accepted",
+          context: "Duplicating review loops in Rust adds divergence.",
+          decision: "Delegate Stage 3 to session-mode /pi-matt-implement-flow.",
+          consequences: ["Single orchestrator session"],
+        },
+      ],
+    };
+
+    const exploreResult = await exploreTool.execute(
+      "call-explore",
+      {
+        brief_id: "brief-1",
+        proposal_round: 1,
+        head_commit_sha: "958c7b4",
+        repo_facts: REPO_FACTS,
+        worker_proposal: PROPOSAL,
+        grill_questions: [sampleQuestion],
+        exposed_files: ["crates/panel-protocol/src/lib.rs"],
+        domain_doc_draft: sampleDomainDocDraft,
+      },
+      undefined,
+      undefined,
+      undefined as never,
+    );
+    assert.equal(exploreResult.isError, undefined);
+
+    const report = {
+      ...COMPARISON_REPORT,
+      open_questions: [sampleQuestion],
+      domain_doc_draft: sampleDomainDocDraft,
+    };
+
+    const compareResult = await compareTool.execute(
+      "call-compare",
+      {
+        brief_id: "brief-1",
+        proposal_round: 2,
+        head_commit_sha: "958c7b4",
+        report,
+      },
+      undefined,
+      undefined,
+      undefined as never,
+    );
+    assert.equal(compareResult.isError, undefined);
+
+    assert.equal(posted.length, 2);
+    for (const envelope of posted) {
+      const valid = Check(localIpcSchema, envelope);
+      assert.equal(
+        valid,
+        true,
+        `LocalIpcRequest schema validation failed: ${JSON.stringify([...Errors(localIpcSchema, envelope)])}`,
+      );
+    }
+
+    const reportValid = Check(comparisonReportSchema, report);
+    assert.equal(
+      reportValid,
+      true,
+      `ComparisonReport schema validation failed: ${JSON.stringify([...Errors(comparisonReportSchema, report)])}`,
+    );
+  } finally {
+    await server.stop();
+  }
 });

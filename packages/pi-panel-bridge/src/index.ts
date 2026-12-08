@@ -6,9 +6,10 @@
 //
 // * `stage2_explore` → `git_ro_query` + `submit_stage2_explore`
 // * `stage2_compare` → `git_ro_query` + `submit_stage2_compare`
-// * `stage3_ticket`  → `ask_human_decision`, with the `tool_call` guard holding the ticket boundary
-// * no `PANEL_PROFILE` (a developer's own terminal) → no control-plane tools, and the
-//   `tool_call` hook is not even registered; only the unmanaged heartbeat probe runs.
+// * `implement_flow_orchestrator` → `ask_human_decision` (parent orchestrator only; `pi-subagents`
+//   child processes register no orchestrator tools and emit no lifecycle events)
+// * no `PANEL_PROFILE` (a developer's own terminal) → no control-plane tools; only the unmanaged
+//   heartbeat probe runs.
 //
 // Tools are registered from the factory (they are static per profile), while the heartbeat probe
 // starts and stops from lifecycle events — `pi`'s docs are explicit that the factory must not open
@@ -18,7 +19,6 @@ import type { BridgeConfig } from "./config.ts";
 import { loadBridgeConfig } from "./config.ts";
 import { PanelIpcClient, missingIpcTransport, type IpcTransport } from "./ipc-client.ts";
 import type { BridgeHost } from "./pi-api.ts";
-import { createToolCallGuard } from "./tool-call-guard.ts";
 import { createGitRoQueryTool } from "./tools/git-ro-query.ts";
 import { createHumanAskTool } from "./tools/human-ask.ts";
 import { createSubmitCompareTool, createSubmitExploreTool } from "./tools/stage2-submit.ts";
@@ -35,11 +35,23 @@ export interface BridgeExtensionOptions {
   readonly heartbeatIntervalMs?: number;
   /** Clock for heartbeat timestamps. */
   readonly now?: () => number;
+  /** Overrides `process.pid` (tests use this to simulate orchestrator vs. subagent PIDs). */
+  readonly pid?: number;
 }
 
 /** The extension factory `pi` calls with its `ExtensionAPI`. */
 export default function piPanelBridge(host: BridgeHost, options: BridgeExtensionOptions = {}): void {
-  const config = loadBridgeConfig(options.env ?? process.env, { cwd: options.cwd });
+  const config = loadBridgeConfig(options.env ?? process.env, {
+    cwd: options.cwd,
+    ...(options.pid === undefined ? {} : { pid: options.pid }),
+  });
+  if (config.isSubagentChild) {
+    // Spawned `pi-subagents` child processes (`coder`, `reviewer`, `final-reviewer`) inherit the
+    // parent's `PANEL_*` environment, so they must register no orchestrator tools and no
+    // lifecycle hooks that could emit spurious `session_shutdown` events.
+    return;
+  }
+
   const client = options.client ?? transportFor(config);
   const probe = new UnmanagedHeartbeatProbe({
     config,
@@ -49,7 +61,6 @@ export default function piPanelBridge(host: BridgeHost, options: BridgeExtension
   });
 
   registerProfileTools(host, config, client, probe);
-  registerToolCallGuard(host, config, client);
   registerLifecycle(host, probe);
 }
 
@@ -70,7 +81,7 @@ function registerProfileTools(
       host.registerTool(createGitRoQueryTool({ cwd: config.cwd }));
       host.registerTool(createSubmitCompareTool({ client, sessionId }));
       break;
-    case "stage3_ticket":
+    case "implement_flow_orchestrator":
       host.registerTool(
         createHumanAskTool({
           client,
@@ -82,18 +93,9 @@ function registerProfileTools(
       );
       break;
     default:
-      // An unmanaged developer session gets no control-plane tools: there is no run to submit to and
-      // no ticket boundary to enforce.
+      // An unmanaged developer session gets no control-plane tools: there is no run to submit to.
       break;
   }
-}
-
-/** Registers the pre-execution hook, for managed sessions only. */
-function registerToolCallGuard(host: BridgeHost, config: BridgeConfig, client: IpcTransport): void {
-  if (config.profile === undefined) {
-    return;
-  }
-  host.on("tool_call", createToolCallGuard({ config, client }));
 }
 
 /** Wires the unmanaged probe to the lifecycle events. Inert in a managed session. */

@@ -229,19 +229,6 @@ function comparisonReport(headCommitSha: string, briefId = BRIEF_ID) {
   };
 }
 
-/** A passing `VerifyReport`. */
-function verifyReport(ticketId: string, phase: string) {
-  return {
-    ticket_id: ticketId,
-    phase,
-    results: [
-      { command: "bash scripts/check.sh", exit_code: 0, duration_ms: 4, log_tail: "check: ok" },
-    ],
-    passed: true,
-    ran_at_ms: 1_732_000_000_000,
-  };
-}
-
 beforeAll(async () => {
   hub = await startHub();
   cookies = new Map();
@@ -354,7 +341,8 @@ describe("the console state store against a real Hub", () => {
       open_question_answers: [{ question_id: "q-alpha-module", answer: "yes" }],
       note: "console approved the small spec",
     });
-    expect(resolved.dispatched_ticket_ids.length).toBeGreaterThan(0);
+    expect(resolved.card_id).toBe(gate.card_id);
+    expect(resolved.dispatched_ticket_ids).toEqual([]);
     expect((await client.inbox()).cards).toEqual([]);
 
     // The freeze route publishes `attention_card_resolved` for the gate, so the card leaves the store
@@ -376,114 +364,61 @@ describe("the console state store against a real Hub", () => {
     );
     const board = store.getState().ticketsByBriefId[BRIEF_ID] ?? {};
     expect(Object.keys(board).sort()).toEqual(["T1", "T2"]);
-    expect(board.T1?.status).toBe("ready");
+    expect(board.T1?.status).toBe("pending");
 
+    const head = "2".repeat(40);
     expectStatus(
       await uploadEvents([
         {
-          type: "ticket_status_changed",
+          type: "implement_flow_ledger_updated",
           data: {
+            project_id: projectId,
             brief_id: BRIEF_ID,
-            ticket_id: "T1",
-            from: "ready",
-            to: "running",
-            verify_report: null,
-            repair_count: null,
-          },
-        },
-      ])
-    );
-    await waitFor(
-      () => store.getState().ticketsByBriefId[BRIEF_ID]?.T1?.status === "running",
-      "T1 moved to running",
-    );
-
-    // -- Stage 3: a Phase A repair advances `retry_count` live ---------------
-    expectStatus(
-      await uploadEvents([
-        {
-          type: "ticket_status_changed",
-          data: {
-            brief_id: BRIEF_ID,
-            ticket_id: "T1",
-            from: "running",
-            to: "verifying_ticket",
-            verify_report: null,
-            repair_count: null,
-          },
-        },
-        {
-          type: "ticket_status_changed",
-          data: {
-            brief_id: BRIEF_ID,
-            ticket_id: "T1",
-            from: "verifying_ticket",
-            to: "running",
-            verify_report: { ...verifyReport("T1", "phase_a"), passed: false },
-            repair_count: 1,
+            snapshot: {
+              brief_id: BRIEF_ID,
+              state: "running",
+              integration_branch: `panel/${BRIEF_ID}/integration`,
+              final_review_status: null,
+              tickets: [
+                { ticket_id: "T1", status: "done", review_status: "passed", notes: "" },
+                { ticket_id: "T2", status: "running", review_status: null, notes: "coding" },
+              ],
+              active_summary: "Implementing T2",
+              notes_excerpt: "",
+              updated_at_ms: 1_732_000_000_100,
+            },
           },
         },
       ]),
     );
     await waitFor(
-      () => {
-        const ticket = store.getState().ticketsByBriefId[BRIEF_ID]?.T1;
-        return ticket?.status === "running" && ticket.retry_count === 1;
-      },
-      "T1's Phase A repair (retry_count = 1)",
+      () => store.getState().implementFlowLedgersByBriefId[BRIEF_ID]?.state === "running",
+      "implement_flow_ledger_updated running",
     );
 
     // -- Stage 4: the bundle, then the sign-off card ------------------------
-    const head = "2".repeat(40);
     expectStatus(
       await uploadEvents([
         {
-          type: "ticket_status_changed",
+          type: "implement_flow_completed",
           data: {
+            project_id: projectId,
             brief_id: BRIEF_ID,
-            ticket_id: "T1",
-            from: "running",
-            to: "verifying_ticket",
-            verify_report: null,
-            repair_count: null,
-          },
-        },
-        {
-          type: "ticket_status_changed",
-          data: {
-            brief_id: BRIEF_ID,
-            ticket_id: "T1",
-            from: "verifying_ticket",
-            to: "merging_integration",
-            verify_report: null,
-            repair_count: null,
-          },
-        },
-        {
-          type: "ticket_succeeded",
-          data: {
-            ticket_id: "T1",
-            integration_commit_sha: head,
-            verify_report: verifyReport("T1", "phase_b"),
-          },
-        },
-        {
-          type: "ticket_status_changed",
-          data: {
-            brief_id: BRIEF_ID,
-            ticket_id: "T2",
-            from: "ready",
-            to: "running",
-            verify_report: null,
-            repair_count: null,
-          },
-        },
-        {
-          type: "ticket_succeeded",
-          data: {
-            ticket_id: "T2",
-            integration_commit_sha: head,
-            verify_report: verifyReport("T2", "phase_b"),
+            integration_branch: `panel/${BRIEF_ID}/integration`,
+            head_commit_sha: head,
+            snapshot: {
+              brief_id: BRIEF_ID,
+              state: "complete",
+              integration_branch: `panel/${BRIEF_ID}/integration`,
+              final_review_status: "ready",
+              tickets: [
+                { ticket_id: "T1", status: "done", review_status: "passed", notes: "" },
+                { ticket_id: "T2", status: "done", review_status: "passed", notes: "" },
+              ],
+              active_summary: "All tickets complete",
+              notes_excerpt: "",
+              updated_at_ms: 1_732_000_000_200,
+            },
           },
         },
         {
@@ -498,7 +433,7 @@ describe("the console state store against a real Hub", () => {
                 { path: "<REPO_ROOT>/crates/alpha/src/lib.rs", additions: 3, deletions: 0 },
               ],
               contract_diffs: [],
-              ticket_reports: [verifyReport("T1", "phase_a"), verifyReport("T2", "phase_b")],
+              ticket_reports: [],
               global_verify_report: {
                 ticket_id: null,
                 phase: "global_acceptance",
@@ -510,7 +445,7 @@ describe("the console state store against a real Hub", () => {
             },
           },
         },
-      ])
+      ]),
     );
     // -- the inbox ranks: two open cards, ranked against the Hub's own order --
     //

@@ -1,6 +1,6 @@
-# Work PC multi-project configuration for `panel-worker`.
-# Default location: ~/.panel/worker.toml (override via PANEL_WORKER_CONFIG).
-# Reload at runtime without dropping active sessions: kill -HUP <pid>
+# 工作电脑 `panel-worker` 多项目配置文件。
+# 默认路径：~/.panel/worker.toml（可通过 PANEL_WORKER_CONFIG 覆盖）。
+# 运行时热重载配置（不中断活动会话）：kill -HUP <pid>
 
 hub_base_url = "https://panel.example.com"
 worker_id = "work-linux-01"
@@ -8,7 +8,7 @@ node_token = "node_replace_with_hub_issued_token"
 pi_binary_path = "pi"
 max_concurrent_sessions = 4
 
-# Optional corporate TLS CA bundle (PEM) and L1 bridge extension path:
+# 可选：企业 TLS CA 证书（PEM）与 L1 桥接扩展路径
 # custom_ca_cert_path = "/etc/ssl/certs/corp-ca.pem"
 # bridge_extension_path = "/opt/panel/packages/pi-panel-bridge/src/index.ts"
 

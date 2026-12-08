@@ -18,7 +18,6 @@
 import { readFileSync } from "node:fs";
 
 import { loadBridge } from "./host.ts";
-import { loadBridgeConfig } from "../../../../packages/pi-panel-bridge/src/config.ts";
 import type { ToolCallEvent, ToolCallEventResult } from "../../../../packages/pi-panel-bridge/src/pi-api.ts";
 
 /** The call this script is asked to judge. */
@@ -29,7 +28,6 @@ interface GateRequest {
 
 const request: GateRequest = JSON.parse(readFileSync(0, "utf8"));
 const loaded = loadBridge();
-const config = loadBridgeConfig(process.env, { cwd: process.cwd() });
 
 const handlers = loaded.handlers.get("tool_call") ?? [];
 if (handlers.length === 0) {
@@ -62,6 +60,6 @@ process.stdout.write(
   `${JSON.stringify({
     blocked: verdict?.block === true,
     reason: verdict?.reason ?? "",
-    ownedPaths: [...config.ownedPaths],
+    ownedPaths: [] as string[],
   })}\n`,
 );

@@ -13,8 +13,8 @@
 //!   physically isolates the `WorkerProposal` from the external model.
 //! * [`attention_ranker`] — the deterministic ROI score behind the Attention Inbox, the `QuickBatch`
 //!   grouping, and the [`TicketGraph`] algebra the Stage 3 scheduler unlocks tickets with.
-//! * [`web_api`] — the [`TicketScheduler`] (Stage 3 ticket DAG instantiation and topological
-//!   unlocking, Stage 4 sign-off), the decision router ([`WebRuntime`]), the REST endpoints and the
+//! * [`web_api`] — the [`ImplementFlowScheduler`] (Stage 3 `/pi-matt-implement-flow` dispatch and
+//!   Stage 4 sign-off/rework), the decision router ([`WebRuntime`]), the REST endpoints and the
 //!   [`EventBus`] behind `GET /api/v1/events/stream`.
 //!
 //! The HTTP surface is three disjoint islands — public login, the Web-session island, and the
@@ -55,9 +55,9 @@
 //! [`AppState::workflow_engine`] is how the Stage 2 engine joins that composition: it borrows the
 //! Hub's [`Db`] and the *same* [`WorkerGateway`], so a `DispatchExplore` enqueued by the engine
 //! wakes a suspended Worker long poll exactly like any other directive. [`AppState::web`] is the
-//! same idea for Stage 3/4: its [`TicketScheduler`] enqueues `DispatchTicket` and
-//! `FinalizeAcceptance` through that one gateway, and publishes every state change on
-//! [`AppState::events`].
+//! same idea for Stage 3/4: its [`ImplementFlowScheduler`] enqueues `PrepareImplementFlowBranch`,
+//! `DispatchImplementFlow`, `ReworkStage4`, and `FinalizeAcceptance` through that one gateway, and
+//! publishes every state change on [`AppState::events`].
 
 #![forbid(unsafe_code)]
 // The ticket's lint bar, enforced in-source: clippy fails on any new warning whether or not the
@@ -86,15 +86,19 @@ pub use web_api::{
     abort_session_route, acceptance_bundle_route, attention_inbox, batch_resolve_route,
     brief_detail_route, create_brief_route, create_project_route, event_stream, health_route,
     inject_feedback_route, integration_branch, list_briefs_route, list_projects_route,
-    list_sessions_route, project_detail_route, resolve_card_route, update_project_route,
-    AbortSessionRequest, AcceptanceBundleResponse, AgentSessionResponse, AttentionInboxResponse,
-    BatchResolveReply, BatchResolveRequest, BriefDetailResponse, BriefSummary, CreateBriefReply,
-    CreateBriefRequest, CreateProjectRequest, EventBus, HubEvent, InjectFeedbackRequest,
-    ProjectDetailResponse, ProjectResponse, ResolveCardRequest, ResolveReply, RoundResponse,
-    SchedulerConfig, SessionActionReply, SessionListQuery, SessionListResponse, TicketResponse,
-    TicketScheduler, UpdateProjectRequest, WebError, WebRuntime, CARD_OPTION_ACCEPT_AND_MERGE,
-    CARD_OPTION_ACCEPT_AND_TAG, CARD_OPTION_TIER2_APPROVE, CARD_OPTION_TIER2_DENY,
-    DEFAULT_MAX_VERIFY_RETRIES, DEFAULT_TARGET_BRANCH, EVENT_BUS_CAPACITY,
+    list_sessions_route, project_detail_route, resolve_card_route, spec_query_route,
+    update_project_route, AbortSessionRequest, AcceptanceBundleResponse, AgentSessionResponse,
+    AttentionInboxResponse, BatchResolveReply, BatchResolveRequest, BriefDetailResponse,
+    BriefSummary, CreateBriefReply, CreateBriefRequest, CreateProjectRequest, EventBus, HubEvent,
+    ImplementFlowScheduler, InjectFeedbackRequest, PostSpecQueryRequest, ProjectDetailResponse,
+    ProjectResponse, ResolveCardRequest, ResolveReply, RoundResponse, SchedulerConfig,
+    SessionActionReply, SessionListQuery, SessionListResponse, SpecQueryAcceptedReply,
+    TicketResponse, UpdateProjectRequest, WebError, WebRuntime, CARD_OPTION_ACCEPT_AND_MERGE,
+    CARD_OPTION_ACCEPT_AND_TAG, CARD_OPTION_PREFLIGHT_COMMIT_ALL,
+    CARD_OPTION_PREFLIGHT_RETRY_AFTER_MANUAL_CLEANUP,
+    CARD_OPTION_PREFLIGHT_STASH_UNRELATED_AND_COMMIT_DOCS, CARD_OPTION_STAGE4_REJECT_AND_REWORK,
+    CARD_OPTION_TIER2_APPROVE, CARD_OPTION_TIER2_DENY, DEFAULT_MAX_VERIFY_RETRIES,
+    DEFAULT_TARGET_BRANCH, EVENT_BUS_CAPACITY,
 };
 pub use worker_gateway::{
     clamp_timeout_secs, poll_commands, reconcile, session_binding, submit_events, EventsAccepted,
@@ -471,6 +475,10 @@ pub fn router_with_web_dist(state: AppState, web_dist: Option<PathBuf>) -> Route
             post(create_brief_route).get(list_briefs_route),
         )
         .route("/api/v1/briefs/{brief_id}", get(brief_detail_route))
+        .route(
+            "/api/v1/briefs/{brief_id}/spec-query",
+            post(spec_query_route),
+        )
         .route(
             "/api/v1/briefs/{brief_id}/acceptance-bundle",
             get(acceptance_bundle_route),

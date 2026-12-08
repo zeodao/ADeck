@@ -445,12 +445,9 @@ impl WorkflowEngine {
             .stage2_round(&brief.brief_id, event.proposal_round)
             .await?;
         let grill_round = existing_round.as_ref().map_or(1, |row| row.grill_round);
-        let ledger = merge_grill_ledger(
-            existing_round.and_then(|row| row.grill_ledger),
-            event,
-        );
+        let ledger = merge_grill_ledger(existing_round.and_then(|row| row.grill_ledger), event);
 
-        if !event.grill_questions.is_empty() {
+        if !brief.fast_track || !event.grill_questions.is_empty() {
             let card = stage2_grill_card(
                 &brief,
                 event.proposal_round,
@@ -467,6 +464,7 @@ impl WorkflowEngine {
                     &event.worker_proposal,
                     &event.grill_questions,
                     &ledger,
+                    event.domain_doc_draft.as_ref(),
                     &card,
                 )
                 .await?;
@@ -497,6 +495,7 @@ impl WorkflowEngine {
                 repo_facts: &event.repo_facts,
                 worker_proposal: &event.worker_proposal,
                 grill_ledger: ledger_opt,
+                domain_doc_draft: event.domain_doc_draft.as_ref(),
             })
             .await?;
         match claim {
@@ -867,7 +866,12 @@ impl WorkflowEngine {
         let row = round_artifact(&brief, round, previous, "stage2_rounds row")?;
         let head_commit_sha = head_commit_sha(&brief, round, Some(&row))?;
         let mut ledger = row.grill_ledger.unwrap_or_default();
-        append_grill_answers(&mut ledger, row.grill_round, &row.grill_questions, resolution);
+        append_grill_answers(
+            &mut ledger,
+            row.grill_round,
+            &row.grill_questions,
+            resolution,
+        );
         let next_grill_round = row.grill_round.saturating_add(1);
 
         let worker_id = self.project_worker(&brief.project_id).await?;
@@ -921,7 +925,12 @@ impl WorkflowEngine {
         let row = round_artifact(&brief, round, previous, "stage2_rounds row")?;
         let repo_facts = round_artifact(&brief, round, row.repo_facts.clone(), "repo_facts")?;
         let mut ledger = row.grill_ledger.unwrap_or_default();
-        append_grill_answers(&mut ledger, row.grill_round, &row.grill_questions, resolution);
+        append_grill_answers(
+            &mut ledger,
+            row.grill_round,
+            &row.grill_questions,
+            resolution,
+        );
 
         let mcp = if brief.fast_track {
             None
@@ -931,14 +940,7 @@ impl WorkflowEngine {
 
         let finished = self
             .db
-            .finish_stage2_grill(
-                &brief.brief_id,
-                round,
-                next,
-                &ledger,
-                resolution,
-                now_ms(),
-            )
+            .finish_stage2_grill(&brief.brief_id, round, next, &ledger, resolution, now_ms())
             .await?;
         if !finished {
             return Err(self.stale(&brief, round));
@@ -1602,6 +1604,19 @@ fn stage2_grill_card(
     } else {
         "blind MCP solving"
     };
+    let question_summary = if questions.is_empty() {
+        format!(
+            "Exploration round {round}.{grill_round} exposed {exposed_count} file(s) with no open \
+             questions. Review the understanding and exposed files, add notes for another grill \
+             round, or finalize to proceed to {next_step}."
+        )
+    } else {
+        format!(
+            "{} grill question(s) ({mandatory_count} required) across {exposed_count} exposed file(s). \
+             Answer and dig deeper, or finalize to proceed to {next_step}.",
+            questions.len()
+        )
+    };
     AttentionCard {
         card_id: format!("card_{}", random_hex(8)),
         answer_to: None,
@@ -1617,17 +1632,14 @@ fn stage2_grill_card(
             "Stage 2 grill (round {round}.{grill_round}): {}",
             brief.requirement.title
         ),
-        question: format!(
-            "{} grill question(s) ({mandatory_count} required) across {exposed_count} exposed file(s). \
-             Answer and dig deeper, or finalize to proceed to {next_step}.",
-            questions.len()
-        ),
+        question: question_summary,
         options: vec![
             AttentionOption {
                 option_id: CARD_OPTION_CONTINUE_GRILL.to_string(),
                 label: "Answer & Continue Grill".to_string(),
-                description: "Send answers + exposed files back to Worker for another exploration round."
-                    .to_string(),
+                description:
+                    "Send answers + exposed files back to Worker for another exploration round."
+                        .to_string(),
             },
             AttentionOption {
                 option_id: CARD_OPTION_FINISH_GRILL.to_string(),
@@ -1894,6 +1906,14 @@ mod tests {
                 .expect("read the cards")
         }
 
+        async fn open_cards(&self, round: u32) -> Vec<AttentionCard> {
+            self.cards(round)
+                .await
+                .into_iter()
+                .filter(|card| card.status == AttentionStatus::Open)
+                .collect()
+        }
+
         async fn round_row(&self, round: u32) -> Option<Stage2RoundRow> {
             self.db
                 .stage2_round(&self.brief.brief_id, round)
@@ -1918,22 +1938,40 @@ mod tests {
                 worker_proposal: sample_worker_proposal(),
                 grill_questions: vec![],
                 exposed_files: vec![],
+                domain_doc_draft: None,
             }
         }
 
-        /// Stage 2.1 finished.
+        /// Stage 2.1 finished and the Commander finalized the default grill gate.
         async fn publish_explore(&self) {
             let _ = self.publish_step().await;
         }
 
-        /// Stage 2.1 finished, reporting what the runtime has to drive next.
-        async fn publish_step(&self) -> Stage2Reply {
+        /// Stage 2.1 finished (landing on `WaitGrillAnswer` in standard mode), without
+        /// finalizing grill yet.
+        async fn publish_explore_only(&self) -> Stage2Reply {
             self.engine
                 .apply_event(&WorkerEvent::Stage2ExploreCompleted(
                     self.explore_event(1).await,
                 ))
                 .await
                 .expect("apply the explore event")
+        }
+
+        /// Stage 2.1 finished (plus finalizing the default grill gate when standard mode opens
+        /// `Stage2Grill`), reporting what the runtime has to drive next.
+        async fn publish_step(&self) -> Stage2Reply {
+            let reply = self.publish_explore_only().await;
+            if let Some(card) = reply.card.as_ref() {
+                if card.kind == AttentionKind::Stage2Grill {
+                    return self
+                        .engine
+                        .decide(&self.resolve(card, CARD_OPTION_FINISH_GRILL, ""))
+                        .await
+                        .expect("finalize default grill");
+                }
+            }
+            reply
         }
 
         /// Drive Stage 2.2 to its conclusion with the persisted task id.
@@ -2112,13 +2150,26 @@ mod tests {
         .await;
         h.freeze().await;
 
-        let reply = h.publish_step().await;
+        let grill_reply = h.publish_explore_only().await;
+        assert_eq!(
+            h.brief_row().await.stage2_substate,
+            Stage2SubState::WaitGrillAnswer,
+            "standard mode defaults to WaitGrillAnswer even when grill_questions is empty"
+        );
+        let grill_card = grill_reply.card.expect("Stage2Grill card");
+        assert_eq!(grill_card.kind, AttentionKind::Stage2Grill);
+
+        let reply = h
+            .engine
+            .decide(&h.resolve(&grill_card, CARD_OPTION_FINISH_GRILL, ""))
+            .await
+            .expect("finalize grill");
 
         let brief = h.brief_row().await;
         assert_eq!(
             brief.stage2_substate,
             Stage2SubState::McpSolving,
-            "McpSolving is the only legal successor of WorkerExploring without fast_track"
+            "finalizing grill advances standard mode to McpSolving"
         );
         assert!(
             h.mcp_task_id(1).await.starts_with("task_"),
@@ -2307,7 +2358,7 @@ mod tests {
             h.brief_row().await.stage2_substate,
             Stage2SubState::FailedDegraded
         );
-        let cards = h.cards(1).await;
+        let cards = h.open_cards(1).await;
         assert_eq!(cards.len(), 1);
         let card = &cards[0];
         assert_eq!(card.kind, AttentionKind::DegradedRecovery);
@@ -2361,7 +2412,11 @@ mod tests {
             2,
             "the client's attempt budget bounds how often the Hub dials out"
         );
-        assert_eq!(h.cards(1).await.len(), 1, "the recovery card is created");
+        assert_eq!(
+            h.open_cards(1).await.len(),
+            1,
+            "the recovery card is created"
+        );
     }
 
     #[tokio::test]
@@ -2376,7 +2431,10 @@ mod tests {
             h.brief_row().await.stage2_substate,
             Stage2SubState::FailedDegraded
         );
-        assert_eq!(h.cards(1).await[0].kind, AttentionKind::DegradedRecovery);
+        assert_eq!(
+            h.open_cards(1).await[0].kind,
+            AttentionKind::DegradedRecovery
+        );
     }
 
     // -- criteria 5 + 7: the recovery card's two decisions ----------------
@@ -2391,7 +2449,7 @@ mod tests {
         h.freeze().await;
         h.publish_explore().await;
         h.finish_round(1).await;
-        let card = h.cards(1).await.remove(0);
+        let card = h.open_cards(1).await.remove(0);
         assert_eq!(
             h.brief_row().await.stage2_substate,
             Stage2SubState::FailedDegraded
@@ -2446,7 +2504,7 @@ mod tests {
         h.freeze().await;
         h.publish_explore().await;
         h.finish_round(1).await;
-        let card = h.cards(1).await.remove(0);
+        let card = h.open_cards(1).await.remove(0);
 
         let decision = h
             .engine
@@ -2534,7 +2592,7 @@ mod tests {
             ]
         );
 
-        let stored = h.cards(1).await;
+        let stored = h.open_cards(1).await;
         assert_eq!(stored.len(), 1);
         assert_eq!(stored[0].card_id, card.card_id);
         assert_eq!(
@@ -2574,7 +2632,7 @@ mod tests {
             Stage2SubState::WorkerComparing,
             "a rejected report leaves the round where it was"
         );
-        assert!(h.cards(1).await.is_empty(), "and opens no gate");
+        assert!(h.open_cards(1).await.is_empty(), "and opens no gate");
         assert_eq!(
             h.round_row(1).await.expect("round").comparison_report,
             None,
@@ -3110,7 +3168,7 @@ mod tests {
         h.freeze().await;
         h.publish_explore().await;
         h.finish_round(1).await;
-        let first = h.cards(1).await.remove(0);
+        let first = h.open_cards(1).await.remove(0);
 
         let reply = h
             .engine
@@ -3126,7 +3184,7 @@ mod tests {
         h.finish_round(1).await;
 
         let open: Vec<AttentionCard> = h
-            .cards(1)
+            .open_cards(1)
             .await
             .into_iter()
             .filter(|card| card.status == AttentionStatus::Open)
@@ -3239,7 +3297,7 @@ mod tests {
             h.brief_row().await.stage2_substate,
             Stage2SubState::FailedDegraded
         );
-        let recovery_card = h.cards(1).await.remove(0);
+        let recovery_card = h.open_cards(1).await.remove(0);
 
         h.engine
             .decide(&h.resolve(
@@ -3341,12 +3399,17 @@ mod tests {
         let mut rx = bus.subscribe();
         let engine = h_ok.engine.clone().with_events(Arc::clone(&bus));
         h_ok.freeze().await;
-        let reply = engine
+        let grill_reply = engine
             .apply_event(&WorkerEvent::Stage2ExploreCompleted(
                 h_ok.explore_event(1).await,
             ))
             .await
             .expect("explore");
+        let grill_card = grill_reply.card.expect("grill card");
+        let reply = engine
+            .decide(&h_ok.resolve(&grill_card, CARD_OPTION_FINISH_GRILL, ""))
+            .await
+            .expect("finish grill");
         engine.spawn_driver(reply.step);
 
         let frame = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
@@ -3371,12 +3434,17 @@ mod tests {
         let mut rx = bus.subscribe();
         let engine = h_fail.engine.clone().with_events(Arc::clone(&bus));
         h_fail.freeze().await;
-        let reply = engine
+        let grill_reply = engine
             .apply_event(&WorkerEvent::Stage2ExploreCompleted(
                 h_fail.explore_event(1).await,
             ))
             .await
             .expect("explore");
+        let grill_card = grill_reply.card.expect("grill card");
+        let reply = engine
+            .decide(&h_fail.resolve(&grill_card, CARD_OPTION_FINISH_GRILL, ""))
+            .await
+            .expect("finish grill");
         engine.spawn_driver(reply.step);
 
         let mut saw_card = false;
@@ -3426,6 +3494,8 @@ mod tests {
             options: vec!["7 days".to_string(), "30 days".to_string()],
             mandatory: true,
             answer: None,
+            recommended: None,
+            allow_custom_answer: false,
         }];
         let reply1 = h
             .engine
@@ -3434,17 +3504,27 @@ mod tests {
             .expect("grill 1");
         let card1 = reply1.card.expect("Stage2Grill card");
         assert_eq!(card1.kind, AttentionKind::Stage2Grill);
-        assert_eq!(h.brief_row().await.stage2_substate, Stage2SubState::WaitGrillAnswer);
+        assert_eq!(
+            h.brief_row().await.stage2_substate,
+            Stage2SubState::WaitGrillAnswer
+        );
         assert_eq!(h.server.requests().len(), 0);
 
         // Commander answers and continues grilling.
-        let mut res1 = h.resolve(&card1, CARD_OPTION_CONTINUE_GRILL, "Check token refresh too");
+        let mut res1 = h.resolve(
+            &card1,
+            CARD_OPTION_CONTINUE_GRILL,
+            "Check token refresh too",
+        );
         res1.open_question_answers = vec![panel_protocol::domain::QuestionAnswer {
             question_id: "g1".to_string(),
             answer: "7 days".to_string(),
         }];
         h.engine.decide(&res1).await.expect("continue grill");
-        assert_eq!(h.brief_row().await.stage2_substate, Stage2SubState::WorkerExploring);
+        assert_eq!(
+            h.brief_row().await.stage2_substate,
+            Stage2SubState::WorkerExploring
+        );
 
         let cmds = h.outbox().await;
         let HubCommand::DispatchExplore(ref cmd) = cmds.last().expect("DispatchExplore") else {
@@ -3468,6 +3548,8 @@ mod tests {
             options: vec!["Yes".to_string(), "No".to_string()],
             mandatory: true,
             answer: None,
+            recommended: None,
+            allow_custom_answer: false,
         }];
         let reply2 = h
             .engine
@@ -3483,7 +3565,10 @@ mod tests {
             answer: "Yes".to_string(),
         }];
         let finish_reply = h.engine.decide(&res2).await.expect("finish grill");
-        assert_eq!(h.brief_row().await.stage2_substate, Stage2SubState::McpSolving);
+        assert_eq!(
+            h.brief_row().await.stage2_substate,
+            Stage2SubState::McpSolving
+        );
         assert!(matches!(
             finish_reply.step,
             Stage2Step::AwaitingBlindSolution { .. }

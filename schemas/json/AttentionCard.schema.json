@@ -14,13 +14,13 @@
           "type": "string"
         },
         {
-          "const": "stage3_blocked_question",
-          "description": "Answer a Stage 3 blocked question or Tier 2 gate.",
+          "const": "pre_flight_dirty_tree",
+          "description": "Resolve unrelated dirty files in `repo_root` before Stage 3 branch/worktree setup.",
           "type": "string"
         },
         {
-          "const": "tier2_approval_gate",
-          "description": "Approve a Tier 2 high-risk operation.",
+          "const": "stage3_blocked_question",
+          "description": "Answer a Stage 3 blocked question or pause.",
           "type": "string"
         },
         {

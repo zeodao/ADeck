@@ -122,6 +122,47 @@
       ],
       "type": "object"
     },
+    "AdrDraft": {
+      "description": "One proposed Architecture Decision Record (`docs/adr/NNNN-*.md`) drafted during Stage 2.",
+      "properties": {
+        "consequences": {
+          "default": [],
+          "description": "Expected consequences.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "context": {
+          "description": "Context and problem statement.",
+          "type": "string"
+        },
+        "decision": {
+          "description": "Chosen decision.",
+          "type": "string"
+        },
+        "filename": {
+          "description": "Target filename under `docs/adr/` (e.g. `0016-short-slug.md`).",
+          "type": "string"
+        },
+        "status": {
+          "default": "",
+          "description": "ADR status (e.g. `proposed` or `accepted`).",
+          "type": "string"
+        },
+        "title": {
+          "description": "Human-facing ADR title.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "filename",
+        "title",
+        "context",
+        "decision"
+      ],
+      "type": "object"
+    },
     "AgentHeartbeatEvent": {
       "description": "Periodic agent-session telemetry, for managed and unmanaged sessions alike.",
       "properties": {
@@ -246,6 +287,18 @@
           "default": false,
           "description": "Set when Stage 2 fell back to the Worker's proposal alone because the external proposal\nnever arrived.\n\nThis is **not** fast-track mode: the Commander asked for a comparison and the external half\nfailed, so the round is degraded rather than exempt by design. It is what lets\n[`ComparisonReport::validate`](crate::validation::ComparisonReport::validate) accept a\nreport with no `mcp_proposal` and therefore no external evidence lists (P0-8).",
           "type": "boolean"
+        },
+        "domain_doc_draft": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DomainDocDraft"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional `/grill-with-docs` domain doc updates (`GLOSSARY.md` + `docs/adr/`)."
         },
         "execution_plan": {
           "$ref": "#/$defs/TicketDAGDraft",
@@ -435,6 +488,28 @@
         }
       ]
     },
+    "DomainDocDraft": {
+      "description": "Stage 2 `/grill-with-docs` domain documentation updates (`GLOSSARY.md` + `docs/adr/`).",
+      "properties": {
+        "adr_drafts": {
+          "default": [],
+          "description": "Proposed Architecture Decision Records under `docs/adr/`.",
+          "items": {
+            "$ref": "#/$defs/AdrDraft"
+          },
+          "type": "array"
+        },
+        "glossary_updates": {
+          "default": [],
+          "description": "Proposed additions or updates to `GLOSSARY.md`.",
+          "items": {
+            "$ref": "#/$defs/GlossaryEntryDraft"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
     "EstimatedScope": {
       "description": "The expected size of a proposed change.",
       "properties": {
@@ -487,6 +562,31 @@
         "path",
         "additions",
         "deletions"
+      ],
+      "type": "object"
+    },
+    "GlossaryEntryDraft": {
+      "description": "One proposed addition or update to `GLOSSARY.md` produced during Stage 2 `/grill-with-docs`.",
+      "properties": {
+        "definition": {
+          "description": "Concise definition for `GLOSSARY.md`.",
+          "type": "string"
+        },
+        "section": {
+          "description": "Optional section heading in `GLOSSARY.md`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "term": {
+          "description": "Canonical domain term.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "term",
+        "definition"
       ],
       "type": "object"
     },
@@ -543,6 +643,182 @@
       ],
       "type": "object"
     },
+    "ImplementFlowCompletedEvent": {
+      "description": "Session-mode `/pi-matt-implement-flow` reached `state: complete` (`final: ready`).",
+      "properties": {
+        "brief_id": {
+          "description": "The requirement that completed Stage 3.",
+          "type": "string"
+        },
+        "head_commit_sha": {
+          "description": "Head commit SHA reached on `integration_branch`.",
+          "type": "string"
+        },
+        "integration_branch": {
+          "description": "`panel/<brief_id>/integration`.",
+          "type": "string"
+        },
+        "project_id": {
+          "description": "Owning project identifier.",
+          "type": "string"
+        },
+        "snapshot": {
+          "$ref": "#/$defs/ImplementFlowLedgerSnapshot",
+          "description": "Final ledger snapshot at completion."
+        }
+      },
+      "required": [
+        "project_id",
+        "brief_id",
+        "integration_branch",
+        "head_commit_sha",
+        "snapshot"
+      ],
+      "type": "object"
+    },
+    "ImplementFlowLedgerSnapshot": {
+      "description": "Lightweight read-only projection of `.pi/matt-implement/<brief_id>/ledger.md` and `events.jsonl`.",
+      "properties": {
+        "active_summary": {
+          "default": "",
+          "description": "Human-readable summary of currently active or blocked work.",
+          "type": "string"
+        },
+        "brief_id": {
+          "description": "The requirement this run belongs to.",
+          "type": "string"
+        },
+        "final_review_status": {
+          "description": "Final-reviewer status from the ledger (e.g. `\"pending\"`, `\"ready\"`, `\"issues_found\"`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "integration_branch": {
+          "description": "Integration branch being built (`panel/<brief_id>/integration`).",
+          "type": "string"
+        },
+        "notes_excerpt": {
+          "default": "",
+          "description": "Sanitized excerpt from `.pi/matt-implement/<brief_id>/notes.md`.",
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/$defs/ImplementFlowRunState",
+          "description": "Overall run state (`running`, `paused`, `complete`, `failed`)."
+        },
+        "tickets": {
+          "default": [],
+          "description": "Parsed ticket rows in ledger order.",
+          "items": {
+            "$ref": "#/$defs/ImplementFlowTicketRow"
+          },
+          "type": "array"
+        },
+        "updated_at_ms": {
+          "description": "Snapshot timestamp in Unix milliseconds.",
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "brief_id",
+        "state",
+        "integration_branch",
+        "updated_at_ms"
+      ],
+      "type": "object"
+    },
+    "ImplementFlowLedgerUpdatedEvent": {
+      "description": "Incremental projection of `.pi/matt-implement/<brief_id>/ledger.md` and `events.jsonl`.",
+      "properties": {
+        "project_id": {
+          "description": "Owning project identifier.",
+          "type": "string"
+        },
+        "snapshot": {
+          "$ref": "#/$defs/ImplementFlowLedgerSnapshot",
+          "description": "Current sanitized ledger snapshot."
+        }
+      },
+      "required": [
+        "project_id",
+        "snapshot"
+      ],
+      "type": "object"
+    },
+    "ImplementFlowRunState": {
+      "description": "Lifecycle state of a session-mode `/pi-matt-implement-flow` Stage 3 run.",
+      "oneOf": [
+        {
+          "const": "running",
+          "description": "Orchestrator is actively running waves and subagents.",
+          "type": "string"
+        },
+        {
+          "const": "paused",
+          "description": "Orchestrator paused for Commander input or hit a blocker in `notes.md`.",
+          "type": "string"
+        },
+        {
+          "const": "complete",
+          "description": "Ledger reached `state: complete` (`final: ready`).",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "Run failed or was aborted.",
+          "type": "string"
+        }
+      ]
+    },
+    "ImplementFlowTicketRow": {
+      "description": "One ticket row parsed from `.pi/matt-implement/<brief_id>/ledger.md`.",
+      "properties": {
+        "note": {
+          "description": "Brief note or blocker for this ticket, if any.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reviewer_verdict": {
+          "description": "Latest reviewer verdict, if any.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "description": "Current status string from the ledger.",
+          "type": "string"
+        },
+        "ticket_id": {
+          "description": "Ticket identifier (e.g. `\"01\"` or `\"T1\"`).",
+          "type": "string"
+        },
+        "title": {
+          "default": "",
+          "description": "Human-facing title or slug.",
+          "type": "string"
+        },
+        "wave": {
+          "description": "Wave number, if present.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "ticket_id",
+        "status"
+      ],
+      "type": "object"
+    },
     "ModuleTopologyEntry": {
       "description": "One `<REPO_ROOT>`-normalized module in the baseline topology.",
       "properties": {
@@ -572,6 +848,11 @@
     "OpenQuestion": {
       "description": "A question the Commander must answer before the spec can be frozen.",
       "properties": {
+        "allow_custom_answer": {
+          "default": false,
+          "description": "Whether the Commander may enter a custom free-text answer in addition to `options`.",
+          "type": "boolean"
+        },
         "answer": {
           "description": "The Commander's answer, once given.",
           "type": [
@@ -597,6 +878,14 @@
         "question_id": {
           "description": "Question identifier, stable across rounds for the same brief.",
           "type": "string"
+        },
+        "recommended": {
+          "default": null,
+          "description": "Optional recommended option from the exploring agent.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
@@ -604,6 +893,47 @@
         "question",
         "options",
         "mandatory"
+      ],
+      "type": "object"
+    },
+    "PreFlightDirtyTreeEvent": {
+      "description": "Stage 2->3 pre-flight found unrelated dirty files in `repo_root` and paused for Commander choice.",
+      "properties": {
+        "brief_id": {
+          "description": "The requirement whose pre-flight check paused.",
+          "type": "string"
+        },
+        "dirty_paths": {
+          "description": "Sanitized `<REPO_ROOT>`-relative paths of unrelated dirty files.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "integration_branch": {
+          "description": "`panel/<brief_id>/integration`.",
+          "type": "string"
+        },
+        "project_id": {
+          "description": "Owning project identifier.",
+          "type": "string"
+        },
+        "summary": {
+          "description": "Human-readable summary of the dirty state.",
+          "type": "string"
+        },
+        "target_branch": {
+          "description": "Target branch.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "project_id",
+        "brief_id",
+        "integration_branch",
+        "target_branch",
+        "dirty_paths",
+        "summary"
       ],
       "type": "object"
     },
@@ -935,6 +1265,66 @@
       ],
       "type": "object"
     },
+    "SpecQueryAnsweredEvent": {
+      "description": "A read-only `SpecQuery` `pi` session finished answering the Commander's question.",
+      "properties": {
+        "project_id": {
+          "description": "Owning project identifier.",
+          "type": "string"
+        },
+        "result": {
+          "$ref": "#/$defs/SpecQueryResult",
+          "description": "The sanitized query result."
+        }
+      },
+      "required": [
+        "project_id",
+        "result"
+      ],
+      "type": "object"
+    },
+    "SpecQueryResult": {
+      "description": "Sanitized answer returned by a read-only `SpecQuery` `pi` session.",
+      "properties": {
+        "answer": {
+          "description": "Sanitized markdown answer/summary from `pi`.",
+          "type": "string"
+        },
+        "answered_at_ms": {
+          "description": "Completion timestamp in Unix milliseconds.",
+          "format": "int64",
+          "type": "integer"
+        },
+        "brief_id": {
+          "description": "The requirement queried.",
+          "type": "string"
+        },
+        "cited_files": {
+          "default": [],
+          "description": "`<REPO_ROOT>/...` files cited in the answer.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "query_id": {
+          "description": "Stable query identifier.",
+          "type": "string"
+        },
+        "question": {
+          "description": "The question that was asked.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "query_id",
+        "brief_id",
+        "question",
+        "answer",
+        "answered_at_ms"
+      ],
+      "type": "object"
+    },
     "Stage2CompareCompletedEvent": {
       "description": "Stage 2.3 output: the complete, bias-checked decision package.",
       "properties": {
@@ -966,6 +1356,18 @@
         "brief_id": {
           "description": "The requirement explored.",
           "type": "string"
+        },
+        "domain_doc_draft": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DomainDocDraft"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional `/grill-with-docs` domain doc updates (`GLOSSARY.md` + `docs/adr/`)."
         },
         "exposed_files": {
           "default": [],
@@ -1311,53 +1713,6 @@
       ],
       "type": "object"
     },
-    "Tier2ApprovalRequestedEvent": {
-      "description": "A Tier 2 gate check needs the Commander before the operation may run.",
-      "properties": {
-        "brief_id": {
-          "description": "The requirement that owns this ticket, which scopes the one-shot grant\n(`docs/adr/0011-…`, `docs/adr/0009-…`).",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "gate_id": {
-          "description": "The waiting `POST /ipc/v1/tier2/gate-check` this approval answers, when the gate is\nblocking in place.\n\n`panel-hub` addresses the `HubCommand::DecisionReply` back to this id, which wakes exactly\nthat request and lets the live `tool_call` proceed (`docs/adr/0013-…`). `None` on the\nnon-blocking path, where the decision travels as an Escalation Resume instead.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "reason": {
-          "description": "Why the local policy classified it as Tier 2.",
-          "type": "string"
-        },
-        "session_id": {
-          "description": "The session that wants to run the operation.",
-          "type": "string"
-        },
-        "target": {
-          "description": "The path or command the tool wants to act on.",
-          "type": "string"
-        },
-        "ticket_id": {
-          "description": "The ticket the session is implementing.",
-          "type": "string"
-        },
-        "tool_name": {
-          "description": "The tool the operation belongs to, e.g. `bash` or `edit`.",
-          "type": "string"
-        }
-      },
-      "required": [
-        "session_id",
-        "ticket_id",
-        "tool_name",
-        "target",
-        "reason"
-      ],
-      "type": "object"
-    },
     "VerifyCmdResult": {
       "description": "The outcome of one verification command.",
       "properties": {
@@ -1571,13 +1926,64 @@
           "type": "object"
         },
         {
-          "description": "A Tier 2 high-risk operation needs approval.",
+          "description": "Stage 2->3 pre-flight found unrelated dirty files in `repo_root` and paused.",
           "properties": {
             "data": {
-              "$ref": "#/$defs/Tier2ApprovalRequestedEvent"
+              "$ref": "#/$defs/PreFlightDirtyTreeEvent"
             },
             "type": {
-              "const": "tier2_approval_requested",
+              "const": "pre_flight_dirty_tree",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A read-only `SpecQuery` `pi` session answered the Commander's question.",
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/SpecQueryAnsweredEvent"
+            },
+            "type": {
+              "const": "spec_query_answered",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Periodic/incremental projection of `.pi/matt-implement/<brief_id>/ledger.md`.",
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/ImplementFlowLedgerUpdatedEvent"
+            },
+            "type": {
+              "const": "implement_flow_ledger_updated",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Session-mode `/pi-matt-implement-flow` completed on `panel/<brief_id>/integration`.",
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/ImplementFlowCompletedEvent"
+            },
+            "type": {
+              "const": "implement_flow_completed",
               "type": "string"
             }
           },

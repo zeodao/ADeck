@@ -46,8 +46,8 @@
 //!
 //! ## Where the DAG algebra lives
 //!
-//! `docs/architecture.md` §M2 assigns the `Implement`-stage topological unlock and `DispatchTicket`
-//! to `web_api`'s [`TicketScheduler`](crate::web_api::TicketScheduler), and the `N_downstream` count
+//! `docs/architecture.md` §M2 assigns the `Implement`-stage scheduling
+//! to `web_api`'s [`ImplementFlowScheduler`](crate::web_api::ImplementFlowScheduler), and the `N_downstream` count
 //! read here ([`TicketGraph`]) is what both the unlock step and this ranker use. `workflow_engine`
 //! owns the Stage 2 decisions only.
 //!
@@ -816,7 +816,7 @@ mod tests {
         let ranker = AttentionRanker::default();
 
         let mut tier_two = card("gate", "brief-1", factors(4, 2.0));
-        tier_two.kind = AttentionKind::Tier2ApprovalGate;
+        tier_two.kind = AttentionKind::Stage3BlockedQuestion;
         tier_two.tier = AttentionTier::TierTwo;
         let mut enum_card = card("enum", "brief-1", factors(1, 1.5));
         enum_card.options = vec![option("reuse"), option("extract")];

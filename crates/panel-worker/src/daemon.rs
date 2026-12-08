@@ -40,8 +40,8 @@ use panel_protocol::{
     AcceptanceFinalizeFailedEvent, ActiveSessionReport, AgentHeartbeatEvent, AgentRunState,
     AttentionResolution, FinalizeAcceptanceCommand, HubCommand, HubCommandEnvelope,
     ProjectSyncEvent, ProposalBody, ReconcileDirective, RepoBaselineFacts, RequirementBrief,
-    SessionEndedEvent, SessionScope, Stage2FailedEvent, Stage2GrillLedger, Stage2SubState,
-    TicketFailedEvent, WorkerEvent, WorkerProjectDescriptor, WslMountWarningEvent,
+    SessionEndedEvent, SessionScope, SpecQueryAnsweredEvent, Stage2FailedEvent, Stage2GrillLedger,
+    Stage2SubState, WorkerEvent, WorkerProjectDescriptor, WslMountWarningEvent,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, mpsc, Semaphore};
@@ -53,12 +53,13 @@ use crate::explore_compare_runner::{
     ExploreCompareRunner, Stage2IpcEndpoint, Stage2RoundKind, Stage2RunRequest,
 };
 use crate::hub_link::{HubLink, HubLinkConfig, HubLinkError, OutboundEventSink};
+use crate::implement_flow_runner::{
+    implement_flow_session_id, AgentSpawnDefaults, ImplementFlowError, ImplementFlowMode,
+    ImplementFlowRunner, PreFlightOutcome,
+};
 use crate::local_ipc::{AcceptedStage2Artifact, LocalIpcConfig, LocalIpcError, RunningLocalIpc};
 use crate::sanitizer::{Sanitizer, SanitizerConfig};
-use crate::verify_loop::{
-    AgentSpawnDefaults, Stage3Request, Stage4Acceptance, TicketRunRequest, VerifyLoop,
-    VerifyLoopError,
-};
+use crate::spec_materializer::{self, SpecQueryRunner};
 use crate::worktree_mgr::{WorktreeError, WorktreeManager, WslMountWarning};
 use crate::{now_unix_millis, panel_home_dir, panel_home_dir_from};
 
@@ -317,9 +318,9 @@ pub enum DaemonError {
     /// The bound repository could not be scanned.
     #[error(transparent)]
     Baseline(#[from] BaselineScanError),
-    /// A Stage 3/4 step failed.
+    /// A Stage 3/4 implement-flow step failed.
     #[error(transparent)]
-    Verify(#[from] VerifyLoopError),
+    ImplementFlow(#[from] ImplementFlowError),
 }
 
 impl DaemonConfig {
@@ -1452,7 +1453,8 @@ struct ProjectRuntime {
     sanitizer: Sanitizer,
     worktrees: WorktreeManager,
     runner: Arc<ExploreCompareRunner>,
-    verify: Arc<VerifyLoop>,
+    implement_flow: Arc<ImplementFlowRunner>,
+    spec_query: SpecQueryRunner,
     baseline: BaselineScanner,
 }
 
@@ -1501,23 +1503,6 @@ pub fn wsl_warning_event(warning: &WslMountWarning) -> WorkerEvent {
     })
 }
 
-/// The Stage 3 run one `DispatchTicket` directive asks for.
-fn stage3_run_request(
-    project_id: &str,
-    ticket: panel_protocol::TicketSpec,
-    resume: Option<AttentionResolution>,
-) -> TicketRunRequest {
-    let request = TicketRunRequest::new(project_id, ticket);
-    match resume {
-        Some(answer) => request.with_resume(answer),
-        None => request,
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Daemon
-// ---------------------------------------------------------------------------
-
 /// The assembled multi-project daemon.
 pub struct Daemon {
     config: DaemonConfig,
@@ -1526,6 +1511,7 @@ pub struct Daemon {
     driver: Arc<dyn AgentDriver>,
     projects: RwLock<ProjectRegistry>,
     brief_projects: Mutex<HashMap<String, String>>,
+    briefs: Mutex<HashMap<String, RequirementBrief>>,
     sessions: Arc<SessionRegistry>,
     session_semaphore: Arc<Semaphore>,
 }
@@ -1595,6 +1581,7 @@ impl Daemon {
             driver,
             projects: RwLock::new(ProjectRegistry::default()),
             brief_projects: Mutex::new(HashMap::new()),
+            briefs: Mutex::new(HashMap::new()),
             sessions,
             session_semaphore: Arc::new(Semaphore::new(max_concurrent)),
         };
@@ -1633,8 +1620,8 @@ impl Daemon {
             ipc_token: self.ipc.token().to_string(),
             pi_binary_path: self.config.pi_binary_path.clone(),
         };
-        let verify = Arc::new(
-            VerifyLoop::new(
+        let implement_flow = Arc::new(
+            ImplementFlowRunner::new(
                 worktrees.clone(),
                 Arc::clone(&self.driver),
                 outbound,
@@ -1642,8 +1629,10 @@ impl Daemon {
                 agent,
             )
             .with_extension_paths(extension_paths)
-            .with_session_registry(Arc::clone(&self.sessions)),
+            .with_session_registry(Arc::clone(&self.sessions))
+            .with_local_ipc(Arc::clone(&self.ipc)),
         );
+        let spec_query = SpecQueryRunner::new(&self.config.pi_binary_path);
 
         let baseline =
             BaselineScanner::new(project.project_id.clone()).with_home_dir(self.config.home_dir());
@@ -1654,7 +1643,8 @@ impl Daemon {
             sanitizer,
             worktrees,
             runner,
-            verify,
+            implement_flow,
+            spec_query,
             baseline,
         })
     }
@@ -1682,7 +1672,8 @@ impl Daemon {
                         sanitizer: existing.sanitizer.clone(),
                         worktrees: existing.worktrees.clone(),
                         runner: Arc::clone(&existing.runner),
-                        verify: Arc::clone(&existing.verify),
+                        implement_flow: Arc::clone(&existing.implement_flow),
+                        spec_query: existing.spec_query.clone(),
                         baseline: existing.baseline.clone(),
                     })
                 }
@@ -1766,7 +1757,6 @@ impl Daemon {
         }
         let descriptors = self.emit_project_sync();
         self.report_all_baselines().await;
-        self.reconcile_stage4();
         Ok(descriptors)
     }
 
@@ -1854,20 +1844,24 @@ impl Daemon {
             .insert(brief_id.to_string(), project_id.to_string());
     }
 
-    /// Resolve which configured project owns a `DispatchTicketCommand`.
-    ///
-    /// `DispatchTicketCommand` carries `brief_id` and `integration_head_sha` (not `project_id`),
-    /// so resolution checks:
-    /// 1. the in-memory `brief_id -> project_id` map populated by Stage 2 dispatches;
-    /// 2. durable per-brief ledger directories under `<worktrees_dir>/<project_id>/<brief_id>`;
-    /// 3. which project repository contains `refs/heads/panel/<brief_id>/integration` or
-    ///    `integration_head_sha`;
-    /// 4. the sole configured project when the Worker manages only one repository.
-    async fn resolve_project_for_ticket(
-        &self,
-        brief_id: &str,
-        integration_head_sha: &str,
-    ) -> Option<Arc<ProjectRuntime>> {
+    fn remember_brief(&self, brief: &RequirementBrief) {
+        self.remember_brief_project(&brief.brief_id, &brief.project_id);
+        self.briefs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(brief.brief_id.clone(), brief.clone());
+    }
+
+    fn brief_snapshot(&self, brief_id: &str) -> Option<RequirementBrief> {
+        self.briefs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(brief_id)
+            .cloned()
+    }
+
+    /// Resolve which configured project owns `brief_id`.
+    async fn resolve_project_for_brief(&self, brief_id: &str) -> Option<Arc<ProjectRuntime>> {
         if let Some(project_id) = self
             .brief_projects
             .lock()
@@ -1894,39 +1888,29 @@ impl Daemon {
             return Some(only);
         }
 
-        // Check durable ledger dirs first (zero subprocess cost).
         for project in &projects {
-            let brief_dir = self
-                .config
-                .worktrees_dir()
-                .join(&project.config.project_id)
-                .join(brief_id);
-            if brief_dir.join("expected").is_dir() || brief_dir.join("tickets").is_dir() {
+            if project
+                .canonical_repo_root
+                .join(".scratch")
+                .join(brief_id)
+                .is_dir()
+                || project
+                    .canonical_repo_root
+                    .join(".pi")
+                    .join("matt-implement")
+                    .join(brief_id)
+                    .is_dir()
+            {
                 self.remember_brief_project(brief_id, &project.config.project_id);
                 return Some(Arc::clone(project));
             }
         }
 
-        // Check which repository owns the integration branch or commit SHA.
         let branch_ref = format!("refs/heads/panel/{brief_id}/integration");
         for project in &projects {
             if repo_has_ref(&project.canonical_repo_root, &branch_ref).await {
                 self.remember_brief_project(brief_id, &project.config.project_id);
                 return Some(Arc::clone(project));
-            }
-        }
-        if !integration_head_sha.trim().is_empty() {
-            let commit_expr = format!("{integration_head_sha}^{{commit}}");
-            let mut matches = Vec::new();
-            for project in &projects {
-                if repo_has_commit(&project.canonical_repo_root, &commit_expr).await {
-                    matches.push(Arc::clone(project));
-                }
-            }
-            if matches.len() == 1 {
-                let matched = matches.remove(0);
-                self.remember_brief_project(brief_id, &matched.config.project_id);
-                return Some(matched);
             }
         }
 
@@ -1995,7 +1979,7 @@ impl Daemon {
                     );
                     return;
                 };
-                self.remember_brief_project(&command.brief.brief_id, &project_id);
+                self.remember_brief(&command.brief);
                 let prompt = stage2_explore_prompt(
                     &command.brief,
                     command.proposal_round,
@@ -2032,7 +2016,7 @@ impl Daemon {
                     );
                     return;
                 };
-                self.remember_brief_project(&command.brief.brief_id, &project_id);
+                self.remember_brief(&command.brief);
                 let prompt = stage2_compare_prompt(
                     &command.brief,
                     command.proposal_round,
@@ -2049,74 +2033,119 @@ impl Daemon {
                 );
                 self.spawn_stage2(project, request).await;
             }
-            HubCommand::DispatchTicket(command) => {
-                let panel_protocol::DispatchTicketCommand {
-                    ticket,
-                    integration_head_sha,
-                    resume,
-                    all_ticket_ids,
-                } = command;
-                let Some(project) = self
-                    .resolve_project_for_ticket(&ticket.brief_id, &integration_head_sha)
+            HubCommand::RunSpecQuery(command) => {
+                let Some(project) = self.project_runtime(&command.project_id) else {
+                    eprintln!(
+                        "panel-worker: ignoring RunSpecQuery for unconfigured project `{}`",
+                        command.project_id
+                    );
+                    return;
+                };
+                self.remember_brief_project(&command.request.brief_id, &command.project_id);
+                match project
+                    .spec_query
+                    .run_query(
+                        project.worktrees.repo_root(),
+                        &project.sanitizer,
+                        &command.query_id,
+                        &command.request,
+                    )
                     .await
-                else {
+                {
+                    Ok(result) => {
+                        self.emit_with_sanitizer(
+                            &project.sanitizer,
+                            WorkerEvent::SpecQueryAnswered(SpecQueryAnsweredEvent {
+                                project_id: command.project_id,
+                                result,
+                            }),
+                        );
+                    }
+                    Err(error) => {
+                        eprintln!(
+                            "panel-worker: SpecQuery `{}` for brief `{}` failed: {error}",
+                            command.query_id, command.request.brief_id
+                        );
+                    }
+                }
+            }
+            HubCommand::PrepareImplementFlowBranch(command) => {
+                let Some(project) = self.project_runtime(&command.project_id) else {
                     eprintln!(
-                        "panel-worker: rejecting DispatchTicket `{}` for brief `{}`: no matching configured project",
-                        ticket.ticket_id, ticket.brief_id
-                    );
-                    self.emit_with_sanitizer(
-                        &self.config.sanitizer(),
-                        WorkerEvent::TicketFailed(TicketFailedEvent {
-                            brief_id: Some(ticket.brief_id),
-                            ticket_id: ticket.ticket_id,
-                            reason: format!(
-                                "no configured project on worker `{}` owns this brief",
-                                self.config.worker_id
-                            ),
-                        }),
+                        "panel-worker: ignoring PrepareImplementFlowBranch for unconfigured project `{}`",
+                        command.project_id
                     );
                     return;
                 };
-
-                // Record every ticket id in `all_ticket_ids` plus `ticket.ticket_id` into
-                // `expected/` before starting the session so Stage 4 never fires prematurely on a
-                // partial wave (ADR-0007 addendum, P0-6).
-                let mut expected_ids = all_ticket_ids;
-                if !expected_ids.iter().any(|id| id == &ticket.ticket_id) {
-                    expected_ids.push(ticket.ticket_id.clone());
+                self.remember_brief_project(&command.brief_id, &command.project_id);
+                match project.implement_flow.prepare_branch(&command).await {
+                    Ok(PreFlightOutcome::DirtyTreePaused(_)) => {
+                        // `PreFlightDirtyTree` already queued; wait for Commander card resolution.
+                    }
+                    Ok(PreFlightOutcome::ReadyToRun {
+                        integration_branch, ..
+                    }) => {
+                        let spec_path = format!(".scratch/{}/spec.md", command.brief_id);
+                        self.spawn_implement_flow(
+                            project,
+                            command.brief_id,
+                            spec_path,
+                            integration_branch,
+                            command.target_branch,
+                            ImplementFlowMode::Initial,
+                        )
+                        .await;
+                    }
+                    Err(error) => {
+                        eprintln!(
+                            "panel-worker: PrepareImplementFlowBranch for `{}` failed: {error}",
+                            command.brief_id
+                        );
+                    }
                 }
-                if let Err(error) = project.verify.record_expected_tickets(
-                    &project.config.project_id,
-                    &ticket.brief_id,
-                    &expected_ids,
-                ) {
+            }
+            HubCommand::DispatchImplementFlow(command) => {
+                let Some(project) = self.resolve_project_for_brief(&command.brief_id).await else {
                     eprintln!(
-                        "panel-worker: could not record expected tickets for {}: {error}",
-                        ticket.brief_id
-                    );
-                }
-
-                // Retain ADR-0009's one-shot grant arming on Escalation Resume for late Tier 2
-                // approvals arriving after timeout or Worker restart (ADR-0013 §2).
-                self.grant_tier2_approval(resume.as_ref());
-
-                let session_id =
-                    crate::verify_loop::stage3_session_id(&ticket.brief_id, &ticket.ticket_id);
-                if self.sessions.is_running(&session_id) {
-                    eprintln!(
-                        "panel-worker: ticket {} is already running here (session `{session_id}`); \
-                         ignoring duplicate dispatch",
-                        ticket.ticket_id
+                        "panel-worker: ignoring DispatchImplementFlow for brief `{}` (no matching project)",
+                        command.brief_id
                     );
                     return;
-                }
-
-                let request = Stage3Request {
-                    project_id: project.config.project_id.clone(),
-                    brief_id: ticket.brief_id.clone(),
-                    base_commit_sha: integration_head_sha,
                 };
-                self.spawn_ticket(project, request, ticket, resume).await;
+                let mode = match command.resume {
+                    Some(resolution) => ImplementFlowMode::ColdResume(Box::new(resolution)),
+                    None => ImplementFlowMode::Initial,
+                };
+                self.spawn_implement_flow(
+                    project,
+                    command.brief_id,
+                    command.spec_path,
+                    command.integration_branch,
+                    command.target_branch,
+                    mode,
+                )
+                .await;
+            }
+            HubCommand::ReworkStage4(command) => {
+                let Some(project) = self.project_runtime(&command.project_id) else {
+                    eprintln!(
+                        "panel-worker: ignoring ReworkStage4 for unconfigured project `{}`",
+                        command.project_id
+                    );
+                    return;
+                };
+                self.remember_brief_project(&command.brief_id, &command.project_id);
+                self.spawn_implement_flow(
+                    project,
+                    command.brief_id,
+                    command.spec_path,
+                    command.integration_branch,
+                    command.target_branch,
+                    ImplementFlowMode::Stage4Rework {
+                        feedback: command.feedback,
+                    },
+                )
+                .await;
             }
             HubCommand::DecisionReply(command) => {
                 for resolution in command.resolutions {
@@ -2139,7 +2168,7 @@ impl Daemon {
                     // Surface every other finalize failure (missing project, stale SHA, etc.) too.
                     if !matches!(
                         error,
-                        DaemonError::Verify(VerifyLoopError::MergeConflict { .. })
+                        DaemonError::ImplementFlow(ImplementFlowError::MergeConflict { .. })
                     ) {
                         let sanitizer = self
                             .project_runtime(&command.project_id)
@@ -2189,35 +2218,8 @@ impl Daemon {
     }
 
     /// Deliver one Commander resolution from `HubCommand::DecisionReply`.
-    ///
-    /// ADR-0013 routing:
-    /// * When `answer_to` carries a specific `ask_id` (which is also `gate_id` for a blocking
-    ///   `POST /ipc/v1/tier2/gate-check`), try `self.ipc.resolve_human_ask(...)` first so a held
-    ///   Tier 2 gate waiter wakes up in place with `allow`/`deny` without double-arming the
-    ///   one-shot ledger.
-    /// * If no waiter is currently held on that `ask_id`/`gate_id` (timed out or restarted), fall
-    ///   back to arming `Tier2Approvals::grant` when `tier2_approval` is present.
-    /// * When `ask_id` is absent and `tier2_approval` is present, arm `Tier2Approvals::grant`
-    ///   without touching any unrelated `/ipc/v1/human/ask` waiter (ADR-0009 defense in depth).
     fn handle_decision_reply(&self, resolution: AttentionResolution) {
-        let has_exact_id = resolution
-            .answer_to
-            .as_ref()
-            .and_then(|identity| identity.ask_id.as_deref())
-            .is_some_and(|id| !id.trim().is_empty());
-
-        if has_exact_id {
-            if self.ipc.resolve_human_ask(resolution.clone()) {
-                return;
-            }
-            if resolution.tier2_approval.is_some() {
-                self.grant_tier2_approval(Some(&resolution));
-                return;
-            }
-        } else if resolution.tier2_approval.is_some() {
-            self.grant_tier2_approval(Some(&resolution));
-            return;
-        } else if self.ipc.resolve_human_ask(resolution.clone()) {
+        if self.ipc.resolve_human_ask(resolution.clone()) {
             return;
         }
 
@@ -2235,20 +2237,6 @@ impl Daemon {
         );
     }
 
-    /// Record the Commander's one-shot Tier 2 approval when a resolution carries one.
-    fn grant_tier2_approval(&self, resolution: Option<&AttentionResolution>) {
-        let Some(target) = resolution.and_then(|resolution| resolution.tier2_approval.as_ref())
-        else {
-            return;
-        };
-        if self.ipc.approve_tier2_command(target) {
-            println!(
-                "panel-worker: the Commander allowed `{}` on ticket {} once",
-                target.target, target.ticket_id
-            );
-        }
-    }
-
     /// Run one accepted requirement's Stage 4 sign-off against its project repository.
     pub async fn finalize(&self, command: FinalizeAcceptanceCommand) -> Result<(), DaemonError> {
         let project = self
@@ -2257,95 +2245,11 @@ impl Daemon {
                 variable: PROJECT_ID_ENV,
                 why: "FinalizeAcceptance targeted a project_id not configured on this Worker",
             })?;
-        project.verify.finalize_acceptance(command).await?;
+        project.implement_flow.finalize_acceptance(command).await?;
         Ok(())
     }
 
-    /// Offer the primary project's Stage 4 sign-off if every ticket it must land has landed.
-    pub async fn accept_when_complete(
-        &self,
-        brief_id: &str,
-    ) -> Result<Option<Stage4Acceptance>, DaemonError> {
-        let project = self.primary_project().ok_or(DaemonError::Config {
-            variable: PROJECT_ID_ENV,
-            why: "no project is configured in this daemon",
-        })?;
-        self.accept_when_complete_for(&project.config.project_id, brief_id)
-            .await
-    }
-
-    /// Offer Stage 4 sign-off for a specific configured `project_id` and `brief_id`.
-    pub async fn accept_when_complete_for(
-        &self,
-        project_id: &str,
-        brief_id: &str,
-    ) -> Result<Option<Stage4Acceptance>, DaemonError> {
-        let project = self
-            .project_runtime(project_id)
-            .ok_or(DaemonError::Config {
-                variable: PROJECT_ID_ENV,
-                why: "accept_when_complete_for targeted an unconfigured project_id",
-            })?;
-        let acceptance = project
-            .verify
-            .accept_when_complete(
-                &project.config.project_id,
-                brief_id,
-                &project.config.target_branch,
-                &project.config.acceptance_cmds,
-            )
-            .await?;
-        if let Some(acceptance) = &acceptance {
-            println!(
-                "panel-worker: queued the acceptance bundle for {} at {}",
-                acceptance.bundle.brief_id, acceptance.bundle.head_commit_sha
-            );
-        }
-        Ok(acceptance)
-    }
-
-    /// Re-offer Stage 4 sign-offs for every configured project's un-offered complete briefs.
-    pub fn reconcile_stage4(&self) {
-        let projects = self
-            .projects
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .all_ordered();
-        for project in projects {
-            let project_id = project.config.project_id.clone();
-            for brief_id in project.verify.briefs_with_expectations(&project_id) {
-                if project.verify.stage4_offered(&project_id, &brief_id) {
-                    continue;
-                }
-                let verify = Arc::clone(&project.verify);
-                let project_id = project_id.clone();
-                let target_branch = project.config.target_branch.clone();
-                let acceptance_cmds = project.config.acceptance_cmds.clone();
-                tokio::spawn(async move {
-                    match verify
-                        .accept_when_complete(
-                            &project_id,
-                            &brief_id,
-                            &target_branch,
-                            &acceptance_cmds,
-                        )
-                        .await
-                    {
-                        Ok(Some(acceptance)) => println!(
-                            "panel-worker: re-offered the acceptance bundle for {} at {}",
-                            acceptance.bundle.brief_id, acceptance.bundle.head_commit_sha
-                        ),
-                        Ok(None) => {}
-                        Err(error) => eprintln!(
-                            "panel-worker: the startup Stage 4 reconcile for {brief_id} failed: {error}"
-                        ),
-                    }
-                });
-            }
-        }
-    }
-
-    /// Drive the link: sync projects, scan baselines, reconcile Stage 4, consume
+    /// Drive the link: sync projects, scan baselines, consume
     /// `ReconcileDirective`s and Hub commands, reload `worker.toml` on `SIGHUP`, and shut down
     /// cleanly (aborting every active session and stopping the loopback IPC server).
     pub async fn run<F>(self, shutdown: F)
@@ -2354,7 +2258,6 @@ impl Daemon {
     {
         self.emit_project_sync();
         self.report_all_baselines().await;
-        self.reconcile_stage4();
 
         // Subscribe to `ReconcileDirective` BEFORE starting `link.run` so the initial startup
         // reconcile directive is never missed.
@@ -2462,6 +2365,8 @@ impl Daemon {
         }
 
         let runner = Arc::clone(&project.runner);
+        let repo_root = project.worktrees.repo_root().to_path_buf();
+        let brief_snapshot = self.brief_snapshot(&request.brief_id);
         let sessions = Arc::clone(&self.sessions);
         let link = Arc::clone(&self.link);
         let semaphore = Arc::clone(&self.session_semaphore);
@@ -2487,6 +2392,33 @@ impl Daemon {
             match runner.run(request).await {
                 Ok(outcome) => {
                     cleanup.final_state = AgentRunState::Completed;
+                    match &outcome.event {
+                        WorkerEvent::Stage2ExploreCompleted(ev) => {
+                            if let Some(ref draft) = ev.domain_doc_draft {
+                                if let Err(err) =
+                                    spec_materializer::apply_domain_doc_draft(&repo_root, draft)
+                                {
+                                    eprintln!(
+                                        "panel-worker: failed to apply Stage 2 domain doc draft for `{}`: {err}",
+                                        ev.brief_id
+                                    );
+                                }
+                            }
+                        }
+                        WorkerEvent::Stage2CompareCompleted(ev) => {
+                            if let Err(err) = spec_materializer::materialize_stage2_artifacts(
+                                &repo_root,
+                                &ev.report,
+                                brief_snapshot.as_ref(),
+                            ) {
+                                eprintln!(
+                                    "panel-worker: failed to materialize Stage 2 artifacts for `{}`: {err}",
+                                    ev.brief_id
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
                     if let Some(failure) = outcome.snapshot_teardown_failure {
                         eprintln!(
                             "panel-worker: Stage 2 session {} completed but its snapshot leaked: {failure}",
@@ -2510,34 +2442,40 @@ impl Daemon {
         }
     }
 
-    /// Open the requirement's integration branch and run one ticket in the background, bounded by
+    /// Run session-mode `/pi-matt-implement-flow` in the background, bounded by
     /// `session_semaphore` and tracked in both `SessionRegistry` and `HubLink`.
-    async fn spawn_ticket(
+    async fn spawn_implement_flow(
         &self,
         project: Arc<ProjectRuntime>,
-        stage3: Stage3Request,
-        ticket: panel_protocol::TicketSpec,
-        resume: Option<AttentionResolution>,
+        brief_id: String,
+        spec_path: String,
+        integration_branch: String,
+        target_branch: String,
+        mode: ImplementFlowMode,
     ) {
-        let session_id = crate::verify_loop::stage3_session_id(&ticket.brief_id, &ticket.ticket_id);
-        let verify = Arc::clone(&project.verify);
-        let sanitizer = project.sanitizer.clone();
+        let session_id = implement_flow_session_id(&brief_id);
+        if self.sessions.is_running(&session_id) {
+            eprintln!(
+                "panel-worker: ImplementFlow session `{session_id}` for brief `{brief_id}` \
+                 is already running; ignoring duplicate directive"
+            );
+            return;
+        }
+
+        let implement_flow = Arc::clone(&project.implement_flow);
         let sessions = Arc::clone(&self.sessions);
         let link = Arc::clone(&self.link);
         let semaphore = Arc::clone(&self.session_semaphore);
         let project_id = project.config.project_id.clone();
-        let landed_brief_id = ticket.brief_id.clone();
-        let ticket_id = ticket.ticket_id.clone();
-        let target_branch = project.config.target_branch.clone();
         let acceptance_cmds = project.config.acceptance_cmds.clone();
         let tracked = session_id.clone();
 
         let report = ActiveSessionReport {
             session_id: session_id.clone(),
-            scope: SessionScope::ManagedTicket,
-            brief_id: Some(ticket.brief_id.clone()),
+            scope: SessionScope::ManagedImplementFlow,
+            brief_id: Some(brief_id.clone()),
             proposal_round: None,
-            ticket_id: Some(ticket.ticket_id.clone()),
+            ticket_id: None,
             state: AgentRunState::Running,
             started_at_ms: now_unix_millis(),
         };
@@ -2550,63 +2488,30 @@ impl Daemon {
                 return;
             };
             cleanup.emit_running_heartbeat();
-            if let Err(error) = verify.start_stage3(&stage3).await {
-                cleanup.final_state = AgentRunState::Failed;
-                eprintln!(
-                    "panel-worker: could not open the integration branch for {}: {error}",
-                    stage3.brief_id
-                );
-                let mut event = WorkerEvent::TicketFailed(TicketFailedEvent {
-                    brief_id: Some(landed_brief_id.clone()),
-                    ticket_id: ticket_id.clone(),
-                    reason: format!("could not open Stage 3 integration branch: {error}"),
-                });
-                if sanitizer.scrub_and_validate(&mut event).is_ok() {
-                    let _ = link.enqueue(event);
-                }
-                return;
-            }
-            match verify
-                .run_ticket(stage3_run_request(&project_id, ticket, resume))
+            match implement_flow
+                .run_session(
+                    &project_id,
+                    &brief_id,
+                    &spec_path,
+                    &integration_branch,
+                    &target_branch,
+                    &acceptance_cmds,
+                    mode,
+                )
                 .await
             {
-                Ok(landed) => {
+                Ok(_) => {
                     cleanup.final_state = AgentRunState::Completed;
-                    if let Some(failure) = landed.worktree_teardown_failure {
-                        eprintln!(
-                            "panel-worker: ticket {} landed but its worktree leaked: {failure}",
-                            landed.ticket_id
-                        );
-                    }
-                    match verify
-                        .accept_when_complete(
-                            &project_id,
-                            &landed_brief_id,
-                            &target_branch,
-                            &acceptance_cmds,
-                        )
-                        .await
-                    {
-                        Ok(Some(acceptance)) => println!(
-                            "panel-worker: queued the acceptance bundle for {} at {}",
-                            acceptance.bundle.brief_id, acceptance.bundle.head_commit_sha
-                        ),
-                        Ok(None) => {}
-                        Err(error) => eprintln!(
-                            "panel-worker: the Stage 4 sign-off for {landed_brief_id} failed: {error}"
-                        ),
-                    }
                 }
-                // `run_ticket` already queued `TicketFailed` for both budget and non-budget errors.
                 Err(error) => {
                     cleanup.final_state = AgentRunState::Failed;
-                    eprintln!("panel-worker: ticket session {tracked} failed: {error}");
+                    eprintln!("panel-worker: ImplementFlow session {tracked} failed: {error}");
                 }
             }
         });
         if !self.sessions.try_track(session_id.clone(), handle) {
             eprintln!(
-                "panel-worker: Stage 3 session `{session_id}` raced with an active runner; \
+                "panel-worker: ImplementFlow session `{session_id}` raced with an active runner; \
                  dropped duplicate"
             );
         }
@@ -2618,20 +2523,6 @@ async fn repo_has_ref(repo_root: &Path, reference: &str) -> bool {
         .arg("-C")
         .arg(repo_root)
         .args(["show-ref", "--verify", "--quiet", reference])
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .await
-        .is_ok_and(|status| status.success())
-}
-
-async fn repo_has_commit(repo_root: &Path, expr: &str) -> bool {
-    tokio::process::Command::new("git")
-        .arg("-C")
-        .arg(repo_root)
-        .args(["rev-parse", "--verify", "--quiet", expr])
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -2750,10 +2641,12 @@ pub fn stage2_explore_prompt(
          with `brief_id: \"{brief_id}\"`, `proposal_round: {proposal_round}`, and \
          `head_commit_sha: \"{head_commit_sha}\"`.\n\
          \n\
-         If critical architectural, scope, or contract ambiguities remain that the Commander \
-         should clarify before blind MCP solving, include them in `grill_questions` (each with \
-         clear `options` and `mandatory`). If all decisions have converged, omit `grill_questions` \
-         (or pass `[]`).\n\
+         Stage 2.1 always enters a multi-round `/grill-with-docs` session with the Commander before \
+         blind MCP solving or ticket generation. Surface any architectural, scope, UX, or contract \
+         ambiguities in `grill_questions` (each with clear `options` and `mandatory`). If \
+         everything is already unambiguous, pass `grill_questions: []` so the Commander can still \
+         review your `understanding` and `exposed_files` and either continue grilling with notes \
+         or finalize to proceed.\n\
          \n\
          Cite all repository paths as `<REPO_ROOT>/...`. If `submit_stage2_explore` returns \
          validation or sanitizer errors, fix every reported field path and call \
@@ -2842,7 +2735,9 @@ pub fn stage2_compare_prompt(
          `brief_id: \"{brief_id}\"`, `proposal_round: {proposal_round}`, \
          `head_commit_sha: \"{head_commit_sha}\"`, `fast_track: {is_fast_track}`, \
          `degraded_single_proposal: {is_degraded_single}`, and a valid non-overlapping \
-         `TicketDAGDraft` in `execution_plan`) by calling the `submit_stage2_compare` tool.\n\
+         `TicketDAGDraft` in `execution_plan`) by calling the `submit_stage2_compare` tool. All \
+         requirement clarifications were resolved during `/grill-with-docs`, so set \
+         `open_questions: []` instead of opening a second Q&A form at the spec gate.\n\
          \n\
          Every rejected idea must include a `<REPO_ROOT>/path:line` `code_reference`. If \
          `submit_stage2_compare` returns validation or sanitizer errors, fix every reported field \
@@ -3725,91 +3620,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn blocking_tier2_decision_reply_wakes_held_gate_check_in_place() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let (daemon, _link) = queued_daemon(dir.path()).await;
-
-        let mut gate_sub = daemon.ipc().subscribe_tier2_gates();
-        let ipc_url = daemon.ipc().base_url();
-        let ipc_token = daemon.ipc().token().to_string();
-
-        // Issue a real `POST /ipc/v1/tier2/gate-check` for a Tier 2 shell command (`git push`).
-        let gate_request = tokio::spawn(async move {
-            let client = reqwest::Client::new();
-            let body = panel_protocol::LocalIpcRequest::Tier2GateCheck(
-                panel_protocol::Tier2GateCheckRequest {
-                    session_id: "stage3-brief-7-T1".to_string(),
-                    brief_id: Some("brief-7".to_string()),
-                    ticket_id: Some("T1".to_string()),
-                    tool_name: "bash".to_string(),
-                    target: "git push origin feature".to_string(),
-                    owned_paths: vec!["src/**".to_string()],
-                },
-            );
-            client
-                .post(format!("{ipc_url}/ipc/v1/tier2/gate-check"))
-                .header(crate::local_ipc::IPC_TOKEN_HEADER, ipc_token)
-                .json(&body)
-                .send()
-                .await
-                .expect("gate-check HTTP call")
-                .json::<panel_protocol::LocalIpcResponse>()
-                .await
-                .expect("gate-check JSON response")
-        });
-
-        let gate_id = tokio::time::timeout(Duration::from_secs(5), gate_sub.recv())
-            .await
-            .expect("gate waiter registered")
-            .expect("gate id");
-        assert_eq!(daemon.ipc().pending_tier2_gates(), 1);
-
-        // Hub sends `DecisionReply` with `answer_to: Some({ session_id, ask_id: Some(gate_id) })`.
-        daemon
-            .execute(HubCommand::DecisionReply(
-                panel_protocol::DecisionReplyCommand {
-                    resolutions: vec![AttentionResolution {
-                        card_id: "card_tier2_live".to_string(),
-                        answer_to: Some(panel_protocol::HumanAskIdentity {
-                            session_id: "stage3-brief-7-T1".to_string(),
-                            ask_id: Some(gate_id),
-                        }),
-                        tier2_approval: Some(panel_protocol::Tier2ApprovalTarget {
-                            brief_id: Some("brief-7".to_string()),
-                            ticket_id: "T1".to_string(),
-                            tool_name: "bash".to_string(),
-                            target: "git push origin feature".to_string(),
-                        }),
-                        resolution_kind: panel_protocol::AttentionResolutionKind::Resolved,
-                        chosen_option_id: Some(
-                            panel_protocol::CARD_OPTION_TIER2_APPROVE.to_string(),
-                        ),
-                        open_question_answers: vec![],
-                        note: "approved in place".to_string(),
-                        resolved_by: "commander".to_string(),
-                        resolved_at_ms: 1_732_000_000_000,
-                    }],
-                },
-            ))
-            .await;
-
-        let response = tokio::time::timeout(Duration::from_secs(5), gate_request)
-            .await
-            .expect("held gate-check wakes immediately")
-            .expect("task joins");
-        assert!(
-            matches!(
-                response,
-                panel_protocol::LocalIpcResponse::Tier2GateResolved(ref decision)
-                    if decision.decision == crate::local_ipc::Tier2Decision::Allow
-            ),
-            "expected in-place Allow, got {response:?}"
-        );
-        // Must NOT double-arm the fallback ledger when the held waiter was woken in place.
-        assert_eq!(daemon.ipc().pending_tier2_approvals(), 0);
-    }
-
-    #[tokio::test]
     async fn multi_project_sync_routing_and_reload_never_leak_repo_root() {
         let dir = tempfile::tempdir().expect("temp dir");
         let repo_a = dir.path().join("repo-a");
@@ -4183,278 +3993,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_dispatched_ticket_records_all_ticket_ids_as_expected_before_the_agent_runs() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let (daemon, link) = queued_daemon(dir.path()).await;
-
-        let ticket = panel_protocol::TicketSpec {
-            brief_id: "brief-7".to_string(),
-            ticket_id: "T1".to_string(),
-            title: "T1".to_string(),
-            objective: "T1".to_string(),
-            depends_on: vec![],
-            owned_paths: vec![],
-            shared_readonly_paths: vec![],
-            verify_cmds: vec!["true".to_string()],
-            acceptance_criteria: vec!["T1 is done".to_string()],
-            integration_branch: "panel/brief-7/integration".to_string(),
-            max_verify_retries: 1,
-        };
-        daemon
-            .dispatch(HubCommandEnvelope {
-                cmd_id: "cmd_ticket".to_string(),
-                worker_id: "work-wsl-01".to_string(),
-                seq_id: 1,
-                issued_at_ms: 1_732_000_000_000,
-                command: HubCommand::DispatchTicket(panel_protocol::DispatchTicketCommand {
-                    all_ticket_ids: vec![
-                        "T1".to_string(),
-                        "T2".to_string(),
-                        "T3".to_string(),
-                        "T4".to_string(),
-                    ],
-                    ticket,
-                    integration_head_sha: "0".repeat(40),
-                    resume: None,
-                }),
-            })
-            .await;
-
-        let fresh = crate::verify_loop::VerifyLoop::new(
-            crate::worktree_mgr::WorktreeManager::with_worktrees_dir(
-                &daemon.config().repo_root,
-                daemon.config().worktrees_dir(),
-            ),
-            Arc::new(PiDriver::new()),
-            Arc::clone(&link) as Arc<dyn OutboundEventSink>,
-            daemon.config().sanitizer(),
-            AgentSpawnDefaults {
-                ipc_url: daemon.ipc().base_url(),
-                ipc_token: daemon.ipc().token().to_string(),
-                pi_binary_path: daemon.config().pi_binary_path.clone(),
-            },
-        );
-        assert_eq!(
-            fresh.expected_ticket_ids("project-7", "brief-7"),
-            vec![
-                "T1".to_string(),
-                "T2".to_string(),
-                "T3".to_string(),
-                "T4".to_string()
-            ],
-            "all_ticket_ids must be written into expected/ on the very first dispatch"
-        );
-        assert_eq!(
-            daemon.hub_link().pending_acks(),
-            vec!["cmd_ticket".to_string()]
-        );
-    }
-
-    #[tokio::test]
-    async fn a_redispatched_ticket_runs_when_its_session_ended_and_is_ignored_while_one_is_live() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let (daemon, _link) = queued_daemon(dir.path()).await;
-        let repo = daemon.config().repo_root.clone();
-        let head_sha = git_stdout(&repo, &["rev-parse", "HEAD"]);
-        let session_id = crate::verify_loop::stage3_session_id("brief-7", "T1");
-        let ticket = panel_protocol::TicketSpec {
-            brief_id: "brief-7".to_string(),
-            ticket_id: "T1".to_string(),
-            title: "T1".to_string(),
-            objective: "T1".to_string(),
-            depends_on: vec![],
-            owned_paths: vec![],
-            shared_readonly_paths: vec![],
-            verify_cmds: vec!["true".to_string()],
-            acceptance_criteria: vec!["T1 is done".to_string()],
-            integration_branch: "panel/brief-7/integration".to_string(),
-            max_verify_retries: 1,
-        };
-        let directive = |cmd_id: &str, seq_id: u64, resume: bool| HubCommandEnvelope {
-            cmd_id: cmd_id.to_string(),
-            worker_id: "work-wsl-01".to_string(),
-            seq_id,
-            issued_at_ms: 1_732_000_000_000,
-            command: HubCommand::DispatchTicket(panel_protocol::DispatchTicketCommand {
-                all_ticket_ids: vec![],
-                ticket: ticket.clone(),
-                integration_head_sha: head_sha.clone(),
-                resume: resume.then(|| AttentionResolution {
-                    card_id: "card_tier2".to_string(),
-                    answer_to: Some(panel_protocol::HumanAskIdentity {
-                        session_id: session_id.clone(),
-                        ask_id: None,
-                    }),
-                    tier2_approval: None,
-                    resolution_kind: panel_protocol::AttentionResolutionKind::Resolved,
-                    chosen_option_id: Some("approve".to_string()),
-                    open_question_answers: Vec::new(),
-                    note: "approved".to_string(),
-                    resolved_by: "commander".to_string(),
-                    resolved_at_ms: 1_732_000_000_000,
-                }),
-            }),
-        };
-
-        let (release, held) = tokio::sync::oneshot::channel::<()>();
-        let live = tokio::spawn(async move {
-            let _ = held.await;
-        });
-        daemon.sessions.track(session_id.clone(), live);
-        daemon.dispatch(directive("cmd_duplicate", 1, false)).await;
-        let quiet = std::time::Instant::now() + Duration::from_millis(300);
-        while std::time::Instant::now() < quiet {
-            assert!(!branch_exists(&repo, "panel/brief-7/integration"));
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        assert!(release.send(()).is_ok());
-
-        daemon.sessions.abort(&session_id);
-        assert!(!daemon.sessions.is_running(&session_id));
-        daemon.dispatch(directive("cmd_resume", 2, true)).await;
-
-        let deadline = std::time::Instant::now() + Duration::from_secs(15);
-        while !branch_exists(&repo, "panel/brief-7/integration") {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the resumed ticket never opened its integration branch: {:?}",
-                daemon.running_sessions()
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        assert!(daemon.hub_link().pending_acks().len() >= 2);
-    }
-
-    #[test]
-    fn a_dispatch_ticket_carries_its_answer_into_the_run_request() {
-        let ticket = panel_protocol::TicketSpec {
-            brief_id: "brief-7".to_string(),
-            ticket_id: "T1".to_string(),
-            title: "T1".to_string(),
-            objective: "T1".to_string(),
-            depends_on: vec![],
-            owned_paths: vec!["src/**".to_string()],
-            shared_readonly_paths: vec![],
-            verify_cmds: vec!["true".to_string()],
-            acceptance_criteria: vec!["T1 is done".to_string()],
-            integration_branch: "panel/brief-7/integration".to_string(),
-            max_verify_retries: 1,
-        };
-        let answer = AttentionResolution {
-            card_id: "card_tier2".to_string(),
-            answer_to: None,
-            tier2_approval: None,
-            resolution_kind: panel_protocol::AttentionResolutionKind::Resolved,
-            chosen_option_id: Some("tier2_approve".to_string()),
-            open_question_answers: Vec::new(),
-            note: "approved".to_string(),
-            resolved_by: "commander".to_string(),
-            resolved_at_ms: 1_732_000_000_000,
-        };
-
-        assert_eq!(
-            stage3_run_request("project-7", ticket.clone(), None).resume,
-            None
-        );
-        let resumed = stage3_run_request("project-7", ticket, Some(answer.clone()));
-        assert_eq!(resumed.resume, Some(answer));
-    }
-
-    #[tokio::test]
-    async fn a_tier2_approval_on_the_resume_arms_the_gate_and_a_refusal_does_not() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let (daemon, _link) = queued_daemon(dir.path()).await;
-        let repo = daemon.config().repo_root.clone();
-        let head_sha = git_stdout(&repo, &["rev-parse", "HEAD"]);
-        let ticket = panel_protocol::TicketSpec {
-            brief_id: "brief-7".to_string(),
-            ticket_id: "T1".to_string(),
-            title: "T1".to_string(),
-            objective: "T1".to_string(),
-            depends_on: vec![],
-            owned_paths: vec![],
-            shared_readonly_paths: vec![],
-            verify_cmds: vec!["true".to_string()],
-            acceptance_criteria: vec!["T1 is done".to_string()],
-            integration_branch: "panel/brief-7/integration".to_string(),
-            max_verify_retries: 1,
-        };
-        let resolution =
-            |approved: Option<panel_protocol::Tier2ApprovalTarget>| AttentionResolution {
-                card_id: "card_tier2".to_string(),
-                answer_to: Some(panel_protocol::HumanAskIdentity {
-                    session_id: "stage3-brief-7-T1".to_string(),
-                    ask_id: None,
-                }),
-                tier2_approval: approved,
-                resolution_kind: panel_protocol::AttentionResolutionKind::Resolved,
-                chosen_option_id: Some("tier2_deny".to_string()),
-                open_question_answers: Vec::new(),
-                note: "decided".to_string(),
-                resolved_by: "commander".to_string(),
-                resolved_at_ms: 1_732_000_000_000,
-            };
-        let resume = |resume: Option<AttentionResolution>| {
-            HubCommand::DispatchTicket(panel_protocol::DispatchTicketCommand {
-                all_ticket_ids: vec![],
-                ticket: ticket.clone(),
-                integration_head_sha: head_sha.clone(),
-                resume,
-            })
-        };
-
-        daemon.execute(resume(Some(resolution(None)))).await;
-        assert_eq!(daemon.ipc().pending_tier2_approvals(), 0);
-
-        daemon
-            .execute(resume(Some(resolution(Some(
-                panel_protocol::Tier2ApprovalTarget {
-                    brief_id: Some("brief-7".to_string()),
-                    ticket_id: "T1".to_string(),
-                    tool_name: "bash".to_string(),
-                    target: "git push origin main".to_string(),
-                },
-            )))))
-            .await;
-        assert_eq!(daemon.ipc().pending_tier2_approvals(), 1);
-    }
-
-    #[tokio::test]
-    async fn a_tier2_approval_on_a_reply_arms_the_gate_and_answers_no_ask() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let (daemon, _link) = queued_daemon(dir.path()).await;
-
-        daemon
-            .execute(HubCommand::DecisionReply(
-                panel_protocol::DecisionReplyCommand {
-                    resolutions: vec![AttentionResolution {
-                        card_id: "card_tier2".to_string(),
-                        answer_to: Some(panel_protocol::HumanAskIdentity {
-                            session_id: "stage3-brief-7-T1".to_string(),
-                            ask_id: None,
-                        }),
-                        tier2_approval: Some(panel_protocol::Tier2ApprovalTarget {
-                            brief_id: None,
-                            ticket_id: "T1".to_string(),
-                            tool_name: "bash".to_string(),
-                            target: "git push origin main".to_string(),
-                        }),
-                        resolution_kind: panel_protocol::AttentionResolutionKind::Resolved,
-                        chosen_option_id: Some("tier2_approve".to_string()),
-                        open_question_answers: Vec::new(),
-                        note: "allowed once".to_string(),
-                        resolved_by: "commander".to_string(),
-                        resolved_at_ms: 1_732_000_000_000,
-                    }],
-                },
-            ))
-            .await;
-
-        assert_eq!(daemon.ipc().pending_tier2_approvals(), 1);
-        assert_eq!(daemon.ipc().pending_human_asks(), 0);
-    }
-
-    #[tokio::test]
     async fn an_abort_directive_for_an_unknown_session_is_survivable() {
         let dir = tempfile::tempdir().expect("temp dir");
         let (daemon, _link) = queued_daemon(dir.path()).await;
@@ -4473,5 +4011,129 @@ mod tests {
             .await;
 
         assert!(daemon.running_sessions().is_empty());
+    }
+
+    #[tokio::test]
+    async fn run_spec_query_emits_spec_query_answered() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let repo = dir.path().join("repo");
+        init_temp_repo(&repo);
+
+        // Mock `pi` binary for SpecQueryRunner (`--print --no-session --tools ... <prompt>`).
+        let mock_pi = dir.path().join("mock-pi");
+        std::fs::write(
+            &mock_pi,
+            format!(
+                "#!/bin/sh\necho \"Summary for {}/.scratch/brief-q/spec.md\"\n",
+                repo.display()
+            ),
+        )
+        .expect("write mock-pi");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&mock_pi).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&mock_pi, perms).unwrap();
+        }
+
+        let config = DaemonConfig::from_lookup_in(
+            dir.path().join(".panel"),
+            env(&[
+                (HUB_URL_ENV, "https://hub.invalid"),
+                (WORKER_ID_ENV, "work-sq"),
+                (NODE_TOKEN_ENV, "tok"),
+                (PROJECT_ID_ENV, "proj-sq"),
+                (REPO_ROOT_ENV, repo.to_str().unwrap()),
+                (PI_BINARY_ENV, mock_pi.to_str().unwrap()),
+            ]),
+        )
+        .expect("config");
+        let link = Arc::new(HubLink::new(config.hub_link_config()).expect("wal"));
+        let daemon = Daemon::start(config).await.expect("daemon");
+
+        daemon
+            .execute(HubCommand::RunSpecQuery(
+                panel_protocol::RunSpecQueryCommand {
+                    project_id: "proj-sq".to_string(),
+                    query_id: "q-1".to_string(),
+                    request: panel_protocol::SpecQueryRequest {
+                        brief_id: "brief-q".to_string(),
+                        proposal_round: Some(1),
+                        question: "Summarize the spec".to_string(),
+                    },
+                },
+            ))
+            .await;
+
+        let events = queued_events(&link);
+        assert!(events.iter().any(|ev| matches!(
+            &ev.event,
+            WorkerEvent::SpecQueryAnswered(ans)
+                if ans.project_id == "proj-sq"
+                    && ans.result.query_id == "q-1"
+                    && ans.result.answer.contains("<REPO_ROOT>/.scratch/brief-q/spec.md")
+        )));
+    }
+
+    #[tokio::test]
+    async fn prepare_implement_flow_branch_pauses_on_dirty_tree_and_creates_branch_when_clean() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (daemon, link) = queued_daemon(dir.path()).await;
+        let repo = daemon.config().repo_root.clone();
+        std::fs::write(repo.join(".gitignore"), ".scratch/\n.pi/\n").expect("gitignore");
+        let add_out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["add", ".gitignore"])
+            .output()
+            .expect("git add");
+        assert!(add_out.status.success());
+        let commit_out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "add gitignore",
+            ])
+            .output()
+            .expect("git commit");
+        assert!(commit_out.status.success());
+
+        // Dirty unrelated file pauses pre-flight without creating the branch.
+        std::fs::write(repo.join("dirty.txt"), "wip\n").expect("dirty");
+        let cmd = panel_protocol::PrepareImplementFlowBranchCommand {
+            project_id: "project-7".to_string(),
+            brief_id: "brief-pf".to_string(),
+            integration_branch: "panel/brief-pf/integration".to_string(),
+            target_branch: "main".to_string(),
+            execution_plan: panel_protocol::TicketDAGDraft {
+                brief_id: "brief-pf".to_string(),
+                tickets: vec![],
+            },
+            resolution: None,
+        };
+        daemon
+            .execute(HubCommand::PrepareImplementFlowBranch(cmd.clone()))
+            .await;
+        assert!(!branch_exists(&repo, "panel/brief-pf/integration"));
+        assert!(queued_events(&link).iter().any(|ev| matches!(
+            &ev.event,
+            WorkerEvent::PreFlightDirtyTree(pf)
+                if pf.brief_id == "brief-pf"
+                    && pf.dirty_paths == vec!["<REPO_ROOT>/dirty.txt"]
+        )));
+
+        // Clean up and re-run -> creates `panel/brief-pf/integration`.
+        std::fs::remove_file(repo.join("dirty.txt")).expect("remove dirty");
+        daemon
+            .execute(HubCommand::PrepareImplementFlowBranch(cmd))
+            .await;
+        assert!(branch_exists(&repo, "panel/brief-pf/integration"));
     }
 }

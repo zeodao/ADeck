@@ -223,7 +223,7 @@ test.describe("Preset User Workflows (End-to-End Realistic Journeys)", () => {
     const tier2 = attentionCard({
       card_id: "card-t2",
       tier: "tier_2",
-      kind: "tier2_approval_gate",
+      kind: "stage3_blocked_question",
       priority_score: 98,
       title: "Tier 2 blocking gate: deploy",
       options: [
@@ -447,7 +447,7 @@ test.describe("Preset User Workflows (End-to-End Realistic Journeys)", () => {
     const cardTier2 = attentionCard({
       card_id: "card-t2-mob",
       tier: "tier_2",
-      kind: "tier2_approval_gate",
+      kind: "stage3_blocked_question",
       priority_score: 90,
       brief_id: "brief-1",
       project_id: "proj-1",

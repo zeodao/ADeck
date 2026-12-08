@@ -1,35 +1,54 @@
-import { AlertCircle, GitBranch } from "lucide-react";
+import { AlertCircle, GitBranch, Plus, Trash2 } from "lucide-react";
 import type { ReactElement } from "react";
 import { useTranslation } from "react-i18next";
 
 import type { TicketDAGDraft } from "../../api/client";
-import { Badge, DisclosureCard } from "../ui";
+import { Badge, Button, DisclosureCard } from "../ui";
 
-export type DagText = Record<string, { verify_cmds: string; owned_paths: string }>;
+export interface TicketTextFields {
+  title: string;
+  objective: string;
+  acceptance_criteria: string;
+  depends_on: string;
+  verify_cmds: string;
+  owned_paths: string;
+}
+
+export type DagText = Record<string, TicketTextFields>;
 
 export interface TicketDagEditorProps {
   draft: TicketDAGDraft;
   text: DagText;
   onChange: (next: DagText) => void;
+  onAddTicket: () => void;
+  onDeleteTicket: (ticketId: string) => void;
 }
 
+const EMPTY_FIELDS: TicketTextFields = {
+  title: "",
+  objective: "",
+  acceptance_criteria: "",
+  depends_on: "",
+  verify_cmds: "",
+  owned_paths: "",
+};
+
 /**
- * Structured `TicketDAGDraft` card editor with monospace `verify_cmds` and `owned_paths` editors
+ * Structured `TicketDAGDraft` card editor supporting full CRUD (`title`, `objective`,
+ * `acceptance_criteria`, `depends_on`, `verify_cmds`, `owned_paths`, plus add/delete tickets)
  * and inline per-ticket validation diagnostics.
  */
 export function TicketDagEditor({
   draft,
   text,
   onChange,
+  onAddTicket,
+  onDeleteTicket,
 }: TicketDagEditorProps): ReactElement {
   const { t } = useTranslation();
 
-  function edit(
-    ticketId: string,
-    field: "verify_cmds" | "owned_paths",
-    value: string,
-  ): void {
-    const current = text[ticketId] ?? { verify_cmds: "", owned_paths: "" };
+  function edit(ticketId: string, field: keyof TicketTextFields, value: string): void {
+    const current = text[ticketId] ?? EMPTY_FIELDS;
     onChange({ ...text, [ticketId]: { ...current, [field]: value } });
   }
 
@@ -52,6 +71,14 @@ export function TicketDagEditor({
     >
       <div className="space-y-3">
         {draft.tickets.map((ticket) => {
+          const fields = text[ticket.ticket_id] ?? {
+            title: ticket.title,
+            objective: ticket.objective,
+            acceptance_criteria: ticket.acceptance_criteria.join("\n"),
+            depends_on: ticket.depends_on.join(", "),
+            verify_cmds: ticket.verify_cmds.join("\n"),
+            owned_paths: ticket.owned_paths.join("\n"),
+          };
           const emptyVerify =
             ticket.verify_cmds.length === 0 ||
             ticket.verify_cmds.some((cmd) => cmd.trim() === "");
@@ -63,6 +90,7 @@ export function TicketDagEditor({
           return (
             <div
               key={ticket.ticket_id}
+              data-testid={`ticket-draft-${ticket.ticket_id}`}
               className={`@container rounded-[10px] border p-3.5 space-y-3 ${
                 hasError
                   ? "border-danger-border bg-danger-bg/30"
@@ -70,24 +98,84 @@ export function TicketDagEditor({
               }`}
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex flex-wrap items-center gap-2">
-                  <Badge tone="accent" mono>
+                <div className="flex flex-1 flex-wrap items-center gap-2 min-w-0">
+                  <Badge tone="accent" mono className="shrink-0">
                     {ticket.ticket_id}
                   </Badge>
-                  <strong className="text-sm font-semibold text-ink">{ticket.title}</strong>
+                  <input
+                    type="text"
+                    aria-label={t("spec.stage2.ticketDag.titleAria", {
+                      ticketId: ticket.ticket_id,
+                    })}
+                    value={fields.title}
+                    onChange={(event) => edit(ticket.ticket_id, "title", event.target.value)}
+                    placeholder={t("spec.stage2.ticketDag.titlePlaceholder")}
+                    className="min-w-[180px] flex-1 rounded-[8px] border border-border-subtle bg-canvas px-2.5 py-1 text-sm font-semibold text-ink focus-visible:border-accent"
+                  />
                 </div>
-                <div className="flex flex-wrap items-center gap-1.5 text-xs text-ink-muted">
-                  <span>{t("spec.stage2.ticketDag.colDependsOn")}:</span>
-                  {ticket.depends_on.length === 0 ? (
-                    <span>{t("common.noneDash")}</span>
-                  ) : (
-                    ticket.depends_on.map((dep) => (
-                      <Badge key={dep} tone="neutral" mono>
-                        {dep}
-                      </Badge>
-                    ))
-                  )}
+
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  aria-label={t("spec.stage2.ticketDag.deleteAria", {
+                    ticketId: ticket.ticket_id,
+                  })}
+                  onClick={() => onDeleteTicket(ticket.ticket_id)}
+                >
+                  <Trash2 className="size-3.5 text-danger" strokeWidth={1.75} aria-hidden="true" />
+                  <span>{t("spec.stage2.ticketDag.deleteButton")}</span>
+                </Button>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 @md:grid-cols-2">
+                <div className="space-y-1">
+                  <span className="block text-xs font-medium text-ink-secondary">
+                    {t("spec.stage2.ticketDag.colObjective")}
+                  </span>
+                  <textarea
+                    rows={2}
+                    aria-label={t("spec.stage2.ticketDag.objectiveAria", {
+                      ticketId: ticket.ticket_id,
+                    })}
+                    value={fields.objective}
+                    onChange={(event) => edit(ticket.ticket_id, "objective", event.target.value)}
+                    className="w-full rounded-[8px] border border-border-subtle bg-canvas px-2.5 py-1.5 text-xs text-ink focus-visible:border-accent"
+                  />
                 </div>
+
+                <div className="space-y-1">
+                  <span className="block text-xs font-medium text-ink-secondary">
+                    {t("spec.stage2.ticketDag.colAcceptanceCriteria")}
+                  </span>
+                  <textarea
+                    rows={2}
+                    aria-label={t("spec.stage2.ticketDag.acceptanceAria", {
+                      ticketId: ticket.ticket_id,
+                    })}
+                    value={fields.acceptance_criteria}
+                    onChange={(event) =>
+                      edit(ticket.ticket_id, "acceptance_criteria", event.target.value)
+                    }
+                    className="w-full rounded-[8px] border border-border-subtle bg-canvas px-2.5 py-1.5 text-xs text-ink focus-visible:border-accent"
+                  />
+                </div>
+              </div>
+
+              <div className="space-y-1">
+                <span className="block text-xs font-medium text-ink-secondary">
+                  {t("spec.stage2.ticketDag.colDependsOn")}
+                </span>
+                <input
+                  type="text"
+                  aria-label={t("spec.stage2.ticketDag.dependsAria", {
+                    ticketId: ticket.ticket_id,
+                  })}
+                  value={fields.depends_on}
+                  placeholder={t("spec.stage2.ticketDag.dependsPlaceholder")}
+                  onChange={(event) => edit(ticket.ticket_id, "depends_on", event.target.value)}
+                  className="font-mono-tabular w-full rounded-[8px] border border-border-subtle bg-canvas px-2.5 py-1.5 text-xs text-ink focus-visible:border-accent"
+                />
               </div>
 
               <div className="grid grid-cols-1 gap-3 @md:grid-cols-2">
@@ -108,10 +196,8 @@ export function TicketDagEditor({
                     aria-label={t("spec.stage2.ticketDag.verifyAria", {
                       ticketId: ticket.ticket_id,
                     })}
-                    value={text[ticket.ticket_id]?.verify_cmds ?? ""}
-                    onChange={(event) =>
-                      edit(ticket.ticket_id, "verify_cmds", event.target.value)
-                    }
+                    value={fields.verify_cmds}
+                    onChange={(event) => edit(ticket.ticket_id, "verify_cmds", event.target.value)}
                     className={`font-mono-tabular w-full rounded-[8px] border bg-canvas px-2.5 py-2 text-xs text-ink focus-visible:border-accent ${
                       emptyVerify ? "border-danger" : "border-border-subtle"
                     }`}
@@ -135,7 +221,7 @@ export function TicketDagEditor({
                     aria-label={t("spec.stage2.ticketDag.ownedAria", {
                       ticketId: ticket.ticket_id,
                     })}
-                    value={text[ticket.ticket_id]?.owned_paths ?? ""}
+                    value={fields.owned_paths}
                     onChange={(event) => edit(ticket.ticket_id, "owned_paths", event.target.value)}
                     className={`font-mono-tabular w-full rounded-[8px] border bg-canvas px-2.5 py-2 text-xs text-ink focus-visible:border-accent ${
                       emptyOwned ? "border-danger" : "border-border-subtle"
@@ -146,6 +232,19 @@ export function TicketDagEditor({
             </div>
           );
         })}
+
+        <div className="flex justify-end pt-1">
+          <Button
+            type="button"
+            variant="secondary"
+            size="sm"
+            data-testid="add-ticket-button"
+            onClick={onAddTicket}
+          >
+            <Plus className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+            <span>{t("spec.stage2.ticketDag.addButton")}</span>
+          </Button>
+        </div>
       </div>
     </DisclosureCard>
   );

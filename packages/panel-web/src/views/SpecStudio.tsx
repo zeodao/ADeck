@@ -14,6 +14,7 @@ import {
   FolderTree,
   Loader2,
   Lock,
+  MessageSquareText,
   RotateCcw,
   Send,
   Terminal,
@@ -31,8 +32,10 @@ import type {
   RealityVerdict,
   RepoBaselineFacts,
   RequirementBrief,
+  SpecQueryResult,
   Stage2SubState,
   TicketDAGDraft,
+  TicketDraftItem,
 } from "../api/client";
 import {
   CARD_OPTION_APPROVE_AND_FREEZE,
@@ -52,11 +55,13 @@ import { selectOpenCards } from "../api/sse_store";
 import {
   AdoptedRejectedColumns,
   type DagText,
+  DomainDocDraftPanel,
   GrillLedgerPanel,
   OpenQuestionPicker,
   ProposalView,
   RawProposalsPanel,
   RealityCheckBar,
+  SpecQueryDrawer,
   TicketDagEditor,
 } from "../components/spec";
 import { AlertBanner, Badge, Button, Card, DisclosureCard, StatusDot } from "../components/ui";
@@ -164,6 +169,7 @@ export function SpecStudio({
           brief={summary}
           round={state.roundsByBriefId[activeBriefId] ?? null}
           cards={selectOpenCards(state).filter((card) => card.brief_id === activeBriefId)}
+          specQueries={state.specQueriesByBriefId[activeBriefId] ?? []}
         />
       )}
     </section>
@@ -499,14 +505,17 @@ function StageTwoReview({
   brief,
   round,
   cards,
+  specQueries,
 }: {
   client: PanelClient;
   brief: BriefSummary;
   round: RoundResponse | null;
   cards: AttentionCard[];
+  specQueries: SpecQueryResult[];
 }): ReactElement {
   const { t } = useTranslation();
   const [pending, setPending] = useState<StageTwoTransition | null>(null);
+  const [specQueryOpen, setSpecQueryOpen] = useState(false);
   const hubSubstate = brief.stage2_substate;
   const hubRound = brief.active_round;
 
@@ -533,35 +542,57 @@ function StageTwoReview({
         <h2 id="stage2-title" className="text-base font-semibold text-ink m-0">
           {t("spec.stage2.title")}
         </h2>
-        <div
-          data-testid="stage2-state"
-          className={`inline-flex items-center gap-2 rounded-full border px-3 py-1 text-xs font-medium ${
-            substate === "failed_degraded"
-              ? "border-danger-border bg-danger-bg text-danger"
-              : substate === "spec_frozen"
-                ? "border-success-border bg-success-bg text-success"
-                : isWaitingHuman
-                  ? "border-accent-border bg-accent-soft text-ink"
-                  : "border-info-border bg-info-bg text-ink"
-          }`}
-        >
-          <StatusDot
-            tone={
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            type="button"
+            variant="secondary"
+            size="sm"
+            data-testid="toggle-spec-query"
+            aria-expanded={specQueryOpen}
+            onClick={() => setSpecQueryOpen((open) => !open)}
+          >
+            <MessageSquareText className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+            <span>{t("spec.stage2.specQuery.triggerButton")}</span>
+          </Button>
+          <div
+            data-testid="stage2-state"
+            className={`inline-flex items-center gap-2 rounded-full border px-3 py-1 text-xs font-medium ${
               substate === "failed_degraded"
-                ? "danger"
+                ? "border-danger-border bg-danger-bg text-danger"
                 : substate === "spec_frozen"
-                  ? "success"
+                  ? "border-success-border bg-success-bg text-success"
                   : isWaitingHuman
-                    ? "warning"
-                    : "info"
-            }
-            pulse={isRunning}
-          />
-          <span className="font-mono-tabular">
-            {t("spec.stage2.roundPrefix", { round: activeRound })} · {substateText}
-          </span>
+                    ? "border-accent-border bg-accent-soft text-ink"
+                    : "border-info-border bg-info-bg text-ink"
+            }`}
+          >
+            <StatusDot
+              tone={
+                substate === "failed_degraded"
+                  ? "danger"
+                  : substate === "spec_frozen"
+                    ? "success"
+                    : isWaitingHuman
+                      ? "warning"
+                      : "info"
+              }
+              pulse={isRunning}
+            />
+            <span className="font-mono-tabular">
+              {t("spec.stage2.roundPrefix", { round: activeRound })} · {substateText}
+            </span>
+          </div>
         </div>
       </div>
+
+      <SpecQueryDrawer
+        open={specQueryOpen}
+        onClose={() => setSpecQueryOpen(false)}
+        client={client}
+        briefId={brief.brief_id}
+        activeRound={activeRound}
+        queries={specQueries}
+      />
 
       {substate === "failed_degraded" ? (
         <DegradedRecovery client={client} round={activeRound} card={recovery} onDecided={setPending} />
@@ -589,6 +620,7 @@ function StageTwoReview({
           round={activeRound}
           gate={gate}
           grillLedger={round?.grill_ledger ?? null}
+          domainDocDraft={report.domain_doc_draft ?? round?.domain_doc_draft ?? null}
           onDecided={setPending}
         />
       ) : substate === "spec_frozen" ? (
@@ -621,6 +653,7 @@ function ReportPanel({
   round,
   gate,
   grillLedger,
+  domainDocDraft,
   onDecided,
 }: {
   client: PanelClient;
@@ -628,10 +661,12 @@ function ReportPanel({
   round: number;
   gate: AttentionCard | null;
   grillLedger?: RoundResponse["grill_ledger"];
+  domainDocDraft?: RoundResponse["domain_doc_draft"];
   onDecided: (transition: StageTwoTransition) => void;
 }): ReactElement {
   const { t } = useTranslation();
   const [answers, setAnswers] = useState<Record<string, string>>({});
+  const [editablePlan, setEditablePlan] = useState<TicketDAGDraft>(() => report.execution_plan);
   const [dagText, setDagText] = useState<DagText>(() => dagToText(report.execution_plan));
   const [feedback, setFeedback] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
@@ -640,14 +675,15 @@ function ReportPanel({
 
   useEffect(() => {
     setAnswers({});
+    setEditablePlan(report.execution_plan);
     setDagText(dagToText(report.execution_plan));
     setFeedback("");
   }, [report]);
 
-  const draft = textToDag(report.execution_plan, dagText);
+  const draft = textToDag(editablePlan, dagText);
   const problems = validateTicketDagWithT(draft, t);
   const unansweredMandatory = report.open_questions.filter(
-    (question) => question.mandatory && answers[question.question_id] === undefined,
+    (question) => question.mandatory && (answers[question.question_id] ?? "").trim() === "",
   );
   const blocker =
     gate === null
@@ -696,7 +732,15 @@ function ReportPanel({
         }
       />
 
-      <TicketDagEditor draft={draft} text={dagText} onChange={setDagText} />
+      <TicketDagEditor
+        draft={draft}
+        text={dagText}
+        onChange={setDagText}
+        onAddTicket={addTicket}
+        onDeleteTicket={deleteTicket}
+      />
+
+      <DomainDocDraftPanel draft={domainDocDraft} />
 
       <GrillLedgerPanel ledger={grillLedger} />
 
@@ -848,6 +892,50 @@ function ReportPanel({
       { round, substate: "spec_frozen" },
     );
   }
+
+  function addTicket(): void {
+    const existingIds = new Set(editablePlan.tickets.map((ticket) => ticket.ticket_id));
+    let idx = editablePlan.tickets.length + 1;
+    while (existingIds.has(`T-${idx}`)) idx += 1;
+    const ticketId = `T-${idx}`;
+    const newItem: TicketDraftItem = {
+      ticket_id: ticketId,
+      title: "",
+      objective: "",
+      acceptance_criteria: [],
+      depends_on: [],
+      owned_paths: [],
+      shared_readonly_paths: [],
+      verify_cmds: [],
+    };
+    setEditablePlan((current) => ({
+      ...current,
+      tickets: [...current.tickets, newItem],
+    }));
+    setDagText((current) => ({
+      ...current,
+      [ticketId]: {
+        title: "",
+        objective: "",
+        acceptance_criteria: "",
+        depends_on: "",
+        verify_cmds: "",
+        owned_paths: "",
+      },
+    }));
+  }
+
+  function deleteTicket(ticketId: string): void {
+    setEditablePlan((current) => ({
+      ...current,
+      tickets: current.tickets.filter((ticket) => ticket.ticket_id !== ticketId),
+    }));
+    setDagText((current) => {
+      const next = { ...current };
+      delete next[ticketId];
+      return next;
+    });
+  }
 }
 
 /** Multi-round `/grill-with-docs` Q&A panel before blind MCP / comparison. */
@@ -880,7 +968,7 @@ function GrillReviewPanel({
   }, [activeRound, grillRound]);
 
   const unansweredMandatory = questions.filter(
-    (question) => question.mandatory && answers[question.question_id] === undefined,
+    (question) => question.mandatory && (answers[question.question_id] ?? "").trim() === "",
   );
   const blocker =
     card === null
@@ -927,6 +1015,11 @@ function GrillReviewPanel({
             </span>
           )}
         </div>
+        {card?.question && (
+          <p className="text-sm text-ink-secondary leading-relaxed m-0 pt-1 border-t border-border-subtle">
+            {card.question}
+          </p>
+        )}
       </Card>
 
       <OpenQuestionPicker
@@ -936,6 +1029,8 @@ function GrillReviewPanel({
           setAnswers((current) => ({ ...current, [questionId]: answer }))
         }
       />
+
+      <DomainDocDraftPanel draft={round?.domain_doc_draft ?? null} />
 
       <GrillLedgerPanel ledger={round?.grill_ledger ?? null} defaultOpen />
 
@@ -1127,6 +1222,10 @@ function dagToText(draft: TicketDAGDraft): DagText {
   const text: DagText = {};
   for (const ticket of draft.tickets) {
     text[ticket.ticket_id] = {
+      title: ticket.title,
+      objective: ticket.objective,
+      acceptance_criteria: ticket.acceptance_criteria.join("\n"),
+      depends_on: ticket.depends_on.join(", "),
       verify_cmds: ticket.verify_cmds.join("\n"),
       owned_paths: ticket.owned_paths.join("\n"),
     };
@@ -1145,6 +1244,10 @@ function textToDag(plan: TicketDAGDraft, text: DagText): TicketDAGDraft {
       if (edited === undefined) return ticket;
       return {
         ...ticket,
+        title: edited.title,
+        objective: edited.objective,
+        acceptance_criteria: splitLines(edited.acceptance_criteria),
+        depends_on: splitDeps(edited.depends_on),
         verify_cmds: splitLines(edited.verify_cmds),
         owned_paths: splitLines(edited.owned_paths),
       };
@@ -1279,4 +1382,12 @@ function splitLines(text: string): string[] {
     .split("\n")
     .map((line) => line.trim())
     .filter((line) => line !== "");
+}
+
+/** Split a comma- or newline-separated dependency list into trimmed, non-empty ticket IDs. */
+function splitDeps(text: string): string[] {
+  return text
+    .split(/[,\n]/)
+    .map((entry) => entry.trim())
+    .filter((entry) => entry !== "");
 }

@@ -14,7 +14,7 @@ import { after, before, test } from "node:test";
 
 import piPanelBridge from "../src/index.ts";
 import { PanelIpcClient } from "../src/ipc-client.ts";
-import type { BridgeHost, ToolCallEvent, ToolCallEventResult, ToolDefinition } from "../src/pi-api.ts";
+import type { BridgeHost, ToolDefinition } from "../src/pi-api.ts";
 import type { TSchema } from "typebox";
 import { FakeIpcServer } from "./support/ipc-server.ts";
 
@@ -52,21 +52,6 @@ class FakeExtensionHost {
       await (handler as (event: unknown, context: unknown) => unknown)(payload, {});
     }
   }
-
-  async dispatchToolCall(event: ToolCallEvent): Promise<ToolCallEventResult | undefined> {
-    let verdict: ToolCallEventResult | undefined;
-    for (const handler of this.handlers.get("tool_call") ?? []) {
-      const result = (await (handler as (event: unknown, context: unknown) => Promise<ToolCallEventResult | undefined>)(
-        event,
-        {},
-      )) as ToolCallEventResult | undefined;
-      if (result?.block === true) {
-        verdict = result;
-        break;
-      }
-    }
-    return verdict;
-  }
 }
 
 /** The `ExtensionToolContext` a tool gets; the bridge's tools only need `cwd`. */
@@ -92,7 +77,6 @@ function env(overrides: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
     // A temporary home, so `~/.panel` discovery never depends on the machine running the tests.
     HOME: worktree,
     PANEL_IPC_TOKEN: "tok-abc",
-    PANEL_OWNED_PATHS: '["crates/panel-protocol/**"]',
     PANEL_TICKET_ID: "15",
     ...overrides,
   };
@@ -149,7 +133,7 @@ test("a stage2_explore session gets git_ro_query and submit_stage2_explore, and 
     });
 
     assert.deepEqual(host.toolNames(), ["git_ro_query", "submit_stage2_explore"]);
-    assert.equal(host.hasHook("tool_call"), true, "the guard is registered for a managed session");
+    assert.equal(host.hasHook("tool_call"), false, "legacy tool_call guard is removed per ADR-0014");
   } finally {
     await server.stop();
   }
@@ -165,23 +149,69 @@ test("a stage2_compare session gets git_ro_query and submit_stage2_compare", asy
   assert.deepEqual(host.toolNames(), ["git_ro_query", "submit_stage2_compare"]);
 });
 
-test("a stage3_ticket session gets ask_human_decision and the boundary hook", async () => {
+test("an implement_flow_orchestrator parent session gets ask_human_decision and no tool_call hook", async () => {
   const host = new FakeExtensionHost();
   piPanelBridge(asHost(host), {
-    env: env({ PANEL_SESSION_ID: "sess-3", PANEL_PROFILE: "stage3_ticket", PANEL_IPC_URL: "http://127.0.0.1:1" }),
+    env: env({
+      PANEL_SESSION_ID: "sess-3",
+      PANEL_PROFILE: "implement_flow_orchestrator",
+      PANEL_ORCHESTRATOR_PID: "4242",
+      PANEL_IPC_URL: "http://127.0.0.1:1",
+    }),
     cwd: worktree,
+    pid: 4242,
   });
 
   assert.deepEqual(host.toolNames(), ["ask_human_decision"]);
-  assert.equal(host.hasHook("tool_call"), true);
+  assert.equal(host.hasHook("tool_call"), false, "legacy tool_call guard is removed per ADR-0014");
+});
 
-  const verdict = await host.dispatchToolCall({
-    type: "tool_call",
-    toolCallId: "call-1",
-    toolName: "edit",
-    input: { path: "crates/panel-hub/src/lib.rs", edits: [] },
-  } as ToolCallEvent);
-  assert.equal(verdict?.block, true, "the registered hook is the boundary the ticket asks for");
+test("spawned pi-subagents child processes register no orchestrator tools and emit no session_shutdown events", async () => {
+  const server = await FakeIpcServer.start(() => ({ status: 200, body: {} }));
+  try {
+    // Case 1: PI_SUBAGENT_CHILD=1
+    const childByEnv = new FakeExtensionHost();
+    piPanelBridge(asHost(childByEnv), {
+      env: env({
+        PANEL_SESSION_ID: "sess-orch-1",
+        PANEL_PROFILE: "implement_flow_orchestrator",
+        PANEL_ORCHESTRATOR_PID: "4242",
+        PI_SUBAGENT_CHILD: "1",
+        PANEL_IPC_URL: server.baseUrl,
+      }),
+      cwd: worktree,
+      pid: 4242,
+      client: new PanelIpcClient({ baseUrl: server.baseUrl, token: "tok-abc" }),
+    });
+    assert.deepEqual(childByEnv.toolNames(), []);
+    assert.equal(childByEnv.hasHook("session_start"), false);
+    assert.equal(childByEnv.hasHook("session_shutdown"), false);
+    await childByEnv.emit("session_start", { type: "session_start", reason: "startup" });
+    await childByEnv.emit("session_shutdown", { type: "session_shutdown" });
+
+    // Case 2: PID differs from PANEL_ORCHESTRATOR_PID (e.g. coder/reviewer/final-reviewer child)
+    const childByPid = new FakeExtensionHost();
+    piPanelBridge(asHost(childByPid), {
+      env: env({
+        PANEL_SESSION_ID: "sess-orch-1",
+        PANEL_PROFILE: "implement_flow_orchestrator",
+        PANEL_ORCHESTRATOR_PID: "4242",
+        PANEL_IPC_URL: server.baseUrl,
+      }),
+      cwd: worktree,
+      pid: 9999,
+      client: new PanelIpcClient({ baseUrl: server.baseUrl, token: "tok-abc" }),
+    });
+    assert.deepEqual(childByPid.toolNames(), []);
+    assert.equal(childByPid.hasHook("session_start"), false);
+    assert.equal(childByPid.hasHook("session_shutdown"), false);
+    await childByPid.emit("session_start", { type: "session_start", reason: "startup" });
+    await childByPid.emit("session_shutdown", { type: "session_shutdown" });
+
+    assert.equal(server.requests.length, 0, "subagent children must emit 0 IPC requests");
+  } finally {
+    await server.stop();
+  }
 });
 
 test("an unmanaged terminal gets no control-plane tools and no boundary hook", async () => {
@@ -201,7 +231,7 @@ test("managed: a full session emits 0 heartbeats, unmanaged: it emits the sessio
   try {
     const managedHost = new FakeExtensionHost();
     piPanelBridge(asHost(managedHost), {
-      env: env({ PANEL_SESSION_ID: "sess-4", PANEL_PROFILE: "stage3_ticket", PANEL_IPC_URL: server.baseUrl }),
+      env: env({ PANEL_SESSION_ID: "sess-4", PANEL_PROFILE: "implement_flow_orchestrator", PANEL_IPC_URL: server.baseUrl }),
       cwd: worktree,
       client: new PanelIpcClient({ baseUrl: server.baseUrl, token: "tok-abc" }),
       heartbeatIntervalMs: 30,
@@ -272,7 +302,7 @@ test("PANEL_TICKET_ID reaches the Worker on the ask, which is how the Hub finds 
     piPanelBridge(asHost(host), {
       env: env({
         PANEL_SESSION_ID: "sess-7",
-        PANEL_PROFILE: "stage3_ticket",
+        PANEL_PROFILE: "implement_flow_orchestrator",
         PANEL_IPC_URL: server.baseUrl,
       }),
       cwd: worktree,

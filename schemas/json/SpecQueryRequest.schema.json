@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Request from `panel-web` / `panel-hub` to run a fresh read-only `pi` session over\n`.scratch/<brief_id>/`, `GLOSSARY.md`, and `docs/adr/` to summarize or answer a question.",
+  "properties": {
+    "brief_id": {
+      "description": "The requirement whose local spec/docs are being queried.",
+      "type": "string"
+    },
+    "proposal_round": {
+      "description": "Optional 1-based Stage 2 round for UI correlation.",
+      "format": "uint32",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "question": {
+      "description": "Commander's question or prompt.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "brief_id",
+    "question"
+  ],
+  "title": "SpecQueryRequest",
+  "type": "object"
+}

@@ -104,14 +104,15 @@ wire_state_enum! {
 }
 
 impl WorkflowStage {
-    /// The workflow advances exactly one stage at a time; `Accept` is terminal and nothing
-    /// replays itself (see module decision D1).
+    /// The workflow advances one stage at a time, plus `Accept → Implement` for Stage 4 rework
+    /// (`Stage4Rework`). Nothing replays itself.
     pub fn can_transition_to(self, next: WorkflowStage) -> Result<(), ProtocolError> {
         let allowed = matches!(
             (self, next),
             (WorkflowStage::Discuss, WorkflowStage::Specify)
                 | (WorkflowStage::Specify, WorkflowStage::Implement)
                 | (WorkflowStage::Implement, WorkflowStage::Accept)
+                | (WorkflowStage::Accept, WorkflowStage::Implement)
         );
 
         transition(allowed, self.as_str(), next.as_str())
@@ -379,11 +380,12 @@ mod tests {
         (TicketStatus::MergingIntegration, TicketStatus::Succeeded),
     ];
 
-    /// Decision D1: the workflow advances one stage at a time and never replays itself.
+    /// Workflow advances one stage at a time, plus `Accept → Implement` for Stage 4 rework.
     const WORKFLOW_LEGAL: &[(WorkflowStage, WorkflowStage)] = &[
         (WorkflowStage::Discuss, WorkflowStage::Specify),
         (WorkflowStage::Specify, WorkflowStage::Implement),
         (WorkflowStage::Implement, WorkflowStage::Accept),
+        (WorkflowStage::Accept, WorkflowStage::Implement),
     ];
 
     /// Decision D1: the agent run lifecycle, with `Completed` / `Failed` / `Aborted` terminal.
@@ -627,10 +629,11 @@ mod tests {
     }
 
     #[test]
-    fn workflow_stage_accept_is_terminal() {
+    fn workflow_stage_accept_only_allows_rework_to_implement() {
         use WorkflowStage::*;
 
-        for &next in WorkflowStage::ALL {
+        allowed(Accept.can_transition_to(Implement));
+        for next in [Discuss, Specify, Accept] {
             rejected(Accept.can_transition_to(next));
         }
     }

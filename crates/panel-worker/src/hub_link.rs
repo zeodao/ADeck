@@ -703,6 +703,18 @@ pub fn backoff_delay(attempt: u32, jitter_seed: u64) -> Duration {
     Duration::from_millis(capped - jitter)
 }
 
+/// Formats an error together with its `source()` chain so nested TLS/transport causes are visible.
+fn format_error_chain(err: &dyn std::error::Error) -> String {
+    let mut out = err.to_string();
+    let mut current = err.source();
+    while let Some(cause) = current {
+        out.push_str(": ");
+        out.push_str(&cause.to_string());
+        current = cause.source();
+    }
+    out
+}
+
 /// The link itself: TLS trust, proxy routing, the WAL queue, and the long-poll loop's primitives.
 pub struct HubLink {
     config: HubLinkConfig,
@@ -1200,6 +1212,11 @@ impl HubLink {
             attempt = attempt.saturating_add(1);
             self.set_state(HubLinkState::BackoffRetry { attempt });
             let delay = backoff_delay(attempt, now_unix_millis().max(0) as u64);
+            eprintln!(
+                "panel-worker: hub link failed (attempt {attempt}, retrying in {}ms): {}",
+                delay.as_millis(),
+                format_error_chain(&failure)
+            );
             tokio::select! {
                 _ = &mut shutdown => return,
                 _ = tokio::time::sleep(delay) => {}

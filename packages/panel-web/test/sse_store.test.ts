@@ -891,4 +891,60 @@ describe("SseStore", () => {
     expect(state().agentFleetById).toEqual({});
     expect(state().workerWarnings).toEqual([]);
   });
+
+  test("applies spec_query_answered, implement_flow_ledger_updated, and implement_flow_completed SSE frames", async () => {
+    const { streams, state } = await live();
+
+    stream(streams).emit("spec_query_answered", {
+      type: "spec_query_answered",
+      data: {
+        project_id: "project-1",
+        result: {
+          query_id: "q-1",
+          brief_id: "brief-1",
+          question: "Summarize the plan",
+          answer: "Two tickets on main.",
+          cited_files: ["GLOSSARY.md"],
+          answered_at_ms: 100,
+        },
+      },
+    });
+    expect(state().specQueriesByBriefId["brief-1"]).toHaveLength(1);
+    expect(state().specQueriesByBriefId["brief-1"]?.[0]?.answer).toBe("Two tickets on main.");
+
+    stream(streams).emit("implement_flow_ledger_updated", {
+      type: "implement_flow_ledger_updated",
+      data: {
+        project_id: "project-1",
+        snapshot: {
+          brief_id: "brief-1",
+          integration_branch: "panel/brief-1/integration",
+          state: "running",
+          active_summary: "Running wave 1",
+          tickets: [{ ticket_id: "T-1", status: "running", wave: 1 }],
+          updated_at_ms: 200,
+        },
+      },
+    });
+    expect(state().implementFlowLedgersByBriefId["brief-1"]?.state).toBe("running");
+
+    stream(streams).emit("implement_flow_completed", {
+      type: "implement_flow_completed",
+      data: {
+        project_id: "project-1",
+        brief_id: "brief-1",
+        integration_branch: "panel/brief-1/integration",
+        head_commit_sha: "abc1234",
+        snapshot: {
+          brief_id: "brief-1",
+          integration_branch: "panel/brief-1/integration",
+          state: "complete",
+          final_review_status: "ready",
+          updated_at_ms: 300,
+        },
+      },
+    });
+    expect(state().implementFlowLedgersByBriefId["brief-1"]?.state).toBe("complete");
+    expect(state().implementFlowLedgersByBriefId["brief-1"]?.final_review_status).toBe("ready");
+  });
 });

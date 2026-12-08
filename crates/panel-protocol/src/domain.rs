@@ -253,6 +253,54 @@ pub struct OpenQuestion {
     pub mandatory: bool,
     /// The Commander's answer, once given.
     pub answer: Option<String>,
+    /// Optional recommended option from the exploring agent.
+    #[serde(default)]
+    pub recommended: Option<String>,
+    /// Whether the Commander may enter a custom free-text answer in addition to `options`.
+    #[serde(default)]
+    pub allow_custom_answer: bool,
+}
+
+/// One proposed addition or update to `GLOSSARY.md` produced during Stage 2 `/grill-with-docs`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct GlossaryEntryDraft {
+    /// Canonical domain term.
+    pub term: String,
+    /// Concise definition for `GLOSSARY.md`.
+    pub definition: String,
+    /// Optional section heading in `GLOSSARY.md`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub section: Option<String>,
+}
+
+/// One proposed Architecture Decision Record (`docs/adr/NNNN-*.md`) drafted during Stage 2.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AdrDraft {
+    /// Target filename under `docs/adr/` (e.g. `0016-short-slug.md`).
+    pub filename: String,
+    /// Human-facing ADR title.
+    pub title: String,
+    /// ADR status (e.g. `proposed` or `accepted`).
+    #[serde(default)]
+    pub status: String,
+    /// Context and problem statement.
+    pub context: String,
+    /// Chosen decision.
+    pub decision: String,
+    /// Expected consequences.
+    #[serde(default)]
+    pub consequences: Vec<String>,
+}
+
+/// Stage 2 `/grill-with-docs` domain documentation updates (`GLOSSARY.md` + `docs/adr/`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DomainDocDraft {
+    /// Proposed additions or updates to `GLOSSARY.md`.
+    #[serde(default)]
+    pub glossary_updates: Vec<GlossaryEntryDraft>,
+    /// Proposed Architecture Decision Records under `docs/adr/`.
+    #[serde(default)]
+    pub adr_drafts: Vec<AdrDraft>,
 }
 
 /// One answered (or surfaced) Q&A entry recorded across Stage 2 `/grill-with-docs` rounds.
@@ -328,6 +376,40 @@ pub struct ComparisonReport {
     pub execution_plan: TicketDAGDraft,
     /// Questions the Commander must answer before approval.
     pub open_questions: Vec<OpenQuestion>,
+    /// Optional `/grill-with-docs` domain doc updates (`GLOSSARY.md` + `docs/adr/`).
+    #[serde(default)]
+    pub domain_doc_draft: Option<DomainDocDraft>,
+}
+
+/// Request from `panel-web` / `panel-hub` to run a fresh read-only `pi` session over
+/// `.scratch/<brief_id>/`, `GLOSSARY.md`, and `docs/adr/` to summarize or answer a question.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SpecQueryRequest {
+    /// The requirement whose local spec/docs are being queried.
+    pub brief_id: String,
+    /// Optional 1-based Stage 2 round for UI correlation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposal_round: Option<u32>,
+    /// Commander's question or prompt.
+    pub question: String,
+}
+
+/// Sanitized answer returned by a read-only `SpecQuery` `pi` session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SpecQueryResult {
+    /// Stable query identifier.
+    pub query_id: String,
+    /// The requirement queried.
+    pub brief_id: String,
+    /// The question that was asked.
+    pub question: String,
+    /// Sanitized markdown answer/summary from `pi`.
+    pub answer: String,
+    /// `<REPO_ROOT>/...` files cited in the answer.
+    #[serde(default)]
+    pub cited_files: Vec<String>,
+    /// Completion timestamp in Unix milliseconds.
+    pub answered_at_ms: i64,
 }
 
 /// The executable ticket graph produced in Stage 2 and frozen at `SpecFrozen`.
@@ -363,6 +445,66 @@ pub struct TicketDraftItem {
 // ---------------------------------------------------------------------------
 // Stage 3 (`Implement`)
 // ---------------------------------------------------------------------------
+
+/// Lifecycle state of a session-mode `/pi-matt-implement-flow` Stage 3 run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ImplementFlowRunState {
+    /// Orchestrator is actively running waves and subagents.
+    Running,
+    /// Orchestrator paused for Commander input or hit a blocker in `notes.md`.
+    Paused,
+    /// Ledger reached `state: complete` (`final: ready`).
+    Complete,
+    /// Run failed or was aborted.
+    Failed,
+}
+
+/// One ticket row parsed from `.pi/matt-implement/<brief_id>/ledger.md`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ImplementFlowTicketRow {
+    /// Ticket identifier (e.g. `"01"` or `"T1"`).
+    pub ticket_id: String,
+    /// Human-facing title or slug.
+    #[serde(default)]
+    pub title: String,
+    /// Current status string from the ledger.
+    pub status: String,
+    /// Wave number, if present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wave: Option<u32>,
+    /// Latest reviewer verdict, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewer_verdict: Option<String>,
+    /// Brief note or blocker for this ticket, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// Lightweight read-only projection of `.pi/matt-implement/<brief_id>/ledger.md` and `events.jsonl`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ImplementFlowLedgerSnapshot {
+    /// The requirement this run belongs to.
+    pub brief_id: String,
+    /// Overall run state (`running`, `paused`, `complete`, `failed`).
+    pub state: ImplementFlowRunState,
+    /// Integration branch being built (`panel/<brief_id>/integration`).
+    pub integration_branch: String,
+    /// Final-reviewer status from the ledger (e.g. `"pending"`, `"ready"`, `"issues_found"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_review_status: Option<String>,
+    /// Parsed ticket rows in ledger order.
+    #[serde(default)]
+    pub tickets: Vec<ImplementFlowTicketRow>,
+    /// Human-readable summary of currently active or blocked work.
+    #[serde(default)]
+    pub active_summary: String,
+    /// Sanitized excerpt from `.pi/matt-implement/<brief_id>/notes.md`.
+    #[serde(default)]
+    pub notes_excerpt: String,
+    /// Snapshot timestamp in Unix milliseconds.
+    pub updated_at_ms: i64,
+}
 
 /// A frozen Stage 3 work item, instantiated from [`TicketDraftItem`] at `SpecFrozen`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -511,10 +653,10 @@ pub enum AttentionKind {
     Stage2Grill,
     /// Approve, reject, or refine the Stage 2 spec and ticket DAG.
     Stage2SpecGate,
-    /// Answer a Stage 3 blocked question or Tier 2 gate.
+    /// Resolve unrelated dirty files in `repo_root` before Stage 3 branch/worktree setup.
+    PreFlightDirtyTree,
+    /// Answer a Stage 3 blocked question or pause.
     Stage3BlockedQuestion,
-    /// Approve a Tier 2 high-risk operation.
-    Tier2ApprovalGate,
     /// Sign off the Stage 4 [`AcceptanceBundle`].
     Stage4SignOff,
     /// Recover from a degraded external `solution-mcp`.
@@ -773,6 +915,8 @@ mod tests {
             options: vec!["yes".to_string(), "no".to_string()],
             mandatory: true,
             answer: Some("no".to_string()),
+            recommended: Some("no".to_string()),
+            allow_custom_answer: true,
         }]
     }
 
@@ -851,6 +995,7 @@ mod tests {
             synthesized_proposal: sample_proposal_body(),
             execution_plan: sample_execution_plan(),
             open_questions: sample_open_questions(),
+            domain_doc_draft: None,
         }
     }
 
@@ -1143,7 +1288,7 @@ mod tests {
     fn a_tier2_gate_card_carries_the_operation_it_gates() {
         let card = AttentionCard {
             card_id: "card-t2".to_string(),
-            kind: AttentionKind::Tier2ApprovalGate,
+            kind: AttentionKind::Stage3BlockedQuestion,
             tier: AttentionTier::TierTwo,
             answer_to: Some(HumanAskIdentity {
                 session_id: "sess-T1".to_string(),
@@ -1174,16 +1319,22 @@ mod tests {
     fn attention_kind_and_tier_cover_every_wire_variant() {
         for (kind, tier, wire_kind, wire_tier) in [
             (
+                AttentionKind::Stage2Grill,
+                AttentionTier::TierOne,
+                "stage2_grill",
+                "tier_1",
+            ),
+            (
+                AttentionKind::PreFlightDirtyTree,
+                AttentionTier::TierOne,
+                "pre_flight_dirty_tree",
+                "tier_1",
+            ),
+            (
                 AttentionKind::Stage3BlockedQuestion,
                 AttentionTier::TierOne,
                 "stage3_blocked_question",
                 "tier_1",
-            ),
-            (
-                AttentionKind::Tier2ApprovalGate,
-                AttentionTier::TierTwo,
-                "tier2_approval_gate",
-                "tier_2",
             ),
             (
                 AttentionKind::Stage4SignOff,
@@ -1272,5 +1423,77 @@ mod tests {
                 "AcceptanceBundle schema is missing {wire}"
             );
         }
+    }
+
+    #[test]
+    fn open_question_deserializes_legacy_json_without_recommended_or_custom_flag() {
+        let legacy = serde_json::json!({
+            "question_id": "q-legacy",
+            "question": "Pick one",
+            "options": ["a", "b"],
+            "mandatory": true,
+            "answer": null
+        });
+        let q: OpenQuestion = serde_json::from_value(legacy).expect("legacy OpenQuestion");
+        assert_eq!(q.recommended, None);
+        assert!(!q.allow_custom_answer);
+    }
+
+    #[test]
+    fn domain_doc_draft_spec_query_and_ledger_snapshot_round_trip() {
+        let draft = DomainDocDraft {
+            glossary_updates: vec![GlossaryEntryDraft {
+                term: "ImplementFlow".to_string(),
+                definition: "Session-mode Stage 3 runner".to_string(),
+                section: Some("Stage 3".to_string()),
+            }],
+            adr_drafts: vec![AdrDraft {
+                filename: "0016-example.md".to_string(),
+                title: "ADR 0016".to_string(),
+                status: "accepted".to_string(),
+                context: "Context".to_string(),
+                decision: "Decision".to_string(),
+                consequences: vec!["Consequence".to_string()],
+            }],
+        };
+        let draft_json = round_trip(&draft);
+        assert_eq!(draft_json["glossary_updates"][0]["term"], "ImplementFlow");
+
+        let req = SpecQueryRequest {
+            brief_id: "brief-42".to_string(),
+            proposal_round: Some(1),
+            question: "Summarize the plan".to_string(),
+        };
+        round_trip(&req);
+
+        let res = SpecQueryResult {
+            query_id: "q-1".to_string(),
+            brief_id: "brief-42".to_string(),
+            question: "Summarize the plan".to_string(),
+            answer: "Plan summary".to_string(),
+            cited_files: vec!["<REPO_ROOT>/GLOSSARY.md".to_string()],
+            answered_at_ms: 1_732_000_000_000,
+        };
+        round_trip(&res);
+
+        let snapshot = ImplementFlowLedgerSnapshot {
+            brief_id: "brief-42".to_string(),
+            state: ImplementFlowRunState::Paused,
+            integration_branch: "panel/brief-42/integration".to_string(),
+            final_review_status: Some("pending".to_string()),
+            tickets: vec![ImplementFlowTicketRow {
+                ticket_id: "01".to_string(),
+                title: "Contracts".to_string(),
+                status: "done".to_string(),
+                wave: Some(1),
+                reviewer_verdict: Some("approved".to_string()),
+                note: None,
+            }],
+            active_summary: "Waiting on decision".to_string(),
+            notes_excerpt: "Need clarification".to_string(),
+            updated_at_ms: 1_732_000_000_000,
+        };
+        let snap_json = round_trip(&snapshot);
+        assert_eq!(snap_json["state"], "paused");
     }
 }

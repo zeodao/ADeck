@@ -64,10 +64,10 @@ export function targetPaneForCard(card: AttentionCard): InspectTargetPane {
   switch (card.kind) {
     case "stage2_grill":
     case "stage2_spec_gate":
+    case "pre_flight_dirty_tree":
     case "degraded_recovery":
       return "spec-studio";
     case "stage3_blocked_question":
-    case "tier2_approval_gate":
     case "stage4_sign_off":
       return "pipeline-dag";
   }
@@ -101,8 +101,8 @@ export interface AttentionInboxProps {
 const STAGE_TAGS: Record<AttentionKind, string> = {
   stage2_grill: "Stage 2 · Grill",
   stage2_spec_gate: "Stage 2 · Spec gate",
+  pre_flight_dirty_tree: "Pre-flight · Dirty tree",
   stage3_blocked_question: "Stage 3 · Blocked question",
-  tier2_approval_gate: "Tier 2 · Approval gate",
   stage4_sign_off: "Stage 4 · Sign-off",
   degraded_recovery: "Recovery · Degraded",
 };
@@ -173,7 +173,7 @@ export function quickBatchGroups(state: PanelState): QuickBatchGroup[] {
 
 /** Left semantic accent bar & stage badge tone by card urgency/kind. */
 function cardAccentStyle(card: AttentionCard): { borderClass: string; stageTone: BadgeTone } {
-  if (card.tier === "tier_2" || card.kind === "tier2_approval_gate") {
+  if (card.tier === "tier_2") {
     return { borderClass: "border-l-[3px] border-l-warning", stageTone: "warning" };
   }
   switch (card.kind) {
@@ -182,6 +182,8 @@ function cardAccentStyle(card: AttentionCard): { borderClass: string; stageTone:
     case "stage2_grill":
     case "stage2_spec_gate":
       return { borderClass: "border-l-[3px] border-l-accent", stageTone: "accent" };
+    case "pre_flight_dirty_tree":
+      return { borderClass: "border-l-[3px] border-l-warning", stageTone: "warning" };
     case "stage3_blocked_question":
       return { borderClass: "border-l-[3px] border-l-info", stageTone: "info" };
     case "degraded_recovery":
@@ -823,7 +825,7 @@ function CardItem({
         {batched && <Badge tone="info">{t("inbox.quickBatchBadge")}</Badge>}
       </div>
 
-      <p className="text-sm text-ink-secondary leading-relaxed m-0">
+      <p className="text-sm text-ink-secondary leading-relaxed m-0 whitespace-pre-line">
         {renderQuestionWithCode(card.question)}
       </p>
 

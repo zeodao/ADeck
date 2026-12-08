@@ -21,10 +21,19 @@ export const PANEL_IPC_URL_ENV = "PANEL_IPC_URL";
 /** The `0600` `~/.panel/ipc.token` value every IPC request must carry. */
 export const PANEL_IPC_TOKEN_ENV = "PANEL_IPC_TOKEN";
 
-/** JSON array of globs the ticket may modify (`Stage3Ticket` sessions only). */
-export const PANEL_OWNED_PATHS_ENV = "PANEL_OWNED_PATHS";
+/**
+ * The parent orchestrator's PID, when `panel-worker` (or the orchestrator) sets it.
+ *
+ * Spawned `pi-subagents` child processes inherit `PANEL_*` from the parent `pi`, so comparing
+ * `process.pid` against `PANEL_ORCHESTRATOR_PID` lets the bridge tell the parent orchestrator
+ * apart from its child processes (`coder`, `reviewer`, `final-reviewer`).
+ */
+export const PANEL_ORCHESTRATOR_PID_ENV = "PANEL_ORCHESTRATOR_PID";
 
-/** The ticket a `Stage3Ticket` session is implementing, when the Worker knows it. */
+/** Set to `"1"` by `pi-subagents` in spawned child processes. */
+export const PI_SUBAGENT_CHILD_ENV = "PI_SUBAGENT_CHILD";
+
+/** The ticket a session is implementing, when the Worker knows it. */
 export const PANEL_TICKET_ID_ENV = "PANEL_TICKET_ID";
 
 /**
@@ -52,7 +61,7 @@ export const IPC_ADDR_FILE = "ipc.addr";
 export const IPC_TOKEN_FILE = "ipc.token";
 
 /** The role profiles `PiDriver` can inject. */
-export type PanelProfile = "stage2_explore" | "stage2_compare" | "stage3_ticket";
+export type PanelProfile = "stage2_explore" | "stage2_compare" | "implement_flow_orchestrator";
 
 /** A parsed, immutable view of the environment. */
 export interface BridgeConfig {
@@ -72,8 +81,10 @@ export interface BridgeConfig {
   readonly ipcUrl: string | undefined;
   /** `PANEL_IPC_TOKEN`. */
   readonly ipcToken: string | undefined;
-  /** `PANEL_OWNED_PATHS`; an unparsable or absent value owns nothing. */
-  readonly ownedPaths: readonly string[];
+  /** `PANEL_ORCHESTRATOR_PID`, when set. */
+  readonly orchestratorPid: number | undefined;
+  /** True when running inside a `pi-subagents` child process rather than the parent orchestrator. */
+  readonly isSubagentChild: boolean;
   /** How often the unmanaged probe reports while idle. */
   readonly heartbeatIntervalMs: number;
 }
@@ -106,13 +117,19 @@ export function panelIpcPaths(home: string): PanelIpcPaths {
 /** Reads the `PANEL_*` environment into a `BridgeConfig`. */
 export function loadBridgeConfig(
   env: NodeJS.ProcessEnv = process.env,
-  options: { readonly cwd?: string; readonly homeDir?: string } = {},
+  options: { readonly cwd?: string; readonly homeDir?: string; readonly pid?: number } = {},
 ): BridgeConfig {
+  const pid = options.pid ?? process.pid;
   const profile = parseProfile(env[PANEL_PROFILE_ENV]);
   const home = options.homeDir ?? nonEmpty(env.HOME) ?? homedir();
   const sessionId = nonEmpty(env[PANEL_SESSION_ID_ENV]);
   const injectedUrl = stripTrailingSlash(nonEmpty(env[PANEL_IPC_URL_ENV]));
   const injectedToken = nonEmpty(env[PANEL_IPC_TOKEN_ENV]);
+  const orchestratorPidRaw = nonEmpty(env[PANEL_ORCHESTRATOR_PID_ENV]);
+  const orchestratorPid = orchestratorPidRaw !== undefined ? Number(orchestratorPidRaw) : undefined;
+  const isSubagentChild =
+    env[PI_SUBAGENT_CHILD_ENV]?.trim() === "1" ||
+    (orchestratorPid !== undefined && pid !== orchestratorPid);
   // Zero-config discovery for an unmanaged session (`docs/specs/production-hardening-and-fixes.md`
   // D-H6): `local_ipc` publishes its loopback endpoint under `~/.panel`, and a developer's own `pi`
   // needs no environment at all to report to it. A managed session never looks there — its endpoint
@@ -130,7 +147,8 @@ export function loadBridgeConfig(
     profile,
     ipcUrl: injectedUrl ?? published.url,
     ipcToken: injectedToken ?? published.token,
-    ownedPaths: parseOwnedPaths(env[PANEL_OWNED_PATHS_ENV]),
+    orchestratorPid,
+    isSubagentChild,
     heartbeatIntervalMs: parseInterval(env[PANEL_HEARTBEAT_INTERVAL_MS_ENV]),
   };
 }
@@ -175,28 +193,11 @@ function publishedUrl(raw: string | undefined): string | undefined {
   return stripTrailingSlash(withScheme);
 }
 
-/** `PANEL_OWNED_PATHS` as a glob list; anything unparsable owns nothing rather than everything. */
-export function parseOwnedPaths(raw: string | undefined): readonly string[] {
-  if (raw === undefined || raw.trim().length === 0) {
-    return [];
-  }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw) as unknown;
-  } catch {
-    return [];
-  }
-  if (!Array.isArray(parsed)) {
-    return [];
-  }
-  return parsed.filter((entry): entry is string => typeof entry === "string");
-}
-
 function parseProfile(raw: string | undefined): PanelProfile | undefined {
   switch (raw?.trim()) {
     case "stage2_explore":
     case "stage2_compare":
-    case "stage3_ticket":
+    case "implement_flow_orchestrator":
       return raw.trim() as PanelProfile;
     default:
       return undefined;

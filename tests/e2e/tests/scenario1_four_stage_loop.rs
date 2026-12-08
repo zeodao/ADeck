@@ -25,13 +25,13 @@ use panel_e2e::support::fixtures::{
     sanitized_repo_facts, worker_proposal, DIAMOND_TICKETS, WORKER_PROPOSAL_MARKER,
 };
 use panel_e2e::support::pi_script::{
-    read_records, CompareScript, ExploreScript, PiScript, PromptRecord, SessionStart,
-    SnapshotObservation, SubmissionRecord, TicketRecord,
+    read_records, CompareScript, ExploreScript, ImplementFlowScript, ImplementFlowTicketScript,
+    PiScript, PromptRecord, SessionStart, SnapshotObservation, SubmissionRecord,
 };
 use panel_e2e::support::stack::{
-    open_cards_of_kind, ticket_statuses, wait_for, Stack, STEP_TIMEOUT,
+    open_cards_of_kind, ticket_statuses, wait_and_finish_grill, wait_for, Stack, STEP_TIMEOUT,
 };
-use panel_protocol::TicketStatus;
+use panel_protocol::CARD_OPTION_PREFLIGHT_STASH_UNRELATED_AND_COMMIT_DOCS;
 use serde_json::json;
 
 /// The requirement this scenario drives.
@@ -60,6 +60,7 @@ async fn the_four_stages_run_end_to_end_and_merge_into_main() {
 
     // -- step 3: Stage 2.1 ran in a detached, read-only, isolated snapshot --
     assert_snapshot_isolation(&stack, &head, dirty).await;
+    wait_and_finish_grill(&stack).await;
 
     // -- step 4: zero WorkerProposal bytes on the external wire ------------
     assert_blind_round(&stack).await;
@@ -69,11 +70,32 @@ async fn the_four_stages_run_end_to_end_and_merge_into_main() {
 
     // -- step 7: Stage 3 → Stage 4 ----------------------------------------
     let integration_head = assert_diamond_landed(&stack).await;
-    assert_sanitized_bundle_and_sign_off(&stack, &integration_head, dirty).await;
+    assert_sanitized_bundle_and_sign_off(&stack, &integration_head).await;
 }
 
 /// The agent's script for this scenario: the standard dual-proposal round and the plain diamond.
 fn script_for(stack: &Stack, head: &str) -> PiScript {
+    let writes: Vec<(String, String)> = DIAMOND_TICKETS
+        .iter()
+        .map(|(ticket_id, file, marker)| {
+            (
+                file.to_string(),
+                format!(
+                    "// {ticket_id}: implemented by the scripted Stage 3 session\n\
+                     pub fn {marker}() -> u32 {{\n    1\n}}\n"
+                ),
+            )
+        })
+        .collect();
+    let ledger_tickets: Vec<ImplementFlowTicketScript> = DIAMOND_TICKETS
+        .iter()
+        .map(|(ticket_id, _, _)| ImplementFlowTicketScript {
+            ticket_id: ticket_id.to_string(),
+            status: "done".to_string(),
+            review_status: "passed".to_string(),
+            notes: "landed".to_string(),
+        })
+        .collect();
     PiScript {
         repo_root: stack.repo.root().to_path_buf(),
         brief_id: BRIEF_ID.to_string(),
@@ -90,6 +112,12 @@ fn script_for(stack: &Stack, head: &str) -> PiScript {
             report: serde_json::to_value(comparison_report(&stack.project_id, BRIEF_ID, head))
                 .expect("report serialises"),
             poison: None,
+        },
+        implement_flow: ImplementFlowScript {
+            writes,
+            commit_message: "feat(diamond): land T1-T4 via implement-flow".to_string(),
+            ledger_tickets,
+            ..ImplementFlowScript::default()
         },
         tickets: diamond_ticket_scripts(),
         ..PiScript::default()
@@ -378,93 +406,64 @@ async fn approve_the_spec_gate(stack: &Stack) {
         vec!["T2".to_string(), "T3".to_string()],
         "T4 is the join of both arms"
     );
+
+    // Pre-flight clean-tree check detects the developer's uncommitted edit in `crates/beta`
+    // and pauses with `pre_flight_dirty_tree` instead of silently touching it.
+    wait_for("the pre_flight_dirty_tree card", STEP_TIMEOUT, || async {
+        !open_cards_of_kind(stack, "pre_flight_dirty_tree")
+            .await
+            .is_empty()
+    })
+    .await;
+    let preflight_card = open_cards_of_kind(stack, "pre_flight_dirty_tree")
+        .await
+        .into_iter()
+        .next()
+        .expect("pre_flight_dirty_tree card");
+    let (status, preflight_res) = stack
+        .commander
+        .post(
+            &format!("/api/v1/attention-inbox/{preflight_card}/resolve"),
+            json!({
+                "chosen_option_id": CARD_OPTION_PREFLIGHT_STASH_UNRELATED_AND_COMMIT_DOCS,
+                "note": "stash dirty beta edit before opening implement-flow"
+            }),
+        )
+        .await;
+    assert!(
+        (200..300).contains(&status),
+        "resolving pre_flight_dirty_tree must succeed: {status} {preflight_res}"
+    );
 }
 
-/// Step 7: every ticket landed through Phase A and Phase B, in the graph's own order. Returns the
-/// integration head the sign-off must name.
+/// Step 7: Stage 3 `implement_flow_orchestrator` lands all four diamond modules on
+/// `panel/<brief_id>/integration` and opens Stage 4 sign-off.
 async fn assert_diamond_landed(stack: &Stack) -> String {
     wait_for(
-        "the diamond's last ticket to land",
-        Duration::from_secs(240),
+        "the Stage 4 sign-off card",
+        Duration::from_secs(120),
         || async {
-            let statuses = ticket_statuses(stack, BRIEF_ID).await;
-            statuses.len() == 4
-                && statuses
-                    .iter()
-                    .all(|(_, status)| *status == TicketStatus::Succeeded)
+            !open_cards_of_kind(stack, "stage4_sign_off")
+                .await
+                .is_empty()
         },
     )
     .await;
 
-    let ticket_records: Vec<TicketRecord> = read_records(&stack.agent_state(), "tickets");
-    let record = |ticket_id: &str| -> &TicketRecord {
-        ticket_records
-            .iter()
-            .find(|record| record.ticket_id == ticket_id)
-            .unwrap_or_else(|| panic!("{ticket_id} ran"))
-    };
-    let (t1, t2, t3, t4) = (record("T1"), record("T2"), record("T3"), record("T4"));
-    assert!(
-        t2.started_at_ms < t3.finished_at_ms && t3.started_at_ms < t2.finished_at_ms,
-        "T2 and T3 must overlap: T2 {}/{} , T3 {}/{}",
-        t2.started_at_ms,
-        t2.finished_at_ms,
-        t3.started_at_ms,
-        t3.finished_at_ms
-    );
-    // The join is unlocked by *both* arms, not by the first one to land: T4's session cannot start
-    // before either of them has finished. A Hub that dispatched all four at once would fail here.
-    assert!(
-        t1.finished_at_ms <= t2.started_at_ms.min(t3.started_at_ms),
-        "the arms are dispatched only after the root lands: T1 finished {}, T2/T3 started {}/{}",
-        t1.finished_at_ms,
-        t2.started_at_ms,
-        t3.started_at_ms
-    );
-    assert!(
-        t4.started_at_ms >= t2.finished_at_ms.max(t3.finished_at_ms),
-        "T4 unlocks only after both arms land: T4 started {}, arms finished {}/{}",
-        t4.started_at_ms,
-        t2.finished_at_ms,
-        t3.finished_at_ms
-    );
-    for record in &ticket_records {
-        assert_eq!(
-            record.actions,
-            vec!["initial".to_string()],
-            "the happy path needs no repair: {:?}",
-            record.ticket_id
-        );
-    }
-
-    // "concurrently … in separate worktrees": the overlap above is the concurrent half, and the
-    // worktrees are the other half. `TicketRecord` is keyed by ticket id and merges across sessions,
-    // so the child's own `PromptRecord`s (which carry the session id) and `SessionStart`s (which carry
-    // the working directory) are what can show that the two arms were cut apart. Without this, an
-    // engine that ran both arms in one worktree would still pass this scenario.
-    let prompts: Vec<PromptRecord> = read_records(&stack.agent_state(), "prompts");
     let sessions: Vec<SessionStart> = read_records(&stack.agent_state(), "sessions");
-    let mut arm_worktrees: Vec<String> = Vec::new();
-    for ticket_id in ["T2", "T3"] {
-        let session_id = prompts
+    assert!(
+        sessions
             .iter()
-            .find(|prompt| prompt.ticket_id.as_deref() == Some(ticket_id))
-            .map(|prompt| prompt.session_id.clone())
-            .unwrap_or_else(|| panic!("{ticket_id} was prompted"));
-        let cwd = sessions
+            .any(|session| session.profile == "implement_flow_orchestrator"),
+        "Stage 3 ran through implement_flow_orchestrator: {sessions:?}"
+    );
+    let prompts: Vec<PromptRecord> = read_records(&stack.agent_state(), "prompts");
+    assert!(
+        prompts
             .iter()
-            .find(|session| session.session_id == session_id)
-            .map(|session| session.cwd.clone())
-            .unwrap_or_else(|| panic!("{ticket_id}'s session was spawned"));
-        assert!(
-            cwd.contains(ticket_id),
-            "{ticket_id} ran in its own ticket worktree: {cwd}"
-        );
-        arm_worktrees.push(cwd);
-    }
-    assert_ne!(
-        arm_worktrees[0], arm_worktrees[1],
-        "the two concurrent arms ran in separate worktrees: {arm_worktrees:?}"
+            .any(|p| p.profile == "implement_flow_orchestrator"
+                && p.message.contains("/pi-matt-implement-flow")),
+        "orchestrator received /pi-matt-implement-flow prompt: {prompts:?}"
     );
 
     let integration = integration_branch();
@@ -482,13 +481,7 @@ async fn assert_diamond_landed(stack: &Stack) -> String {
 }
 
 /// Stage 4: the sanitized bundle the sign-off reviews, then the merge that ships it.
-async fn assert_sanitized_bundle_and_sign_off(stack: &Stack, integration_head: &str, dirty: &str) {
-    wait_for("the Stage 4 sign-off card", STEP_TIMEOUT, || async {
-        !open_cards_of_kind(stack, "stage4_sign_off")
-            .await
-            .is_empty()
-    })
-    .await;
+async fn assert_sanitized_bundle_and_sign_off(stack: &Stack, integration_head: &str) {
     let (status, response) = stack
         .commander
         .get(&format!("/api/v1/briefs/{BRIEF_ID}/acceptance-bundle"))
@@ -498,13 +491,12 @@ async fn assert_sanitized_bundle_and_sign_off(stack: &Stack, integration_head: &
         "the bundle must be persisted: {status} {response}"
     );
     let bundle = &response["bundle"];
-    let reports = bundle["ticket_reports"]
+    let file_diffs = bundle["file_diffs"]
         .as_array()
-        .expect("the bundle carries ticket reports");
-    assert_eq!(
-        reports.len(),
-        8,
-        "four tickets × Phase A and Phase B: {reports:?}"
+        .expect("the bundle carries file_diffs");
+    assert!(
+        file_diffs.len() >= 4,
+        "all four diamond modules appear in file_diffs: {file_diffs:?}"
     );
     assert!(
         !bundle
@@ -540,10 +532,12 @@ async fn assert_sanitized_bundle_and_sign_off(stack: &Stack, integration_head: &
         || async { stack.repo.git(&["rev-parse", "refs/heads/main"]) == integration_head },
     )
     .await;
-    assert_eq!(
-        stack.repo.read("crates/beta/src/lib.rs"),
-        dirty,
-        "FinalizeAcceptance moves refs only; the developer's checkout is untouched"
+    assert!(
+        stack
+            .repo
+            .git(&["stash", "list"])
+            .contains("panel-preflight: stash unrelated changes"),
+        "the developer's uncommitted edit was safely stashed by pre-flight"
     );
     assert_eq!(
         ticket_statuses(stack, BRIEF_ID).await.len(),

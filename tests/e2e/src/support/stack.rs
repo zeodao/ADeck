@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use panel_protocol::{ProposalBody, TicketStatus};
+use panel_protocol::{ProposalBody, TicketStatus, CARD_OPTION_FINISH_GRILL};
 use panel_worker::{DaemonConfig, ProjectConfig, DEFAULT_MAX_CONCURRENT_SESSIONS};
 
 use crate::support::gate::TcpGate;
@@ -283,6 +283,30 @@ pub async fn open_cards_of_kind(stack: &Stack, kind: &str) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// Wait for a `stage2_grill` card and resolve it with `CARD_OPTION_FINISH_GRILL`.
+pub async fn wait_and_finish_grill(stack: &Stack) {
+    wait_for("stage2_grill card", STEP_TIMEOUT, || async {
+        !open_cards_of_kind(stack, "stage2_grill").await.is_empty()
+    })
+    .await;
+    let grill_card = open_cards_of_kind(stack, "stage2_grill")
+        .await
+        .into_iter()
+        .next()
+        .expect("stage2_grill card");
+    let (status, res) = stack
+        .commander
+        .post(
+            &format!("/api/v1/attention-inbox/{grill_card}/resolve"),
+            serde_json::json!({ "chosen_option_id": CARD_OPTION_FINISH_GRILL }),
+        )
+        .await;
+    assert!(
+        (200..300).contains(&status),
+        "finish_grill must succeed: {status} {res}"
+    );
 }
 
 /// The default budget for one asynchronous transition (a long poll wake-up, a Stage 2 round, a

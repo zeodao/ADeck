@@ -221,18 +221,15 @@
       ],
       "type": "object"
     },
-    "DispatchTicketCommand": {
-      "description": "Stage 3: implement one frozen ticket in its own worktree.",
+    "DispatchImplementFlowCommand": {
+      "description": "Stage 3: execute or resume session-mode `/pi-matt-implement-flow` (`ADR-0014`).",
       "properties": {
-        "all_ticket_ids": {
-          "description": "Every ticket id the frozen brief declares, so a Worker can record the complete expected set\non the first dispatch instead of inferring it from the directives it happens to receive\n(`docs/adr/0007-…`, addendum).\n\nNothing reads this field yet: the directive is declared here, the Hub sends an empty list,\nand no Worker consumes it — the daemon's destructuring skips it. Writing `expected/` from it\nis ticket 28's work; until then the field carries no behaviour, only the wire slot.\n\n`#[serde(default, skip_serializing_if = \"Vec::is_empty\")]` keeps the deploy order: a Hub\nbuilt before this field existed dispatches an empty list, which is meant to read as \"this\nbrief declares only the ticket in `ticket`\" once the Worker side lands.",
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
+        "brief_id": {
+          "description": "The requirement being implemented.",
+          "type": "string"
         },
-        "integration_head_sha": {
-          "description": "Current head of `panel/<brief_id>/integration`, the worktree's base commit.",
+        "integration_branch": {
+          "description": "`panel/<brief_id>/integration`, the branch the orchestrator works on.",
           "type": "string"
         },
         "resume": {
@@ -245,16 +242,22 @@
             }
           ],
           "default": null,
-          "description": "The Commander's answer when this directive is an **Escalation Resume**\n(`GLOSSARY.md` §4), and `None` on a first dispatch.\n\nThe Hub cannot tell whether the session that asked is still alive, so it always\nre-dispatches; this field is what a **fresh** session needs in order not to re-ask the\nquestion the Commander already answered. A live session gets the answer as\n`HubCommand::DecisionReply` through its ask identity and ignores this field, exactly as it\nignores the duplicate directive itself (`docs/adr/0006-…`)."
+          "description": "Commander's resolution when resuming a paused `/pi-matt-implement-flow` run."
         },
-        "ticket": {
-          "$ref": "#/$defs/TicketSpec",
-          "description": "The instantiated, frozen work item."
+        "spec_path": {
+          "description": "`<REPO_ROOT>`-relative path to the materialized spec (e.g. `.scratch/<brief_id>/spec.md`).",
+          "type": "string"
+        },
+        "target_branch": {
+          "description": "Target branch for Stage 4 acceptance.",
+          "type": "string"
         }
       },
       "required": [
-        "ticket",
-        "integration_head_sha"
+        "brief_id",
+        "spec_path",
+        "integration_branch",
+        "target_branch"
       ],
       "type": "object"
     },
@@ -394,13 +397,64 @@
           "type": "object"
         },
         {
-          "description": "Stage 3: implement one frozen ticket in its own worktree.",
+          "description": "Stage 2: run a fresh read-only `pi` session to summarize or answer a spec query.",
           "properties": {
             "data": {
-              "$ref": "#/$defs/DispatchTicketCommand"
+              "$ref": "#/$defs/RunSpecQueryCommand"
             },
             "type": {
-              "const": "dispatch_ticket",
+              "const": "run_spec_query",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Stage 2->3 pre-flight: prepare `panel/<brief_id>/integration` and commit domain docs.",
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/PrepareImplementFlowBranchCommand"
+            },
+            "type": {
+              "const": "prepare_implement_flow_branch",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Stage 3: run session-mode `/pi-matt-implement-flow` on `panel/<brief_id>/integration`.",
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/DispatchImplementFlowCommand"
+            },
+            "type": {
+              "const": "dispatch_implement_flow",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Stage 4: reject acceptance and resume `/pi-matt-implement-flow` with Commander feedback.",
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/ReworkStage4Command"
+            },
+            "type": {
+              "const": "rework_stage4",
               "type": "string"
             }
           },
@@ -516,6 +570,51 @@
       "required": [
         "session_id",
         "message"
+      ],
+      "type": "object"
+    },
+    "PrepareImplementFlowBranchCommand": {
+      "description": "Stage 2->3 pre-flight: sync `.scratch/<brief_id>/`, check `git status --porcelain`, and\ncommit brief domain docs onto `panel/<brief_id>/integration` before Stage 3 worktrees open.",
+      "properties": {
+        "brief_id": {
+          "description": "The requirement whose branch is being prepared.",
+          "type": "string"
+        },
+        "execution_plan": {
+          "$ref": "#/$defs/TicketDAGDraft",
+          "description": "Latest frozen `TicketDAGDraft` to materialize into `.scratch/<brief_id>/issues/`."
+        },
+        "integration_branch": {
+          "description": "`panel/<brief_id>/integration`.",
+          "type": "string"
+        },
+        "project_id": {
+          "description": "Owning project identifier.",
+          "type": "string"
+        },
+        "resolution": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AttentionResolution"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional resolution from a `PreFlightDirtyTree` card."
+        },
+        "target_branch": {
+          "description": "Target branch to cut from if `integration_branch` does not yet exist.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "project_id",
+        "brief_id",
+        "integration_branch",
+        "target_branch",
+        "execution_plan"
       ],
       "type": "object"
     },
@@ -662,6 +761,44 @@
       ],
       "type": "object"
     },
+    "ReworkStage4Command": {
+      "description": "Stage 4: reject acceptance and resume `/pi-matt-implement-flow` on `panel/<brief_id>/integration`\nwith Commander Git-inspection feedback.",
+      "properties": {
+        "brief_id": {
+          "description": "The requirement being reworked.",
+          "type": "string"
+        },
+        "feedback": {
+          "description": "Commander's Git-inspection feedback explaining what must be fixed.",
+          "type": "string"
+        },
+        "integration_branch": {
+          "description": "`panel/<brief_id>/integration`.",
+          "type": "string"
+        },
+        "project_id": {
+          "description": "Owning project identifier.",
+          "type": "string"
+        },
+        "spec_path": {
+          "description": "`<REPO_ROOT>`-relative path to `.scratch/<brief_id>/spec.md`.",
+          "type": "string"
+        },
+        "target_branch": {
+          "description": "Target branch for Stage 4 acceptance.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "project_id",
+        "brief_id",
+        "spec_path",
+        "integration_branch",
+        "target_branch",
+        "feedback"
+      ],
+      "type": "object"
+    },
     "RiskMitigation": {
       "description": "A risk paired with the mitigation the proposal relies on.",
       "properties": {
@@ -677,6 +814,29 @@
       "required": [
         "risk",
         "mitigation"
+      ],
+      "type": "object"
+    },
+    "RunSpecQueryCommand": {
+      "description": "Stage 2: run a fresh read-only `pi` session over `.scratch/<brief_id>/`, `GLOSSARY.md`,\nand `docs/adr/` to summarize or answer a spec audit question.",
+      "properties": {
+        "project_id": {
+          "description": "Owning project identifier.",
+          "type": "string"
+        },
+        "query_id": {
+          "description": "Stable query identifier generated by the Hub.",
+          "type": "string"
+        },
+        "request": {
+          "$ref": "#/$defs/SpecQueryRequest",
+          "description": "The query payload (`brief_id`, `proposal_round`, `question`)."
+        }
+      },
+      "required": [
+        "project_id",
+        "query_id",
+        "request"
       ],
       "type": "object"
     },
@@ -712,6 +872,33 @@
           "type": "string"
         }
       ]
+    },
+    "SpecQueryRequest": {
+      "description": "Request from `panel-web` / `panel-hub` to run a fresh read-only `pi` session over\n`.scratch/<brief_id>/`, `GLOSSARY.md`, and `docs/adr/` to summarize or answer a question.",
+      "properties": {
+        "brief_id": {
+          "description": "The requirement whose local spec/docs are being queried.",
+          "type": "string"
+        },
+        "proposal_round": {
+          "description": "Optional 1-based Stage 2 round for UI correlation.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "question": {
+          "description": "Commander's question or prompt.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "brief_id",
+        "question"
+      ],
+      "type": "object"
     },
     "Stage2GrillLedger": {
       "description": "Accumulated multi-round `/grill-with-docs` ledger carried across Stage 2 exploration rounds.",
@@ -783,8 +970,29 @@
       ],
       "type": "object"
     },
-    "TicketSpec": {
-      "description": "A frozen Stage 3 work item, instantiated from [`TicketDraftItem`] at `SpecFrozen`.",
+    "TicketDAGDraft": {
+      "description": "The executable ticket graph produced in Stage 2 and frozen at `SpecFrozen`.",
+      "properties": {
+        "brief_id": {
+          "description": "The requirement this graph implements.",
+          "type": "string"
+        },
+        "tickets": {
+          "description": "The draft tickets.",
+          "items": {
+            "$ref": "#/$defs/TicketDraftItem"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "brief_id",
+        "tickets"
+      ],
+      "type": "object"
+    },
+    "TicketDraftItem": {
+      "description": "One draft ticket in the Stage 2 ticket graph.",
       "properties": {
         "acceptance_criteria": {
           "description": "Observable criteria the ticket must satisfy.",
@@ -793,26 +1001,12 @@
           },
           "type": "array"
         },
-        "brief_id": {
-          "description": "The requirement this ticket implements.",
-          "type": "string"
-        },
         "depends_on": {
           "description": "Ticket identifiers this ticket waits on.",
           "items": {
             "type": "string"
           },
           "type": "array"
-        },
-        "integration_branch": {
-          "description": "`panel/<brief_id>/integration`, the branch this ticket merges into.",
-          "type": "string"
-        },
-        "max_verify_retries": {
-          "description": "Phase A/Phase B self-repair budget before the ticket escalates.",
-          "format": "uint32",
-          "minimum": 0,
-          "type": "integer"
         },
         "objective": {
           "description": "What the ticket must accomplish.",
@@ -833,7 +1027,7 @@
           "type": "array"
         },
         "ticket_id": {
-          "description": "Ticket identifier inherited from the draft.",
+          "description": "Ticket identifier, unique within the draft.",
           "type": "string"
         },
         "title": {
@@ -841,7 +1035,7 @@
           "type": "string"
         },
         "verify_cmds": {
-          "description": "Commands Phase A and Phase B must run.",
+          "description": "Commands that must pass before the ticket may reach `Succeeded`.",
           "items": {
             "type": "string"
           },
@@ -849,7 +1043,6 @@
         }
       },
       "required": [
-        "brief_id",
         "ticket_id",
         "title",
         "objective",
@@ -857,9 +1050,7 @@
         "owned_paths",
         "shared_readonly_paths",
         "verify_cmds",
-        "acceptance_criteria",
-        "integration_branch",
-        "max_verify_retries"
+        "acceptance_criteria"
       ],
       "type": "object"
     },

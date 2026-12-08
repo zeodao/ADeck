@@ -23,11 +23,14 @@ import type {
   AttentionCard,
   AttentionKind,
   ComparisonReport,
+  DomainDocDraft,
   HubCommandEnvelope,
+  ImplementFlowLedgerSnapshot,
   OpenQuestion,
   QuestionAnswer,
   RepoBaselineFacts,
   RequirementBrief,
+  SpecQueryResult,
   Stage2GrillLedger,
   Stage2SubState,
   TicketDAGDraft,
@@ -48,10 +51,14 @@ export {
   CARD_OPTION_CONTINUE_GRILL,
   CARD_OPTION_DEGRADE_TO_SINGLE_PROPOSAL,
   CARD_OPTION_FINISH_GRILL,
+  CARD_OPTION_PREFLIGHT_COMMIT_ALL,
+  CARD_OPTION_PREFLIGHT_RETRY_AFTER_MANUAL_CLEANUP,
+  CARD_OPTION_PREFLIGHT_STASH_UNRELATED_AND_COMMIT_DOCS,
   CARD_OPTION_REFINE_MCP_SOLUTION,
   CARD_OPTION_REJECT_AND_RE_EXPLORE,
   CARD_OPTION_RETRY_MCP,
   CARD_OPTION_RETRY_STAGE2_SESSION,
+  CARD_OPTION_STAGE4_REJECT_AND_REWORK,
   CARD_OPTION_TIER2_APPROVE,
   CARD_OPTION_TIER2_DENY,
 } from "../../../../schemas/typescript/panel-protocol";
@@ -117,6 +124,7 @@ export interface RoundResponse {
   grill_round?: number;
   grill_questions?: OpenQuestion[];
   grill_ledger?: Stage2GrillLedger | null;
+  domain_doc_draft?: DomainDocDraft | null;
 }
 
 /** One ticket of a brief's DAG, as the ticket board renders it. */
@@ -140,6 +148,21 @@ export interface BriefDetailResponse {
   round: RoundResponse | null;
   tickets: TicketResponse[];
   open_cards: AttentionCard[];
+  implement_flow_ledger?: ImplementFlowLedgerSnapshot | null;
+  spec_queries?: SpecQueryResult[];
+}
+
+/** `POST /api/v1/briefs/{brief_id}/spec-query` request body. */
+export interface PostSpecQueryRequest {
+  proposal_round?: number | null;
+  question: string;
+}
+
+/** `POST /api/v1/briefs/{brief_id}/spec-query` reply once the command is enqueued. */
+export interface SpecQueryAcceptedReply {
+  query_id: string;
+  brief_id: string;
+  cmd_id: string;
 }
 
 /**

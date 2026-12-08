@@ -21,7 +21,7 @@
 采用**职责正交切分的 L2 + L1 双层插件架构**：
 1. **L1 / L2 职责正交不变量（消除双通道竞态）**：
    * **L2 `PiDriver`（`pi --mode rpc` over `stdin/stdout`）**：作为 `panel-worker` 拉起的**托管会话（携带 `PANEL_SESSION_ID`）唯一权威的生命周期与遥测通道**，负责进程级 `--tools` 物理卸载、Prompt 注入、自检错误回灌、`stdout` JSONL 事件流解析及超时进程组强杀；
-   * **L1 `pi-panel-bridge`（TypeScript Extension）**：当检测到环境变量 `PANEL_SESSION_ID`（托管模式）时，**静默所有普通生命周期事件上报**，仅专注于两件事：**① 注入控制面结构化工具**（`git_ro_query`、`submit_stage2_explore`、`submit_stage2_compare`、`ask_human_decision`）并在 `execute()` 内部完成 Turn 内 `422` 校验打回自修；**② 在 `tool_call` Hook 中同步拦截越出 `owned_paths` 的写操作与 Tier 2 高危命令**。当检测不到 `PANEL_SESSION_ID`（开发者手动终端运行 `pi`）时，自动激活非托管心跳探针，向 `/ipc/v1/unmanaged/heartbeat` 上报会话状态。
+   * **L1 `pi-panel-bridge`（TypeScript Extension）**：当检测到环境变量 `PANEL_SESSION_ID`（托管模式）时，**静默所有普通生命周期事件上报**，仅专注于：**① 按 `PANEL_PROFILE` 注入控制面结构化工具**（`git_ro_query`、`submit_stage2_explore`、`submit_stage2_compare`、`ask_human_decision`）并在 `execute()` 内部完成 Turn 内 `422` 校验打回自修；**② 子进程隔离（`ADR-0014`）**：在 `PANEL_PROFILE=implement_flow_orchestrator` 下，通过 `PI_SUBAGENT_CHILD=1` 与 `process.pid !== PANEL_ORCHESTRATOR_PID` 识别 `pi-subagents` 子进程（`coder`、`reviewer`、`final-reviewer`），禁止子进程注册 `ask_human_decision` 或劫持编排器生命周期。当检测不到 `PANEL_SESSION_ID`（开发者手动终端运行 `pi`）时，自动激活非托管心跳探针，向 `/ipc/v1/unmanaged/heartbeat` 上报会话状态。
 2. **角色级工具白名单与只读 Git 沙箱**：
    * 在 `Stage2ReadOnly` Profile 下，L2 启动命令固定传入 `--mode rpc --tools read,grep,find,ls`（从 `pi` 进程级卸载 `bash`、`edit`、`write`）；L1 注册 `git_ro_query`，内部仅使用 `child_process.execFile("git", ...)` 执行白名单只读子命令（`status`、`log`、`show`、`diff`、`ls-files`、`blame`），拒绝一切写参数与 Shell 元字符。
 3. **Turn 内零重启自修闭环**：
@@ -55,7 +55,7 @@
 | **Lifecycle Telemetry** | **Sole authoritative source** for managed sessions | **Silent in managed sessions** (`PANEL_SESSION_ID != null`); **Active in unmanaged sessions** (`/ipc/v1/unmanaged/heartbeat`) |
 | **Built-in Tool Restriction** | Passes `--tools read,grep,find,ls` in `Stage2ReadOnly` profile | Registers role-specific extension tools based on `PANEL_PROFILE` |
 | **Stage 2 Artifact Submission** | Awaits IPC completion signal from `local_ipc` | Registers `submit_stage2_explore` / `submit_stage2_compare`; returns `isError: true` on IPC `422` for in-turn self-repair |
-| **Stage 3 Boundary & Tier 2 Gate** | Enforces post-turn Phase A `git diff` verification | Synchronously blocks out-of-bounds `write`/`edit` and Tier 2 `bash` in `pi.on("tool_call")` before execution |
+| **Stage 3 编排与子进程隔离** | `ImplementFlowOrchestrator` 注入 `PANEL_PROFILE=implement_flow_orchestrator` 与 `PANEL_ORCHESTRATOR_PID` | `pi-subagents` 子进程（`PI_SUBAGENT_CHILD=1` 或 PID 不匹配）跳过 `ask_human_decision` 注册与编排器 Hook |
 
 ### 2. L2 `AgentDriver` & `PiDriver` Interface Decisions
 
@@ -64,7 +64,7 @@
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgentSessionProfile {
     Stage2ReadOnly { round: u32, is_compare: bool },
-    Stage3Ticket { ticket_id: String, owned_paths: Vec<String> },
+    ImplementFlowOrchestrator,
 }
 
 pub struct SpawnConfig {
@@ -92,18 +92,19 @@ pub trait ManagedAgentSession: Send + Sync {
 
 * **Environment Variables Injected by `PiDriver`**:
   * `PANEL_SESSION_ID`: Unique UUID for the managed session.
-  * `PANEL_PROFILE`: `"stage2_explore"`, `"stage2_compare"`, or `"stage3_ticket"`.
+  * `PANEL_PROFILE`: `"stage2_explore"`, `"stage2_compare"`, or `"implement_flow_orchestrator"`.
   * `PANEL_IPC_URL`: `"http://127.0.0.1:<port>"`.
   * `PANEL_IPC_TOKEN`: The `0600` token from `~/.panel/ipc.token`.
-  * `PANEL_OWNED_PATHS`: JSON-encoded array of glob strings (when `Stage3Ticket`).
+  * `PANEL_ORCHESTRATOR_PID`: Child orchestrator PID injected at `exec` time when `profile == ImplementFlowOrchestrator` (used alongside `PI_SUBAGENT_CHILD=1` by `pi-panel-bridge` to isolate `pi-subagents` child processes).
 
 ### 3. L1 `pi-panel-bridge` Extension Architecture (`packages/pi-panel-bridge`)
 * **`git_ro_query` Security Guard**:
   * Accepts `{ subcommand: "status" | "log" | "show" | "diff" | "ls-files" | "blame", args: string[] }`.
   * Rejects any `args` entry starting with `--output`, `--exec`, `--upload-pack`, `-c`, or containing path traversal outside repository root; executes `execFile("git", ["--no-pager", subcommand, ...args], { cwd, timeout: 10_000 })`.
-* **In-Turn Self-Repair Tool Execution**:
-  * `submit_stage2_explore` (registered when `PANEL_PROFILE === "stage2_explore"`) and `submit_stage2_compare` (registered when `PANEL_PROFILE === "stage2_compare"`).
+* **In-Turn Self-Repair Tool Execution & `pi-subagents` Isolation**:
+  * `submit_stage2_explore` (registered when `PANEL_PROFILE === "stage2_explore"`) and `submit_stage2_compare` (registered when `PANEL_PROFILE === "stage2_compare"`), supporting `OpenQuestion.recommended`, `allow_custom_answer`, and `DomainDocDraft` (`glossary_updates`, `adr_drafts`).
   * When `local_ipc` returns HTTP `422`, formats each `ViolationEntry` (`[source] field_path: message (Hint: remediation_hint)`) into a tool error response (`isError: true`) so `pi` immediately corrects the JSON and re-calls the tool in the same turn.
+  * When `PANEL_PROFILE === "implement_flow_orchestrator"`, `ask_human_decision` is registered only in the parent orchestrator (`PI_SUBAGENT_CHILD !== "1"` and `process.pid === PANEL_ORCHESTRATOR_PID`); spawned `pi-subagents` child processes (`coder`, `reviewer`, `final-reviewer`) are isolated via `isSubagentChild` so they neither register `ask_human_decision` nor hijack orchestrator lifecycle state.
 * **`tool_call` Boundary & Tier 2 Interceptor**:
   * For `write` / `edit`: resolves target path relative to worktree root (`cwd`), matches against `PANEL_OWNED_PATHS` globs (and rejects any `..` traversal escaping `cwd`). If unmatched, returns `{ block: true, reason: "File path '<path>' is outside ticket owned_paths boundary: [...]" }`.
   * For `bash`: checks command against deterministic local high-risk patterns (`git push`, `git checkout`, `git worktree`, `rm -rf`, network exfiltration tools) and calls `POST /ipc/v1/tier2/gate-check`.
@@ -143,6 +144,8 @@ pub trait ManagedAgentSession: Send + Sync {
 ---
 
 ## Tracer-Bullet Tickets (`/to-tickets`)
+
+> **ADR-0014 更新说明**：Stage 3 已由逐票 `Stage3Ticket` 切换为会话级 `ImplementFlowOrchestrator`（`PANEL_PROFILE=implement_flow_orchestrator` + `PANEL_ORCHESTRATOR_PID` / `PI_SUBAGENT_CHILD` 子进程隔离），且 Stage 2 Schema 已扩展 `OpenQuestion.recommended`、`allow_custom_answer` 与 `DomainDocDraft`，详见 `docs/adr/0014-stage3-delegates-to-implement-flow-session.md`。
 
 ### Ticket `M6-T1` (Global `#14`): L2 `AgentDriver` Trait & `PiDriver` (`pi --mode rpc` Subprocess Supervisor)
 

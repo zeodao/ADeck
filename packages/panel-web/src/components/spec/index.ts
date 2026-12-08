@@ -1,3 +1,4 @@
+export { DomainDocDraftPanel, type DomainDocDraftPanelProps } from "./DomainDocDraftPanel";
 export { GrillLedgerPanel, type GrillLedgerPanelProps } from "./GrillLedgerPanel";
 export { OpenQuestionPicker, type OpenQuestionPickerProps } from "./OpenQuestionPicker";
 export {
@@ -6,4 +7,10 @@ export {
   RawProposalsPanel,
 } from "./ProposalComparison";
 export { RealityCheckBar, type RealityCheckBarProps } from "./RealityCheckBar";
-export { TicketDagEditor, type DagText, type TicketDagEditorProps } from "./TicketDagEditor";
+export { SpecQueryDrawer, type SpecQueryDrawerProps } from "./SpecQueryDrawer";
+export {
+  TicketDagEditor,
+  type DagText,
+  type TicketDagEditorProps,
+  type TicketTextFields,
+} from "./TicketDagEditor";

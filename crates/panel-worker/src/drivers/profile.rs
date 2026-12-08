@@ -2,9 +2,9 @@
 //!
 //! A profile is not a prompt suggestion; it is a process-level configuration. `Stage2ReadOnly`
 //! physically unloads the mutating tools from the `pi` process, so a Stage 2 exploration agent
-//! cannot write a file or run `bash` even if its prompt is subverted. `Stage3Ticket` keeps the
-//! full tool set (a ticket is supposed to edit code) and instead scopes *where* it may write via
-//! `PANEL_OWNED_PATHS`, enforced by the L1 `tool_call` hook.
+//! cannot write a file or run `bash` even if its prompt is subverted. `ImplementFlowOrchestrator`
+//! keeps the full tool set (including L1 `ask_human_decision`) and delegates Stage 3 execution to
+//! session-mode `/pi-matt-implement-flow` (`ADR-0014`).
 //!
 //! # Decision: the `PANEL_PROFILE` spelling for Stage 2
 //!
@@ -49,13 +49,8 @@ pub enum AgentSessionProfile {
         /// True for the Stage 2.3 comparison round, false for the Stage 2.1 exploration round.
         is_compare: bool,
     },
-    /// A Stage 3 ticket implementation session.
-    Stage3Ticket {
-        /// The ticket being implemented.
-        ticket_id: String,
-        /// The glob patterns this ticket exclusively owns.
-        owned_paths: Vec<String>,
-    },
+    /// A Stage 3 `/pi-matt-implement-flow` orchestrator session (`ADR-0014`).
+    ImplementFlowOrchestrator,
 }
 
 impl AgentSessionProfile {
@@ -68,15 +63,15 @@ impl AgentSessionProfile {
             AgentSessionProfile::Stage2ReadOnly {
                 is_compare: true, ..
             } => "stage2_compare",
-            AgentSessionProfile::Stage3Ticket { .. } => "stage3_ticket",
+            AgentSessionProfile::ImplementFlowOrchestrator => "implement_flow_orchestrator",
         }
     }
 
     /// The tool allowlist this profile may keep, or `None` when the session keeps the full set.
     ///
-    /// `Stage3Ticket` returns `None` deliberately: `pi --tools` replaces the whole selection, and
-    /// a Stage 3 session needs the L1 extension tools (`ask_human_decision`, …) as well as the
-    /// built-ins, so narrowing the list here would silently disable them.
+    /// `ImplementFlowOrchestrator` returns `None` deliberately: `pi --tools` replaces the whole
+    /// selection, and the orchestrator needs the L1 `ask_human_decision` tool as well as the
+    /// built-ins (`bash`, `read`, `edit`, `write`, …) to run `/pi-matt-implement-flow`.
     ///
     /// `Stage2ReadOnly` must name its L1 tools explicitly for the same reason: `--tools` replaces
     /// the whole selection, so a list of the four built-ins alone strips `git_ro_query` and
@@ -95,29 +90,7 @@ impl AgentSessionProfile {
                     STAGE2_READ_ONLY_TOOLS.join(",")
                 ))
             }
-            AgentSessionProfile::Stage3Ticket { .. } => None,
-        }
-    }
-
-    /// The glob patterns this session may write, for `Stage3Ticket` only.
-    pub fn owned_paths(&self) -> Option<&[String]> {
-        match self {
-            AgentSessionProfile::Stage2ReadOnly { .. } => None,
-            AgentSessionProfile::Stage3Ticket { owned_paths, .. } => Some(owned_paths),
-        }
-    }
-
-    /// The ticket this session implements, for `Stage3Ticket` only.
-    ///
-    /// The driver injects it as `PANEL_TICKET_ID`, which is what the L1 `pi-panel-bridge` reads to
-    /// stamp every `ask_human_decision` and Tier 2 gate check with the ticket it belongs to; without
-    /// it the Hub cannot find the ticket that asked, so the card never reaches the Attention Inbox
-    /// (`GLOSSARY.md` §5, Agent Ask Identity). The profile is the one place the fact is stored — like
-    /// `owned_paths`, it is derived here rather than restated on `SpawnConfig`.
-    pub fn ticket_id(&self) -> Option<&str> {
-        match self {
-            AgentSessionProfile::Stage2ReadOnly { .. } => None,
-            AgentSessionProfile::Stage3Ticket { ticket_id, .. } => Some(ticket_id),
+            AgentSessionProfile::ImplementFlowOrchestrator => None,
         }
     }
 }

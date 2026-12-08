@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Lifecycle state of a session-mode `/pi-matt-implement-flow` Stage 3 run.",
+  "oneOf": [
+    {
+      "const": "running",
+      "description": "Orchestrator is actively running waves and subagents.",
+      "type": "string"
+    },
+    {
+      "const": "paused",
+      "description": "Orchestrator paused for Commander input or hit a blocker in `notes.md`.",
+      "type": "string"
+    },
+    {
+      "const": "complete",
+      "description": "Ledger reached `state: complete` (`final: ready`).",
+      "type": "string"
+    },
+    {
+      "const": "failed",
+      "description": "Run failed or was aborted.",
+      "type": "string"
+    }
+  ],
+  "title": "ImplementFlowRunState"
+}

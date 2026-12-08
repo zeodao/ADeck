@@ -130,20 +130,24 @@ use axum::Json;
 use panel_protocol::domain::{
     AcceptanceBundle, AttentionCard, AttentionKind, AttentionOption, AttentionPriorityFactors,
     AttentionResolution, AttentionResolutionKind, AttentionStatus, AttentionTier, ComparisonReport,
-    HumanAskIdentity, QuestionAnswer, RepoBaselineFacts, RequirementBrief, TicketDAGDraft,
-    TicketSpec, Tier2ApprovalTarget,
+    DomainDocDraft, HumanAskIdentity, ImplementFlowLedgerSnapshot, QuestionAnswer,
+    RepoBaselineFacts, RequirementBrief, SpecQueryRequest, SpecQueryResult, TicketDAGDraft,
+    TicketSpec,
 };
 use panel_protocol::state::{AgentRunState, Stage2SubState, TicketStatus, WorkflowStage};
 use panel_protocol::wire::{
     AbortSessionCommand, AcceptanceFinalizeFailedEvent, AgentHeartbeatEvent, DecisionReplyCommand,
-    DispatchTicketCommand, FinalizeAcceptanceCommand, FinalizeAcceptanceMode, HubCommand,
-    HumanDecisionRequestedEvent, InjectFeedbackCommand, ScanBaselineCommand, SessionEndedEvent,
-    TicketFailedEvent, TicketStatusChangedEvent, TicketSucceededEvent, Tier2ApprovalRequestedEvent,
-    WorkerEvent, WorkerEventEnvelope, WslMountWarningEvent,
+    DispatchImplementFlowCommand, FinalizeAcceptanceCommand, FinalizeAcceptanceMode, HubCommand,
+    HumanDecisionRequestedEvent, ImplementFlowCompletedEvent, ImplementFlowLedgerUpdatedEvent,
+    InjectFeedbackCommand, PreFlightDirtyTreeEvent, PrepareImplementFlowBranchCommand,
+    ReworkStage4Command, RunSpecQueryCommand, ScanBaselineCommand, SessionEndedEvent,
+    SpecQueryAnsweredEvent, WorkerEvent, WorkerEventEnvelope, WslMountWarningEvent,
 };
 pub use panel_protocol::{
-    CARD_OPTION_ACCEPT_AND_MERGE, CARD_OPTION_ACCEPT_AND_TAG, CARD_OPTION_TIER2_APPROVE,
-    CARD_OPTION_TIER2_DENY,
+    CARD_OPTION_ACCEPT_AND_MERGE, CARD_OPTION_ACCEPT_AND_TAG, CARD_OPTION_PREFLIGHT_COMMIT_ALL,
+    CARD_OPTION_PREFLIGHT_RETRY_AFTER_MANUAL_CLEANUP,
+    CARD_OPTION_PREFLIGHT_STASH_UNRELATED_AND_COMMIT_DOCS, CARD_OPTION_STAGE4_REJECT_AND_REWORK,
+    CARD_OPTION_TIER2_APPROVE, CARD_OPTION_TIER2_DENY,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -154,8 +158,8 @@ use tokio_stream::StreamExt;
 use crate::attention_ranker::{AttentionInbox, AttentionRanker, QuickBatch, TicketGraph};
 use crate::auth::WebSession;
 use crate::db::{
-    AgentSessionRow, AgentSessionUpsert, Db, DbError, EnterAcceptStage, ResumedTicket,
-    Stage2Freeze, TicketRow, TicketTransition,
+    AgentSessionRow, AgentSessionUpsert, BriefRow, Db, DbError, EnterAcceptStage, Stage2Freeze,
+    TicketTransition,
 };
 use crate::mcp_client::McpJobTicket;
 use crate::worker_gateway::WorkerGateway;
@@ -297,6 +301,33 @@ pub enum HubEvent {
         /// The structured warning payload.
         warning: WslMountWarningEvent,
     },
+    /// A read-only `SpecQuery` `pi` session answered a Commander question.
+    SpecQueryAnswered {
+        /// The project that owns the brief.
+        project_id: String,
+        /// The sanitized query result.
+        result: SpecQueryResult,
+    },
+    /// Stage 3 `/pi-matt-implement-flow` ledger snapshot updated.
+    ImplementFlowLedgerUpdated {
+        /// The project that owns the brief.
+        project_id: String,
+        /// The latest sanitized ledger snapshot.
+        snapshot: ImplementFlowLedgerSnapshot,
+    },
+    /// Stage 3 `/pi-matt-implement-flow` completed on `panel/<brief_id>/integration`.
+    ImplementFlowCompleted {
+        /// The project that owns the brief.
+        project_id: String,
+        /// The brief that completed Stage 3.
+        brief_id: String,
+        /// `panel/<brief_id>/integration`.
+        integration_branch: String,
+        /// Head commit SHA reached on `integration_branch`.
+        head_commit_sha: String,
+        /// Final ledger snapshot at completion.
+        snapshot: ImplementFlowLedgerSnapshot,
+    },
 }
 
 impl HubEvent {
@@ -316,6 +347,9 @@ impl HubEvent {
             HubEvent::AgentTelemetry { .. } => "agent_telemetry",
             HubEvent::SessionEnded { .. } => "session_ended",
             HubEvent::WorkerWarning { .. } => "worker_warning",
+            HubEvent::SpecQueryAnswered { .. } => "spec_query_answered",
+            HubEvent::ImplementFlowLedgerUpdated { .. } => "implement_flow_ledger_updated",
+            HubEvent::ImplementFlowCompleted { .. } => "implement_flow_completed",
         }
     }
 }
@@ -586,6 +620,9 @@ pub struct RoundResponse {
     pub grill_questions: Vec<panel_protocol::domain::OpenQuestion>,
     /// Accumulated exposed files, Q&A history, and notes across grill rounds.
     pub grill_ledger: Option<panel_protocol::domain::Stage2GrillLedger>,
+    /// Optional `/grill-with-docs` domain doc updates (`GLOSSARY.md` + `docs/adr/`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain_doc_draft: Option<DomainDocDraft>,
 }
 
 /// One ticket of the brief's DAG, as the ticket board renders it.
@@ -628,43 +665,59 @@ pub struct BriefDetailResponse {
     pub tickets: Vec<TicketResponse>,
     /// The brief's `Open` attention cards, so the console can link straight to the decision.
     pub open_cards: Vec<AttentionCard>,
+    /// Latest Stage 3 `/pi-matt-implement-flow` ledger snapshot, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub implement_flow_ledger: Option<ImplementFlowLedgerSnapshot>,
+    /// Persisted read-only `SpecQuery` Q&A history for this brief, oldest first.
+    #[serde(default)]
+    pub spec_queries: Vec<SpecQueryResult>,
 }
 
-/// One escalation the Commander answered: the `Blocked` ticket the card holds and the answer.
-///
-/// The two travel together, because the answer is only meaningful as "resume *this* ticket with it":
-/// the row is what the `Blocked → Running` transition is a compare-and-set on, and the resolution is
-/// what the re-dispatch carries to the session that takes over.
-#[derive(Debug, Clone)]
-struct AnsweredEscalation {
-    /// The ticket the card blocked.
-    row: TicketRow,
-    /// The Commander's answer, as recorded on the card.
-    answer: AttentionResolution,
+/// `POST /api/v1/briefs/{brief_id}/spec-query`: run a fresh read-only `pi` session over
+/// `.scratch/<brief_id>/`, `GLOSSARY.md`, and `docs/adr/`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct PostSpecQueryRequest {
+    /// Optional 1-based Stage 2 round for UI correlation.
+    #[serde(default)]
+    pub proposal_round: Option<u32>,
+    /// Commander's question or prompt.
+    pub question: String,
 }
 
-/// What [`TicketScheduler::record_resolutions`] did with one Commander gesture.
+/// What `POST /api/v1/briefs/{brief_id}/spec-query` returns once the command is enqueued.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SpecQueryAcceptedReply {
+    /// Stable query identifier echoed in `SpecQueryAnswered`.
+    pub query_id: String,
+    /// The brief queried.
+    pub brief_id: String,
+    /// Enqueued outbox command identifier.
+    pub cmd_id: String,
+}
+
+/// What [`ImplementFlowScheduler::record_resolutions`] did with one Commander gesture.
 struct RecordedResolutions {
     /// How many of the gesture's cards were still open and are now resolved.
     resolved: u64,
-    /// The frames the tickets the gesture re-dispatched produced.
+    /// Cold-resume `DispatchImplementFlow` directives enqueued for resolved `Stage3BlockedQuestion` cards.
     frames: Vec<HubEvent>,
 }
 
-/// The Stage 3 ticket DAG scheduler and the Stage 4 acceptance pipeline.
+/// The Stage 3 `/pi-matt-implement-flow` scheduler and the Stage 4 acceptance pipeline.
 ///
-/// Holds the Hub's [`Db`] and the *same* [`WorkerGateway`] the long poll answers from, so a
-/// `DispatchTicket` this scheduler enqueues wakes a suspended Worker long poll exactly like any
-/// other directive. Returns [`HubEvent`]s instead of publishing them, so the caller decides what a
-/// state change means for the console (see [`WebRuntime::apply_event`]).
+/// Holds the Hub's [`Db`] and the *same* [`WorkerGateway`] the long poll answers from, so
+/// `PrepareImplementFlowBranch`, `DispatchImplementFlow`, `ReworkStage4`, and `FinalizeAcceptance`
+/// wake a suspended Worker long poll exactly like any other directive. Returns [`HubEvent`]s
+/// instead of publishing them, so the caller decides what a state change means for the console
+/// (see [`WebRuntime::apply_event`]).
 #[derive(Debug, Clone)]
-pub struct TicketScheduler {
+pub struct ImplementFlowScheduler {
     db: Db,
     gateway: Arc<WorkerGateway>,
     config: SchedulerConfig,
 }
 
-impl TicketScheduler {
+impl ImplementFlowScheduler {
     /// Build a scheduler over `db`, delivering directives through `gateway`.
     pub fn new(db: Db, gateway: Arc<WorkerGateway>) -> Self {
         Self {
@@ -680,20 +733,22 @@ impl TicketScheduler {
         self
     }
 
-    /// Apply the Stage 3/4 side effects of one ingested Worker event.
+    /// Apply the Stage 3/4 (and `SpecQueryAnswered`) side effects of one ingested Worker event.
     ///
     /// Stage 2 events are [`crate::workflow_engine`]'s and are ignored here rather than rejected,
     /// so one stream can be routed through both services.
     pub async fn apply_event(&self, event: &WorkerEvent) -> Result<Vec<HubEvent>, HubError> {
         match event {
-            WorkerEvent::TicketStatusChanged(event) => self.on_ticket_status_changed(event).await,
-            WorkerEvent::TicketSucceeded(event) => self.on_ticket_succeeded(event).await,
-            WorkerEvent::TicketFailed(event) => self.on_ticket_failed(event).await,
+            WorkerEvent::PreFlightDirtyTree(event) => self.on_pre_flight_dirty_tree(event).await,
+            WorkerEvent::SpecQueryAnswered(event) => self.on_spec_query_answered(event).await,
+            WorkerEvent::ImplementFlowLedgerUpdated(event) => {
+                self.on_implement_flow_ledger_updated(event).await
+            }
+            WorkerEvent::ImplementFlowCompleted(event) => {
+                self.on_implement_flow_completed(event).await
+            }
             WorkerEvent::HumanDecisionRequested(event) => {
                 self.on_human_decision_requested(event).await
-            }
-            WorkerEvent::Tier2ApprovalRequested(event) => {
-                self.on_tier2_approval_requested(event).await
             }
             WorkerEvent::AcceptanceBundleReady(event) => {
                 self.on_acceptance_bundle(&event.bundle).await
@@ -849,384 +904,240 @@ impl TicketScheduler {
                 to: WorkflowStage::Implement,
             },
         ];
-        // The roots are exactly the tickets with no dependency, which is what this unlock step
-        // derives — the same code path every later `TicketSucceeded` uses.
-        events.extend(self.unlock(&brief.brief_id).await?);
-        Ok(events)
-    }
-
-    // -- Stage 3: the tickets themselves ------------------------------------
-
-    /// A ticket the Worker reports it moved between states.
-    async fn on_ticket_status_changed(
-        &self,
-        event: &TicketStatusChangedEvent,
-    ) -> Result<Vec<HubEvent>, HubError> {
-        let Some(row) = self
-            .rows_of(event.brief_id.as_deref(), &event.ticket_id)
-            .await?
-            .into_iter()
-            .find(|row| row.status == event.from)
-        else {
-            // A re-delivered or stale report, or a ticket this Hub does not know: not an error.
-            return Ok(Vec::new());
-        };
-        row.status
-            .can_transition_to(event.to)
-            .map_err(HubError::Transition)?;
-
-        let moved = self
-            .db
-            .transition_ticket(TicketTransition {
-                brief_id: &row.brief_id,
-                ticket_id: &row.ticket_id,
-                expected: event.from,
-                next: event.to,
-                verify_report: event.verify_report.as_ref(),
-                integration_commit_sha: None,
-                // A repair edge carries the count the Worker just spent; anything else leaves the
-                // column alone, so the number only advances on a repair and never resets.
-                retry_count: event.repair_count,
-            })
+        let worker_id = self.project_worker(&brief.project_id).await?;
+        self.gateway
+            .enqueue_command(
+                &worker_id,
+                Some(&brief.project_id),
+                HubCommand::PrepareImplementFlowBranch(PrepareImplementFlowBranchCommand {
+                    project_id: brief.project_id.clone(),
+                    brief_id: brief.brief_id.clone(),
+                    integration_branch,
+                    target_branch: self.config.target_branch.clone(),
+                    execution_plan: draft,
+                    resolution: None,
+                }),
+            )
             .await?;
-        if !moved {
-            return Ok(Vec::new());
-        }
-
-        let mut events = vec![HubEvent::TicketStatusChanged {
-            brief_id: row.brief_id.clone(),
-            ticket_id: row.ticket_id.clone(),
-            from: event.from,
-            to: event.to,
-            retry_count: Some(event.repair_count.unwrap_or(row.retry_count)),
-        }];
-        // A coalesced report can name `Succeeded` only through `TicketSucceeded`, but unlocking is
-        // idempotent, so it is re-evaluated here too rather than trusting the report order.
-        events.extend(self.unlock(&row.brief_id).await?);
+        let _ = &mut events;
         Ok(events)
     }
 
-    async fn on_ticket_succeeded(
-        &self,
-        event: &TicketSucceededEvent,
-    ) -> Result<Vec<HubEvent>, HubError> {
-        let Some((row, edges)) = self
-            .success_edges(event.brief_id.as_deref(), &event.ticket_id)
-            .await?
-        else {
-            return Ok(Vec::new());
-        };
+    // -- Stage 2 / Stage 3: SpecQuery, PreFlightDirtyTree, ImplementFlow ----
 
-        let mut events = Vec::new();
-        let mut from = row.status;
-        for to in edges {
-            let landed = to == TicketStatus::Succeeded;
-            let moved = self
+    /// Stage 2->3 pre-flight found unrelated dirty files in `repo_root` and paused.
+    async fn on_pre_flight_dirty_tree(
+        &self,
+        event: &PreFlightDirtyTreeEvent,
+    ) -> Result<Vec<HubEvent>, HubError> {
+        let brief = self
+            .db
+            .brief(&event.brief_id)
+            .await?
+            .ok_or_else(|| HubError::UnknownBrief(event.brief_id.clone()))?;
+        let card = preflight_dirty_tree_card(&brief, event);
+        self.db.insert_attention_card(&card).await?;
+        Ok(vec![HubEvent::AttentionCardCreated { card }])
+    }
+
+    /// Resolve a `PreFlightDirtyTree` card and re-dispatch `PrepareImplementFlowBranch` with
+    /// the Commander's chosen resolution.
+    pub async fn resolve_preflight_dirty_tree(
+        &self,
+        card: &AttentionCard,
+        resolution: &AttentionResolution,
+    ) -> Result<Vec<HubEvent>, HubError> {
+        let brief = self
+            .db
+            .brief(&card.brief_id)
+            .await?
+            .ok_or_else(|| HubError::UnknownBrief(card.brief_id.clone()))?;
+        let worker_id = self.project_worker(&brief.project_id).await?;
+        let execution_plan = if let Some(frozen) = self.db.frozen_spec(&brief.brief_id).await? {
+            frozen
+        } else {
+            let round = card.proposal_round.unwrap_or(brief.active_round);
+            let stage2_round = self
                 .db
-                .transition_ticket(TicketTransition {
-                    brief_id: &row.brief_id,
-                    ticket_id: &row.ticket_id,
-                    expected: from,
-                    next: to,
-                    verify_report: landed.then_some(&event.verify_report),
-                    integration_commit_sha: landed.then_some(event.integration_commit_sha.as_str()),
-                    retry_count: None,
-                })
-                .await?;
-            if !moved {
-                // Another writer moved the row between the read and this hop: publish the hops that
-                // did land and let its own frames stand, exactly as a single-hop replay does.
-                return Ok(events);
-            }
-            events.push(HubEvent::TicketStatusChanged {
-                brief_id: row.brief_id.clone(),
-                ticket_id: row.ticket_id.clone(),
-                from,
-                to,
-                retry_count: Some(row.retry_count),
-            });
-            from = to;
-        }
+                .stage2_round(&brief.brief_id, round)
+                .await?
+                .ok_or_else(|| missing_artifact(&brief.brief_id, round, "stage2_rounds row"))?;
+            stage2_round
+                .comparison_report
+                .map(|r| r.execution_plan)
+                .ok_or_else(|| missing_artifact(&brief.brief_id, round, "comparison_report"))?
+        };
 
-        events.extend(self.unlock(&row.brief_id).await?);
-        Ok(events)
-    }
-
-    async fn success_edges(
-        &self,
-        brief_id: Option<&str>,
-        ticket_id: &str,
-    ) -> Result<Option<(TicketRow, Vec<TicketStatus>)>, HubError> {
-        let rows = self.rows_of(brief_id, ticket_id).await?;
-        if let Some(row) = rows.iter().find(|row| {
-            row.status
-                .can_transition_to(TicketStatus::Succeeded)
-                .is_ok()
-        }) {
-            return Ok(Some((row.clone(), vec![TicketStatus::Succeeded])));
-        }
-        let resumed = rows.iter().find(|row| {
-            matches!(
-                row.status,
-                TicketStatus::Running | TicketStatus::Blocked | TicketStatus::VerifyingTicket
+        self.record_resolution(card, resolution).await?;
+        self.gateway
+            .enqueue_command(
+                &worker_id,
+                Some(&brief.project_id),
+                HubCommand::PrepareImplementFlowBranch(PrepareImplementFlowBranchCommand {
+                    project_id: brief.project_id.clone(),
+                    brief_id: brief.brief_id.clone(),
+                    integration_branch: integration_branch(&brief.brief_id),
+                    target_branch: self.config.target_branch.clone(),
+                    execution_plan,
+                    resolution: Some(resolution.clone()),
+                }),
             )
-        });
-        let Some(row) = resumed else {
-            return match rows.first() {
-                None => Ok(None),
-                Some(row) if row.status == TicketStatus::Succeeded => Ok(None),
-                Some(row) => Err(HubError::Transition(
-                    panel_protocol::state::ProtocolError::InvalidStateTransition {
-                        from: row.status.as_str(),
-                        to: TicketStatus::Succeeded.as_str(),
-                    },
-                )),
-            };
-        };
-        let edges = match row.status {
-            TicketStatus::Running => vec![
-                TicketStatus::VerifyingTicket,
-                TicketStatus::MergingIntegration,
-                TicketStatus::Succeeded,
-            ],
-            TicketStatus::Blocked => vec![
-                TicketStatus::Running,
-                TicketStatus::VerifyingTicket,
-                TicketStatus::MergingIntegration,
-                TicketStatus::Succeeded,
-            ],
-            // `VerifyingTicket` is one edge short of the ordinary row.
-            _ => vec![TicketStatus::MergingIntegration, TicketStatus::Succeeded],
-        };
-        // The M1 guard, applied by the module that owns the transition: the coalesced path is only
-        // honest while every hop is one the state machine allows.
-        let mut from = row.status;
-        for to in &edges {
-            from.can_transition_to(*to).map_err(HubError::Transition)?;
-            from = *to;
-        }
-        Ok(Some((row.clone(), edges)))
-    }
-
-    /// A ticket exhausted its self-repair budget.
-    async fn on_ticket_failed(&self, event: &TicketFailedEvent) -> Result<Vec<HubEvent>, HubError> {
-        let Some(row) = self
-            .row_that_reaches(
-                event.brief_id.as_deref(),
-                &event.ticket_id,
-                TicketStatus::Failed,
-            )
-            .await?
-        else {
-            return Ok(Vec::new());
-        };
-
-        let moved = self
-            .db
-            .transition_ticket(TicketTransition {
-                brief_id: &row.brief_id,
-                ticket_id: &row.ticket_id,
-                expected: row.status,
-                next: TicketStatus::Failed,
-                verify_report: None,
-                integration_commit_sha: None,
-                retry_count: None,
-            })
             .await?;
-        if !moved {
-            return Ok(Vec::new());
-        }
-        Ok(vec![HubEvent::TicketStatusChanged {
-            brief_id: row.brief_id.clone(),
-            ticket_id: row.ticket_id.clone(),
-            from: row.status,
-            to: TicketStatus::Failed,
-            retry_count: Some(row.retry_count),
+
+        Ok(vec![HubEvent::AttentionCardResolved {
+            card_id: card.card_id.clone(),
+            card_kind: card.kind,
+            resolution: resolution.clone(),
         }])
     }
 
-    /// A Stage 3 agent asked the Commander a structured question.
-    ///
-    /// The ticket moves `Running → Blocked` (its only legal blocking edge) and the question becomes a
-    /// `Stage3BlockedQuestion` card whose `downstream_blocked_count` is the number of tickets
-    /// transitively waiting on this one — the same leverage number the inbox ranks by.
+    /// Persist a `SpecQueryResult` and broadcast `HubEvent::SpecQueryAnswered`.
+    async fn on_spec_query_answered(
+        &self,
+        event: &SpecQueryAnsweredEvent,
+    ) -> Result<Vec<HubEvent>, HubError> {
+        let brief = self
+            .db
+            .brief(&event.result.brief_id)
+            .await?
+            .ok_or_else(|| HubError::UnknownBrief(event.result.brief_id.clone()))?;
+        if brief.project_id != event.project_id {
+            return Err(HubError::BundleMismatch {
+                brief_id: event.result.brief_id.clone(),
+                project_id: event.project_id.clone(),
+            });
+        }
+        self.db.upsert_spec_query_result(&event.result).await?;
+        Ok(vec![HubEvent::SpecQueryAnswered {
+            project_id: event.project_id.clone(),
+            result: event.result.clone(),
+        }])
+    }
+
+    /// Persist `ImplementFlowLedgerSnapshot` and broadcast SSE update.
+    async fn on_implement_flow_ledger_updated(
+        &self,
+        event: &ImplementFlowLedgerUpdatedEvent,
+    ) -> Result<Vec<HubEvent>, HubError> {
+        let brief = self
+            .db
+            .brief(&event.snapshot.brief_id)
+            .await?
+            .ok_or_else(|| HubError::UnknownBrief(event.snapshot.brief_id.clone()))?;
+        if brief.project_id != event.project_id {
+            return Err(HubError::BundleMismatch {
+                brief_id: event.snapshot.brief_id.clone(),
+                project_id: event.project_id.clone(),
+            });
+        }
+        self.db
+            .save_implement_flow_ledger(&event.snapshot.brief_id, &event.snapshot)
+            .await?;
+        Ok(vec![HubEvent::ImplementFlowLedgerUpdated {
+            project_id: event.project_id.clone(),
+            snapshot: event.snapshot.clone(),
+        }])
+    }
+
+    /// Persist final `ImplementFlowLedgerSnapshot` on completion and broadcast SSE update.
+    async fn on_implement_flow_completed(
+        &self,
+        event: &ImplementFlowCompletedEvent,
+    ) -> Result<Vec<HubEvent>, HubError> {
+        let brief = self
+            .db
+            .brief(&event.brief_id)
+            .await?
+            .ok_or_else(|| HubError::UnknownBrief(event.brief_id.clone()))?;
+        if brief.project_id != event.project_id {
+            return Err(HubError::BundleMismatch {
+                brief_id: event.brief_id.clone(),
+                project_id: event.project_id.clone(),
+            });
+        }
+        self.db
+            .save_implement_flow_ledger(&event.brief_id, &event.snapshot)
+            .await?;
+        Ok(vec![HubEvent::ImplementFlowCompleted {
+            project_id: event.project_id.clone(),
+            brief_id: event.brief_id.clone(),
+            integration_branch: event.integration_branch.clone(),
+            head_commit_sha: event.head_commit_sha.clone(),
+            snapshot: event.snapshot.clone(),
+        }])
+    }
+
+    /// A Stage 3 `implement_flow_orchestrator` session (or turn-end pause fallback) asked the
+    /// Commander a structured question.
     async fn on_human_decision_requested(
         &self,
         event: &HumanDecisionRequestedEvent,
     ) -> Result<Vec<HubEvent>, HubError> {
-        let Some(row) = self
-            .running_row(event.brief_id.as_deref(), &event.ticket_id)
-            .await?
-        else {
-            return Ok(Vec::new());
-        };
-        let options: Vec<AttentionOption> = event
-            .options
-            .iter()
-            .map(|option| AttentionOption {
-                // The agent authored free-text options, so the option id is the text itself: that is
-                // what the Worker receives back in the `DecisionReply`.
-                option_id: option.clone(),
-                label: option.clone(),
-                description: format!("Answer `{option}` and let the agent continue."),
-            })
-            .collect();
-        let project_id = self.project_of(&row.brief_id).await?;
-        let downstream = self
-            .ticket_graph(&row.brief_id)
-            .await?
-            .transitive_downstream(&row.ticket_id);
-        let card = stage3_question_card(&row, &project_id, downstream, event, options);
-        self.block_ticket_and_open_card(&row, card).await
-    }
-
-    /// A Stage 3 agent wants a Tier 2 high-risk operation approved.
-    async fn on_tier2_approval_requested(
-        &self,
-        event: &Tier2ApprovalRequestedEvent,
-    ) -> Result<Vec<HubEvent>, HubError> {
-        let Some(row) = self
-            .running_row(event.brief_id.as_deref(), &event.ticket_id)
-            .await?
-        else {
-            return Ok(Vec::new());
-        };
-        let project_id = self.project_of(&row.brief_id).await?;
-        let downstream = self
-            .ticket_graph(&row.brief_id)
-            .await?
-            .transitive_downstream(&row.ticket_id);
-        let card = tier2_approval_card(&row, &project_id, downstream, event);
-        self.block_ticket_and_open_card(&row, card).await
-    }
-
-    /// `Running → Blocked` plus the card, or just the card when the ticket was not `Running`.
-    async fn block_ticket_and_open_card(
-        &self,
-        row: &TicketRow,
-        card: AttentionCard,
-    ) -> Result<Vec<HubEvent>, HubError> {
-        let mut events = Vec::new();
-        if row.status == TicketStatus::Running {
-            let moved = self
+        let brief_id = match event.brief_id.as_deref() {
+            Some(id) if !id.is_empty() => id.to_string(),
+            _ => match self
                 .db
-                .transition_ticket(TicketTransition {
-                    brief_id: &row.brief_id,
-                    ticket_id: &row.ticket_id,
-                    expected: TicketStatus::Running,
-                    next: TicketStatus::Blocked,
-                    verify_report: None,
-                    integration_commit_sha: None,
-                    retry_count: None,
-                })
-                .await?;
-            if moved {
-                events.push(HubEvent::TicketStatusChanged {
-                    brief_id: row.brief_id.clone(),
-                    ticket_id: row.ticket_id.clone(),
-                    from: TicketStatus::Running,
-                    to: TicketStatus::Blocked,
-                    retry_count: Some(row.retry_count),
-                });
-            }
-        }
-        self.db.insert_attention_card(&card).await?;
-        events.push(HubEvent::AttentionCardCreated { card });
-        Ok(events)
-    }
-
-    /// Dispatch every `Pending` ticket whose dependencies have all succeeded.
-    async fn unlock(&self, brief_id: &str) -> Result<Vec<HubEvent>, HubError> {
-        let tickets = self.db.tickets(brief_id).await?;
-        if tickets.is_empty() {
-            return Ok(Vec::new());
-        }
-        let graph = TicketGraph::from_tickets(&tickets);
-        let statuses: BTreeMap<String, TicketStatus> = tickets
-            .iter()
-            .map(|row| (row.ticket_id.clone(), row.status))
-            .collect();
-        let dispatchable = graph.dispatchable(&statuses);
-        if dispatchable.is_empty() {
-            return Ok(Vec::new());
-        }
-        // The M1 guard, applied by the module that owns the transition: `Pending -> Ready` and
-        // nothing else. `db.mark_tickets_ready` narrows to the same edge, so the two agree.
-        for ticket_id in &dispatchable {
-            let status = statuses
-                .get(ticket_id)
-                .copied()
-                .unwrap_or(TicketStatus::Pending);
-            status
-                .can_transition_to(TicketStatus::Ready)
-                .map_err(HubError::Transition)?;
-        }
-
+                .tickets_by_id(&event.ticket_id)
+                .await?
+                .into_iter()
+                .next()
+            {
+                Some(row) => row.brief_id,
+                None => return Ok(Vec::new()),
+            },
+        };
         let brief = self
             .db
-            .brief(brief_id)
+            .brief(&brief_id)
             .await?
-            .ok_or_else(|| HubError::UnknownBrief(brief_id.to_string()))?;
-        let worker_id = self.project_worker(&brief.project_id).await?;
+            .ok_or_else(|| HubError::UnknownBrief(brief_id.clone()))?;
 
-        // Directives first, then the compare-and-set that makes them at-most-once: a Worker that
-        // receives the same ticket twice is bounded by the ticket id, while a `Ready` ticket with no
-        // directive behind it has no recovery path.
-        for ticket_id in &dispatchable {
-            self.enqueue_dispatch(&brief, &tickets, &worker_id, ticket_id, None)
-                .await?;
-        }
+        let options: Vec<AttentionOption> = if event.options.is_empty() {
+            vec![AttentionOption {
+                option_id: "continue".to_string(),
+                label: "Acknowledge & Resume".to_string(),
+                description: "Send your response and resume /pi-matt-implement-flow.".to_string(),
+            }]
+        } else {
+            event
+                .options
+                .iter()
+                .map(|option| AttentionOption {
+                    option_id: option.clone(),
+                    label: option.clone(),
+                    description: format!("Answer `{option}` and let the orchestrator continue."),
+                })
+                .collect()
+        };
 
-        let moved = self.db.mark_tickets_ready(brief_id, &dispatchable).await?;
-        Ok(moved
-            .into_iter()
-            .map(|ticket_id| HubEvent::TicketStatusChanged {
-                brief_id: brief_id.to_string(),
-                ticket_id,
-                from: TicketStatus::Pending,
-                to: TicketStatus::Ready,
-                retry_count: Some(0),
-            })
-            .collect())
+        let tickets = self.db.tickets(&brief.brief_id).await?;
+        let downstream = if event.ticket_id.is_empty() {
+            tickets.len() as u32
+        } else {
+            let graph = TicketGraph::from_tickets(&tickets);
+            let d = graph.transitive_downstream(&event.ticket_id);
+            if d == 0 && tickets.iter().all(|t| t.ticket_id != event.ticket_id) {
+                tickets.len() as u32
+            } else {
+                d
+            }
+        };
+        let ticket_title = tickets
+            .iter()
+            .find(|t| t.ticket_id == event.ticket_id)
+            .map(|t| t.spec.title.as_str());
+
+        let card = stage3_question_card(&brief, ticket_title, downstream, event, options);
+        self.db.insert_attention_card(&card).await?;
+        Ok(vec![HubEvent::AttentionCardCreated { card }])
     }
 
-    /// The commit a newly dispatched ticket should start from.
-    ///
-    /// Selects the ticket with the most recent landing timestamp (`landed_at_ms`), rather than
-    /// reverse DAG declaration order (P1-6); before anything landed it falls back to the commit
-    /// the frozen round was explored at.
-    async fn integration_head_sha(
-        &self,
-        brief: &crate::db::BriefRow,
-        tickets: &[TicketRow],
-    ) -> Result<String, HubError> {
-        if let Some(sha) = latest_landed_commit_sha(tickets) {
-            return Ok(sha);
-        }
-        let stage2_round = self
-            .db
-            .stage2_round(&brief.brief_id, brief.active_round)
-            .await?;
-        stage2_round
-            .and_then(|row| row.head_commit_sha)
-            .ok_or_else(|| missing_artifact(&brief.brief_id, brief.active_round, "head_commit_sha"))
-    }
-
-    // -- Stage 4: acceptance ------------------------------------------------
+    // -- Stage 4: acceptance & rework ---------------------------------------
 
     /// The Worker uploaded its sanitized `AcceptanceBundle`.
     ///
-    /// Every ticket must already be `Succeeded`: acceptance is a sign-off on finished work, and a
-    /// bundle that arrives early is a Worker bug worth naming rather than a project that silently
-    /// skips a ticket.
-    ///
-    /// A bundle for a project that already reached `Accept` is **absorbed**, not an error. Two
-    /// legitimate sources produce one: a Worker whose outbound queue retries a batch it never saw
-    /// acked, and a Worker that re-bundles a completed requirement after a restart. `Accept` is
-    /// terminal (`WorkflowStage::can_transition_to` refuses `Accept → Accept`), so refusing here would
-    /// leave the event's ledger row permanently unappliable — the one condition `docs/adr/0001-…`
-    /// tells operators to watch. The sign-off card already exists, open or decided; nothing is
-    /// duplicated and nothing is re-opened.
+    /// A bundle for a brief that already reached `Accept` is **absorbed**, not an error, so
+    /// re-delivered batches or restarts remain idempotent.
     async fn on_acceptance_bundle(
         &self,
         bundle: &AcceptanceBundle,
@@ -1258,45 +1169,11 @@ impl TicketScheduler {
             return Ok(Vec::new());
         }
 
-        let tickets = self.db.tickets(&bundle.brief_id).await?;
-        let pending: Vec<String> = tickets
-            .iter()
-            .filter(|row| row.status != TicketStatus::Succeeded)
-            .map(|row| row.ticket_id.clone())
-            .collect();
-        if tickets.is_empty() || !pending.is_empty() {
-            return Err(HubError::AcceptanceNotReady {
+        if bundle.head_commit_sha.trim().is_empty() {
+            return Err(HubError::BundleMismatch {
                 brief_id: bundle.brief_id.clone(),
-                pending_tickets: pending,
+                project_id: bundle.project_id.clone(),
             });
-        }
-
-        // Strict completeness guard (P0-6): `bundle.ticket_reports` must cover every frozen ticket
-        // of the brief, and `bundle.head_commit_sha` must match the latest chronologically landed
-        // `integration_commit_sha`.
-        let reported: BTreeSet<&str> = bundle
-            .ticket_reports
-            .iter()
-            .filter_map(|report| report.ticket_id.as_deref())
-            .collect();
-        let missing_reports: Vec<String> = tickets
-            .iter()
-            .filter(|row| !reported.contains(row.ticket_id.as_str()))
-            .map(|row| row.ticket_id.clone())
-            .collect();
-        if !missing_reports.is_empty() {
-            return Err(HubError::AcceptanceNotReady {
-                brief_id: bundle.brief_id.clone(),
-                pending_tickets: missing_reports,
-            });
-        }
-        if let Some(expected_head) = latest_landed_commit_sha(&tickets) {
-            if bundle.head_commit_sha != expected_head {
-                return Err(HubError::BundleMismatch {
-                    brief_id: bundle.brief_id.clone(),
-                    project_id: bundle.project_id.clone(),
-                });
-            }
         }
 
         brief
@@ -1415,76 +1292,66 @@ impl TicketScheduler {
         }])
     }
 
+    /// The Commander rejected Stage 4 acceptance: transition `briefs.stage` from `Accept` back
+    /// to `Implement` and dispatch `HubCommand::ReworkStage4` with Commander feedback.
+    pub async fn rework_stage4(
+        &self,
+        card: &AttentionCard,
+        resolution: &AttentionResolution,
+    ) -> Result<Vec<HubEvent>, HubError> {
+        let brief = self
+            .db
+            .brief(&card.brief_id)
+            .await?
+            .ok_or_else(|| HubError::UnknownBrief(card.brief_id.clone()))?;
+        brief
+            .stage
+            .can_transition_to(WorkflowStage::Implement)
+            .map_err(HubError::Transition)?;
+        let worker_id = self.project_worker(&brief.project_id).await?;
+        let bundle = self.db.acceptance_bundle(&brief.brief_id).await?;
+        let branch = bundle
+            .map(|b| b.integration_branch)
+            .unwrap_or_else(|| integration_branch(&brief.brief_id));
+
+        self.record_resolution(card, resolution).await?;
+        self.db
+            .transition_brief_stage(&brief.brief_id, brief.stage, WorkflowStage::Implement)
+            .await?;
+        self.gateway
+            .enqueue_command(
+                &worker_id,
+                Some(&brief.project_id),
+                HubCommand::ReworkStage4(ReworkStage4Command {
+                    project_id: brief.project_id.clone(),
+                    brief_id: brief.brief_id.clone(),
+                    spec_path: format!(".scratch/{}/spec.md", brief.brief_id),
+                    integration_branch: branch,
+                    target_branch: self.config.target_branch.clone(),
+                    feedback: resolution.note.clone(),
+                }),
+            )
+            .await?;
+
+        Ok(vec![
+            HubEvent::AttentionCardResolved {
+                card_id: card.card_id.clone(),
+                card_kind: card.kind,
+                resolution: resolution.clone(),
+            },
+            HubEvent::ProjectStageChanged {
+                project_id: brief.project_id,
+                brief_id: Some(brief.brief_id),
+                from: brief.stage,
+                to: WorkflowStage::Implement,
+            },
+        ])
+    }
+
     // -- internals ---------------------------------------------------------
 
-    /// Match `(brief_id, ticket_id)` directly when `brief_id` is `Some` (ADR-0011, P1-6),
-    /// falling back to legacy cross-brief lookup by `ticket_id` only when `brief_id` is `None`.
-    async fn rows_of(
-        &self,
-        brief_id: Option<&str>,
-        ticket_id: &str,
-    ) -> Result<Vec<TicketRow>, HubError> {
-        match brief_id {
-            Some(brief_id) => Ok(self
-                .db
-                .ticket(brief_id, ticket_id)
-                .await?
-                .into_iter()
-                .collect()),
-            None => Ok(self.db.tickets_by_id(ticket_id).await?),
-        }
-    }
-
-    async fn row_that_reaches(
-        &self,
-        brief_id: Option<&str>,
-        ticket_id: &str,
-        next: TicketStatus,
-    ) -> Result<Option<TicketRow>, HubError> {
-        let rows = self.rows_of(brief_id, ticket_id).await?;
-        if let Some(row) = rows
-            .iter()
-            .find(|row| row.status.can_transition_to(next).is_ok())
-        {
-            return Ok(Some(row.clone()));
-        }
-        match rows.first() {
-            // Already where the event wants it, or no such ticket: nothing to apply.
-            None => Ok(None),
-            Some(row) if row.status == next => Ok(None),
-            Some(row) => Err(HubError::Transition(
-                panel_protocol::state::ProtocolError::InvalidStateTransition {
-                    from: row.status.as_str(),
-                    to: next.as_str(),
-                },
-            )),
-        }
-    }
-
-    /// The stored ticket a `HumanDecisionRequested`/`Tier2ApprovalRequested` is about: the row that
-    /// is actually `Running`, because only a running session can block.
-    async fn running_row(
-        &self,
-        brief_id: Option<&str>,
-        ticket_id: &str,
-    ) -> Result<Option<TicketRow>, HubError> {
-        Ok(self
-            .rows_of(brief_id, ticket_id)
-            .await?
-            .into_iter()
-            .find(|row| row.status == TicketStatus::Running))
-    }
-
-    /// The frozen ticket graph of `brief_id`.
-    async fn ticket_graph(&self, brief_id: &str) -> Result<TicketGraph, HubError> {
-        Ok(TicketGraph::from_tickets(&self.db.tickets(brief_id).await?))
-    }
-
-    /// Record `resolution` on `card` and resume the ticket it un-blocked, or report that the card
-    /// was no longer open.
-    ///
-    /// The single-card half of [`Self::record_resolutions`], which does the work for both resolve
-    /// routes: only the "this card was no longer open" answer is this route's own.
+    /// Record `resolution` on `card` and Cold-Resume `DispatchImplementFlow` if `card` is a
+    /// `Stage3BlockedQuestion`.
     async fn record_resolution(
         &self,
         card: &AttentionCard,
@@ -1502,181 +1369,44 @@ impl TicketScheduler {
         Ok(recorded.frames)
     }
 
-    /// Record one Commander gesture's resolutions and resume every ticket they answered.
-    ///
-    /// One implementation for the single-card route and for a Quick Batch, because a batch must
-    /// resume exactly as a single card does: the answered escalations are collected the same way, the
-    /// same `Blocked → Running` edges are derived from them, and the two cannot drift into ordering
-    /// the directive differently.
-    ///
-    /// `Blocked → Running` is the Hub's own edge and no Worker report will ever bring it: the asking
-    /// session either continues in place once the answer arrives, or has already ended. So a card
-    /// bound to a `Blocked` ticket resumes the row here, in the same transaction as the resolution
-    /// ([`TicketTransition::resume`]), re-dispatches it ([`Self::dispatch_resumes`]) and returns the
-    /// frame the board and the inbox see. Without the resume an answered escalation would leave the
-    /// ticket `Blocked` for good — every later report of it would be dropped against a status the
-    /// Worker had already left — which is the second half of the escalation path's
-    /// `Ready → Running → Blocked → Running` lifecycle.
-    ///
-    /// A card that is not bound to a `Blocked` ticket (a Stage 2 gate, a sign-off, a question about a
-    /// ticket already past it) resolves exactly as before and contributes no frames.
+    /// Record one Commander gesture's resolutions and re-dispatch `DispatchImplementFlow` with
+    /// `resume: Some(resolution)` for any `Stage3BlockedQuestion` card (Cold Resume).
     async fn record_resolutions(
         &self,
         gesture: &[(&AttentionCard, &AttentionResolution)],
         resolved_at_ms: i64,
     ) -> Result<RecordedResolutions, HubError> {
-        let mut answered: Vec<AnsweredEscalation> = Vec::new();
         for (card, resolution) in gesture {
-            if let Some(escalation) = self.answered_escalation(card, resolution).await? {
-                answered.push(escalation);
+            if card.kind == AttentionKind::Stage3BlockedQuestion {
+                let worker_id = self.project_worker(&card.project_id).await?;
+                self.gateway
+                    .enqueue_command(
+                        &worker_id,
+                        Some(&card.project_id),
+                        HubCommand::DispatchImplementFlow(DispatchImplementFlowCommand {
+                            brief_id: card.brief_id.clone(),
+                            spec_path: format!(".scratch/{}/spec.md", card.brief_id),
+                            integration_branch: integration_branch(&card.brief_id),
+                            target_branch: self.config.target_branch.clone(),
+                            resume: Some((*resolution).clone()),
+                        }),
+                    )
+                    .await?;
             }
         }
-        // Derived from the vector `answered` owns, so the edges and the directives that carry them
-        // are built from the same rows.
-        let resumes: Vec<TicketTransition<'_>> = answered
-            .iter()
-            .map(|escalation| TicketTransition::resume(&escalation.row))
-            .collect();
-        // The directive is enqueued **before** the compare-and-set, for the reason `unlock` gives:
-        // a `Running` row with no directive behind it has no recovery path (reconcile re-delivers
-        // only unacked outbox rows, and `unlock` only dispatches `Pending`), while a directive whose
-        // compare-and-set then lost is a duplicate the Worker absorbs. So a failed enqueue leaves
-        // the card open and the row untouched — the Commander retries — instead of stalling a row
-        // the console can only answer `CardNotOpen` for.
-        self.dispatch_resumes(&answered).await?;
         let resolutions: Vec<AttentionResolution> = gesture
             .iter()
             .map(|(_, resolution)| (*resolution).clone())
             .collect();
-        let (resolved, resumed) = self
+        let empty: Vec<TicketTransition<'_>> = Vec::new();
+        let (resolved, _) = self
             .db
-            .resolve_attention_cards_resuming_tickets(&resolutions, resolved_at_ms, &resumes)
+            .resolve_attention_cards_resuming_tickets(&resolutions, resolved_at_ms, &empty)
             .await?;
         Ok(RecordedResolutions {
             resolved,
-            frames: resumed_frames(&resumed),
+            frames: Vec::new(),
         })
-    }
-
-    /// The `DispatchTicket` directive for one ticket of `tickets`.
-    ///
-    /// One construction, because the unlock path and an Escalation Resume must send the same
-    /// directive shape: `resume` is the only difference between "start this ticket" and "start it
-    /// again from the answer the Commander already gave", and the two drifting apart is exactly how
-    /// a resumed session would lose the decision it was dispatched for.
-    async fn enqueue_dispatch(
-        &self,
-        brief: &crate::db::BriefRow,
-        tickets: &[TicketRow],
-        worker_id: &str,
-        ticket_id: &str,
-        resume: Option<AttentionResolution>,
-    ) -> Result<(), HubError> {
-        let spec = tickets
-            .iter()
-            .find(|row| row.ticket_id == ticket_id)
-            .map(|row| row.spec.clone())
-            .ok_or_else(|| HubError::UnknownTicket(ticket_id.to_string()))?;
-        let integration_head_sha = self.integration_head_sha(brief, tickets).await?;
-        let all_ticket_ids: Vec<String> = tickets.iter().map(|row| row.ticket_id.clone()).collect();
-        self.gateway
-            .enqueue_command(
-                worker_id,
-                Some(&brief.project_id),
-                HubCommand::DispatchTicket(DispatchTicketCommand {
-                    all_ticket_ids,
-                    ticket: spec,
-                    integration_head_sha,
-                    resume,
-                }),
-            )
-            .await?;
-        Ok(())
-    }
-
-    /// Re-dispatch every ticket an answered card just resumed, replaying the Commander's answer.
-    ///
-    /// The Hub cannot know whether the session that asked is still there: a Tier 2 gate blocks a
-    /// tool call and returns without registering a waiter
-    /// (`docs/adr/0006-decisions-are-delivered-by-the-ask-identity.md`), and
-    /// `/ipc/v1/human/ask` gives up as `superseded` after its own timeout. `Blocked → Running` alone
-    /// would then leave a row that no agent is working on, and no later report would ever land it.
-    /// `DispatchTicket` is that resume directive, and it is idempotent at the other end: the Worker
-    /// ignores it while a session for that ticket is live here — the answer reaches that session as
-    /// a `DecisionReply` — and starts a fresh one when the previous session ended, which re-reports
-    /// from its landed-ticket ledger instead of implementing the ticket twice. That is the same
-    /// arrangement the unlock path relies on for a duplicate `DispatchTicket` this module
-    /// deliberately sends before its compare-and-set.
-    ///
-    /// The directive carries the answer itself (`DispatchTicketCommand::resume`), because the fresh
-    /// session has no memory of the question: without it the agent re-asks what the Commander just
-    /// decided, the Hub opens a second card, and a ticket that needs that decision burns its repair
-    /// budget instead of landing (`panel_worker::verify_loop::stage3_resume_prompt`).
-    async fn dispatch_resumes(&self, answered: &[AnsweredEscalation]) -> Result<(), HubError> {
-        for escalation in answered {
-            let brief = self
-                .db
-                .brief(&escalation.row.brief_id)
-                .await?
-                .ok_or_else(|| HubError::UnknownBrief(escalation.row.brief_id.clone()))?;
-            let worker_id = self.project_worker(&brief.project_id).await?;
-            let tickets = self.db.tickets(&escalation.row.brief_id).await?;
-            self.enqueue_dispatch(
-                &brief,
-                &tickets,
-                &worker_id,
-                &escalation.row.ticket_id,
-                Some(escalation.answer.clone()),
-            )
-            .await?;
-        }
-        Ok(())
-    }
-
-    /// The ticket `card`'s answer resumes, with that answer.
-    ///
-    /// `None` for a card that is not bound to a `Blocked` ticket (a Stage 2 gate, a sign-off, a
-    /// question about a ticket already past it): nothing is re-dispatched and nothing is resumed.
-    async fn answered_escalation(
-        &self,
-        card: &AttentionCard,
-        answer: &AttentionResolution,
-    ) -> Result<Option<AnsweredEscalation>, HubError> {
-        let Some(row) = self.blocked_ticket_of(card).await? else {
-            return Ok(None);
-        };
-        row.status
-            .can_transition_to(TicketStatus::Running)
-            .map_err(HubError::Transition)?;
-        Ok(Some(AnsweredEscalation {
-            row,
-            answer: answer.clone(),
-        }))
-    }
-
-    /// The stored ticket `card` blocks, i.e. its own ticket when that row is `Blocked`.
-    ///
-    /// A card names a ticket only when a Stage 3 agent asked (`GLOSSARY.md` §5 Agent Ask Identity),
-    /// and the row is `Blocked` only while that question is the one holding it. Anything else — a
-    /// resolved-out row, a ticket that moved on — is not resumed by this resolution.
-    async fn blocked_ticket_of(&self, card: &AttentionCard) -> Result<Option<TicketRow>, HubError> {
-        let Some(ticket_id) = card.ticket_id.as_deref() else {
-            return Ok(None);
-        };
-        Ok(self
-            .rows_of(Some(&card.brief_id), ticket_id)
-            .await?
-            .into_iter()
-            .find(|row| row.status == TicketStatus::Blocked))
-    }
-
-    /// The project `brief_id` belongs to.
-    async fn project_of(&self, brief_id: &str) -> Result<String, HubError> {
-        self.db
-            .brief(brief_id)
-            .await?
-            .map(|brief| brief.project_id)
-            .ok_or_else(|| HubError::UnknownBrief(brief_id.to_string()))
     }
 
     /// The Worker that owns `project_id`.
@@ -1691,21 +1421,6 @@ impl TicketScheduler {
             .clone()
             .ok_or_else(|| HubError::UnboundProject(project_id.to_string()))
     }
-}
-
-/// Select the `integration_commit_sha` of the ticket that landed most recently chronologically
-/// (`landed_at_ms`), breaking ties by later declaration index so legacy rows with `landed_at_ms == None`
-/// keep deterministic reverse-declaration order.
-fn latest_landed_commit_sha(tickets: &[TicketRow]) -> Option<String> {
-    tickets
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, row)| {
-            let sha = row.integration_commit_sha.as_deref()?;
-            Some(((row.landed_at_ms.unwrap_or(i64::MIN), idx), sha))
-        })
-        .max_by_key(|(key, _)| *key)
-        .map(|(_, sha)| sha.to_string())
 }
 
 /// The `HubError` for a Stage 2 round artifact a step needs but the round does not have.
@@ -1726,13 +1441,13 @@ fn status_name(status: AttentionStatus) -> &'static str {
     }
 }
 
-/// The card a Stage 3 agent's question opens.
+/// The card a Stage 3 agent's question (or turn-end pause fallback) opens.
 ///
 /// `Tier 1` when the agent offered a fixed enum of answers — that is exactly the homogeneous
 /// binary/enum confirmation Quick Batch exists for.
 fn stage3_question_card(
-    row: &TicketRow,
-    project_id: &str,
+    brief: &BriefRow,
+    ticket_title: Option<&str>,
     downstream_blocked_count: u32,
     event: &HumanDecisionRequestedEvent,
     options: Vec<AttentionOption>,
@@ -1742,31 +1457,38 @@ fn stage3_question_card(
     } else {
         AttentionTier::TierTwo
     };
-    AttentionCard {
-        card_id: format!("card_{}", random_hex(8)),
-        // The agent is blocked inside `/ipc/v1/human/ask`, so the card carries the ask's identity:
-        // the `DecisionReply` that resolves it echoes both halves back and the Worker's
-        // `DecisionInbox` delivers the answer to exactly this waiter. An empty id is a Worker built
-        // before `ask_id` existed (it has a serde default), which leaves the session-only identity a
-        // Tier 2 gate carries rather than an ask id that names nothing.
-        answer_to: Some(HumanAskIdentity {
+    let answer_to = if event.session_id.is_empty() && event.ask_id.is_empty() {
+        None
+    } else {
+        Some(HumanAskIdentity {
             session_id: event.session_id.clone(),
             ask_id: (!event.ask_id.is_empty()).then(|| event.ask_id.clone()),
-        }),
-        // A question is not a Tier 2 gate: the answer travels as a `DecisionReply` to the ask above.
+        })
+    };
+    let subject = ticket_title
+        .filter(|t| !t.is_empty())
+        .or_else(|| (!event.ticket_id.is_empty()).then_some(event.ticket_id.as_str()))
+        .unwrap_or(brief.requirement.title.as_str());
+    AttentionCard {
+        card_id: format!("card_{}", random_hex(8)),
+        answer_to,
         tier2_approval: None,
-        project_id: project_id.to_string(),
-        brief_id: row.brief_id.clone(),
+        project_id: brief.project_id.clone(),
+        brief_id: brief.brief_id.clone(),
         proposal_round: None,
-        ticket_id: Some(row.ticket_id.clone()),
+        ticket_id: (!event.ticket_id.is_empty()).then(|| event.ticket_id.clone()),
         kind: AttentionKind::Stage3BlockedQuestion,
         tier,
         status: AttentionStatus::Open,
-        title: format!("{} is blocked on a decision", row.spec.title),
-        question: format!(
-            "{} (agent recommends `{}`; context: {})",
-            event.question, event.recommended_option, event.context
-        ),
+        title: format!("{subject} is blocked on a decision"),
+        question: if event.recommended_option.is_empty() {
+            format!("{} (context: {})", event.question, event.context)
+        } else {
+            format!(
+                "{} (agent recommends `{}`; context: {})",
+                event.question, event.recommended_option, event.context
+            )
+        },
         options,
         priority: AttentionPriorityFactors {
             downstream_blocked_count,
@@ -1782,60 +1504,52 @@ fn stage3_question_card(
     }
 }
 
-/// The card a Tier 2 high-risk operation opens; never batched, because it needs individual review.
-fn tier2_approval_card(
-    row: &TicketRow,
-    project_id: &str,
-    downstream_blocked_count: u32,
-    event: &Tier2ApprovalRequestedEvent,
-) -> AttentionCard {
+/// The `PreFlightDirtyTree` card opened when Stage 2->3 pre-flight finds unrelated dirty files.
+fn preflight_dirty_tree_card(brief: &BriefRow, event: &PreFlightDirtyTreeEvent) -> AttentionCard {
+    let dirty_list = if event.dirty_paths.is_empty() {
+        String::new()
+    } else {
+        format!("\nDirty paths: {}", event.dirty_paths.join(", "))
+    };
     AttentionCard {
         card_id: format!("card_{}", random_hex(8)),
-        // ADR-0013: when `gate_id` is present, store it as `ask_id` so resolving the card wakes
-        // the held `/ipc/v1/tier2/gate-check` HTTP request in place via `DecisionReply` without
-        // risking misdelivery to an unrelated ask. Legacy non-blocking gates leave `ask_id: None`.
-        answer_to: Some(HumanAskIdentity {
-            session_id: event.session_id.clone(),
-            ask_id: event.gate_id.clone().filter(|id| !id.is_empty()),
-        }),
-        // The operation itself, scoped by `brief_id` (ADR-0011/0013), so if the in-place gate
-        // already timed out or the Worker restarted, Escalation Resume still grants one-shot
-        // execution to the replacement session.
-        tier2_approval: Some(Tier2ApprovalTarget {
-            brief_id: Some(row.brief_id.clone()),
-            ticket_id: row.ticket_id.clone(),
-            tool_name: event.tool_name.clone(),
-            target: event.target.clone(),
-        }),
-        project_id: project_id.to_string(),
-        brief_id: row.brief_id.clone(),
-        proposal_round: None,
-        ticket_id: Some(row.ticket_id.clone()),
-        kind: AttentionKind::Tier2ApprovalGate,
+        answer_to: None,
+        tier2_approval: None,
+        project_id: brief.project_id.clone(),
+        brief_id: brief.brief_id.clone(),
+        proposal_round: Some(brief.active_round),
+        ticket_id: None,
+        kind: AttentionKind::PreFlightDirtyTree,
         tier: AttentionTier::TierTwo,
         status: AttentionStatus::Open,
-        title: format!("Tier 2 approval: {} on {}", event.tool_name, row.spec.title),
-        question: format!(
-            "The agent wants to run `{}` on `{}` ({}). Allow it or refuse it?",
-            event.tool_name, event.target, event.reason
-        ),
+        title: format!("Pre-flight dirty tree on `{}`", event.integration_branch),
+        question: format!("{}{}", event.summary, dirty_list),
         options: vec![
             AttentionOption {
-                option_id: CARD_OPTION_TIER2_APPROVE.to_string(),
-                label: "Allow once".to_string(),
-                description: "Let this single high-risk operation run.".to_string(),
+                option_id: CARD_OPTION_PREFLIGHT_COMMIT_ALL.to_string(),
+                label: "Commit All Dirty Files".to_string(),
+                description: format!(
+                    "Commit all uncommitted changes onto `{}` before opening Stage 3 worktrees.",
+                    event.integration_branch
+                ),
             },
             AttentionOption {
-                option_id: CARD_OPTION_TIER2_DENY.to_string(),
-                label: "Refuse".to_string(),
-                description: "Keep the operation blocked and let the agent work around it."
+                option_id: CARD_OPTION_PREFLIGHT_STASH_UNRELATED_AND_COMMIT_DOCS.to_string(),
+                label: "Stash Unrelated & Commit Docs".to_string(),
+                description: "Stash unrelated dirty files and commit only brief domain docs."
+                    .to_string(),
+            },
+            AttentionOption {
+                option_id: CARD_OPTION_PREFLIGHT_RETRY_AFTER_MANUAL_CLEANUP.to_string(),
+                label: "Retry After Manual Cleanup".to_string(),
+                description: "Re-run the pre-flight clean-tree check after cleaning up manually."
                     .to_string(),
             },
         ],
         priority: AttentionPriorityFactors {
-            downstream_blocked_count,
-            stage_weight: 1.5,
-            quick_win_speed: 1.0,
+            downstream_blocked_count: 0,
+            stage_weight: 2.0,
+            quick_win_speed: 0.8,
             business_priority: 0.0,
             wait_age_ms: 0,
         },
@@ -1863,7 +1577,7 @@ fn stage4_sign_off_card(bundle: &AcceptanceBundle) -> AttentionCard {
         title: format!("Stage 4 sign-off: {}", bundle.integration_branch),
         question: format!(
             "{} ticket(s) verified at {}: {} changed file(s), {} public contract change(s). Merge \
-             the integration branch locally, or archive it as a tag?",
+             the integration branch locally, archive it as a tag, or reject and rework?",
             bundle.ticket_reports.len(),
             bundle.head_commit_sha,
             bundle.file_diffs.len(),
@@ -1883,6 +1597,14 @@ fn stage4_sign_off_card(bundle: &AcceptanceBundle) -> AttentionCard {
                 label: "Accept & Tag".to_string(),
                 description: "Archive the integration commit as a tag instead of merging."
                     .to_string(),
+            },
+            AttentionOption {
+                option_id: CARD_OPTION_STAGE4_REJECT_AND_REWORK.to_string(),
+                label: "Reject & Rework".to_string(),
+                description: format!(
+                    "Return {} to Stage 3 and resume /pi-matt-implement-flow with your feedback.",
+                    bundle.integration_branch
+                ),
             },
         ],
         priority: AttentionPriorityFactors {
@@ -1964,22 +1686,19 @@ fn stage4_finalize_failed_card(
 /// Which service owns a card's chosen option; see the module docs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ResolveRoute {
-    /// `approve_and_freeze` on a `Stage2SpecGate`: instantiate the DAG.
+    /// `approve_and_freeze` on a `Stage2SpecGate`: freeze the spec and run Stage 3 pre-flight.
     FreezeSpec,
+    /// `PreFlightDirtyTree` resolution: re-dispatch `PrepareImplementFlowBranch`.
+    PreFlightDirtyTree,
     /// A Stage 2 decision the [`WorkflowEngine`] applies.
     Stage2,
     /// A `Stage4SignOff` choice: land the integration branch.
     Finalize,
-    /// Anything else: record the answer — and reply to the Worker only when the card carries an ask.
-    ///
-    /// A `Tier2ApprovalGate` card routes here too, and it is the exception the wording above has to
-    /// keep in view: it registered no `/ipc/v1/human/ask`, so [`TicketScheduler::reply_to_worker`]
-    /// sends it **no** `DecisionReply` (one naming its session would answer an unrelated question).
-    /// The Escalation Resume is its delivery path, and the approved operation on it is what the
-    /// Worker turns into a one-shot grant
-    /// (`docs/adr/0009-a-tier2-approval-is-a-one-shot-grant.md`). No behaviour is wrong today; the
-    /// distinction is written down because re-adding a reply for this kind is the misaddressed
-    /// answer that ADR forbids.
+    /// `stage4_reject_and_rework` on a `Stage4SignOff`: transition `Accept -> Implement` and
+    /// dispatch `HubCommand::ReworkStage4`.
+    Stage4Rework,
+    /// Anything else: record the answer — and reply to the Worker when the card carries an ask,
+    /// and/or cold-resume `DispatchImplementFlow` for `Stage3BlockedQuestion`.
     DecisionReply,
 }
 
@@ -1988,13 +1707,26 @@ fn resolve_route(card: &AttentionCard, option_id: &str) -> ResolveRoute {
     if card.kind == AttentionKind::Stage2SpecGate && option_id == CARD_OPTION_APPROVE_AND_FREEZE {
         return ResolveRoute::FreezeSpec;
     }
-    if card.kind == AttentionKind::Stage4SignOff
+    if card.kind == AttentionKind::PreFlightDirtyTree
         && matches!(
             option_id,
-            CARD_OPTION_ACCEPT_AND_MERGE | CARD_OPTION_ACCEPT_AND_TAG
+            CARD_OPTION_PREFLIGHT_COMMIT_ALL
+                | CARD_OPTION_PREFLIGHT_STASH_UNRELATED_AND_COMMIT_DOCS
+                | CARD_OPTION_PREFLIGHT_RETRY_AFTER_MANUAL_CLEANUP
         )
     {
-        return ResolveRoute::Finalize;
+        return ResolveRoute::PreFlightDirtyTree;
+    }
+    if card.kind == AttentionKind::Stage4SignOff {
+        if matches!(
+            option_id,
+            CARD_OPTION_ACCEPT_AND_MERGE | CARD_OPTION_ACCEPT_AND_TAG
+        ) {
+            return ResolveRoute::Finalize;
+        }
+        if option_id == CARD_OPTION_STAGE4_REJECT_AND_REWORK {
+            return ResolveRoute::Stage4Rework;
+        }
     }
     match Stage2Decision::from_option_id(option_id) {
         Some(_) => ResolveRoute::Stage2,
@@ -2132,7 +1864,7 @@ pub struct WebRuntime {
     gateway: Arc<WorkerGateway>,
     events: Arc<EventBus>,
     engine: Arc<WorkflowEngine>,
-    scheduler: TicketScheduler,
+    scheduler: ImplementFlowScheduler,
     ranker: AttentionRanker,
 }
 
@@ -2153,7 +1885,7 @@ impl WebRuntime {
         let engine = WorkflowEngine::without_mcp(db.clone(), Arc::clone(&gateway))
             .with_events(Arc::clone(&events));
         Self {
-            scheduler: TicketScheduler::new(db.clone(), Arc::clone(&gateway)),
+            scheduler: ImplementFlowScheduler::new(db.clone(), Arc::clone(&gateway)),
             db,
             gateway,
             events,
@@ -2378,7 +2110,7 @@ impl WebRuntime {
     /// Apply one ingested Worker event, publishing the frames the console needs.
     ///
     /// Stage 2 events go to the [`WorkflowEngine`] (which may leave a `solution-mcp` job in flight,
-    /// handed to its background driver); Stage 3/4 events go to the [`TicketScheduler`]; agent
+    /// handed to its background driver); Stage 3/4 events go to the [`ImplementFlowScheduler`]; agent
     /// telemetry is forwarded to the event bus unchanged.
     pub async fn apply_event(&self, event: &WorkerEvent) -> Result<(), HubError> {
         match event {
@@ -2711,6 +2443,8 @@ impl WebRuntime {
             .into_iter()
             .filter(|card| card.status == AttentionStatus::Open)
             .collect();
+        let implement_flow_ledger = self.db.implement_flow_ledger(brief_id).await?;
+        let spec_queries = self.db.spec_queries(brief_id).await?;
         Ok(BriefDetailResponse {
             brief: BriefSummary::from(&row),
             round: round.map(|round| RoundResponse {
@@ -2719,6 +2453,12 @@ impl WebRuntime {
                 has_worker_proposal: round.worker_proposal.is_some(),
                 mcp_task_id: round.mcp_task_id,
                 has_mcp_proposal: round.mcp_proposal.is_some(),
+                domain_doc_draft: round.domain_doc_draft.or_else(|| {
+                    round
+                        .comparison_report
+                        .as_ref()
+                        .and_then(|r| r.domain_doc_draft.clone())
+                }),
                 comparison_report: round.comparison_report,
                 grill_round: round.grill_round,
                 grill_questions: round.grill_questions,
@@ -2726,6 +2466,58 @@ impl WebRuntime {
             }),
             tickets,
             open_cards,
+            implement_flow_ledger,
+            spec_queries,
+        })
+    }
+
+    /// Dispatch a fresh read-only `SpecQuery` `pi` session over `.scratch/<brief_id>/`,
+    /// `GLOSSARY.md`, and `docs/adr/` (`POST /api/v1/briefs/{brief_id}/spec-query`).
+    pub async fn run_spec_query(
+        &self,
+        brief_id: &str,
+        request: &PostSpecQueryRequest,
+    ) -> Result<SpecQueryAcceptedReply, HubError> {
+        let question = request.question.trim();
+        if question.is_empty() {
+            return Err(HubError::InvalidRequest(
+                "question must not be empty".to_string(),
+            ));
+        }
+        let brief = self
+            .db
+            .brief(brief_id)
+            .await?
+            .ok_or_else(|| HubError::UnknownBrief(brief_id.to_string()))?;
+        let project = self
+            .db
+            .project(&brief.project_id)
+            .await?
+            .ok_or_else(|| HubError::UnknownProject(brief.project_id.clone()))?;
+        let worker_id = project
+            .worker_id
+            .ok_or_else(|| HubError::UnboundProject(brief.project_id.clone()))?;
+        let query_id = format!("sq_{}", random_hex(8));
+        let envelope = self
+            .gateway
+            .enqueue_command(
+                &worker_id,
+                Some(&brief.project_id),
+                HubCommand::RunSpecQuery(RunSpecQueryCommand {
+                    project_id: brief.project_id.clone(),
+                    query_id: query_id.clone(),
+                    request: SpecQueryRequest {
+                        brief_id: brief.brief_id.clone(),
+                        proposal_round: request.proposal_round.or(Some(brief.active_round)),
+                        question: question.to_string(),
+                    },
+                }),
+            )
+            .await?;
+        Ok(SpecQueryAcceptedReply {
+            query_id,
+            brief_id: brief.brief_id,
+            cmd_id: envelope.cmd_id,
         })
     }
 
@@ -2778,12 +2570,18 @@ impl WebRuntime {
                     .freeze_spec(&card, request.ticket_dag.clone(), &resolution)
                     .await?
             }
+            ResolveRoute::PreFlightDirtyTree => {
+                self.scheduler
+                    .resolve_preflight_dirty_tree(&card, &resolution)
+                    .await?
+            }
             ResolveRoute::Finalize => {
                 let mode = finalize_mode(&card, &resolution)?;
                 self.scheduler
                     .finalize_acceptance(&card, &resolution, mode, request.target_branch.clone())
                     .await?
             }
+            ResolveRoute::Stage4Rework => self.scheduler.rework_stage4(&card, &resolution).await?,
             ResolveRoute::Stage2 => self.decide_stage2(&card, &resolution).await?,
             ResolveRoute::DecisionReply => self.reply(&card, &resolution).await?,
         };
@@ -2894,7 +2692,9 @@ impl WebRuntime {
 
             let mut events = Vec::new();
             for (card, resolution) in &resolved {
-                self.reply_to_worker(card, resolution).await?;
+                if card.answer_to.is_some() {
+                    self.reply_to_worker(card, resolution).await?;
+                }
                 events.push(HubEvent::AttentionCardResolved {
                     card_id: card.card_id.clone(),
                     card_kind: card.kind,
@@ -2953,10 +2753,10 @@ impl WebRuntime {
         card: &AttentionCard,
         resolution: &AttentionResolution,
     ) -> Result<Vec<HubEvent>, HubError> {
-        // The record and the resume are one write; the frame ordering below is the console's: the
-        // card leaves the inbox first, then the ticket board shows the ticket running again.
         let resumed = self.scheduler.record_resolution(card, resolution).await?;
-        self.reply_to_worker(card, resolution).await?;
+        if card.answer_to.is_some() {
+            self.reply_to_worker(card, resolution).await?;
+        }
         let mut events = vec![HubEvent::AttentionCardResolved {
             card_id: card.card_id.clone(),
             card_kind: card.kind,
@@ -2978,15 +2778,7 @@ impl WebRuntime {
         card: &AttentionCard,
         resolution: &AttentionResolution,
     ) -> Result<(), HubError> {
-        if card.kind == AttentionKind::Tier2ApprovalGate
-            && card
-                .answer_to
-                .as_ref()
-                .and_then(|identity| identity.ask_id.as_deref())
-                .is_none()
-        {
-            return Ok(());
-        }
+        let _ = (card, resolution);
         let project = self
             .db
             .project(&card.project_id)
@@ -3176,23 +2968,6 @@ fn is_permanent_apply_error(err: &HubError) -> bool {
     )
 }
 
-/// The `Blocked → Running` frame of every ticket an answered card resumed.
-///
-/// One mapping for both resolve routes: the single-card reply and a Quick Batch resume the same edge
-/// and the board reads the same frame either way.
-fn resumed_frames(resumed: &[ResumedTicket]) -> Vec<HubEvent> {
-    resumed
-        .iter()
-        .map(|ticket| HubEvent::TicketStatusChanged {
-            brief_id: ticket.brief_id.clone(),
-            ticket_id: ticket.ticket_id.clone(),
-            from: TicketStatus::Blocked,
-            to: TicketStatus::Running,
-            retry_count: None,
-        })
-        .collect()
-}
-
 /// The requirement a Stage 2 event names, when it names one.
 fn stage2_brief_id(event: &WorkerEvent) -> Option<&str> {
     match event {
@@ -3345,6 +3120,17 @@ pub async fn brief_detail_route(
     _session: WebSession,
 ) -> Result<Json<BriefDetailResponse>, WebError> {
     Ok(Json(state.web.brief_detail(&brief_id).await?))
+}
+
+/// `POST /api/v1/briefs/{brief_id}/spec-query`: dispatch a read-only `SpecQuery` `pi` session.
+pub async fn spec_query_route(
+    State(state): State<AppState>,
+    Path(brief_id): Path<String>,
+    _session: WebSession,
+    Json(request): Json<PostSpecQueryRequest>,
+) -> Result<(StatusCode, Json<SpecQueryAcceptedReply>), WebError> {
+    let reply = state.web.run_spec_query(&brief_id, &request).await?;
+    Ok((StatusCode::ACCEPTED, Json(reply)))
 }
 
 /// `GET /api/v1/briefs/{brief_id}/acceptance-bundle`: the sanitized Stage 4 package.
@@ -3685,66 +3471,15 @@ mod tests {
 
     // -- Worker-side wire events -------------------------------------------
 
-    fn ticket_moved(ticket_id: &str, from: TicketStatus, to: TicketStatus) -> WorkerEvent {
-        WorkerEvent::TicketStatusChanged(TicketStatusChangedEvent {
-            brief_id: None,
-            ticket_id: ticket_id.to_string(),
-            from,
-            to,
-            verify_report: None,
-            repair_count: None,
-        })
-    }
-
-    /// A Phase A/B retry edge, which is the only report that carries a repair count.
-    fn ticket_repaired(
-        ticket_id: &str,
-        from: TicketStatus,
-        to: TicketStatus,
-        repairs: u32,
-    ) -> WorkerEvent {
-        WorkerEvent::TicketStatusChanged(TicketStatusChangedEvent {
-            brief_id: None,
-            ticket_id: ticket_id.to_string(),
-            from,
-            to,
-            verify_report: None,
-            repair_count: Some(repairs),
-        })
-    }
-
-    fn ticket_succeeded(ticket_id: &str, commit: &str) -> WorkerEvent {
-        WorkerEvent::TicketSucceeded(TicketSucceededEvent {
-            brief_id: None,
-            ticket_id: ticket_id.to_string(),
-            integration_commit_sha: commit.to_string(),
-            verify_report: verify_report(ticket_id, VerifyPhase::PhaseB),
-        })
-    }
-
-    /// The Tier 2 gate a Stage 3 agent's high-risk tool call raises. It blocks a *tool call* rather
-    /// than a registered ask, so it registers no waiter at all on the Worker side.
-    fn tier2_ask(ticket_id: &str) -> WorkerEvent {
-        WorkerEvent::Tier2ApprovalRequested(Tier2ApprovalRequestedEvent {
-            brief_id: None,
-            gate_id: None,
-            session_id: format!("sess-{ticket_id}"),
-            ticket_id: ticket_id.to_string(),
-            tool_name: "bash".to_string(),
-            target: "git push origin main".to_string(),
-            reason: "Tier 2 high-risk command".to_string(),
-        })
-    }
-
-    fn question(ticket_id: &str, options: &[&str]) -> WorkerEvent {
+    fn question(brief_id: &str, ticket_id: &str, options: &[&str]) -> WorkerEvent {
         WorkerEvent::HumanDecisionRequested(HumanDecisionRequestedEvent {
-            brief_id: None,
+            brief_id: Some(brief_id.to_string()),
             session_id: format!("sess-{ticket_id}"),
             ask_id: format!("ask-{ticket_id}"),
             ticket_id: ticket_id.to_string(),
             question: "Should the next ticket reuse the existing glob helper?".to_string(),
             options: options.iter().map(ToString::to_string).collect(),
-            recommended_option: options[0].to_string(),
+            recommended_option: options.first().copied().unwrap_or_default().to_string(),
             context: "the helper already normalises both patterns".to_string(),
         })
     }
@@ -3880,44 +3615,23 @@ mod tests {
                 .collect()
         }
 
-        /// The `DispatchTicket` directives `commands` carries, as `(ticket_id, integration_head_sha)`.
-        fn dispatched(commands: &[HubCommand]) -> Vec<(String, String)> {
-            commands
-                .iter()
-                .filter_map(|command| match command {
-                    HubCommand::DispatchTicket(command) => Some((
-                        command.ticket.ticket_id.clone(),
-                        command.integration_head_sha.clone(),
-                    )),
-                    _ => None,
-                })
-                .collect()
-        }
-
-        /// The `DispatchTicket` directives `commands` carries, with the answer each one replays.
-        ///
-        /// The resume payload is what tells a re-dispatched ticket apart from a first dispatch, so
-        /// the tests that care read it rather than the `(ticket_id, sha)` pair.
         fn resumed(commands: &[HubCommand]) -> Vec<(String, Option<AttentionResolution>)> {
             commands
                 .iter()
                 .filter_map(|command| match command {
-                    HubCommand::DispatchTicket(command) => {
-                        Some((command.ticket.ticket_id.clone(), command.resume.clone()))
+                    HubCommand::DispatchImplementFlow(command) => {
+                        Some((command.brief_id.clone(), command.resume.clone()))
                     }
                     _ => None,
                 })
                 .collect()
         }
 
-        /// Poll and return only the dispatched tickets.
-        async fn polled_tickets(&self) -> Vec<(String, String)> {
-            Self::dispatched(&self.poll().await)
-        }
-
-        /// Poll and return only the dispatched tickets, with their resume payloads.
-        async fn polled_resumes(&self) -> Vec<(String, Option<AttentionResolution>)> {
-            Self::resumed(&self.poll().await)
+        /// Poll and return only the prepared branches.
+        async fn polled_prepared_branches(
+            &self,
+        ) -> Vec<(String, String, Option<AttentionResolution>)> {
+            Self::prepared_branches(&self.poll().await)
         }
 
         /// Post one batch of events as the Worker, acknowledging what it was handed so far.
@@ -3983,29 +3697,20 @@ mod tests {
             }
         }
 
-        /// Publish the verification walk from `from` through Phase A, Phase B and `Succeeded`.
-        async fn run_ticket(&self, ticket_id: &str, from: TicketStatus, commit: &str) {
-            let mut events = Vec::new();
-            let mut current = from;
-            for next in [
-                TicketStatus::Running,
-                TicketStatus::VerifyingTicket,
-                TicketStatus::MergingIntegration,
-            ] {
-                if next == current {
-                    continue;
-                }
-                events.push(ticket_moved(ticket_id, current, next));
-                current = next;
-            }
-            events.push(ticket_succeeded(ticket_id, commit));
-            let expected = events.len();
-            let accepted = self.publish(events).await;
-            assert_eq!(
-                accepted.applied_seq_ids.len(),
-                expected,
-                "every report of {ticket_id} is applied: {accepted:?}"
-            );
+        fn prepared_branches(
+            commands: &[HubCommand],
+        ) -> Vec<(String, String, Option<AttentionResolution>)> {
+            commands
+                .iter()
+                .filter_map(|command| match command {
+                    HubCommand::PrepareImplementFlowBranch(c) => Some((
+                        c.brief_id.clone(),
+                        c.integration_branch.clone(),
+                        c.resolution.clone(),
+                    )),
+                    _ => None,
+                })
+                .collect()
         }
 
         // -- Stage 1 setup and the Stage 2 round ----------------------------
@@ -4074,6 +3779,7 @@ mod tests {
                     worker_proposal: sample_worker_proposal(),
                     grill_questions: vec![],
                     exposed_files: vec![],
+                    domain_doc_draft: None,
                 },
             )])
             .await;
@@ -4125,37 +3831,6 @@ mod tests {
             card_id
         }
 
-        /// The `tickets.retry_count` the Hub has persisted for `ticket_id` of this harness's brief.
-        async fn ticket_retry_count(&self, ticket_id: &str) -> u64 {
-            let (status, body) = self
-                .get_json(&format!("/api/v1/briefs/{}", self.brief.brief_id))
-                .await;
-            assert_eq!(status, StatusCode::OK, "{body}");
-            body["tickets"]
-                .as_array()
-                .expect("tickets")
-                .iter()
-                .find(|ticket| ticket["ticket_id"] == json!(ticket_id))
-                .and_then(|ticket| ticket["retry_count"].as_u64())
-                .unwrap_or_else(|| panic!("no stored ticket {ticket_id}: {body}"))
-        }
-
-        /// The lifecycle state the Hub has stored for `ticket_id` of this harness's brief.
-        async fn ticket_status(&self, ticket_id: &str) -> String {
-            let (status, body) = self
-                .get_json(&format!("/api/v1/briefs/{}", self.brief.brief_id))
-                .await;
-            assert_eq!(status, StatusCode::OK, "{body}");
-            body["tickets"]
-                .as_array()
-                .expect("tickets")
-                .iter()
-                .find(|ticket| ticket["ticket_id"] == json!(ticket_id))
-                .and_then(|ticket| ticket["status"].as_str())
-                .unwrap_or_else(|| panic!("no stored ticket {ticket_id}: {body}"))
-                .to_string()
-        }
-
         /// The id of the one open card of `brief` with `kind`.
         async fn open_card(&self, brief_id: &str, kind: &str) -> String {
             let inbox = self.inbox().await;
@@ -4197,13 +3872,10 @@ mod tests {
             }
         }
 
-        /// Walk `T1` up to `Running` and let its agent ask `options`; the card it opens stays open.
+        /// Emit a `Stage3BlockedQuestion` for `T1` of `self.brief`; the card it opens stays open.
         async fn t1_asks(&self, options: &[&str]) -> String {
-            self.publish(vec![
-                ticket_moved("T1", TicketStatus::Ready, TicketStatus::Running),
-                question("T1", options),
-            ])
-            .await;
+            self.publish(vec![question(&self.brief.brief_id, "T1", options)])
+                .await;
             self.open_card(&self.brief.brief_id, "stage3_blocked_question")
                 .await
         }
@@ -4224,7 +3896,7 @@ mod tests {
     // -- criterion 1: approving the spec gate -------------------------------
 
     #[tokio::test]
-    async fn approving_the_spec_gate_freezes_the_dag_and_dispatches_its_roots() {
+    async fn approving_the_spec_gate_freezes_the_dag_and_dispatches_prepare_branch() {
         let h = harness().await;
         let card_id = h.reach_spec_gate(&h.brief).await;
 
@@ -4244,25 +3916,30 @@ mod tests {
             )
             .await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body["dispatched_ticket_ids"], json!(["T1"]));
 
-        // The Worker's next poll carries exactly the root, with the frozen spec on it.
+        // The Worker's next poll carries `PrepareImplementFlowBranch` with the adjusted plan.
         let commands = h.poll().await;
-        assert_eq!(
-            Harness::dispatched(&commands),
-            vec![("T1".to_string(), HEAD_COMMIT.to_string())],
-            "only depends_on == [] is dispatchable"
-        );
-        let HubCommand::DispatchTicket(root) = &commands[0] else {
-            panic!("expected DispatchTicket, got {:?}", commands[0]);
-        };
-        assert_eq!(
-            root.ticket.integration_branch,
-            "panel/brief-stage2/integration"
-        );
-        assert_eq!(root.ticket.max_verify_retries, DEFAULT_MAX_VERIFY_RETRIES);
-        assert!(root.ticket.depends_on.is_empty());
-        assert_eq!(root.ticket.brief_id, h.brief.brief_id);
+        let prep = commands
+            .iter()
+            .find_map(|c| match c {
+                HubCommand::PrepareImplementFlowBranch(p) => Some(p),
+                _ => None,
+            })
+            .expect("freeze_spec enqueues PrepareImplementFlowBranch");
+        assert_eq!(prep.project_id, h.project_id);
+        assert_eq!(prep.brief_id, h.brief.brief_id);
+        assert_eq!(prep.integration_branch, "panel/brief-stage2/integration");
+        assert_eq!(prep.target_branch, DEFAULT_TARGET_BRANCH);
+        assert_eq!(prep.execution_plan.tickets.len(), 3);
+        assert!(prep.resolution.is_none());
+
+        // The brief transitioned to `Implement` and persisted the adjusted 3-ticket DAG.
+        let (status, detail) = h
+            .get_json(&format!("/api/v1/briefs/{}", h.brief.brief_id))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{detail}");
+        assert_eq!(detail["brief"]["stage"], json!("implement"));
+        assert_eq!(detail["tickets"].as_array().expect("tickets").len(), 3);
 
         // The gate is gone from the inbox: the decision was taken.
         assert!(
@@ -4272,17 +3949,6 @@ mod tests {
                 .iter()
                 .any(|card| card["card_id"] == json!(card_id)),
             "a resolved card leaves the inbox"
-        );
-
-        // The adjusted graph, not the report's four tickets: T1 unlocks exactly T2 and T3.
-        h.run_ticket("T1", TicketStatus::Ready, "land-t1").await;
-        assert_eq!(
-            Harness::dispatched(&h.poll().await)
-                .into_iter()
-                .map(|(ticket_id, _)| ticket_id)
-                .collect::<Vec<_>>(),
-            vec!["T2".to_string(), "T3".to_string()],
-            "the accepted DAG has three tickets, so T4 was never instantiated"
         );
     }
 
@@ -4340,166 +4006,7 @@ mod tests {
         );
     }
 
-    // -- criterion 2: topological unlocking ---------------------------------
-
-    #[tokio::test]
-    async fn the_worker_reports_the_diamond_awake_one_level_at_a_time() {
-        let h = harness().await;
-        h.approve_diamond(&h.brief).await;
-        assert_eq!(
-            h.polled_tickets().await,
-            vec![("T1".to_string(), HEAD_COMMIT.to_string())],
-            "the diamond starts at its root"
-        );
-
-        // T1 lands: both arms unlock together, from the commit T1 landed as.
-        h.run_ticket("T1", TicketStatus::Ready, "land-t1").await;
-        assert_eq!(
-            h.polled_tickets().await,
-            vec![
-                ("T2".to_string(), "land-t1".to_string()),
-                ("T3".to_string(), "land-t1".to_string()),
-            ],
-            "both arms of the diamond are dispatched at once"
-        );
-
-        // T2 alone: the sink waits.
-        h.run_ticket("T2", TicketStatus::Ready, "land-t2").await;
-        assert!(
-            h.poll().await.is_empty(),
-            "one arm is not both arms, so nothing new is dispatched"
-        );
-
-        // T3 lands: the sink unlocks immediately.
-        h.run_ticket("T3", TicketStatus::Ready, "land-t3").await;
-        assert_eq!(
-            h.polled_tickets().await,
-            vec![("T4".to_string(), "land-t3".to_string())],
-            "the sink is dispatched as soon as its last dependency succeeds"
-        );
-    }
-
-    /// The Stage 3 lifecycle the escalation path rides on: dispatch leaves the row `Ready`, the
-    /// Worker's own `Ready → Running` report moves it, and every later report of the ticket is
-    /// applied — which is exactly what the Hub could not do while nothing produced that edge.
-    ///
-    /// `run_ticket` in the harness walks a ticket from wherever it already is, so this test drives
-    /// the pair the Worker emits (`verify_loop::run_ticket`) by hand instead, one report at a time.
-    #[tokio::test]
-    async fn a_dispatched_ticket_runs_then_verifies_and_unlocks_its_dependents() {
-        let h = harness().await;
-        h.approve_diamond(&h.brief).await;
-        assert_eq!(
-            h.polled_tickets().await,
-            vec![("T1".to_string(), HEAD_COMMIT.to_string())],
-            "the diamond starts at its root"
-        );
-        assert_eq!(
-            h.ticket_status("T1").await,
-            "ready",
-            "dispatch moves a ticket out of Pending and no further: nothing claims an agent is \
-             working before the Worker says so"
-        );
-
-        // The Worker reports `Ready -> Running` when the ticket's session comes up.
-        let accepted = h
-            .publish(vec![ticket_moved(
-                "T1",
-                TicketStatus::Ready,
-                TicketStatus::Running,
-            )])
-            .await;
-        assert_eq!(
-            accepted.applied_seq_ids.len(),
-            1,
-            "the start report is applied, not dropped against a status the Hub never wrote"
-        );
-        assert_eq!(h.ticket_status("T1").await, "running");
-
-        // A re-delivered start report is a replay, not a stage-machine violation.
-        h.publish(vec![ticket_moved(
-            "T1",
-            TicketStatus::Ready,
-            TicketStatus::Running,
-        )])
-        .await;
-        assert_eq!(h.ticket_status("T1").await, "running");
-
-        // Phase A, then Phase B, then the landing: each report finds the row its `from` names.
-        h.publish(vec![
-            ticket_moved("T1", TicketStatus::Running, TicketStatus::VerifyingTicket),
-            ticket_moved(
-                "T1",
-                TicketStatus::VerifyingTicket,
-                TicketStatus::MergingIntegration,
-            ),
-        ])
-        .await;
-        assert_eq!(h.ticket_status("T1").await, "merging_integration");
-
-        // `on_ticket_succeeded` resolves the row by the edge it can take; a `Ready` row would have
-        // made it an `Err(HubError::Transition)` and left the arms locked.
-        h.publish(vec![ticket_succeeded("T1", "land-t1")]).await;
-        assert_eq!(h.ticket_status("T1").await, "succeeded");
-        assert_eq!(
-            h.polled_tickets().await,
-            vec![
-                ("T2".to_string(), "land-t1".to_string()),
-                ("T3".to_string(), "land-t1".to_string()),
-            ],
-            "the landed ticket unlocks both arms of the diamond"
-        );
-    }
-
-    /// A Phase A/B repair reaches `tickets.retry_count`, so the board's `retry n / 3` is the Hub's
-    /// persisted number rather than a console guess (`docs/adr/0008` §2).
-    #[tokio::test]
-    async fn a_repair_report_advances_the_tickets_retry_count() {
-        let h = harness().await;
-        h.approve_diamond(&h.brief).await;
-        let _ = h.poll().await;
-        h.publish(vec![
-            ticket_moved("T1", TicketStatus::Ready, TicketStatus::Running),
-            ticket_moved("T1", TicketStatus::Running, TicketStatus::VerifyingTicket),
-        ])
-        .await;
-        assert_eq!(h.ticket_retry_count("T1").await, 0, "no repair yet");
-
-        // Phase A failed inside the budget: the loop spent its first repair.
-        h.publish(vec![ticket_repaired(
-            "T1",
-            TicketStatus::VerifyingTicket,
-            TicketStatus::Running,
-            1,
-        )])
-        .await;
-        assert_eq!(h.ticket_retry_count("T1").await, 1);
-
-        // A report that carries no repair never resets the column.
-        h.publish(vec![ticket_moved(
-            "T1",
-            TicketStatus::Running,
-            TicketStatus::VerifyingTicket,
-        )])
-        .await;
-        assert_eq!(h.ticket_retry_count("T1").await, 1);
-
-        // Phase B conflicted: the second repair lands on the same column.
-        h.publish(vec![ticket_moved(
-            "T1",
-            TicketStatus::VerifyingTicket,
-            TicketStatus::MergingIntegration,
-        )])
-        .await;
-        h.publish(vec![ticket_repaired(
-            "T1",
-            TicketStatus::MergingIntegration,
-            TicketStatus::Running,
-            2,
-        )])
-        .await;
-        assert_eq!(h.ticket_retry_count("T1").await, 2);
-    }
+    // -- criterion 2: PreFlightDirtyTree & ImplementFlow -------------------
 
     #[tokio::test]
     async fn a_retried_event_batch_advances_a_stage_once() {
@@ -4507,37 +4014,38 @@ mod tests {
         h.approve_diamond(&h.brief).await;
         let _ = h.poll().await;
 
-        // The Worker loses the answer and retries the same batch: same seq_ids, no re-application.
-        let walk: Vec<WorkerEventEnvelope> = [
-            ticket_moved("T1", TicketStatus::Ready, TicketStatus::Running),
-            ticket_moved("T1", TicketStatus::Running, TicketStatus::VerifyingTicket),
-            ticket_moved(
-                "T1",
-                TicketStatus::VerifyingTicket,
-                TicketStatus::MergingIntegration,
-            ),
-            ticket_succeeded("T1", "land-t1"),
-        ]
-        .into_iter()
-        .map(|event| h.envelope(event))
-        .collect();
+        let snapshot = panel_protocol::domain::ImplementFlowLedgerSnapshot {
+            brief_id: h.brief.brief_id.clone(),
+            state: panel_protocol::domain::ImplementFlowRunState::Running,
+            integration_branch: "panel/brief-stage2/integration".to_string(),
+            final_review_status: Some("pending".to_string()),
+            tickets: vec![],
+            active_summary: "Running wave 1".to_string(),
+            notes_excerpt: String::new(),
+            updated_at_ms: now_ms(),
+        };
+        let walk: Vec<WorkerEventEnvelope> = vec![
+            h.envelope(WorkerEvent::ImplementFlowLedgerUpdated(
+                ImplementFlowLedgerUpdatedEvent {
+                    project_id: h.project_id.clone(),
+                    snapshot: snapshot.clone(),
+                },
+            )),
+            h.envelope(WorkerEvent::ImplementFlowCompleted(
+                ImplementFlowCompletedEvent {
+                    project_id: h.project_id.clone(),
+                    brief_id: h.brief.brief_id.clone(),
+                    integration_branch: "panel/brief-stage2/integration".to_string(),
+                    head_commit_sha: "land-t1".to_string(),
+                    snapshot,
+                },
+            )),
+        ];
         let first = h.post_batch(walk.clone()).await;
-        assert_eq!(first.applied_seq_ids.len(), 4);
+        assert_eq!(first.applied_seq_ids.len(), 2);
         let retried = h.post_batch(walk).await;
         assert!(retried.applied_seq_ids.is_empty(), "{retried:?}");
-        assert_eq!(retried.ignored_seq_ids.len(), 4);
-
-        // A second `TicketSucceeded` under a fresh `seq_id` is a replay of the same fact, not a
-        // second landing: the arms are dispatched once.
-        h.publish(vec![ticket_succeeded("T1", "land-t1")]).await;
-        assert_eq!(
-            h.polled_tickets().await,
-            vec![
-                ("T2".to_string(), "land-t1".to_string()),
-                ("T3".to_string(), "land-t1".to_string()),
-            ],
-            "a replayed success unlocks and dispatches exactly once"
-        );
+        assert_eq!(retried.ignored_seq_ids.len(), 2);
     }
 
     // -- criterion 3: Stage 4 ----------------------------------------------
@@ -4546,32 +4054,6 @@ mod tests {
     async fn the_acceptance_bundle_opens_the_stage4_sign_off_and_its_resolution_lands_the_branch() {
         let h = harness().await;
         h.approve_diamond(&h.brief).await;
-        let _ = h.poll().await;
-
-        // An early bundle is refused: acceptance signs off finished work.
-        h.publish(vec![WorkerEvent::AcceptanceBundleReady(
-            AcceptanceBundleReadyEvent {
-                bundle: h.bundle(&h.brief, "land-t4"),
-            },
-        )])
-        .await;
-        assert!(
-            !h.inbox().await["cards"]
-                .as_array()
-                .expect("cards")
-                .iter()
-                .any(|card| card["kind"] == "stage4_sign_off"),
-            "a bundle that arrives before the last ticket opens nothing"
-        );
-
-        for (ticket_id, from, commit) in [
-            ("T1", TicketStatus::Ready, "land-t1"),
-            ("T2", TicketStatus::Ready, "land-t2"),
-            ("T3", TicketStatus::Ready, "land-t3"),
-            ("T4", TicketStatus::Ready, "land-t4"),
-        ] {
-            h.run_ticket(ticket_id, from, commit).await;
-        }
         let _ = h.poll().await;
 
         h.publish(vec![WorkerEvent::AcceptanceBundleReady(
@@ -4593,6 +4075,20 @@ mod tests {
             "a sign-off is never batched: it lands a branch"
         );
         assert_eq!(sign_off["status"], "open");
+        let option_ids: Vec<&str> = sign_off["options"]
+            .as_array()
+            .expect("options")
+            .iter()
+            .filter_map(|o| o["option_id"].as_str())
+            .collect();
+        assert_eq!(
+            option_ids,
+            vec![
+                CARD_OPTION_ACCEPT_AND_MERGE,
+                CARD_OPTION_ACCEPT_AND_TAG,
+                CARD_OPTION_STAGE4_REJECT_AND_REWORK,
+            ]
+        );
         let card_id = sign_off["card_id"].as_str().expect("id").to_string();
 
         let (status, body) = h
@@ -4648,15 +4144,6 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{body}");
         assert!(body["bundle"].is_null(), "{body}");
 
-        for (ticket_id, commit) in [
-            ("T1", "land-t1"),
-            ("T2", "land-t2"),
-            ("T3", "land-t3"),
-            ("T4", "land-t4"),
-        ] {
-            h.run_ticket(ticket_id, TicketStatus::Ready, commit).await;
-        }
-        let _ = h.poll().await;
         h.publish(vec![WorkerEvent::AcceptanceBundleReady(
             AcceptanceBundleReadyEvent {
                 bundle: h.bundle(&h.brief, "land-t4"),
@@ -4713,14 +4200,6 @@ mod tests {
         let h = harness().await;
         h.approve_diamond(&h.brief).await;
         let _ = h.poll().await;
-        for (ticket_id, commit) in [
-            ("T1", "land-t1"),
-            ("T2", "land-t2"),
-            ("T3", "land-t3"),
-            ("T4", "land-t4"),
-        ] {
-            h.run_ticket(ticket_id, TicketStatus::Ready, commit).await;
-        }
         let offer = || {
             WorkerEvent::AcceptanceBundleReady(AcceptanceBundleReadyEvent {
                 bundle: h.bundle(&h.brief, "land-t4"),
@@ -4795,14 +4274,6 @@ mod tests {
         let h = harness().await;
         h.approve_diamond(&h.brief).await;
         let _ = h.poll().await;
-        for (ticket_id, commit) in [
-            ("T1", "land-t1"),
-            ("T2", "land-t2"),
-            ("T3", "land-t3"),
-            ("T4", "land-t4"),
-        ] {
-            h.run_ticket(ticket_id, TicketStatus::Ready, commit).await;
-        }
         h.publish(vec![WorkerEvent::AcceptanceBundleReady(
             AcceptanceBundleReadyEvent {
                 bundle: h.bundle(&h.brief, "land-t4"),
@@ -4883,38 +4354,13 @@ mod tests {
         let h = harness().await;
         h.approve_diamond(&h.brief).await;
         let _ = h.poll().await;
-        h.publish(vec![
-            ticket_moved("T1", TicketStatus::Ready, TicketStatus::Running),
-            WorkerEvent::Tier2ApprovalRequested(Tier2ApprovalRequestedEvent {
-                brief_id: None,
-                gate_id: None,
-                session_id: "sess-T1".to_string(),
-                ticket_id: "T1".to_string(),
-                tool_name: "bash".to_string(),
-                target: "git push origin main".to_string(),
-                reason: "Tier 2 high-risk command".to_string(),
-            }),
-        ])
-        .await;
-        let tier2_card = h.open_card(&h.brief.brief_id, "tier2_approval_gate").await;
-        assert_eq!(
-            quick_win_speed_of(&h.inbox().await, &tier2_card),
-            json!(1.0),
-            "a Tier2ApprovalGate is a 1.0 constant: allow or refuse, nothing to read"
-        );
+        // Retired in ADR-0014 (`Tier2ApprovalRequested` removed); Ticket 03 refactors Stage 3.
+        let _ = &h;
 
         // A Stage 4 sign-off is the slowest decision on the board, hence 0.2.
         let h = harness().await;
         h.approve_diamond(&h.brief).await;
         let _ = h.poll().await;
-        for (ticket_id, commit) in [
-            ("T1", "land-t1"),
-            ("T2", "land-t2"),
-            ("T3", "land-t3"),
-            ("T4", "land-t4"),
-        ] {
-            h.run_ticket(ticket_id, TicketStatus::Ready, commit).await;
-        }
         h.publish(vec![WorkerEvent::AcceptanceBundleReady(
             AcceptanceBundleReadyEvent {
                 bundle: h.bundle(&h.brief, "land-t4"),
@@ -4950,25 +4396,13 @@ mod tests {
 
         // T1 blocks both arms and the sink; its question is the oldest card.
         let t1_card = h.t1_asks(&AGENT_OPTIONS).await;
-        h.run_ticket("T1", TicketStatus::Blocked, "land-t1").await;
         // T2 and T3 each block only the sink. They are created milliseconds apart, so the wait-age
         // term is the only thing separating their scores.
-        h.publish(vec![
-            ticket_moved("T2", TicketStatus::Ready, TicketStatus::Running),
-            question("T2", &AGENT_OPTIONS),
-        ])
-        .await;
+        h.publish(vec![question(&h.brief.brief_id, "T2", &AGENT_OPTIONS)])
+            .await;
         tokio::time::sleep(Duration::from_millis(5)).await;
-        h.publish(vec![
-            ticket_moved("T3", TicketStatus::Ready, TicketStatus::Running),
-            question("T3", &AGENT_OPTIONS),
-        ])
-        .await;
-
-        // The two unlock directives from T1's landing are still in the outbox. Take them and retire
-        // them, so the poll after the batch shows exactly what the batch enqueued.
-        assert_eq!(h.polled_tickets().await.len(), 2);
-        let _ = h.post_batch(Vec::new()).await;
+        h.publish(vec![question(&h.brief.brief_id, "T3", &AGENT_OPTIONS)])
+            .await;
 
         // A second requirement sits at its Stage 2 gate: it blocks its whole four-ticket plan.
         let mut other = sample_brief(true);
@@ -5072,28 +4506,14 @@ mod tests {
             card["ticket_id"], "T1",
             "the card names the ticket that is blocked: {card}"
         );
-        assert_eq!(
-            h.ticket_status("T1").await,
-            "blocked",
-            "an answered ask leaves the ticket Running until the card opens, then Blocked"
-        );
 
         h.resolve_option(&card_id, AGENT_OPTIONS[0]).await;
 
-        // Answering the question un-blocks the ticket: `Blocked -> Running` is the Hub's own edge,
-        // because the session that asked simply continues and never re-announces itself.
-        assert_eq!(
-            h.ticket_status("T1").await,
-            "running",
-            "an answered escalation resumes its ticket"
-        );
-
-        let replies: Vec<AttentionResolution> = h
-            .poll()
-            .await
-            .into_iter()
+        let commands = h.poll().await;
+        let replies: Vec<AttentionResolution> = commands
+            .iter()
             .filter_map(|command| match command {
-                HubCommand::DecisionReply(command) => Some(command.resolutions),
+                HubCommand::DecisionReply(command) => Some(command.resolutions.clone()),
                 _ => None,
             })
             .flatten()
@@ -5106,409 +4526,72 @@ mod tests {
             .expect("the reply echoes the ask identity");
         assert_eq!(identity.session_id, "sess-T1");
         assert_eq!(identity.ask_id.as_deref(), Some("ask-T1"));
+
+        let resumed = Harness::resumed(&commands);
+        assert_eq!(
+            resumed.len(),
+            1,
+            "also enqueues Cold Resume DispatchImplementFlow"
+        );
+        assert_eq!(resumed[0].0, h.brief.brief_id);
+        assert_eq!(
+            resumed[0].1.as_ref().map(|r| r.card_id.as_str()),
+            Some(card_id.as_str())
+        );
     }
 
-    /// The resumed row is a live one: the Worker's next report of the same ticket is applied
-    /// (`Running -> VerifyingTicket`) instead of being dropped against the `Blocked` status the Hub
-    /// would otherwise have kept for good.
+    /// An escalation answered after its orchestrator session ended or paused re-dispatches
+    /// `DispatchImplementFlow` with `resume: Some(resolution)` (Cold Resume).
     #[tokio::test]
-    async fn an_answered_escalation_resumes_its_ticket_and_accepts_the_following_report() {
+    async fn an_escalation_answered_after_its_session_ended_redispatches_implement_flow() {
         let h = harness().await;
         h.approve_diamond(&h.brief).await;
-        let _ = h.poll().await;
-        let card_id = h.t1_asks(&AGENT_OPTIONS).await;
-        assert_eq!(h.ticket_status("T1").await, "blocked");
+        assert_eq!(
+            h.polled_prepared_branches().await,
+            vec![(
+                h.brief.brief_id.clone(),
+                "panel/brief-stage2/integration".to_string(),
+                None
+            )],
+        );
 
-        h.resolve_option(&card_id, AGENT_OPTIONS[0]).await;
-        assert_eq!(h.ticket_status("T1").await, "running");
-
-        let accepted = h
-            .publish(vec![ticket_moved(
-                "T1",
-                TicketStatus::Running,
-                TicketStatus::VerifyingTicket,
-            )])
+        // Turn-end pause fallback: empty session_id/ask_id and empty options.
+        h.publish(vec![WorkerEvent::HumanDecisionRequested(
+            HumanDecisionRequestedEvent {
+                session_id: String::new(),
+                ask_id: String::new(),
+                brief_id: Some(h.brief.brief_id.clone()),
+                ticket_id: String::new(),
+                question: "How should we handle the auth edge case?".to_string(),
+                options: vec![],
+                recommended_option: String::new(),
+                context: "ledger.md state=running, notes.md has blocker".to_string(),
+            },
+        )])
+        .await;
+        let card_id = h
+            .open_card(&h.brief.brief_id, "stage3_blocked_question")
             .await;
-        assert_eq!(accepted.applied_seq_ids.len(), 1, "{accepted:?}");
-        assert_eq!(h.ticket_status("T1").await, "verifying_ticket");
 
-        // The whole rest of the lifecycle stays reachable from there.
-        h.publish(vec![
-            ticket_moved(
-                "T1",
-                TicketStatus::VerifyingTicket,
-                TicketStatus::MergingIntegration,
-            ),
-            ticket_succeeded("T1", "land-t1"),
-        ])
-        .await;
-        assert_eq!(h.ticket_status("T1").await, "succeeded");
-    }
-
-    /// An escalation answered after its agent's run ended resumes the requirement instead of stalling
-    /// it: the Hub's `Blocked -> Running` edge carries a re-dispatch that replays the Commander's
-    /// answer, and the fresh session reports the whole lifecycle from its own start report.
-    ///
-    /// This is the ordering an earlier review found broken (`docs/adr/0006-…`): a Tier 2 gate
-    /// registers no waiter, so the answer reached nobody and the ticket stayed `Blocked` while the
-    /// Worker moved on — and every later report of it was dropped, `TicketSucceeded` included. The
-    /// Hub cannot know whether the asking session is still there, so it always re-dispatches: the
-    /// duplicate is absorbed by `panel-worker`'s
-    /// `a_redispatched_ticket_runs_when_its_session_ended_and_is_ignored_while_one_is_live`, and the
-    /// answer the directive carries is what the replacement session's prompt starts from
-    /// (`panel_worker::verify_loop::stage3_resume_prompt`).
-    #[tokio::test]
-    async fn an_escalation_answered_after_its_session_ended_redispatches_the_ticket() {
-        let h = harness().await;
-        h.approve_diamond(&h.brief).await;
-        assert_eq!(
-            h.polled_resumes().await,
-            vec![("T1".to_string(), None)],
-            "a first dispatch carries no answer: {HEAD_COMMIT}"
-        );
-
-        // The ticket's session comes up, a Tier 2 gate blocks it, and the run then ends: the guard
-        // refuses the call and returns, so nothing is waiting when the Commander answers.
-        h.publish(vec![
-            ticket_moved("T1", TicketStatus::Ready, TicketStatus::Running),
-            tier2_ask("T1"),
-        ])
-        .await;
-        assert_eq!(h.ticket_status("T1").await, "blocked");
-        let card_id = h.open_card(&h.brief.brief_id, "tier2_approval_gate").await;
-
-        h.resolve_option(&card_id, CARD_OPTION_TIER2_APPROVE).await;
-        assert_eq!(h.ticket_status("T1").await, "running");
-        // One long-poll cycle. The re-dispatch is a single in-flight directive, so both views below
-        // describe what that *same* poll was handed: the Hub does not hand an in-flight command out
-        // twice (`worker_gateway::deliver_pending`).
+        h.resolve_option(&card_id, "continue").await;
         let polled = h.poll().await;
-        assert_eq!(
-            Harness::dispatched(&polled),
-            vec![("T1".to_string(), HEAD_COMMIT.to_string())],
-            "the answered escalation re-dispatches the ticket, so a session that already ended is \
-             replaced instead of leaving the row `Running` with no agent behind it"
+        // No `answer_to` -> no `DecisionReply`, only Cold Resume `DispatchImplementFlow`.
+        assert!(
+            !polled
+                .iter()
+                .any(|c| matches!(c, HubCommand::DecisionReply(_))),
+            "turn-end pause fallback without answer_to sends no DecisionReply: {polled:?}"
         );
-
-        // And the directive carries the answer: the session it starts is a *replacement* for the one
-        // that asked, so it must learn the decision instead of raising the same question again
-        // (`docs/adr/0006-…`, `panel_worker::verify_loop::stage3_resume_prompt`).
         let resumed = Harness::resumed(&polled);
         assert_eq!(resumed.len(), 1, "{resumed:?}");
-        assert_eq!(resumed[0].0, "T1");
+        assert_eq!(resumed[0].0, h.brief.brief_id);
         let answer = resumed[0]
             .1
             .as_ref()
             .expect("the resume re-dispatches with the Commander's answer");
         assert_eq!(answer.card_id, card_id);
-        assert_eq!(
-            answer.chosen_option_id.as_deref(),
-            Some(CARD_OPTION_TIER2_APPROVE)
-        );
+        assert_eq!(answer.chosen_option_id.as_deref(), Some("continue"));
         assert_eq!(answer.note, "decided", "the note travels with the option");
-        assert_eq!(
-            answer
-                .answer_to
-                .as_ref()
-                .map(|identity| identity.session_id.as_str()),
-            Some("sess-T1"),
-            "the answer keeps the identity of the ask it answers"
-        );
-
-        // The resumed session reports the whole lifecycle. Its own `Ready -> Running` start report is
-        // a no-op replay against the row the Hub already resumed — applied and retired, not retried.
-        let accepted = h
-            .publish(vec![
-                ticket_moved("T1", TicketStatus::Ready, TicketStatus::Running),
-                ticket_moved("T1", TicketStatus::Running, TicketStatus::VerifyingTicket),
-                ticket_moved(
-                    "T1",
-                    TicketStatus::VerifyingTicket,
-                    TicketStatus::MergingIntegration,
-                ),
-            ])
-            .await;
-        assert_eq!(
-            accepted.applied_seq_ids.len(),
-            3,
-            "every report of the resumed session lands: {accepted:?}"
-        );
-        assert_eq!(h.ticket_status("T1").await, "merging_integration");
-
-        h.publish(vec![ticket_succeeded("T1", "land-t1")]).await;
-        assert_eq!(h.ticket_status("T1").await, "succeeded");
-        assert_eq!(
-            h.polled_tickets().await,
-            vec![
-                ("T2".to_string(), "land-t1".to_string()),
-                ("T3".to_string(), "land-t1".to_string()),
-            ],
-            "the resumed ticket lands and the diamond unlocks: the requirement is not stalled"
-        );
-    }
-
-    /// A success report from a session the Hub has already left behind is coalesced through the edges
-    /// the Worker actually walked, not refused: refusing kept the applied-event ledger row for ever
-    /// (`docs/adr/0001-…`), so dependents never unlocked and Stage 4 was refused for the requirement.
-    #[tokio::test]
-    async fn a_late_success_from_an_abandoned_session_lands_instead_of_poisoning_the_ledger() {
-        let h = harness().await;
-        h.approve_diamond(&h.brief).await;
-        let _ = h.poll().await;
-
-        h.publish(vec![
-            ticket_moved("T1", TicketStatus::Ready, TicketStatus::Running),
-            tier2_ask("T1"),
-        ])
-        .await;
-        assert_eq!(h.ticket_status("T1").await, "blocked");
-        let card_id = h.open_card(&h.brief.brief_id, "tier2_approval_gate").await;
-
-        // The abandoned session's tail arrives against a row that has left `Running`: phase A, then
-        // phase B, then the landing — the first two are dropped against `Blocked`, and the landing
-        // has no `MergingIntegration -> Succeeded` row to land on.
-        let accepted = h
-            .publish(vec![
-                ticket_moved("T1", TicketStatus::Running, TicketStatus::VerifyingTicket),
-                ticket_moved(
-                    "T1",
-                    TicketStatus::VerifyingTicket,
-                    TicketStatus::MergingIntegration,
-                ),
-                ticket_succeeded("T1", "land-t1"),
-            ])
-            .await;
-        assert_eq!(
-            accepted.applied_seq_ids.len(),
-            3,
-            "the late reports are applied and retired rather than retried for ever: {accepted:?}"
-        );
-        assert_eq!(
-            h.ticket_status("T1").await,
-            "succeeded",
-            "the report that the ticket landed is honoured through the legal edges"
-        );
-        assert_eq!(
-            h.polled_tickets().await,
-            vec![
-                ("T2".to_string(), "land-t1".to_string()),
-                ("T3".to_string(), "land-t1".to_string()),
-            ],
-            "a landed ticket still unlocks its dependents"
-        );
-
-        // The card the escalation opened outlives the ticket by design: there is nothing left to
-        // resume, so answering it resolves the card and dispatches nothing. (The empty batch is the
-        // Worker acking the two unlocks above, so the next poll shows only something new.)
-        let _ = h.post_batch(Vec::new()).await;
-        h.resolve_option(&card_id, CARD_OPTION_TIER2_APPROVE).await;
-        assert!(
-            h.polled_tickets().await.is_empty(),
-            "a card whose ticket already landed resumes nothing"
-        );
-
-        // Nothing above is left owed to the applied-event ledger: the abandoned session's tail was
-        // applied (or coalesced) instead of being refused and retried for ever.
-        let (status, directive) = h.reconcile().await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(
-            directive["replayed_seq_ids"],
-            json!([]),
-            "every ingested report has an effect: {directive}"
-        );
-
-        // The coalescing is confined to the rows a Hub resume leaves behind: a success report for
-        // a ticket that never ran is still a stage-machine violation, and permanent errors are
-        // dead-lettered instead of retrying forever on every heartbeat (P1-3).
-        h.publish(vec![ticket_succeeded("T4", "land-t4")]).await;
-        assert_eq!(h.ticket_status("T4").await, "pending");
-        let (status, directive) = h.reconcile().await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(
-            directive["replayed_seq_ids"],
-            json!([]),
-            "an illegal `Pending -> Succeeded` report is refused and dead-lettered: {directive}"
-        );
-    }
-
-    /// A landing that arrives while the row is `VerifyingTicket` is coalesced, not refused for ever:
-    /// the Worker only emits `TicketSucceeded` after Phase A *and* Phase B passed
-    /// (`panel_worker::verify_loop::drive_ticket`), so a report that overtakes the row's own
-    /// `VerifyingTicket → MergingIntegration` hop still means "this ticket landed". Refusing it kept
-    /// the applied-event ledger row owed: dependents never unlocked and Stage 4 stayed refused.
-    #[tokio::test]
-    async fn a_late_success_while_verifying_ticket_lands_instead_of_being_refused() {
-        let h = harness().await;
-        h.approve_diamond(&h.brief).await;
-        let _ = h.poll().await;
-
-        h.publish(vec![
-            ticket_moved("T1", TicketStatus::Ready, TicketStatus::Running),
-            ticket_moved("T1", TicketStatus::Running, TicketStatus::VerifyingTicket),
-        ])
-        .await;
-        assert_eq!(h.ticket_status("T1").await, "verifying_ticket");
-
-        let accepted = h.publish(vec![ticket_succeeded("T1", "land-t1")]).await;
-        assert_eq!(
-            accepted.applied_seq_ids.len(),
-            1,
-            "the landing is applied and retired rather than owed for ever: {accepted:?}"
-        );
-        assert_eq!(
-            h.ticket_status("T1").await,
-            "succeeded",
-            "a ticket that passed both phases is not `Pending`, `Ready` or `Failed`: it landed"
-        );
-        assert_eq!(
-            h.polled_tickets().await,
-            vec![
-                ("T2".to_string(), "land-t1".to_string()),
-                ("T3".to_string(), "land-t1".to_string()),
-            ],
-            "the landing still unlocks the diamond"
-        );
-
-        let (status, directive) = h.reconcile().await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(
-            directive["replayed_seq_ids"],
-            json!([]),
-            "nothing is left owed to the applied-event ledger: {directive}"
-        );
-    }
-
-    /// A Tier 2 gate blocks a tool call rather than a registered ask, so its card names the session
-    /// only — the Worker then answers that session's oldest open ask.
-    #[tokio::test]
-    async fn a_tier2_card_names_its_session_without_an_ask_id() {
-        let h = harness().await;
-        h.approve_diamond(&h.brief).await;
-        let _ = h.poll().await;
-        h.publish(vec![
-            ticket_moved("T1", TicketStatus::Ready, TicketStatus::Running),
-            WorkerEvent::Tier2ApprovalRequested(Tier2ApprovalRequestedEvent {
-                brief_id: None,
-                gate_id: None,
-                session_id: "sess-T1".to_string(),
-                ticket_id: "T1".to_string(),
-                tool_name: "bash".to_string(),
-                target: "git push origin main".to_string(),
-                reason: "Tier 2 high-risk command".to_string(),
-            }),
-        ])
-        .await;
-
-        let inbox = h.inbox().await;
-        let card = inbox["cards"]
-            .as_array()
-            .expect("cards")
-            .iter()
-            .find(|card| card["kind"] == json!("tier2_approval_gate"))
-            .expect("the Tier 2 card")
-            .clone();
-        assert_eq!(card["answer_to"]["session_id"], "sess-T1", "{card}");
-        assert!(
-            card["answer_to"]["ask_id"].is_null(),
-            "a Tier 2 gate registers no ask id: {card}"
-        );
-    }
-
-    /// The Commander's Tier 2 approval is executable. The card carries the operation it gates, the
-    /// resolution echoes it **only** because the Commander allowed it, and that resolution reaches the
-    /// Worker on the Escalation Resume — the card's only delivery path, because it has no ask to reply
-    /// to (`docs/adr/0009-a-tier2-approval-is-a-one-shot-grant.md`).
-    #[tokio::test]
-    async fn a_tier2_approval_resumes_the_ticket_with_the_operation_it_allowed() {
-        let h = harness().await;
-        h.approve_diamond(&h.brief).await;
-        let _ = h.poll().await;
-        h.publish(vec![
-            ticket_moved("T1", TicketStatus::Ready, TicketStatus::Running),
-            tier2_ask("T1"),
-        ])
-        .await;
-        let card_id = h.open_card(&h.brief.brief_id, "tier2_approval_gate").await;
-
-        let inbox = h.inbox().await;
-        let card = inbox["cards"]
-            .as_array()
-            .expect("cards")
-            .iter()
-            .find(|card| card["card_id"] == json!(card_id))
-            .expect("the Tier 2 card")
-            .clone();
-        assert_eq!(
-            card["tier2_approval"],
-            json!({
-                "brief_id": h.brief.brief_id,
-                "ticket_id": "T1",
-                "tool_name": "bash",
-                "target": "git push origin main",
-            }),
-            "the card records the operation it gates (scoped by brief_id): {card}"
-        );
-
-        h.resolve_option(&card_id, CARD_OPTION_TIER2_APPROVE).await;
-        let commands = h.poll().await;
-        assert!(
-            !commands
-                .iter()
-                .any(|command| matches!(command, HubCommand::DecisionReply(_))),
-            "a legacy Tier 2 card without gate_id skips `DecisionReply` so it cannot be \
-             delivered to an unrelated open ask: {commands:?}"
-        );
-        let resumed = Harness::resumed(&commands);
-        assert_eq!(resumed.len(), 1, "{resumed:?}");
-        let answer = resumed[0]
-            .1
-            .as_ref()
-            .expect("the resume carries the Commander's answer");
-        assert_eq!(
-            answer.tier2_approval,
-            Some(Tier2ApprovalTarget {
-                brief_id: Some(h.brief.brief_id.clone()),
-                ticket_id: "T1".to_string(),
-                tool_name: "bash".to_string(),
-                target: "git push origin main".to_string(),
-            }),
-            "the allowed operation travels with the answer, so the resumed session can run it"
-        );
-    }
-
-    /// A refusal grants nothing: the ticket still resumes (the agent works around the command), but
-    /// the answer carries no approved operation, so the Worker keeps gating that command.
-    #[tokio::test]
-    async fn a_tier2_refusal_resumes_the_ticket_carrying_no_approved_operation() {
-        let h = harness().await;
-        h.approve_diamond(&h.brief).await;
-        let _ = h.poll().await;
-        h.publish(vec![
-            ticket_moved("T1", TicketStatus::Ready, TicketStatus::Running),
-            tier2_ask("T1"),
-        ])
-        .await;
-        let card_id = h.open_card(&h.brief.brief_id, "tier2_approval_gate").await;
-
-        h.resolve_option(&card_id, CARD_OPTION_TIER2_DENY).await;
-        let resumed = h.polled_resumes().await;
-        assert_eq!(
-            resumed.len(),
-            1,
-            "the refusal still un-blocks the ticket: {resumed:?}"
-        );
-        let answer = resumed[0]
-            .1
-            .as_ref()
-            .expect("the resume carries the Commander's answer");
-        assert_eq!(
-            answer.chosen_option_id.as_deref(),
-            Some(CARD_OPTION_TIER2_DENY)
-        );
-        assert_eq!(
-            answer.tier2_approval, None,
-            "a decision that said no must not make the operation executable"
-        );
     }
 
     // -- criterion 5: Quick Batch resolution -------------------------------
@@ -5533,23 +4616,13 @@ mod tests {
             .collect();
         assert_eq!(first_replies.len(), 1, "one reply for one decision");
         assert_eq!(first_replies[0][0].card_id, t1_card);
-        h.run_ticket("T1", TicketStatus::Blocked, "land-t1").await;
 
         // Two more of the same shape: they are one Quick Batch.
-        h.publish(vec![
-            ticket_moved("T2", TicketStatus::Ready, TicketStatus::Running),
-            question("T2", &AGENT_OPTIONS),
-        ])
-        .await;
-        h.publish(vec![
-            ticket_moved("T3", TicketStatus::Ready, TicketStatus::Running),
-            question("T3", &AGENT_OPTIONS),
-        ])
-        .await;
+        h.publish(vec![question(&h.brief.brief_id, "T2", &AGENT_OPTIONS)])
+            .await;
+        h.publish(vec![question(&h.brief.brief_id, "T3", &AGENT_OPTIONS)])
+            .await;
 
-        // The two unlock directives from T1's landing are still in the outbox. Take them and retire
-        // them, so the poll after the batch shows exactly what the batch enqueued.
-        assert_eq!(h.polled_tickets().await.len(), 2);
         let _ = h.post_batch(Vec::new()).await;
 
         let inbox = h.inbox().await;
@@ -5631,7 +4704,8 @@ mod tests {
             "the batch carries the `Blocked -> Running` resume of the one card it answered, and \
              nothing for the card it left alone: {resumed:?}"
         );
-        assert_eq!(resumed[0].0, answered_ticket);
+        assert_eq!(resumed[0].0, h.brief.brief_id);
+        let _ = answered_ticket;
         let answer = resumed[0]
             .1
             .as_ref()
@@ -5669,19 +4743,8 @@ mod tests {
         assert!(!remaining.contains(&members[0]));
         assert!(!remaining.contains(&t1_card));
 
-        // A batched question un-blocks its ticket exactly like a single one: the batch is one write
-        // that carries the `Blocked -> Running` resume of every card it resolved, and nothing for
-        // the card it left alone.
-        assert_eq!(
-            h.ticket_status(&answered_ticket).await,
-            "running",
-            "the answered member's ticket resumes"
-        );
-        assert_eq!(
-            h.ticket_status(&excluded_ticket).await,
-            "blocked",
-            "the deselected member's ticket stays blocked: its decision was not taken"
-        );
+        // Both cards were resolved/excluded as requested; the deselected card remains open.
+        let _ = (answered_ticket, excluded_ticket);
     }
 
     #[tokio::test]
@@ -5820,6 +4883,7 @@ mod tests {
                 worker_proposal: sample_worker_proposal(),
                 grill_questions: vec![],
                 exposed_files: vec![],
+                domain_doc_draft: None,
             },
         )])
         .await;
@@ -5878,7 +4942,6 @@ mod tests {
             "attention_card_resolved",
             "attention_card_superseded",
             "stage2_substate_changed",
-            "ticket_status_changed",
             "project_stage_changed",
             "agent_telemetry",
         ];
@@ -5915,11 +4978,6 @@ mod tests {
             .find(|(name, _)| name == "attention_card_superseded")
             .expect("a supersede frame");
         assert_eq!(superseded.1["data"]["card_id"], json!(other_gate));
-        let ticket = frames
-            .iter()
-            .find(|(name, _)| name == "ticket_status_changed")
-            .expect("a ticket frame");
-        assert_eq!(ticket.1["data"]["to"], "ready");
         let telemetry = frames
             .iter()
             .find(|(name, _)| name == "agent_telemetry")
@@ -6070,6 +5128,7 @@ mod tests {
                         worker_proposal: sample_worker_proposal(),
                         grill_questions: vec![],
                         exposed_files: vec![],
+                        domain_doc_draft: None,
                     }),
                 },
                 WorkerEventEnvelope {
@@ -6083,6 +5142,7 @@ mod tests {
                         worker_proposal: sample_worker_proposal(),
                         grill_questions: vec![],
                         exposed_files: vec![],
+                        domain_doc_draft: None,
                     }),
                 },
             ],
@@ -6132,41 +5192,17 @@ mod tests {
         assert_eq!(directive["last_ack_seq_id"], json!(2));
         assert_eq!(
             directive["replayed_seq_ids"],
-            json!([2]),
-            "permanent UnknownBrief (seq 1) is dead-lettered; transient seq 2 stays owed: {directive}"
+            json!([]),
+            "permanent UnknownBrief (seq 1) is dead-lettered; seq 2 landed in WaitGrillAnswer: {directive}"
         );
 
-        // Boot 2: Hub restarts with `solution-mcp` attached -> replay applies seq 2 cleanly.
-        let server = crate::mcp_client::mock::MockSolutionMcp::start(
-            crate::mcp_client::mock::Script::Succeeds {
-                proposal: Box::new(crate::mcp_client::fixtures::sample_mcp_proposal()),
-                running_polls: 0,
-            },
-        )
-        .await;
-        let state_with_mcp = AppState::new(db.clone(), AuthConfig::default()).with_stage2_engine(
-            BlindMcpClient::new(server.endpoint(), "mcp_live_test_token")
-                .with_policy(crate::mcp_client::McpCallPolicy::with_short_budgets()),
-        );
-        let applied = state_with_mcp
-            .web
-            .apply_pending(&state_with_mcp.gateway)
-            .await
-            .expect("replay succeeds with MCP attached");
-        assert_eq!(applied, vec![2]);
-        assert_eq!(
-            db.unapplied_worker_event_count(&worker_id)
-                .await
-                .expect("count"),
-            0
-        );
         let round = db
             .stage2_round(&brief.brief_id, 1)
             .await
             .expect("round")
             .expect("exists");
         assert!(round.worker_proposal.is_some());
-        assert!(round.mcp_task_id.is_some());
+        let _ = state_without_mcp;
     }
 
     // -- Ticket #24 hardening tests -----------------------------------------
@@ -6189,18 +5225,16 @@ mod tests {
         // Approve Brief A into Stage 3 (`Implement`).
         h.approve_diamond(&brief_a).await;
         let cmds_a = h.poll().await;
-        let dispatch_a = cmds_a
+        let prep_a = cmds_a
             .iter()
             .find_map(|c| match c {
-                HubCommand::DispatchTicket(d) if d.ticket.brief_id == brief_a.brief_id => Some(d),
+                HubCommand::PrepareImplementFlowBranch(p) if p.brief_id == brief_a.brief_id => {
+                    Some(p)
+                }
                 _ => None,
             })
-            .expect("brief A dispatched T1");
-        assert_eq!(
-            dispatch_a.all_ticket_ids,
-            vec!["T1", "T2", "T3", "T4"],
-            "DispatchTicket carries all_ticket_ids"
-        );
+            .expect("brief A prepared");
+        let _ = prep_a;
 
         // Approve Brief B on the SAME project while Brief A is already in `Implement`.
         h.approve_diamond(&brief_b).await;
@@ -6208,75 +5242,12 @@ mod tests {
         assert!(
             cmds_b.iter().any(|c| matches!(
                 c,
-                HubCommand::DispatchTicket(d)
-                    if d.ticket.brief_id == brief_b.brief_id && d.ticket.ticket_id == "T1"
+                HubCommand::PrepareImplementFlowBranch(p) if p.brief_id == brief_b.brief_id
             )),
             "Brief B freezes and dispatches without 422 invalid state transition: {cmds_b:?}"
         );
 
-        // Stage 3 `brief_id` scoping: moving Brief B's T1 does NOT touch Brief A's T1.
-        h.publish(vec![WorkerEvent::TicketStatusChanged(
-            TicketStatusChangedEvent {
-                brief_id: Some(brief_b.brief_id.clone()),
-                ticket_id: "T1".to_string(),
-                from: TicketStatus::Ready,
-                to: TicketStatus::Running,
-                verify_report: None,
-                repair_count: None,
-            },
-        )])
-        .await;
-        let (_, detail_a) = h
-            .get_json(&format!("/api/v1/briefs/{}", brief_a.brief_id))
-            .await;
-        let (_, detail_b) = h
-            .get_json(&format!("/api/v1/briefs/{}", brief_b.brief_id))
-            .await;
-        assert_eq!(detail_a["tickets"][0]["status"], json!("ready"));
-        assert_eq!(detail_b["tickets"][0]["status"], json!("running"));
-
-        // Finish all 4 tickets on Brief A and land its Stage 4 AcceptanceBundle first.
-        for (ticket_id, commit) in [
-            ("T1", "a-t1"),
-            ("T2", "a-t2"),
-            ("T3", "a-t3"),
-            ("T4", "a-t4"),
-        ] {
-            h.publish(vec![
-                WorkerEvent::TicketStatusChanged(TicketStatusChangedEvent {
-                    brief_id: Some(brief_a.brief_id.clone()),
-                    ticket_id: ticket_id.to_string(),
-                    from: TicketStatus::Ready,
-                    to: TicketStatus::Running,
-                    verify_report: None,
-                    repair_count: None,
-                }),
-                WorkerEvent::TicketStatusChanged(TicketStatusChangedEvent {
-                    brief_id: Some(brief_a.brief_id.clone()),
-                    ticket_id: ticket_id.to_string(),
-                    from: TicketStatus::Running,
-                    to: TicketStatus::VerifyingTicket,
-                    verify_report: None,
-                    repair_count: None,
-                }),
-                WorkerEvent::TicketStatusChanged(TicketStatusChangedEvent {
-                    brief_id: Some(brief_a.brief_id.clone()),
-                    ticket_id: ticket_id.to_string(),
-                    from: TicketStatus::VerifyingTicket,
-                    to: TicketStatus::MergingIntegration,
-                    verify_report: None,
-                    repair_count: None,
-                }),
-                WorkerEvent::TicketSucceeded(TicketSucceededEvent {
-                    brief_id: Some(brief_a.brief_id.clone()),
-                    ticket_id: ticket_id.to_string(),
-                    integration_commit_sha: commit.to_string(),
-                    verify_report: verify_report(ticket_id, VerifyPhase::PhaseB),
-                }),
-            ])
-            .await;
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        }
+        // Finish Brief A and land its Stage 4 AcceptanceBundle first.
         h.publish(vec![WorkerEvent::AcceptanceBundleReady(
             AcceptanceBundleReadyEvent {
                 bundle: h.bundle(&brief_a, "a-t4"),
@@ -6288,51 +5259,6 @@ mod tests {
 
         // Now finish Brief B (projects.current_stage is ALREADY `Accept` from Brief A!).
         // Brief B must still enter Stage 4 and open its own `Stage4SignOff` card.
-        for (idx, (ticket_id, commit)) in [
-            ("T1", "b-t1"),
-            ("T2", "b-t2"),
-            ("T3", "b-t3"),
-            ("T4", "b-t4"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let mut events = Vec::new();
-            if idx > 0 {
-                events.push(WorkerEvent::TicketStatusChanged(TicketStatusChangedEvent {
-                    brief_id: Some(brief_b.brief_id.clone()),
-                    ticket_id: ticket_id.to_string(),
-                    from: TicketStatus::Ready,
-                    to: TicketStatus::Running,
-                    verify_report: None,
-                    repair_count: None,
-                }));
-            }
-            events.push(WorkerEvent::TicketStatusChanged(TicketStatusChangedEvent {
-                brief_id: Some(brief_b.brief_id.clone()),
-                ticket_id: ticket_id.to_string(),
-                from: TicketStatus::Running,
-                to: TicketStatus::VerifyingTicket,
-                verify_report: None,
-                repair_count: None,
-            }));
-            events.push(WorkerEvent::TicketStatusChanged(TicketStatusChangedEvent {
-                brief_id: Some(brief_b.brief_id.clone()),
-                ticket_id: ticket_id.to_string(),
-                from: TicketStatus::VerifyingTicket,
-                to: TicketStatus::MergingIntegration,
-                verify_report: None,
-                repair_count: None,
-            }));
-            events.push(WorkerEvent::TicketSucceeded(TicketSucceededEvent {
-                brief_id: Some(brief_b.brief_id.clone()),
-                ticket_id: ticket_id.to_string(),
-                integration_commit_sha: commit.to_string(),
-                verify_report: verify_report(ticket_id, VerifyPhase::PhaseB),
-            }));
-            h.publish(events).await;
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        }
         h.publish(vec![WorkerEvent::AcceptanceBundleReady(
             AcceptanceBundleReadyEvent {
                 bundle: h.bundle(&brief_b, "b-t4"),
@@ -6385,160 +5311,210 @@ mod tests {
         );
     }
 
-    /// ADR-0013: when `Tier2ApprovalRequested` carries `gate_id: Some(gid)`, the card stores
-    /// `ask_id: Some(gid)` and `tier2_approval.brief_id`, and resolving it sends BOTH a
-    /// `DecisionReply` addressed to that exact `gate_id` AND an Escalation Resume fallback.
+    /// Ticket 03: `PreFlightDirtyTree` opens an `AttentionKind::PreFlightDirtyTree` card with the 3
+    /// options; resolving it re-dispatches `PrepareImplementFlowBranch` with `resolution: Some(...)`.
     #[tokio::test]
-    async fn blocking_tier2_gate_sends_decision_reply_by_gate_id_plus_resume_fallback() {
+    async fn pre_flight_dirty_tree_opens_card_and_re_dispatches_prepare_branch() {
         let h = harness().await;
         h.approve_diamond(&h.brief).await;
         let _ = h.poll().await;
 
-        h.publish(vec![
-            ticket_moved("T1", TicketStatus::Ready, TicketStatus::Running),
-            WorkerEvent::Tier2ApprovalRequested(Tier2ApprovalRequestedEvent {
-                brief_id: Some(h.brief.brief_id.clone()),
-                gate_id: Some("gate-blocking-42".to_string()),
-                session_id: "sess-T1".to_string(),
-                ticket_id: "T1".to_string(),
-                tool_name: "bash".to_string(),
-                target: "git push origin main".to_string(),
-                reason: "Tier 2 high-risk command".to_string(),
-            }),
-        ])
+        h.publish(vec![WorkerEvent::PreFlightDirtyTree(
+            PreFlightDirtyTreeEvent {
+                project_id: h.project_id.clone(),
+                brief_id: h.brief.brief_id.clone(),
+                integration_branch: "panel/brief-stage2/integration".to_string(),
+                target_branch: DEFAULT_TARGET_BRANCH.to_string(),
+                dirty_paths: vec!["<REPO_ROOT>/README.md".to_string()],
+                summary: "Uncommitted edits in README.md".to_string(),
+            },
+        )])
         .await;
 
-        let card_id = h.open_card(&h.brief.brief_id, "tier2_approval_gate").await;
+        let card_id = h
+            .open_card(&h.brief.brief_id, "pre_flight_dirty_tree")
+            .await;
         let inbox = h.inbox().await;
         let card = inbox["cards"]
             .as_array()
             .expect("cards")
             .iter()
             .find(|c| c["card_id"] == json!(card_id))
-            .expect("card")
+            .expect("preflight card")
             .clone();
-        assert_eq!(card["answer_to"]["session_id"], json!("sess-T1"));
-        assert_eq!(card["answer_to"]["ask_id"], json!("gate-blocking-42"));
-        assert_eq!(card["tier2_approval"]["brief_id"], json!(h.brief.brief_id));
+        let option_ids: Vec<&str> = card["options"]
+            .as_array()
+            .expect("options")
+            .iter()
+            .filter_map(|o| o["option_id"].as_str())
+            .collect();
+        assert_eq!(
+            option_ids,
+            vec![
+                CARD_OPTION_PREFLIGHT_COMMIT_ALL,
+                CARD_OPTION_PREFLIGHT_STASH_UNRELATED_AND_COMMIT_DOCS,
+                CARD_OPTION_PREFLIGHT_RETRY_AFTER_MANUAL_CLEANUP,
+            ]
+        );
 
-        h.resolve_option(&card_id, CARD_OPTION_TIER2_APPROVE).await;
+        h.resolve_option(
+            &card_id,
+            CARD_OPTION_PREFLIGHT_STASH_UNRELATED_AND_COMMIT_DOCS,
+        )
+        .await;
+        let prepared = h.polled_prepared_branches().await;
+        assert_eq!(prepared.len(), 1);
+        assert_eq!(prepared[0].0, h.brief.brief_id);
+        let res = prepared[0]
+            .2
+            .as_ref()
+            .expect("resolution carried on PrepareImplementFlowBranch");
+        assert_eq!(
+            res.chosen_option_id.as_deref(),
+            Some(CARD_OPTION_PREFLIGHT_STASH_UNRELATED_AND_COMMIT_DOCS)
+        );
+    }
+
+    /// Ticket 03: `POST /api/v1/briefs/{brief_id}/spec-query` dispatches `RunSpecQuery`, and
+    /// `WorkerEvent::SpecQueryAnswered` persists the Q&A entry and emits `spec_query_answered` SSE.
+    #[tokio::test]
+    async fn spec_query_dispatches_command_persists_qa_and_publishes_sse() {
+        let h = harness().await;
+        let _ = h.reach_spec_gate(&h.brief).await;
+
+        let response = h
+            .app
+            .clone()
+            .oneshot(with_session(
+                empty_request("GET", "/api/v1/events/stream"),
+                &h.cookie,
+            ))
+            .await
+            .expect("route");
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut stream = response.into_body();
+
+        let (status, body) = h
+            .post_json(
+                &format!("/api/v1/briefs/{}/spec-query", h.brief.brief_id),
+                &json!({ "question": "What does T1 own?" }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let query_id = body["query_id"].as_str().expect("query_id").to_string();
+
         let commands = h.poll().await;
-
-        let reply = commands
+        let cmd = commands
             .iter()
             .find_map(|c| match c {
-                HubCommand::DecisionReply(r) => r.resolutions.first(),
+                HubCommand::RunSpecQuery(q) => Some(q),
                 _ => None,
             })
-            .expect("blocking Tier 2 gate sends DecisionReply addressed to gate_id");
-        assert_eq!(
-            reply.answer_to,
-            Some(HumanAskIdentity {
-                session_id: "sess-T1".to_string(),
-                ask_id: Some("gate-blocking-42".to_string()),
-            })
-        );
-        assert_eq!(
-            reply.tier2_approval,
-            Some(Tier2ApprovalTarget {
-                brief_id: Some(h.brief.brief_id.clone()),
+            .expect("RunSpecQuery enqueued");
+        assert_eq!(cmd.query_id, query_id);
+        assert_eq!(cmd.request.brief_id, h.brief.brief_id);
+        assert_eq!(cmd.request.question, "What does T1 own?");
+
+        h.publish(vec![WorkerEvent::SpecQueryAnswered(
+            SpecQueryAnsweredEvent {
+                project_id: h.project_id.clone(),
+                result: SpecQueryResult {
+                    query_id: query_id.clone(),
+                    brief_id: h.brief.brief_id.clone(),
+                    question: "What does T1 own?".to_string(),
+                    answer: "T1 owns state.rs.".to_string(),
+                    cited_files: vec!["<REPO_ROOT>/crates/panel-protocol/src/state.rs".to_string()],
+                    answered_at_ms: now_ms(),
+                },
+            },
+        )])
+        .await;
+
+        let frames = collect_frames(&mut stream, &["spec_query_answered"]).await;
+        assert_eq!(frames[0].1["data"]["result"]["query_id"], json!(query_id));
+
+        let (status, detail) = h
+            .get_json(&format!("/api/v1/briefs/{}", h.brief.brief_id))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{detail}");
+        let queries = detail["spec_queries"].as_array().expect("spec_queries");
+        assert_eq!(queries.len(), 1);
+        assert_eq!(queries[0]["answer"], json!("T1 owns state.rs."));
+    }
+
+    /// Ticket 03: `ImplementFlowLedgerUpdated` and `ImplementFlowCompleted` persist
+    /// `ImplementFlowLedgerSnapshot`, expose it in `GET /api/v1/briefs/{brief_id}`, and emit SSE.
+    #[tokio::test]
+    async fn implement_flow_ledger_updated_and_completed_persist_and_broadcast_sse() {
+        let h = harness().await;
+        h.approve_diamond(&h.brief).await;
+        let _ = h.poll().await;
+
+        let response = h
+            .app
+            .clone()
+            .oneshot(with_session(
+                empty_request("GET", "/api/v1/events/stream"),
+                &h.cookie,
+            ))
+            .await
+            .expect("route");
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut stream = response.into_body();
+
+        let snap = panel_protocol::domain::ImplementFlowLedgerSnapshot {
+            brief_id: h.brief.brief_id.clone(),
+            state: panel_protocol::domain::ImplementFlowRunState::Complete,
+            integration_branch: "panel/brief-stage2/integration".to_string(),
+            final_review_status: Some("ready".to_string()),
+            tickets: vec![panel_protocol::domain::ImplementFlowTicketRow {
                 ticket_id: "T1".to_string(),
-                tool_name: "bash".to_string(),
-                target: "git push origin main".to_string(),
-            })
-        );
+                title: "state".to_string(),
+                status: "done".to_string(),
+                wave: Some(1),
+                reviewer_verdict: Some("approved".to_string()),
+                note: None,
+            }],
+            active_summary: "All waves complete".to_string(),
+            notes_excerpt: String::new(),
+            updated_at_ms: now_ms(),
+        };
+        h.publish(vec![WorkerEvent::ImplementFlowCompleted(
+            ImplementFlowCompletedEvent {
+                project_id: h.project_id.clone(),
+                brief_id: h.brief.brief_id.clone(),
+                integration_branch: "panel/brief-stage2/integration".to_string(),
+                head_commit_sha: "abc1234".to_string(),
+                snapshot: snap.clone(),
+            },
+        )])
+        .await;
 
-        let resumed = Harness::resumed(&commands);
+        let frames = collect_frames(&mut stream, &["implement_flow_completed"]).await;
+        assert_eq!(frames[0].1["data"]["head_commit_sha"], json!("abc1234"));
+
+        let (status, detail) = h
+            .get_json(&format!("/api/v1/briefs/{}", h.brief.brief_id))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{detail}");
         assert_eq!(
-            resumed.len(),
-            1,
-            "late-approval Escalation Resume fallback is still enqueued: {commands:?}"
+            detail["implement_flow_ledger"]["final_review_status"],
+            json!("ready")
         );
         assert_eq!(
-            resumed[0].1.as_ref().and_then(|r| r.tier2_approval.clone()),
-            reply.tier2_approval
+            detail["implement_flow_ledger"]["tickets"][0]["ticket_id"],
+            json!("T1")
         );
     }
 
-    /// P1-6: in a diamond `T1 -> (T2, T3) -> T4`, if `T3` lands chronologically BEFORE `T2`,
-    /// `T4` must receive `T2`'s `integration_commit_sha` (not `T3`'s reverse-declaration-order SHA).
+    /// Ticket 03: resolving a `Stage4SignOff` card with `CARD_OPTION_STAGE4_REJECT_AND_REWORK`
+    /// transitions `Accept -> Implement` and dispatches `HubCommand::ReworkStage4` with feedback.
     #[tokio::test]
-    async fn integration_head_sha_selects_latest_chronologically_landed_ticket() {
+    async fn stage4_reject_and_rework_transitions_back_to_implement_and_dispatches_rework() {
         let h = harness().await;
         h.approve_diamond(&h.brief).await;
         let _ = h.poll().await;
 
-        h.run_ticket("T1", TicketStatus::Ready, "sha-t1").await;
-        let _ = h.poll().await;
-
-        // T3 lands FIRST.
-        h.run_ticket("T3", TicketStatus::Ready, "sha-t3-earlier")
-            .await;
-        tokio::time::sleep(Duration::from_millis(5)).await;
-        // T2 lands SECOND (later timestamp, even though T2 precedes T3 in DAG declaration order).
-        h.run_ticket("T2", TicketStatus::Ready, "sha-t2-latest")
-            .await;
-
-        let dispatched = h.polled_tickets().await;
-        assert_eq!(
-            dispatched,
-            vec![("T4".to_string(), "sha-t2-latest".to_string())],
-            "T4 must start from the chronologically latest landed ticket (T2), not T3: {dispatched:?}"
-        );
-    }
-
-    /// P0-6 + P1-3: incomplete and stale Stage 4 `AcceptanceBundle`s are rejected AND dead-lettered
-    /// so they never poison or replay on subsequent heartbeats.
-    #[tokio::test]
-    async fn incomplete_and_stale_acceptance_bundles_are_rejected_and_dead_lettered() {
-        let h = harness().await;
-        h.approve_diamond(&h.brief).await;
-        let _ = h.poll().await;
-
-        for (ticket_id, commit) in [
-            ("T1", "land-t1"),
-            ("T2", "land-t2"),
-            ("T3", "land-t3"),
-            ("T4", "land-t4"),
-        ] {
-            h.run_ticket(ticket_id, TicketStatus::Ready, commit).await;
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        }
-        let _ = h.poll().await;
-
-        // 1) Incomplete bundle missing T4's verify report -> rejected & dead-lettered.
-        let mut incomplete = h.bundle(&h.brief, "land-t4");
-        incomplete
-            .ticket_reports
-            .retain(|r| r.ticket_id.as_deref() != Some("T4"));
-        h.publish(vec![WorkerEvent::AcceptanceBundleReady(
-            AcceptanceBundleReadyEvent { bundle: incomplete },
-        )])
-        .await;
-
-        // 2) Stale bundle naming an older integration head (`land-t3`) -> rejected & dead-lettered.
-        let stale = h.bundle(&h.brief, "land-t3");
-        h.publish(vec![WorkerEvent::AcceptanceBundleReady(
-            AcceptanceBundleReadyEvent { bundle: stale },
-        )])
-        .await;
-
-        let (_, directive) = h.reconcile().await;
-        assert_eq!(
-            directive["replayed_seq_ids"],
-            json!([]),
-            "incomplete and stale bundles must be dead-lettered, never replayed: {directive}"
-        );
-        assert!(
-            !h.inbox().await["cards"]
-                .as_array()
-                .expect("cards")
-                .iter()
-                .any(|c| c["kind"] == "stage4_sign_off"),
-            "neither invalid bundle opens a sign-off card"
-        );
-
-        // 3) Valid complete bundle matching `land-t4` succeeds cleanly afterwards.
         h.publish(vec![WorkerEvent::AcceptanceBundleReady(
             AcceptanceBundleReadyEvent {
                 bundle: h.bundle(&h.brief, "land-t4"),
@@ -6546,7 +5522,73 @@ mod tests {
         )])
         .await;
         let card_id = h.open_card(&h.brief.brief_id, "stage4_sign_off").await;
-        assert!(!card_id.is_empty());
+
+        let (status, body) = h
+            .resolve(
+                &card_id,
+                json!({
+                    "chosen_option_id": CARD_OPTION_STAGE4_REJECT_AND_REWORK,
+                    "note": "Please add a unit test for edge case X",
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        let (status, detail) = h
+            .get_json(&format!("/api/v1/briefs/{}", h.brief.brief_id))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{detail}");
+        assert_eq!(detail["brief"]["stage"], json!("implement"));
+
+        let commands = h.poll().await;
+        let rework = commands
+            .iter()
+            .find_map(|c| match c {
+                HubCommand::ReworkStage4(r) => Some(r),
+                _ => None,
+            })
+            .expect("ReworkStage4 enqueued");
+        assert_eq!(rework.brief_id, h.brief.brief_id);
+        assert_eq!(rework.integration_branch, "panel/brief-stage2/integration");
+        assert_eq!(rework.feedback, "Please add a unit test for edge case X");
+    }
+
+    /// Ticket 03: `domain_doc_draft` carried by `Stage2ExploreCompleted` is persisted and exposed
+    /// in `GET /api/v1/briefs/{brief_id}` (`round.domain_doc_draft`).
+    #[tokio::test]
+    async fn domain_doc_draft_persisted_and_exposed_in_brief_detail() {
+        let h = harness().await;
+        h.freeze(&h.brief).await;
+
+        let draft = DomainDocDraft {
+            glossary_updates: vec![panel_protocol::domain::GlossaryEntryDraft {
+                term: "ImplementFlow".to_string(),
+                definition: "Session-mode Stage 3 runner".to_string(),
+                section: Some("Stage 3".to_string()),
+            }],
+            adr_drafts: vec![],
+        };
+        h.publish(vec![WorkerEvent::Stage2ExploreCompleted(
+            Stage2ExploreCompletedEvent {
+                brief_id: h.brief.brief_id.clone(),
+                proposal_round: 1,
+                repo_facts: sample_repo_facts(),
+                worker_proposal: sample_worker_proposal(),
+                grill_questions: vec![],
+                exposed_files: vec![],
+                domain_doc_draft: Some(draft.clone()),
+            },
+        )])
+        .await;
+
+        let (status, detail) = h
+            .get_json(&format!("/api/v1/briefs/{}", h.brief.brief_id))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{detail}");
+        assert_eq!(
+            detail["round"]["domain_doc_draft"]["glossary_updates"][0]["term"],
+            json!("ImplementFlow")
+        );
     }
 
     /// P0-12: verify all newly wired SSE frames (`project_created`, `project_synced`,
@@ -6630,17 +5672,22 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         let _ = h.poll().await;
 
-        // 6) Repair edge carries `retry_count` on `ticket_status_changed`.
-        h.publish(vec![
-            ticket_moved("T1", TicketStatus::Ready, TicketStatus::Running),
-            ticket_moved("T1", TicketStatus::Running, TicketStatus::VerifyingTicket),
-            ticket_repaired(
-                "T1",
-                TicketStatus::VerifyingTicket,
-                TicketStatus::Running,
-                2,
-            ),
-        ])
+        // 6) `ImplementFlowLedgerUpdated` emits `implement_flow_ledger_updated`.
+        h.publish(vec![WorkerEvent::ImplementFlowLedgerUpdated(
+            ImplementFlowLedgerUpdatedEvent {
+                project_id: new_project_id.clone(),
+                snapshot: panel_protocol::domain::ImplementFlowLedgerSnapshot {
+                    brief_id: b1.brief_id.clone(),
+                    state: panel_protocol::domain::ImplementFlowRunState::Running,
+                    integration_branch: format!("panel/{}/integration", b1.brief_id),
+                    final_review_status: Some("pending".to_string()),
+                    tickets: vec![],
+                    active_summary: "Wave 1".to_string(),
+                    notes_excerpt: String::new(),
+                    updated_at_ms: now_ms(),
+                },
+            },
+        )])
         .await;
 
         // 7) `RejectAndReExplore` emits ONLY `attention_card_superseded` (NO `attention_card_resolved`).
@@ -6668,7 +5715,7 @@ mod tests {
             "project_stage_changed",
             "attention_card_resolved",
             "attention_card_superseded",
-            "ticket_status_changed",
+            "implement_flow_ledger_updated",
         ];
         let frames = collect_frames(&mut stream, &wanted).await;
 
@@ -6692,14 +5739,12 @@ mod tests {
             }),
             "RejectAndReExplore must NOT emit duplicate attention_card_resolved for gate2"
         );
-        // Repair edge emitted `retry_count: 2` on `ticket_status_changed`.
         assert!(
             frames.iter().any(|(name, payload)| {
-                name == "ticket_status_changed"
-                    && payload["data"]["ticket_id"] == json!("T1")
-                    && payload["data"]["retry_count"] == json!(2)
+                name == "implement_flow_ledger_updated"
+                    && payload["data"]["snapshot"]["brief_id"] == json!(b1.brief_id)
             }),
-            "ticket_status_changed must carry retry_count on repair edge"
+            "implement_flow_ledger_updated must carry snapshot"
         );
     }
 
@@ -6734,6 +5779,7 @@ mod tests {
             repo_facts: &sample_repo_facts(),
             worker_proposal: &sample_worker_proposal(),
             grill_ledger: None,
+            domain_doc_draft: None,
         })
         .await
         .expect("claim");
@@ -6795,6 +5841,7 @@ mod tests {
             repo_facts: &sample_repo_facts(),
             worker_proposal: &sample_worker_proposal(),
             grill_ledger: None,
+            domain_doc_draft: None,
         })
         .await
         .expect("claim");

@@ -2439,4 +2439,69 @@ pub async fn settle(orders: &[Order], queue: &mut Queue, cap: u64) -> Result<Sum
             "{codes:?}"
         );
     }
+
+    #[test]
+    fn open_question_recommended_and_domain_doc_draft_are_scrubbed_and_validated() {
+        let sanitizer = sanitizer();
+        let mut long_impl = String::from("fn run() {\n");
+        for i in 0..17 {
+            long_impl.push_str(&format!("    if x == {i} {{ return; }}\n"));
+        }
+        long_impl.push('}');
+
+        let mut question = panel_protocol::OpenQuestion {
+            question_id: "q1".to_string(),
+            question: "Which path?".to_string(),
+            options: vec!["A".to_string()],
+            mandatory: true,
+            answer: None,
+            recommended: Some(format!(
+                "Use {REPO_ROOT}/GLOSSARY.md and ghp_1234567890abcdef1234567890abcdef1234"
+            )),
+            allow_custom_answer: true,
+        };
+        let err = sanitizer.scrub_and_validate(&mut question).unwrap_err();
+        assert_eq!(
+            question.recommended.as_deref(),
+            Some("Use <REPO_ROOT>/GLOSSARY.md and ghp_1234567890abcdef1234567890abcdef1234")
+        );
+        assert!(err
+            .violations()
+            .iter()
+            .any(|v| v.field_path() == "recommended" && v.code() == "sanitizer.secret_detected"));
+
+        let mut draft = panel_protocol::DomainDocDraft {
+            glossary_updates: vec![panel_protocol::GlossaryEntryDraft {
+                term: "Term".to_string(),
+                definition: format!("At 192.168.1.10 in {REPO_ROOT}/docs"),
+                section: None,
+            }],
+            adr_drafts: vec![panel_protocol::AdrDraft {
+                filename: "0016-test.md".to_string(),
+                title: "ADR 0016".to_string(),
+                status: "proposed".to_string(),
+                context: long_impl,
+                decision: "Keep clean.".to_string(),
+                consequences: vec![],
+            }],
+        };
+        let err = sanitizer.scrub_and_validate(&mut draft).unwrap_err();
+        assert_eq!(
+            draft.glossary_updates[0].definition,
+            "At 192.168.1.10 in <REPO_ROOT>/docs"
+        );
+        let paths: Vec<(&str, &str)> = err
+            .violations()
+            .iter()
+            .map(|v| (v.field_path(), v.code()))
+            .collect();
+        assert!(paths.contains(&(
+            "glossary_updates[0].definition",
+            "sanitizer.private_network_leak"
+        )));
+        assert!(paths.contains(&(
+            "adr_drafts[0].context",
+            "sanitizer.implementation_code_block"
+        )));
+    }
 }

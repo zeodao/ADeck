@@ -46,7 +46,7 @@ test.describe("Attention Inbox", () => {
       card_id: "card-high",
       title: "Critical Tier 2 approval",
       tier: "tier_2",
-      kind: "tier2_approval_gate",
+      kind: "pre_flight_dirty_tree",
       priority_score: 95,
       priority: {
         business_priority: 3,
@@ -74,7 +74,7 @@ test.describe("Attention Inbox", () => {
 
     // Verify tags and recommended highlight.
     const highItem = page.getByTestId("card-card-high");
-    await expect(highItem).toContainText("Tier 2 · Approval gate");
+    await expect(highItem).toContainText("Pre-flight · Dirty tree");
     await expect(highItem).toContainText("Unlocks 5 downstream tickets");
 
     const lowItem = page.getByTestId("card-card-low");
@@ -96,7 +96,7 @@ test.describe("Attention Inbox", () => {
     // Card leaves the DOM when the Hub emits attention_card_resolved.
     await hub.emit("attention_card_resolved", {
       card_id: "card-high",
-      card_kind: "tier2_approval_gate",
+      card_kind: "pre_flight_dirty_tree",
       resolution: { chosen_option_id: "tier2_approve", decided_at_ms: Date.now() },
     });
     await expect(page.getByTestId("card-card-high")).toBeHidden();
@@ -305,7 +305,7 @@ test.describe("Attention Inbox", () => {
       card_id: "card-t2",
       title: "Tier 2 blocking gate: git push",
       tier: "tier_2",
-      kind: "tier2_approval_gate",
+      kind: "pre_flight_dirty_tree",
       created_at_ms: fixedNow - 300_000,
       priority_score: 98,
       priority: {

@@ -31,8 +31,10 @@ import type {
   AttentionCard,
   AttentionKind,
   AttentionResolution,
+  ImplementFlowLedgerSnapshot,
   RepoBaselineFacts,
   SessionEndedEvent,
+  SpecQueryResult,
   Stage2SubState,
   TicketStatus,
   WorkflowStage,
@@ -228,6 +230,69 @@ const FRAMES = {
       warning: warning as unknown as WslMountWarningEvent,
     };
   }),
+  /** A read-only `SpecQuery` `pi` session answered a Commander question. */
+  spec_query_answered: frame<{ project_id: string; result: SpecQueryResult }>((data) => {
+    const result = data["result"];
+    if (
+      typeof data["project_id"] !== "string" ||
+      !isRecord(result) ||
+      typeof result["query_id"] !== "string" ||
+      typeof result["brief_id"] !== "string" ||
+      typeof result["answer"] !== "string"
+    ) {
+      return null;
+    }
+    return {
+      project_id: data["project_id"],
+      result: result as unknown as SpecQueryResult,
+    };
+  }),
+  /** Stage 3 `/pi-matt-implement-flow` ledger snapshot updated. */
+  implement_flow_ledger_updated: frame<{
+    project_id: string;
+    snapshot: ImplementFlowLedgerSnapshot;
+  }>((data) => {
+    const snapshot = data["snapshot"];
+    if (
+      typeof data["project_id"] !== "string" ||
+      !isRecord(snapshot) ||
+      typeof snapshot["brief_id"] !== "string" ||
+      typeof snapshot["state"] !== "string"
+    ) {
+      return null;
+    }
+    return {
+      project_id: data["project_id"],
+      snapshot: snapshot as unknown as ImplementFlowLedgerSnapshot,
+    };
+  }),
+  /** Stage 3 `/pi-matt-implement-flow` completed on `panel/<brief_id>/integration`. */
+  implement_flow_completed: frame<{
+    project_id: string;
+    brief_id: string;
+    integration_branch: string;
+    head_commit_sha: string;
+    snapshot: ImplementFlowLedgerSnapshot;
+  }>((data) => {
+    const snapshot = data["snapshot"];
+    if (
+      typeof data["project_id"] !== "string" ||
+      typeof data["brief_id"] !== "string" ||
+      !isRecord(snapshot) ||
+      typeof snapshot["brief_id"] !== "string" ||
+      typeof snapshot["state"] !== "string"
+    ) {
+      return null;
+    }
+    return {
+      project_id: data["project_id"],
+      brief_id: data["brief_id"],
+      integration_branch:
+        typeof data["integration_branch"] === "string" ? data["integration_branch"] : "",
+      head_commit_sha: typeof data["head_commit_sha"] === "string" ? data["head_commit_sha"] : "",
+      snapshot: snapshot as unknown as ImplementFlowLedgerSnapshot,
+    };
+  }),
 };
 
 /** The event name of every frame the Hub publishes. */
@@ -277,6 +342,10 @@ export interface PanelData {
   agentFleetById: Record<string, AgentHeartbeatEvent>;
   /** Worker-reported environment warnings (e.g. WSL `/mnt/<drive>` 9P mounts). */
   workerWarnings: WorkerWarningEntry[];
+  /** Latest Stage 3 `/pi-matt-implement-flow` ledger snapshot per brief. */
+  implementFlowLedgersByBriefId: Record<string, ImplementFlowLedgerSnapshot>;
+  /** Persisted read-only `SpecQuery` Q&A history per brief, oldest first. */
+  specQueriesByBriefId: Record<string, SpecQueryResult[]>;
 }
 
 /** A console with no Hub state yet. */
@@ -291,6 +360,8 @@ export function emptyPanelData(): PanelData {
     ticketsByBriefId: {},
     agentFleetById: {},
     workerWarnings: [],
+    implementFlowLedgersByBriefId: {},
+    specQueriesByBriefId: {},
   };
 }
 
@@ -494,6 +565,33 @@ export function applyEvent(data: PanelData, event: HubEvent): PanelData {
       return {
         ...data,
         workerWarnings: nextWarnings,
+      };
+    }
+    case "spec_query_answered": {
+      const result = event.data.result;
+      const existing = data.specQueriesByBriefId[result.brief_id] ?? [];
+      const index = existing.findIndex((item) => item.query_id === result.query_id);
+      const nextList =
+        index === -1
+          ? [...existing, result]
+          : existing.map((item, idx) => (idx === index ? result : item));
+      return {
+        ...data,
+        specQueriesByBriefId: {
+          ...data.specQueriesByBriefId,
+          [result.brief_id]: nextList,
+        },
+      };
+    }
+    case "implement_flow_ledger_updated":
+    case "implement_flow_completed": {
+      const snapshot = event.data.snapshot;
+      return {
+        ...data,
+        implementFlowLedgersByBriefId: {
+          ...data.implementFlowLedgersByBriefId,
+          [snapshot.brief_id]: snapshot,
+        },
       };
     }
   }

@@ -1,6 +1,6 @@
 # M4 `panel-worker` 模块实施 Spec、工票拆解与验收标准
 
-> **模块定位**：工作电脑（Linux / WSL）上的单二进制本地执行守护进程，负责企业代理友好的出站通信、三层确定性脱敏网关（`Sanitizer`）、项目基线扫描、Stage 2 只读快照探索与对比融合调度、Stage 3 多 Worktree 并发实现与两阶段集成分支自检闭环（Phase A + Phase B）、Stage 4 脱敏验收包生成以及本地 Loopback IPC 宿主服务。  
+> **模块定位**：工作电脑（Linux / WSL）上的单二进制本地执行守护进程，负责企业代理友好的出站通信、三层确定性脱敏网关（`Sanitizer`）、项目基线扫描、Stage 2 只读快照探索与对比融合调度及本地文档物化（`spec_materializer`）、无状态只读 `SpecQuery`、Stage 3 分支预检与会话级 `/pi-matt-implement-flow` 编排（`implement_flow_runner`）、Stage 4 脱敏验收包生成与 `ReworkStage4` 返工以及本地 Loopback IPC 宿主服务。  
 > **依赖边界**：依赖 `panel-protocol`（M1）；内嵌 L2 `PiDriver`（M6-L2）；通过 `127.0.0.1` IPC 对接 L1 `pi-panel-bridge`（M6-L1）；**仅主动出站连接外网 `panel-hub`（M2），绝不向公网或局域网开放入站端口**。  
 > **关联文档**：[architecture.md](file:///home/zd/panel/docs/architecture.md) · [GLOSSARY.md](file:///home/zd/panel/GLOSSARY.md) · [m6-agent-plugins.md](file:///home/zd/panel/docs/specs/m6-agent-plugins.md)
 
@@ -27,14 +27,15 @@
 2. **企业代理友好的 `hub_link` 与 `local_ipc`**：
    * `hub_link` 加载系统根证书（`rustls-native-certs`）、可选 `custom_ca_cert_path` 及 `HTTPS_PROXY`，维持 `25s` Long-Polling 循环，内置本地 SQLite WAL 离线事件发送队列（分配单调递增 `seq_id`），并在启动/重连时首先执行 `ReconcileSnapshot` 状态对齐；
    * `local_ipc` 仅绑定 `127.0.0.1:<port>`，启动时生成 `0600` 权限的 `~/.panel/ipc.token`，为 L1 `pi-panel-bridge` 提供毫秒级 Turn 内 Schema + `Sanitizer` 同步校验（违规返回 `422` 供 `pi` 当场自修）、Tier 2 越界门控、人工求助转发与非托管会话心跳采集。
-3. **只读快照 Worktree 与 Stage 2 执行器（`worktree_mgr` & `explore_compare_runner`）**：
+3. **只读快照 Worktree、Stage 2 物化与只读 `SpecQuery`（`worktree_mgr`、`explore_compare_runner` & `spec_materializer`）**：
    * 启动时检测 WSL `/mnt/[a-z]/...` 路径并上报性能风险告警；
-   * 为 Stage 2.1 和 Stage 2.3 创建独立脱离的只读快照 Worktree（`chmod -R a-w`），通过 L2 `PiDriver` 以 `Stage2ReadOnly` Profile（`--tools read,grep,find,ls`）驱动 `pi` 完成探索或证据化对比拆票，任务结束后自动强制销毁快照 Worktree。
-4. **Stage 3 两阶段自检闭环与集成分支锁（`verify_loop`）**：
-   * 维护需求专属集成分支 `panel/<brief_id>/integration` 与进程内异步互斥锁 `IntegrationMergeLock`；
-   * **Phase A（工票内自检）**：在工票独立读写 Worktree 中检查 `git diff --name-only` 是否 100% 位于 `ticket.owned_paths` 内，并顺序运行 `ticket.verify_cmds`；失败或越界时将脱敏尾日志回灌给 `pi` 自动修复（最多 `max_verify_retries = 3` 次），不打扰人类；
-   * **Phase B（集成分支合流自检）**：Phase A 全绿后获取 `IntegrationMergeLock`，将集成分支最新头 Rebase/Merge 入当前工票并复跑 `ticket.verify_cmds`；若出现合并冲突或合流后测试破损，释放锁并将冲突/报错回灌给 `pi` 自愈，重走 Phase A → Phase B；通过后快进更新 `panel/<brief_id>/integration` 指针、销毁工票 Worktree 并上报 `TicketSucceeded`；
-   * **Stage 4 验收包生成**：所有工票完成后在集成分支运行 `global_acceptance_cmds`，提取 `git diff --stat`、公共契约签名级 diff 摘要（`ContractDiffSummary`）与测试证据链，经 `Sanitizer` 校验后上报 `AcceptanceBundle`，并在收到 `FinalizeAcceptance` 后完成本地合并或打 Tag 归档。**触发者是 Worker 自己**：协议里没有任何 `HubCommand` 要求生成验收包，因此每收到一张 `DispatchTicket` 就把该工票持久化为“本期应落地工票”（`~/.panel/worktrees/<project_id>/<brief_id>/expected/`），并在每次 `TicketSucceeded` 落地后与守护进程启动时调用 `VerifyLoop::accept_when_complete` 判定是否全部落地；期望集合来自磁盘上的持久记录而非进程内存，因此重启后一个已完成的验收包一定会被重新上报（见 `docs/adr/0007-stage-4-is-triggered-by-the-worker.md`）。
+   * 为 Stage 2.1 和 Stage 2.3 创建独立脱离的只读快照 Worktree（`chmod -R a-w`），通过 L2 `PiDriver` 以 `Stage2ReadOnly` Profile（`--tools read,grep,find,ls`）驱动 `pi` 完成探索或证据化对比拆票，任务结束后自动强制销毁快照 Worktree；
+   * 进入 `WaitDecision` 时由 `spec_materializer` 将 `DomainDocDraft`（`GLOSSARY.md`、`docs/adr/NNNN-*.md`）与 `.scratch/<brief_id>/{spec.md,issues/*.md}` 写入 `repo_root`（`.scratch/` 已 gitignore），并响应 `HubCommand::RunSpecQuery` 启动一次性只读 `pi` 会话回传 `SpecQueryAnswered`。
+4. **分支预检与会话级 Stage 3 `ImplementFlowRunner`（`implement_flow_runner`，取代原 Phase A+B `verify_loop`）**：
+   * **Pre-Flight 干净检查与领域文档先提交（`ADR-0015`）**：收到 `PrepareImplementFlowBranch` 时同步 `TicketDAGDraft` 至 `.scratch/<brief_id>/issues/` 并检查 `git status --porcelain`；若存在无关脏文件则上报 `WorkerEvent::PreFlightDirtyTree` 暂停（支持 `commit_all`、`stash_unrelated_and_commit_docs`、`retry_after_manual_cleanup`），否则检出/创建 `panel/<brief_id>/integration` 并提交 `GLOSSARY.md` 与 `docs/adr/`，确保后续所有 Worktree 均能继承最新领域文档；
+   * **会话级 `/pi-matt-implement-flow` 执行（`ADR-0014`）**：收到 `DispatchImplementFlow` 时以 `AgentSessionProfile::ImplementFlowOrchestrator`（注入 `PANEL_PROFILE=implement_flow_orchestrator` 与 `PANEL_ORCHESTRATOR_PID=<child pid>`）启动托管 `pi` 运行 `/pi-matt-implement-flow`；
+   * **双通道人工卡点捕获与台账投影**：同时支持 L1 `ask_human_decision` 显式提问与 Turn 结束/进程退出时检查 `.pi/matt-implement/<brief_id>/ledger.md` + `notes.md`（若 `state != complete` 则自动上报 `HumanDecisionRequested` 并在收到答复后 Cold Resume 续跑）；增量 tail `events.jsonl` 与 `ledger.md` 上报 `ImplementFlowLedgerUpdated`；
+   * **Stage 4 验收包与 `ReworkStage4`**：当 `ledger.md` 达到 `state: complete` 时在 `panel/<brief_id>/integration` 运行 `global_acceptance_cmds` 上报脱敏 `AcceptanceBundle`（通过 `stage4-offered` 持久标记防重复上报）；支持 `FinalizeAcceptance`（`LocalMerge` / `TagArchive`）与 `HubCommand::ReworkStage4`（清除 `stage4-offered` 并携带审阅反馈恢复 `/pi-matt-implement-flow`）。
 
 ---
 
@@ -50,11 +51,10 @@
 8. As a **Commander**, I want `panel-worker`'s `baseline_scanner` to scan a bound project repository (and re-scan whenever `HEAD` changes) to extract sanitized `RepoBaselineFacts` (`head_commit_sha`, `tech_stack`, `<REPO_ROOT>`-normalized `module_topology`, and `build_and_test_cmds`), so that Stage 1 and Stage 2 always start from accurate repository context.
 9. As a **WSL Developer**, I want `worktree_mgr` to detect if a bound repository resides under `/mnt/[a-z]/...` (WSL 9P Windows mount) and emit a structured warning event to `panel-hub`, so that I am alerted to move the repository to native Linux ext4 before suffering 10x slower builds and Git lock contention.
 10. As a **Commander**, I want `explore_compare_runner` to execute Stage 2.1 (`DispatchExplore`) and Stage 2.3 (`DispatchCompare`) inside a detached, read-only Git worktree (`chmod -R a-w`) using `Stage2ReadOnly` `PiDriver` profile, wait for `/ipc/v1/stage2/submit-explore` or `/ipc/v1/stage2/submit-compare` to pass validation, and then force-remove the temporary worktree, so that Stage 2 never leaves stale worktrees or touches my active working directory.
-11. As a **Commander**, I want `verify_loop` to initialize `panel/<brief_id>/integration` at the start of Stage 3 and create an isolated read-write worktree `~/.panel/worktrees/<project_id>/<brief_id>-<ticket_id>` branched from `panel/<brief_id>/integration` for each dispatched ticket.
-12. As a **Commander**, I want `verify_loop` Phase A (`VerifyingTicket`) to verify that every file in `git diff --name-only` matches the ticket's `owned_paths` globs and that every command in `ticket.verify_cmds` exits `0`; if a file is out of bounds or a command fails, I want `verify_loop` to feed the sanitized diff/log tail back to the ticket's `pi` session to self-repair up to `max_verify_retries = 3` times before escalating to `Blocked` / `Failed`.
-13. As a **Commander**, I want `verify_loop` Phase B (`MergingIntegration`) to acquire the project's async `IntegrationMergeLock`, rebase/merge `panel/<brief_id>/integration` into the ticket worktree, and re-run `ticket.verify_cmds`; if a merge conflict or semantic test regression occurs, I want it to release the lock, abort the failed merge state cleanly, feed the conflict files or test failure back to `pi` to fix, and re-enter Phase A → Phase B automatically.
-14. As a **Commander**, I want `verify_loop` Phase B to fast-forward `panel/<brief_id>/integration` to the verified commit, remove the ticket's temporary worktree, release `IntegrationMergeLock`, and emit `TicketSucceeded { ticket_id, integration_commit_sha }` as soon as Phase B succeeds.
-15. As a **Commander**, I want `verify_loop` to generate a sanitized `AcceptanceBundle` (running `global_acceptance_cmds` on `panel/<brief_id>/integration`, collecting `git diff --stat` summaries and public signature diffs `ContractDiffSummary`) once all tickets succeed, and execute local target branch merge or tag archival when `FinalizeAcceptance` is received.
+11. As a **Commander**, I want `spec_materializer` to write `DomainDocDraft` (`GLOSSARY.md`, `docs/adr/NNNN-*.md`) and `.scratch/<brief_id>/{spec.md,issues/*.md}` into `repo_root` upon `WaitDecision`, and `RunSpecQuery` to spawn a stateless read-only `pi` session over those local files and emit `SpecQueryAnswered`.
+12. As a **Commander**, I want `PrepareImplementFlowBranch` to check `git status --porcelain` before opening Stage 3 worktrees: pausing with `WorkerEvent::PreFlightDirtyTree` if unrelated dirty files exist (supporting `commit_all`, `stash_unrelated_and_commit_docs`, `retry_after_manual_cleanup`), and otherwise committing `GLOSSARY.md` and `docs/adr/` onto `panel/<brief_id>/integration`.
+13. As a **Commander**, I want `ImplementFlowRunner` to run `/pi-matt-implement-flow` under `PANEL_PROFILE=implement_flow_orchestrator` and `PANEL_ORCHESTRATOR_PID`, catching human pauses via both `ask_human_decision` and `.pi/matt-implement/<brief_id>/ledger.md` + `notes.md` (with Cold Resume), and emitting `ImplementFlowLedgerUpdated` snapshots by tailing `events.jsonl` and `ledger.md`.
+14. As a **Commander**, I want `ImplementFlowRunner` to run `global_acceptance_cmds` on `panel/<brief_id>/integration` once `ledger.md` reaches `state: complete`, emit a sanitized `AcceptanceBundle` (guarded by `stage4-offered`), execute `LocalMerge`/`TagArchive` on `FinalizeAcceptance`, and resume `/pi-matt-implement-flow` with Git-review feedback on `ReworkStage4`.
 
 ---
 
@@ -75,11 +75,11 @@
   * Checks canonical repository path against `/mnt/[a-z]/` on Linux/WSL (`proc/version` containing `microsoft`/`WSL`).
   * Provides `create_readonly_snapshot(project_id, head_sha, round) -> Result<ReadOnlyWorktreeGuard>` (`git worktree add --detach`, `chmod -R a-w`, and RAII/explicit `chmod -R u+w` + `git worktree remove --force` cleanup).
   * Provides `ensure_integration_branch(brief_id, base_sha)` and `create_ticket_worktree(brief_id, ticket_id)`.
-* **`explore_compare_runner`**:
-  * Coordinates Stage 2.1 and Stage 2.3 sessions by creating a `ReadOnlyWorktreeGuard`, spawning `PiDriver` with `AgentSessionProfile::Stage2ReadOnly`, feeding the structured exploration or comparison prompt, awaiting the validated artifact from `local_ipc` (or handling timeout/abort), and enqueueing `WorkerEvent::Stage2ExploreCompleted` or `WorkerEvent::Stage2CompareCompleted`.
-* **`verify_loop`**:
-  * Manages per-project `Arc<tokio::sync::Mutex<()>>` (`IntegrationMergeLock`).
-  * Executes the ticket state machine (`Running → VerifyingTicket [Phase A] → MergingIntegration [Phase B] → Succeeded`) with up to `max_verify_retries = 3` automated repair cycles via `ManagedAgentSession::send_prompt`.
+* **`explore_compare_runner` & `spec_materializer`**:
+  * `explore_compare_runner` coordinates Stage 2.1 and Stage 2.3 sessions by creating a `ReadOnlyWorktreeGuard`, spawning `PiDriver` with `AgentSessionProfile::Stage2ReadOnly`, feeding the structured exploration or comparison prompt, awaiting the validated artifact from `local_ipc`, and enqueueing `WorkerEvent::Stage2ExploreCompleted` or `WorkerEvent::Stage2CompareCompleted`.
+  * `spec_materializer` materializes `DomainDocDraft` (`GLOSSARY.md` / `docs/adr/NNNN-*.md`) and `.scratch/<brief_id>/{spec.md,issues/*.md}` in `repo_root`, and `RunSpecQuery` spawns a fresh read-only `pi` (`--tools read,grep,find,ls`) over `repo_root` to emit `SpecQueryAnswered`.
+* **`implement_flow_runner`** (replacing Stage 3 Phase A/B `verify_loop` per `ADR-0014` & `ADR-0015`):
+  * Handles `PrepareImplementFlowBranch` (`PreFlightDirtyTree` check + committing `GLOSSARY.md` and `docs/adr/` onto `panel/<brief_id>/integration`), `DispatchImplementFlow` (spawning `ImplementFlowOrchestrator` with `PANEL_PROFILE=implement_flow_orchestrator` and `PANEL_ORCHESTRATOR_PID`, two-channel pause catching via `ask_human_decision` and `ledger.md`/`notes.md` Cold Resume, tailing `events.jsonl` / `ledger.md` into `ImplementFlowLedgerUpdated`), Stage 4 `AcceptanceBundle` generation (`stage4-offered` guard), `FinalizeAcceptance`, and `ReworkStage4`.
 
 ### 2. Three-Layer Sanitizer Algorithm Specification
 
@@ -214,6 +214,8 @@ Deliver `worktree_mgr` (WSL `/mnt/[a-z]/...` performance guard, detached `chmod 
 - [ ] `explore_compare_runner` spawns `AgentDriver` with `AgentSessionProfile::Stage2ReadOnly`, awaits a validated submission via `local_ipc` (`/ipc/v1/stage2/submit-explore` or `/ipc/v1/stage2/submit-compare`), restores write permissions (`chmod -R u+w`) and removes the temporary worktree (`git worktree remove --force`) on completion or timeout/abort, and enqueues the scrubbed Stage 2 completion event to `hub_link`.
 
 ---
+
+> **ADR-0014 / ADR-0015 更新说明**：原 `M4-T4` 的 Stage 3 Phase A/B `verify_loop` 已被 `implement_flow_runner.rs`（`PrepareImplementFlowBranch` / `PreFlightDirtyTree`、`DispatchImplementFlow` 会话级 `/pi-matt-implement-flow` 编排、双通道人工暂停捕获与 Cold Resume、`ImplementFlowLedgerUpdated` 以及 `ReworkStage4`）和 `spec_materializer.rs`（`DomainDocDraft` + `.scratch/<brief_id>/` 本地物化与 `RunSpecQuery`）取代，详见 `docs/adr/0014-stage3-delegates-to-implement-flow-session.md` 与 `docs/adr/0015-stage2-domain-docs-land-locally-before-worktree-branch.md`。
 
 ### Ticket `M4-T4` (Global `#13`): Stage 3 Two-Phase `verify_loop` (Phase A + Phase B Integration Lock) & Stage 4 `AcceptanceBundle`
 

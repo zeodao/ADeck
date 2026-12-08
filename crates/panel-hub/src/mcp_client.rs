@@ -909,7 +909,10 @@ pub(crate) mod fixtures {
                 options: vec!["yes".to_string(), "no".to_string()],
                 mandatory: true,
                 answer: None,
+                recommended: None,
+                allow_custom_answer: false,
             }],
+            domain_doc_draft: None,
         }
     }
 }

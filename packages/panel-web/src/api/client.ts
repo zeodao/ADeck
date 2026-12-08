@@ -49,6 +49,7 @@ import type {
   IssueWorkerTokenResponse,
   LoginRequest,
   LoginResponse,
+  PostSpecQueryRequest,
   ProjectDetailResponse,
   ProjectResponse,
   ResolveCardRequest,
@@ -57,6 +58,7 @@ import type {
   SessionActionReply,
   SessionListResponse,
   SessionResponse,
+  SpecQueryAcceptedReply,
   UpdateProjectRequest,
   WorkerTokenList,
 } from "./hub_rest";
@@ -311,6 +313,15 @@ export class PanelClient {
     return this.request<BriefDetailResponse>(
       "GET",
       `/api/v1/briefs/${encodeURIComponent(briefId)}`,
+    );
+  }
+
+  /** `POST /api/v1/briefs/{brief_id}/spec-query`: run a fresh read-only `pi` session over the brief's spec & docs. */
+  specQuery(briefId: string, body: PostSpecQueryRequest): Promise<SpecQueryAcceptedReply> {
+    return this.request<SpecQueryAcceptedReply>(
+      "POST",
+      `/api/v1/briefs/${encodeURIComponent(briefId)}/spec-query`,
+      { body },
     );
   }
 

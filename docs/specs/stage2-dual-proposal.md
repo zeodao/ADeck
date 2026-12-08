@@ -29,9 +29,10 @@
 3. **Stage 2.3 证据化对比融合与可执行工票 DAG 拆解（`WorkerComparing`）**：
    * `panel-worker` 在只读快照 Worktree 中对照真实代码核查 `McpProposal` 的每条假设（产出 `reality_checks`）。
    * 强制执行 **Steelman 规则**（先提炼 `McpProposal` 的 1~3 个优胜设计点 `mcp_steelman_strengths`）与 **有据驳回规则**（任何 `rejected_from_mcp` 必须附带 `<REPO_ROOT>/path:line` 真实代码冲突引用）。
-   * 融合两者优势生成 `SynthesizedProposal`，并直接拆解出无环、带 `owned_paths` 和 `verify_cmds` 的 `TicketDAGDraft`，通过 `submit_stage2_compare` 完成 Turn 内校验后推入 `Attention Inbox`。
-4. **Stage 2.4 结论优先拍板与无缝转入 Stage 3（`WaitDecision` → `SpecFrozen`）**：
-   * 用户在 `panel-web` 的 `SpecStudio` 首屏直接审阅核查仪表条、融合方案、采纳/有据拒绝列表与 `TicketDAGDraft`，勾选 `open_questions` 并可微调工票 `verify_cmds`；一键批准后直接冻结并按 DAG 拓扑派发 Stage 3 就绪工票。
+   * 融合两者优势生成 `SynthesizedProposal`，产出无环、带 `owned_paths` 和 `verify_cmds` 的 `TicketDAGDraft`、`/grill-with-docs` `open_questions`（含 `recommended` 推荐项与 `allow_custom_answer` 自定义回答开关）以及 `DomainDocDraft`（`glossary_updates`、`adr_drafts`），通过 `submit_stage2_compare` 完成 Turn 内校验后推入 `Attention Inbox`。
+4. **Stage 2.4 本地物化、只读 `SpecQuery` 与预检冻结（`WaitDecision` → `SpecFrozen`）**：
+   * 进入 `WaitDecision` 时，`panel-worker::spec_materializer` 将 `DomainDocDraft`（`GLOSSARY.md`、`docs/adr/NNNN-*.md`）与 `.scratch/<brief_id>/{spec.md,issues/*.md}`（已 gitignore）本地物化到 `repo_root`（见 `docs/adr/0015-stage2-domain-docs-land-locally-before-worktree-branch.md`）。
+   * 用户在 `panel-web` 的 `SpecStudio` 首屏审阅核查仪表条、融合方案、`DomainDocDraftPanel`、采纳/有据拒绝列表，可在 `TicketDagEditor` 中全字段编辑增删工票、在 `SpecQueryDrawer` 发起无状态只读 `SpecQuery`（`POST /api/v1/briefs/{brief_id}/spec-query` → `RunSpecQuery` → `SpecQueryAnswered`）、完成 `open_questions` 后点击 `Approve & Freeze Spec`；冻结后 `PrepareImplementFlowBranch` 检查工作区干净度（有无关脏文件则以 `PreFlightDirtyTree` 暂停），并在 `panel/<brief_id>/integration` 提交领域文档后启动 Stage 3 `/pi-matt-implement-flow`。
 
 ---
 
@@ -66,6 +67,7 @@
 ### 2. Two-Tier Repository Facts (`RepoBaselineFacts` vs `SanitizedRepoFacts`)
 * **`RepoBaselineFacts` (Project-Level Cache)**: Scanned on project binding or `HEAD` change by `panel-worker::baseline_scanner`. Contains `head_commit_sha`, `tech_stack`, `<REPO_ROOT>`-normalized `module_topology`, and `build_and_test_cmds`. Available in Stage 1 (`Discuss`) so the human can select relevant modules when drafting `RequirementBrief`.
 * **`SanitizedRepoFacts` (Requirement-Specific Delta, `<= 24 KB`)**: Extracted during Stage 2.1 (`DispatchExplore`) for the modules targeted by `RequirementBrief`. Contains `public_contracts` (pure type/trait/interface definitions and bodiless function signatures) and `constraints_and_debt`. Enforced by M4 `Sanitizer` to contain zero secrets, zero private network addresses, and zero `>15`-line control-flow implementation code blocks.
+* **`SpecQuery`（无状态只读计划问答）**: 在 `WaitGrillAnswer` 或 `WaitDecision` 阶段，用户可通过 `POST /api/v1/briefs/{brief_id}/spec-query` 触发 `HubCommand::RunSpecQuery`；`panel-worker` 启动一次性只读 `pi`（`--tools read,grep,find,ls`）直接读取本地 `.scratch/<brief_id>/`、`GLOSSARY.md` 与 `docs/adr/` 并回传脱敏 `SpecQueryAnswered`。
 
 ### 3. Read-Only Snapshot Worktree & Process-Level Tool Unloading
 * Before spawning `pi` for `DispatchExplore` or `DispatchCompare`, `panel-worker::worktree_mgr` runs `git worktree add --detach ~/.panel/worktrees/<project_id>/stage2-ro-r<round> <head_commit_sha>` and recursively applies read-only permissions (`chmod -R a-w`).
@@ -103,7 +105,7 @@ Stage 2 spans multiple modules and is tested at three high-level seams:
 
 ## Out of Scope
 
-* Modifying any repository source file or creating branches during Stage 2 (all code modification and integration branch creation belong strictly to Stage 3 `Implement`).
+* Modifying application/business source code during Stage 2 exploration or comparison (all Stage 2 `pi` sessions run in `Stage2ReadOnlyWorktree`; per `docs/adr/0015-stage2-domain-docs-land-locally-before-worktree-branch.md`, only `panel-worker::spec_materializer` writes drafted `GLOSSARY.md` / `docs/adr/NNNN-*.md` and gitignored `.scratch/<brief_id>/` locally in `repo_root` at `WaitDecision`, and `PrepareImplementFlowBranch` commits those domain docs onto `panel/<brief_id>/integration` upon `SpecFrozen` before Stage 3 worktrees branch).
 * Multi-human collaborative voting on Stage 2 proposals (V1 targets a single Commander developer).
 
 ---

@@ -539,7 +539,7 @@ describe("AttentionInbox", () => {
       return attentionCard({
         card_id: "card-tier2",
         title: "Tier 2 approval: bash on Ticket 1",
-        kind: "tier2_approval_gate",
+        kind: "stage3_blocked_question",
         tier: "tier_2",
         priority_score: 70,
         options: [
@@ -600,7 +600,7 @@ describe("AttentionInbox", () => {
         type: "attention_card_resolved",
         data: {
           card_id: card.card_id,
-          card_kind: "tier2_approval_gate",
+          card_kind: "stage3_blocked_question",
           resolution: {
             card_id: card.card_id,
             chosen_option_id: "tier2_approve",
@@ -725,7 +725,7 @@ describe("AttentionInbox", () => {
         card_id: "card-tier2",
         title: "Tier 2 approval: bash on Ticket 1",
         priority_score: 70,
-        kind: "tier2_approval_gate",
+        kind: "stage3_blocked_question",
         tier: "tier_2",
       });
       const { hub, setCards } = liveHub([card]);
@@ -738,7 +738,7 @@ describe("AttentionInbox", () => {
         type: "attention_card_resolved",
         data: {
           card_id: "card-tier2",
-          card_kind: "tier2_approval_gate",
+          card_kind: "stage3_blocked_question",
           resolution: {
             card_id: "card-tier2",
             chosen_option_id: "tier2_approve",
@@ -798,8 +798,8 @@ describe("AttentionInbox", () => {
 
     test("stageTag names every card kind the protocol offers", () => {
       expect(stageTag("stage2_spec_gate")).toBe("Stage 2 · Spec gate");
+      expect(stageTag("pre_flight_dirty_tree")).toBe("Pre-flight · Dirty tree");
       expect(stageTag("stage3_blocked_question")).toBe("Stage 3 · Blocked question");
-      expect(stageTag("tier2_approval_gate")).toBe("Tier 2 · Approval gate");
       expect(stageTag("stage4_sign_off")).toBe("Stage 4 · Sign-off");
       expect(stageTag("degraded_recovery")).toBe("Recovery · Degraded");
     });
@@ -859,7 +859,7 @@ describe("AttentionInbox", () => {
       const tier2 = attentionCard({
         card_id: "card-t2",
         tier: "tier_2",
-        kind: "tier2_approval_gate",
+        kind: "stage3_blocked_question",
         priority_score: 90,
         title: "Dangerous git push",
         project_id: "proj-1",
@@ -954,6 +954,57 @@ describe("AttentionInbox", () => {
       expect(screen.getByTestId("inbox-shortcuts-popover")).toBeVisible();
       await user.keyboard("?");
       expect(screen.getByTestId("inbox-shortcuts-popover")).not.toBeVisible();
+    });
+  });
+
+  describe("pre_flight_dirty_tree cards", () => {
+    test("renders PreFlightDirtyTree card with the 3 resolution options and submits chosen option", async () => {
+      const user = userEvent.setup();
+      const preflight = attentionCard({
+        card_id: "card-preflight",
+        kind: "pre_flight_dirty_tree",
+        tier: "tier_2",
+        title: "Pre-flight dirty tree on `panel/brief-1/integration`",
+        question: "Uncommitted files found.\nDirty paths: src/main.rs, README.md",
+        options: [
+          {
+            option_id: "commit_all",
+            label: "Commit All Dirty Files",
+            description: "Commit all uncommitted changes.",
+          },
+          {
+            option_id: "stash_unrelated_and_commit_docs",
+            label: "Stash Unrelated & Commit Docs",
+            description: "Stash unrelated dirty files.",
+          },
+          {
+            option_id: "retry_after_manual_cleanup",
+            label: "Retry After Manual Cleanup",
+            description: "Re-run clean-tree check.",
+          },
+        ],
+      });
+      const hub = new MockHub().reply("POST", resolvePath("card-preflight"), {
+        card_id: "card-preflight",
+        chosen_option_id: "stash_unrelated_and_commit_docs",
+        resolved_card_ids: ["card-preflight"],
+        dispatched_ticket_ids: [],
+      });
+      renderState(stateWith([preflight]), signedInClient(hub));
+
+      const card = cardElement("card-preflight");
+      expect(within(card).getByText("Pre-flight · Dirty tree")).toBeInTheDocument();
+      expect(within(card).getByText(/Dirty paths: src\/main\.rs, README\.md/)).toBeInTheDocument();
+      await user.click(
+        within(card).getByRole("button", { name: "Stash Unrelated & Commit Docs" }),
+      );
+
+      await waitFor(() =>
+        expect(hub.requestsTo("POST", resolvePath("card-preflight"))).toHaveLength(1),
+      );
+      expect(hub.requestsTo("POST", resolvePath("card-preflight"))[0]?.body).toEqual({
+        chosen_option_id: "stash_unrelated_and_commit_docs",
+      });
     });
   });
 });

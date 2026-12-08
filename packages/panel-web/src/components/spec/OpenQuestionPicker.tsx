@@ -1,5 +1,5 @@
-import { CheckCircle2, HelpCircle } from "lucide-react";
-import type { ReactElement } from "react";
+import { CheckCircle2, HelpCircle, Sparkles } from "lucide-react";
+import { useState, type ReactElement } from "react";
 import { useTranslation } from "react-i18next";
 
 import type { OpenQuestion } from "../../api/client";
@@ -21,6 +21,8 @@ export function OpenQuestionPicker({
   onAnswer,
 }: OpenQuestionPickerProps): ReactElement | null {
   const { t } = useTranslation();
+  const [customDrafts, setCustomDrafts] = useState<Record<string, string>>({});
+  const [customSelected, setCustomSelected] = useState<Record<string, boolean>>({});
   if (questions.length === 0) return null;
 
   const hasMandatory = questions.some((question) => question.mandatory);
@@ -49,7 +51,18 @@ export function OpenQuestionPicker({
 
       <div className="space-y-3">
         {questions.map((question) => {
-          const answered = answers[question.question_id] !== undefined;
+          const currentAnswer = answers[question.question_id];
+          const answered = currentAnswer !== undefined && currentAnswer.trim() !== "";
+          const isPresetSelected =
+            currentAnswer !== undefined && question.options.includes(currentAnswer);
+          const isCustomActive =
+            Boolean(question.allow_custom_answer) &&
+            (Boolean(customSelected[question.question_id]) ||
+              (currentAnswer !== undefined && !isPresetSelected));
+          const customValue =
+            customDrafts[question.question_id] ??
+            (currentAnswer !== undefined && !isPresetSelected ? currentAnswer : "");
+
           return (
             <fieldset
               key={question.question_id}
@@ -84,29 +97,108 @@ export function OpenQuestionPicker({
 
               <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                 {question.options.map((option) => {
-                  const checked = answers[question.question_id] === option;
+                  const checked = !isCustomActive && currentAnswer === option;
+                  const isRecommended =
+                    question.recommended != null &&
+                    question.recommended.trim() !== "" &&
+                    option === question.recommended;
                   return (
                     <label
                       key={option}
-                      className={`flex items-center gap-2.5 rounded-[8px] border px-3 py-2.5 text-sm cursor-pointer transition-colors ${
+                      data-recommended={isRecommended ? "true" : "false"}
+                      className={`flex items-center justify-between gap-2 rounded-[8px] border px-3 py-2.5 text-sm cursor-pointer transition-colors ${
                         checked
                           ? "border-accent bg-accent-soft text-ink font-medium"
-                          : "border-border-subtle bg-panel text-ink-secondary hover:border-border-strong hover:text-ink"
+                          : isRecommended
+                            ? "border-accent-border bg-accent-soft/45 text-ink hover:border-accent"
+                            : "border-border-subtle bg-panel text-ink-secondary hover:border-border-strong hover:text-ink"
                       }`}
                     >
-                      <input
-                        type="radio"
-                        name={question.question_id}
-                        value={option}
-                        checked={checked}
-                        onChange={() => onAnswer(question.question_id, option)}
-                        className="size-4 accent-accent shrink-0"
-                      />
-                      <span>{option}</span>
+                      <span className="flex items-center gap-2.5 min-w-0">
+                        <input
+                          type="radio"
+                          name={question.question_id}
+                          value={option}
+                          checked={checked}
+                          onChange={() => {
+                            setCustomSelected((prev) => ({
+                              ...prev,
+                              [question.question_id]: false,
+                            }));
+                            onAnswer(question.question_id, option);
+                          }}
+                          className="size-4 accent-accent shrink-0"
+                        />
+                        <span className="break-words">{option}</span>
+                      </span>
+                      {isRecommended && (
+                        <Badge tone="accent" className="shrink-0">
+                          <Sparkles className="size-3" strokeWidth={1.75} aria-hidden="true" />
+                          <span>{t("spec.stage2.openQuestions.recommended")}</span>
+                        </Badge>
+                      )}
                     </label>
                   );
                 })}
               </div>
+
+              {question.allow_custom_answer === true && (
+                <div
+                  className={`rounded-[8px] border p-2.5 space-y-2 transition-colors ${
+                    isCustomActive
+                      ? "border-accent bg-accent-soft/40"
+                      : "border-border-subtle bg-panel"
+                  }`}
+                >
+                  <label className="flex items-center gap-2 text-xs font-medium text-ink cursor-pointer">
+                    <input
+                      type="radio"
+                      name={question.question_id}
+                      value="__custom__"
+                      checked={isCustomActive}
+                      onChange={() => {
+                        setCustomSelected((prev) => ({
+                          ...prev,
+                          [question.question_id]: true,
+                        }));
+                        onAnswer(question.question_id, customValue);
+                      }}
+                      className="size-4 accent-accent shrink-0"
+                    />
+                    <span>{t("spec.stage2.openQuestions.customLabel")}</span>
+                  </label>
+                  <input
+                    type="text"
+                    aria-label={t("spec.stage2.openQuestions.customAria", {
+                      question: question.question,
+                    })}
+                    placeholder={t("spec.stage2.openQuestions.customPlaceholder")}
+                    value={customValue}
+                    onFocus={() => {
+                      setCustomSelected((prev) => ({
+                        ...prev,
+                        [question.question_id]: true,
+                      }));
+                      if (customValue !== currentAnswer) {
+                        onAnswer(question.question_id, customValue);
+                      }
+                    }}
+                    onChange={(event) => {
+                      const nextValue = event.target.value;
+                      setCustomSelected((prev) => ({
+                        ...prev,
+                        [question.question_id]: true,
+                      }));
+                      setCustomDrafts((prev) => ({
+                        ...prev,
+                        [question.question_id]: nextValue,
+                      }));
+                      onAnswer(question.question_id, nextValue);
+                    }}
+                    className="w-full rounded-[8px] border border-border-subtle bg-canvas px-2.5 py-1.5 text-sm text-ink placeholder:text-ink-muted focus-visible:border-accent"
+                  />
+                </div>
+              )}
             </fieldset>
           );
         })}

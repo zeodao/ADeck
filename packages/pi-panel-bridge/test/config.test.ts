@@ -15,6 +15,8 @@ import { after, before, test } from "node:test";
 
 import {
   PANEL_BRIEF_ID_ENV,
+  PANEL_ORCHESTRATOR_PID_ENV,
+  PI_SUBAGENT_CHILD_ENV,
   loadBridgeConfig,
   panelIpcPaths,
 } from "../src/config.ts";
@@ -85,7 +87,7 @@ test("a managed session takes its endpoint from the injected variables, never fr
   await publishPanelFiles(homeDir, "http://127.0.0.1:41339", "tok-from-file");
 
   const config = loadBridgeConfig(
-    { HOME: homeDir, PANEL_SESSION_ID: "sess-managed-1", PANEL_PROFILE: "stage3_ticket" },
+    { HOME: homeDir, PANEL_SESSION_ID: "sess-managed-1", PANEL_PROFILE: "implement_flow_orchestrator" },
     { cwd: homeDir },
   );
 
@@ -112,4 +114,36 @@ test("PANEL_BRIEF_ID reaches the bridge, because the Tier 2 gate scopes its wait
 
   assert.equal(config.briefId, "brief-42");
   assert.equal(loadBridgeConfig({}, { cwd: home }).briefId, undefined);
+});
+
+test("PANEL_PROFILE=implement_flow_orchestrator and subagent child isolation flags are parsed", () => {
+  const orchestrator = loadBridgeConfig(
+    {
+      PANEL_PROFILE: "implement_flow_orchestrator",
+      [PANEL_ORCHESTRATOR_PID_ENV]: "4242",
+    },
+    { cwd: home, pid: 4242 },
+  );
+  assert.equal(orchestrator.profile, "implement_flow_orchestrator");
+  assert.equal(orchestrator.orchestratorPid, 4242);
+  assert.equal(orchestrator.isSubagentChild, false);
+
+  const pidMismatchChild = loadBridgeConfig(
+    {
+      PANEL_PROFILE: "implement_flow_orchestrator",
+      [PANEL_ORCHESTRATOR_PID_ENV]: "4242",
+    },
+    { cwd: home, pid: 9999 },
+  );
+  assert.equal(pidMismatchChild.isSubagentChild, true);
+
+  const envFlagChild = loadBridgeConfig(
+    {
+      PANEL_PROFILE: "implement_flow_orchestrator",
+      [PANEL_ORCHESTRATOR_PID_ENV]: "4242",
+      [PI_SUBAGENT_CHILD_ENV]: "1",
+    },
+    { cwd: home, pid: 4242 },
+  );
+  assert.equal(envFlagChild.isSubagentChild, true);
 });

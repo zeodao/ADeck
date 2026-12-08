@@ -14,7 +14,7 @@ services:
       SOLUTION_MCP_AGY_EFFORT: ${SOLUTION_MCP_AGY_EFFORT:-}
       SOLUTION_MCP_JOB_TIMEOUT_SECS: ${SOLUTION_MCP_JOB_TIMEOUT_SECS:-180}
       SOLUTION_MCP_TOKENS: ${SOLUTION_MCP_TOKENS:?set token_id:sha256_hex:max_concurrent_jobs}
-    # Mount the host `agy` binary and auth directory when using `agy_cli`:
+    # 使用 `agy_cli` 后端时，请挂载宿主机的 `agy` 二进制文件与认证目录：
     # volumes:
     #   - /usr/local/bin/agy:/usr/local/bin/agy:ro
     #   - ${HOME}/.config/agy:/root/.config/agy:ro
