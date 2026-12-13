@@ -2576,6 +2576,15 @@ impl Db {
         Ok(superseded)
     }
 
+    /// Delete an attention card by `card_id`; returns whether a row was removed.
+    pub async fn delete_attention_card(&self, card_id: &str) -> Result<bool> {
+        let result = sqlx::query("DELETE FROM attention_cards WHERE card_id = ?")
+            .bind(card_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
     // -- The Attention Inbox: every open card, ranked live ---------------------
 
     /// Every `Open` attention card, whatever project or round it belongs to.

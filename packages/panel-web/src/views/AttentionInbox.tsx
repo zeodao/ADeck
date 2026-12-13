@@ -15,6 +15,7 @@ import {
   Inbox,
   Keyboard,
   Sparkles,
+  Trash2,
   Zap,
 } from "lucide-react";
 import { Fragment, useCallback, useEffect, useRef, useState } from "react";
@@ -234,6 +235,8 @@ export function AttentionInbox({
     option: AttentionOption;
   } | null>(null);
   const [fallbackPopoverOpen, setFallbackPopoverOpen] = useState(false);
+  const [pendingDeleteCard, setPendingDeleteCard] = useState<AttentionCard | null>(null);
+  const [deletingCardId, setDeletingCardId] = useState<string | null>(null);
 
   const popoverRef = useRef<HTMLDivElement | null>(null);
   const cardRefs = useRef(new Map<string, HTMLLIElement>());
@@ -242,7 +245,7 @@ export function AttentionInbox({
   const cards = selectOpenCards(state);
   const groups = quickBatchGroups(state);
   const batchedCardIds = new Set(groups.flatMap((group) => group.cards.map((card) => card.card_id)));
-  const deciding = pendingDecision !== null || pendingBatchId !== null;
+  const deciding = pendingDecision !== null || pendingBatchId !== null || deletingCardId !== null;
   const supportsNativePopover =
     typeof HTMLElement !== "undefined" && "popover" in HTMLElement.prototype;
 
@@ -327,6 +330,23 @@ export function AttentionInbox({
     [client, t],
   );
 
+  const deleteCard = useCallback(
+    async (card: AttentionCard) => {
+      setError(null);
+      setOutcome(null);
+      setDeletingCardId(card.card_id);
+      try {
+        await client.deleteCard(card.card_id);
+        setOutcome(t("inbox.deletedOutcome", { title: card.title }));
+      } catch (failure) {
+        setError(messageOf(failure));
+      } finally {
+        setDeletingCardId(null);
+      }
+    },
+    [client, t],
+  );
+
   // Scroll newly activated card into view when navigating with j/k or ArrowUp/ArrowDown.
   useEffect(() => {
     if (activeIndex < 0 || activeIndex >= cards.length) return;
@@ -345,7 +365,7 @@ export function AttentionInbox({
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
       if (hasModifierKey(event)) return;
-      if (tier2PendingConfirm !== null) return;
+      if (tier2PendingConfirm !== null || pendingDeleteCard !== null) return;
       if (shouldSuppressKeyboardShortcut(event.target)) return;
 
       if (event.key === "?" || (event.key === "/" && event.shiftKey)) {
@@ -694,6 +714,7 @@ export function AttentionInbox({
               }
               deciding={deciding}
               onDecide={(option) => void decide(card, option)}
+              onDelete={() => setPendingDeleteCard(card)}
               {...(onInspectCard === undefined ? {} : { onInspectCard })}
             />
           ))}
@@ -727,6 +748,31 @@ export function AttentionInbox({
         }}
         onCancel={() => setTier2PendingConfirm(null)}
       />
+
+      <ConfirmDialog
+        open={pendingDeleteCard !== null}
+        title={t("inbox.deleteTitle")}
+        description={
+          pendingDeleteCard === null
+            ? ""
+            : t("inbox.deletePrompt", { title: pendingDeleteCard.title })
+        }
+        confirmLabel={
+          deletingCardId !== null ? t("inbox.deleting") : t("inbox.deleteConfirm")
+        }
+        cancelLabel={t("common.cancel")}
+        destructive
+        busy={deletingCardId !== null}
+        testId="delete-card-confirm"
+        onConfirm={() => {
+          const target = pendingDeleteCard;
+          setPendingDeleteCard(null);
+          if (target !== null) {
+            void deleteCard(target);
+          }
+        }}
+        onCancel={() => setPendingDeleteCard(null)}
+      />
     </section>
   );
 }
@@ -741,6 +787,7 @@ function CardItem({
   pendingOptionId,
   deciding,
   onDecide,
+  onDelete,
   onInspectCard,
 }: {
   refCallback: (node: HTMLLIElement | null) => void;
@@ -751,6 +798,7 @@ function CardItem({
   pendingOptionId: string | null;
   deciding: boolean;
   onDecide: (option: AttentionOption) => void;
+  onDelete: () => void;
   onInspectCard?: (
     projectId: string,
     briefId: string | null,
@@ -780,32 +828,46 @@ function CardItem({
     >
       <div className="flex flex-wrap items-start justify-between gap-2">
         <h3 className="text-base font-semibold text-ink m-0 leading-snug">{card.title}</h3>
-        {inspectable && (
-          <div className="flex items-center gap-1.5">
-            <Button
-              variant="secondary"
-              size="sm"
-              data-testid={`inspect-card-${card.card_id}`}
-              title={
-                targetPane === "spec-studio"
-                  ? t("inbox.inspectSpecTitle")
-                  : t("inbox.inspectDagTitle")
-              }
-              onClick={() =>
-                onInspectCard(card.project_id, hasBrief ? card.brief_id : null, targetPane)
-              }
-            >
-              <span>{t("inbox.inspect")}</span>
-              <ArrowUpRight className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
-            </Button>
-            <kbd
-              aria-hidden="true"
-              className="hidden md:inline-flex [@media(pointer:coarse)]:hidden rounded border border-border-subtle bg-elevated px-1.5 py-0.5 font-mono-tabular text-[10px] text-ink-muted"
-            >
-              ↵
-            </kbd>
-          </div>
-        )}
+        <div className="flex items-center gap-1.5">
+          {inspectable && (
+            <>
+              <Button
+                variant="secondary"
+                size="sm"
+                data-testid={`inspect-card-${card.card_id}`}
+                title={
+                  targetPane === "spec-studio"
+                    ? t("inbox.inspectSpecTitle")
+                    : t("inbox.inspectDagTitle")
+                }
+                onClick={() =>
+                  onInspectCard(card.project_id, hasBrief ? card.brief_id : null, targetPane)
+                }
+              >
+                <span>{t("inbox.inspect")}</span>
+                <ArrowUpRight className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+              </Button>
+              <kbd
+                aria-hidden="true"
+                className="hidden md:inline-flex [@media(pointer:coarse)]:hidden rounded border border-border-subtle bg-elevated px-1.5 py-0.5 font-mono-tabular text-[10px] text-ink-muted"
+              >
+                ↵
+              </kbd>
+            </>
+          )}
+          <Button
+            variant="ghost"
+            size="sm"
+            data-testid={`delete-card-${card.card_id}`}
+            aria-label={`${t("inbox.delete")} ${card.title}`}
+            title={t("inbox.delete")}
+            disabled={deciding}
+            onClick={onDelete}
+          >
+            <Trash2 className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+            <span>{t("inbox.delete")}</span>
+          </Button>
+        </div>
       </div>
 
       <div className="flex flex-wrap items-center gap-1.5">

@@ -1007,4 +1007,32 @@ describe("AttentionInbox", () => {
       });
     });
   });
+
+  describe("delete card", () => {
+    test("confirms and deletes a card from the inbox", async () => {
+      const user = userEvent.setup();
+      const card = attentionCard({
+        card_id: "card-delete-1",
+        title: "Stale grill question",
+      });
+      const hub = new MockHub().reply("DELETE", "/api/v1/attention-inbox/card-delete-1", {
+        card_id: "card-delete-1",
+        deleted: true,
+      });
+      renderState(stateWith([card]), signedInClient(hub));
+
+      await user.click(screen.getByTestId("delete-card-card-delete-1"));
+      const dialog = screen.getByTestId("delete-card-confirm");
+      expect(dialog).toBeInTheDocument();
+
+      await user.click(within(dialog).getByRole("button", { name: "Delete" }));
+
+      await waitFor(() =>
+        expect(hub.requestsTo("DELETE", "/api/v1/attention-inbox/card-delete-1")).toHaveLength(1),
+      );
+      expect(await screen.findByRole("status")).toHaveTextContent(
+        'Deleted "Stale grill question" from the Attention Inbox.',
+      );
+    });
+  });
 });

@@ -84,17 +84,17 @@ pub use db::{Db, DbError};
 pub use mcp_client::{BlindMcpClient, McpCallPolicy, McpJobTicket};
 pub use web_api::{
     abort_session_route, acceptance_bundle_route, attention_inbox, batch_resolve_route,
-    brief_detail_route, create_brief_route, create_project_route, event_stream, health_route,
-    inject_feedback_route, integration_branch, list_briefs_route, list_projects_route,
-    list_sessions_route, project_detail_route, resolve_card_route, spec_query_route,
-    update_project_route, AbortSessionRequest, AcceptanceBundleResponse, AgentSessionResponse,
-    AttentionInboxResponse, BatchResolveReply, BatchResolveRequest, BriefDetailResponse,
-    BriefSummary, CreateBriefReply, CreateBriefRequest, CreateProjectRequest, EventBus, HubEvent,
-    ImplementFlowScheduler, InjectFeedbackRequest, PostSpecQueryRequest, ProjectDetailResponse,
-    ProjectResponse, ResolveCardRequest, ResolveReply, RoundResponse, SchedulerConfig,
-    SessionActionReply, SessionListQuery, SessionListResponse, SpecQueryAcceptedReply,
-    TicketResponse, UpdateProjectRequest, WebError, WebRuntime, CARD_OPTION_ACCEPT_AND_MERGE,
-    CARD_OPTION_ACCEPT_AND_TAG, CARD_OPTION_PREFLIGHT_COMMIT_ALL,
+    brief_detail_route, create_brief_route, create_project_route, delete_card_route, event_stream,
+    health_route, inject_feedback_route, integration_branch, list_briefs_route,
+    list_projects_route, list_sessions_route, project_detail_route, resolve_card_route,
+    spec_query_route, update_project_route, AbortSessionRequest, AcceptanceBundleResponse,
+    AgentSessionResponse, AttentionInboxResponse, BatchResolveReply, BatchResolveRequest,
+    BriefDetailResponse, BriefSummary, CreateBriefReply, CreateBriefRequest, CreateProjectRequest,
+    DeleteCardReply, EventBus, HubEvent, ImplementFlowScheduler, InjectFeedbackRequest,
+    PostSpecQueryRequest, ProjectDetailResponse, ProjectResponse, ResolveCardRequest, ResolveReply,
+    RoundResponse, SchedulerConfig, SessionActionReply, SessionListQuery, SessionListResponse,
+    SpecQueryAcceptedReply, TicketResponse, UpdateProjectRequest, WebError, WebRuntime,
+    CARD_OPTION_ACCEPT_AND_MERGE, CARD_OPTION_ACCEPT_AND_TAG, CARD_OPTION_PREFLIGHT_COMMIT_ALL,
     CARD_OPTION_PREFLIGHT_RETRY_AFTER_MANUAL_CLEANUP,
     CARD_OPTION_PREFLIGHT_STASH_UNRELATED_AND_COMMIT_DOCS, CARD_OPTION_STAGE4_REJECT_AND_REWORK,
     CARD_OPTION_TIER2_APPROVE, CARD_OPTION_TIER2_DENY, DEFAULT_MAX_VERIFY_RETRIES,
@@ -493,6 +493,10 @@ pub fn router_with_web_dist(state: AppState, web_dist: Option<PathBuf>) -> Route
             post(inject_feedback_route),
         )
         .route("/api/v1/attention-inbox", get(attention_inbox))
+        .route(
+            "/api/v1/attention-inbox/{card_id}",
+            delete(delete_card_route),
+        )
         .route(
             "/api/v1/attention-inbox/{card_id}/resolve",
             post(resolve_card_route),

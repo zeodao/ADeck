@@ -1805,6 +1805,15 @@ pub struct ResolveReply {
     pub dispatched_ticket_ids: Vec<String>,
 }
 
+/// Reply for deleting a card from the Attention Inbox.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DeleteCardReply {
+    /// The card that was deleted.
+    pub card_id: String,
+    /// Always `true` when the request succeeded.
+    pub deleted: bool,
+}
+
 /// One Quick Batch decision, as `panel-web` posts it.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct BatchResolveRequest {
@@ -2617,6 +2626,30 @@ impl WebRuntime {
         })
     }
 
+    /// Delete one card from the Attention Inbox (`DELETE /api/v1/attention-inbox/{card_id}`).
+    pub async fn delete_card(&self, card_id: &str) -> Result<DeleteCardReply, HubError> {
+        let card = self
+            .db
+            .attention_card(card_id)
+            .await?
+            .ok_or_else(|| HubError::UnknownCard(card_id.to_string()))?;
+        let deleted = self.db.delete_attention_card(card_id).await?;
+        if !deleted {
+            return Err(HubError::UnknownCard(card_id.to_string()));
+        }
+        self.publish(vec![HubEvent::AttentionCardSuperseded {
+            card_id: card.card_id.clone(),
+            brief_id: card.brief_id,
+            proposal_round: card.proposal_round,
+            superseded_at_ms: now_ms(),
+        }])
+        .await;
+        Ok(DeleteCardReply {
+            card_id: card.card_id,
+            deleted: true,
+        })
+    }
+
     /// Resolve every selected card of one Quick Batch, in one transaction.
     ///
     /// Every card of a Quick Batch is reply-routed by construction ([`is_batchable`] is the group's
@@ -3170,6 +3203,15 @@ pub async fn resolve_card_route(
     ))
 }
 
+/// `DELETE /api/v1/attention-inbox/{card_id}`: remove a card from the Attention Inbox.
+pub async fn delete_card_route(
+    State(state): State<AppState>,
+    Path(card_id): Path<String>,
+    _session: WebSession,
+) -> Result<Json<DeleteCardReply>, WebError> {
+    Ok(Json(state.web.delete_card(&card_id).await?))
+}
+
 /// `POST /api/v1/attention-inbox/batch-resolve`: one Quick Batch decision.
 pub async fn batch_resolve_route(
     State(state): State<AppState>,
@@ -3567,6 +3609,15 @@ mod tests {
         async fn post_json(&self, uri: &str, body: &Value) -> (StatusCode, Value) {
             let request = with_csrf(
                 with_session(json_request("POST", uri, body), &self.cookie),
+                &self.csrf,
+            );
+            let (status, _headers, body) = self.send(request).await;
+            (status, body)
+        }
+
+        async fn delete_json(&self, uri: &str) -> (StatusCode, Value) {
+            let request = with_csrf(
+                with_session(empty_request("DELETE", uri), &self.cookie),
                 &self.csrf,
             );
             let (status, _headers, body) = self.send(request).await;
@@ -6111,6 +6162,55 @@ mod tests {
             .filter_map(|s| s["session_id"].as_str())
             .collect();
         assert_eq!(ids, vec!["sess-unmanaged-1"]);
+    }
+
+    #[tokio::test]
+    async fn delete_attention_card_removes_card_and_emits_superseded_sse() {
+        let h = harness().await;
+        let card_id = h.reach_spec_gate(&h.brief).await;
+
+        let before = h.inbox().await;
+        let cards = before["cards"].as_array().expect("cards");
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0]["card_id"].as_str(), Some(card_id.as_str()));
+
+        let sse_response = h
+            .app
+            .clone()
+            .oneshot(with_session(
+                empty_request("GET", "/api/v1/events/stream"),
+                &h.cookie,
+            ))
+            .await
+            .expect("route");
+        assert_eq!(sse_response.status(), StatusCode::OK);
+        let mut stream = sse_response.into_body();
+
+        let (status, body) = h
+            .delete_json(&format!("/api/v1/attention-inbox/{card_id}"))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["card_id"], card_id);
+        assert_eq!(body["deleted"], true);
+
+        let after = h.inbox().await;
+        assert!(after["cards"].as_array().expect("cards").is_empty());
+
+        let (missing_status, _) = h
+            .delete_json(&format!("/api/v1/attention-inbox/{card_id}"))
+            .await;
+        assert_eq!(missing_status, StatusCode::NOT_FOUND);
+
+        let frame = tokio::time::timeout(Duration::from_secs(2), stream.frame())
+            .await
+            .expect("sse frame")
+            .expect("stream open")
+            .expect("frame bytes");
+        let data = frame.into_data().expect("data frame");
+        let text = std::str::from_utf8(&data).expect("utf8");
+        let (event_name, payload) = parse_frame(text).expect("sse event");
+        assert_eq!(event_name, "attention_card_superseded");
+        assert_eq!(payload["data"]["card_id"], card_id);
     }
 
     /// One SSE frame's event name and JSON payload; `None` for a keep-alive comment.

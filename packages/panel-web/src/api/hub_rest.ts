@@ -251,6 +251,12 @@ export interface ResolveReply {
   dispatched_ticket_ids: string[];
 }
 
+/** `DELETE /api/v1/attention-inbox/{card_id}` reply. */
+export interface DeleteCardReply {
+  card_id: string;
+  deleted: boolean;
+}
+
 /** `POST /api/v1/attention-inbox/batch-resolve` request body. */
 export interface BatchResolveRequest {
   batch_group_id: string;

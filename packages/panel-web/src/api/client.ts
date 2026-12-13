@@ -44,6 +44,7 @@ import type {
   CreateBriefReply,
   CreateBriefRequest,
   CreateProjectRequest,
+  DeleteCardReply,
   InjectFeedbackRequest,
   IssueWorkerTokenRequest,
   IssueWorkerTokenResponse,
@@ -353,6 +354,14 @@ export class PanelClient {
       "POST",
       `/api/v1/attention-inbox/${encodeURIComponent(cardId)}/resolve`,
       { body },
+    );
+  }
+
+  /** `DELETE /api/v1/attention-inbox/{card_id}`: remove a card from the Attention Inbox. */
+  deleteCard(cardId: string): Promise<DeleteCardReply> {
+    return this.request<DeleteCardReply>(
+      "DELETE",
+      `/api/v1/attention-inbox/${encodeURIComponent(cardId)}`,
     );
   }
 
