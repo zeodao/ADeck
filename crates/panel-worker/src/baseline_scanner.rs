@@ -118,8 +118,19 @@ impl BaselineScanner {
         self
     }
 
-    /// Scans `repo_root`, returning facts that already passed the [`Sanitizer`].
+    /// Scans `repo_root` at `HEAD`, returning facts that already passed the [`Sanitizer`].
     pub fn scan(&self, repo_root: &Path) -> Result<RepoBaselineFacts, BaselineScanError> {
+        self.scan_branch(repo_root, None)
+    }
+
+    /// Scans `repo_root` anchored to `refs/heads/<target_branch>` (falling back to `HEAD` when
+    /// `target_branch` is `None` or the branch ref does not yet exist), so throwaway checkouts in
+    /// `repo_root` do not pollute project baselines (`ADR-0017`).
+    pub fn scan_branch(
+        &self,
+        repo_root: &Path,
+        target_branch: Option<&str>,
+    ) -> Result<RepoBaselineFacts, BaselineScanError> {
         let root =
             repo_root
                 .canonicalize()
@@ -128,7 +139,7 @@ impl BaselineScanner {
                     source,
                 })?;
 
-        let head_commit_sha = self.head_commit_sha(&root)?;
+        let head_commit_sha = self.branch_commit_sha(&root, target_branch)?;
         let files = self.tracked_files(&root)?;
         let modules = discover_modules(&root, &files)?;
 
@@ -145,7 +156,20 @@ impl BaselineScanner {
         Ok(facts)
     }
 
-    fn head_commit_sha(&self, root: &Path) -> Result<String, BaselineScanError> {
+    fn branch_commit_sha(
+        &self,
+        root: &Path,
+        target_branch: Option<&str>,
+    ) -> Result<String, BaselineScanError> {
+        if let Some(branch) = target_branch.map(str::trim).filter(|b| !b.is_empty()) {
+            let ref_name = format!("refs/heads/{branch}");
+            if let Ok(sha) = git_output(root, &["rev-parse", "--verify", "--quiet", &ref_name]) {
+                let trimmed = sha.trim();
+                if !trimmed.is_empty() {
+                    return Ok(trimmed.to_string());
+                }
+            }
+        }
         match git_output(root, &["rev-parse", "HEAD"]) {
             Ok(output) => Ok(output.trim().to_string()),
             Err(BaselineScanError::GitCommandFailed { .. }) => {
@@ -1149,5 +1173,35 @@ mod tests {
             .map(|entry| entry.summary.clone())
             .expect("crates/app module");
         assert_eq!(summary, "café 世");
+    }
+
+    #[test]
+    fn scan_branch_resolves_target_branch_ref_even_when_repo_is_on_another_branch() {
+        let fixture = Fixture::new();
+        fixture.write(
+            "Cargo.toml",
+            "[package]\nname = \"root\"\nversion = \"0.1.0\"\n",
+        );
+        let develop_sha = fixture.commit();
+
+        // Create and switch repo_root to a throwaway branch with a new commit.
+        run_git(&fixture.root, &["branch", "develop", &develop_sha]);
+        run_git(&fixture.root, &["checkout", "-b", "scratch/wip"]);
+        fixture.write("notes.txt", "throwaway\n");
+        let wip_sha = fixture.commit();
+        assert_ne!(develop_sha, wip_sha);
+
+        let facts = fixture
+            .scanner()
+            .scan_branch(&fixture.root, Some("develop"))
+            .expect("scan develop");
+        assert_eq!(facts.head_commit_sha, develop_sha);
+
+        // Missing branch falls back to HEAD.
+        let fallback = fixture
+            .scanner()
+            .scan_branch(&fixture.root, Some("nonexistent-branch"))
+            .expect("fallback to HEAD");
+        assert_eq!(fallback.head_commit_sha, wip_sha);
     }
 }

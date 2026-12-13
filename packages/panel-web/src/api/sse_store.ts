@@ -150,6 +150,22 @@ export class SseStore {
     };
   }
 
+  /** Re-read `GET /api/v1/projects` immediately on user request (e.g. Stage 1 baseline refresh). */
+  async refreshProjectsNow(): Promise<void> {
+    if (this.disconnected) return;
+    const generation = this.generation;
+    if (this.projectsRefresh !== null) {
+      await this.projectsRefresh;
+    }
+    const projects = await this.client.projects();
+    if (this.disconnected || this.generation !== generation) return;
+    this.state = {
+      ...this.state,
+      projectsById: keyById(projects, (project) => project.project_id),
+    };
+    this.notify();
+  }
+
   /** Open the stream and read the snapshot. Idempotent while a connection is up. */
   connect(): Promise<void> {
     if (this.source !== null) return this.connectPromise ?? Promise.resolve();

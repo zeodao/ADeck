@@ -724,17 +724,30 @@ impl WorkflowEngine {
             .can_transition_to(Stage2SubState::WaitDecision, brief.fast_track)?;
         report.validate()?;
 
+        // Carry forward Stage 2.1's `domain_doc_draft` when Stage 2.3 leaves it unset.
+        let mut stored_report = report.clone();
+        if stored_report.domain_doc_draft.is_none() {
+            if let Some(existing) = self
+                .db
+                .stage2_round(&brief.brief_id, event.proposal_round)
+                .await?
+                .and_then(|row| row.domain_doc_draft)
+            {
+                stored_report.domain_doc_draft = Some(existing);
+            }
+        }
+
         // The report, the transition and the gate card are one transaction: a report recorded
         // without its card would sit in `WaitDecision` forever, because every later delivery of it
         // is a replay.
-        let card = stage2_spec_gate_card(&brief, event.proposal_round, report);
+        let card = stage2_spec_gate_card(&brief, event.proposal_round, &stored_report);
         if !self
             .db
             .complete_stage2_comparison(
                 &brief.brief_id,
                 event.proposal_round,
                 brief.stage2_substate,
-                report,
+                &stored_report,
                 &card,
             )
             .await?
@@ -951,9 +964,14 @@ impl WorkflowEngine {
             return Ok(Stage2Reply::idle());
         }
 
+        let clarified_constraints = format_clarified_constraints(&ledger);
         match mcp
             .expect("standard mode verified solution-mcp availability above")
-            .submit_blind_solution(&brief.requirement, &repo_facts)
+            .submit_blind_solution_with_constraints(
+                &brief.requirement,
+                &repo_facts,
+                &clarified_constraints,
+            )
             .await
         {
             Ok(ticket) => {
@@ -1060,6 +1078,9 @@ impl WorkflowEngine {
             .stage2_substate
             .can_transition_to(Stage2SubState::McpSolving, brief.fast_track)?;
 
+        let carried_grill = previous.and_then(|previous| previous.grill_ledger.as_ref());
+        let carried_draft = previous.and_then(|previous| previous.domain_doc_draft.as_ref());
+
         // One transaction: `active_round = round + 1`, the new round row with the Worker's side
         // carried over, and the previous round's open cards superseded.
         let advanced = self
@@ -1074,6 +1095,8 @@ impl WorkflowEngine {
                 carried: Some(CarriedStage2Explore {
                     repo_facts: &repo_facts,
                     worker_proposal: &worker_proposal,
+                    grill_ledger: carried_grill,
+                    domain_doc_draft: carried_draft,
                 }),
                 resolved_at_ms: now_ms(),
             })
@@ -1124,7 +1147,9 @@ impl WorkflowEngine {
         let repo_facts = round_artifact(
             &brief,
             round,
-            previous.and_then(|previous| previous.repo_facts),
+            previous
+                .as_ref()
+                .and_then(|previous| previous.repo_facts.clone()),
             "repo_facts",
         )?;
 
@@ -1149,8 +1174,17 @@ impl WorkflowEngine {
             return Err(self.stale(&brief, round));
         }
 
+        let clarified_constraints = previous
+            .as_ref()
+            .and_then(|row| row.grill_ledger.as_ref())
+            .map(format_clarified_constraints)
+            .unwrap_or_default();
         match mcp
-            .submit_blind_solution(&brief.requirement, &repo_facts)
+            .submit_blind_solution_with_constraints(
+                &brief.requirement,
+                &repo_facts,
+                &clarified_constraints,
+            )
             .await
         {
             Ok(ticket) => {
@@ -1318,6 +1352,8 @@ impl WorkflowEngine {
                     head_commit_sha,
                     worker_proposal,
                     mcp_proposal,
+                    grill_ledger: row.grill_ledger,
+                    domain_doc_draft: row.domain_doc_draft,
                 }),
             )
             .await?;
@@ -1588,6 +1624,31 @@ fn append_grill_answers(
     if !note.is_empty() {
         ledger.commander_notes.push(note.to_string());
     }
+}
+
+/// Format sanitized `/grill-with-docs` Q&A conclusions and Commander notes for `solution-mcp`,
+/// keeping `worker_proposal` strictly excluded.
+fn format_clarified_constraints(ledger: &Stage2GrillLedger) -> Vec<String> {
+    let mut constraints = Vec::new();
+    for entry in &ledger.qa_history {
+        let answer = entry
+            .answer
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("(unanswered)");
+        constraints.push(format!(
+            "[Round {}] Q ({}): {} -> A: {}",
+            entry.grill_round, entry.question_id, entry.question, answer
+        ));
+    }
+    for note in &ledger.commander_notes {
+        let trimmed = note.trim();
+        if !trimmed.is_empty() {
+            constraints.push(format!("Commander note: {trimmed}"));
+        }
+    }
+    constraints
 }
 
 fn stage2_grill_card(
@@ -3584,5 +3645,97 @@ mod tests {
             .exposed_files
             .contains(&"<REPO_ROOT>/src/refresh.rs".to_string()));
         assert_eq!(final_ledger.qa_history.len(), 2);
+
+        // Verify clarified_constraints reached solution-mcp without worker_proposal.
+        let mcp_req: serde_json::Value =
+            serde_json::from_str(&h.server.requests()[0].body).expect("JSON-RPC body");
+        let args = &mcp_req["params"]["arguments"];
+        assert!(args.get("worker_proposal").is_none());
+        let constraints = args["clarified_constraints"]
+            .as_array()
+            .expect("clarified_constraints array");
+        assert!(constraints
+            .iter()
+            .any(|c| c.as_str().is_some_and(|s| s.contains("7 days"))));
+        assert!(constraints.iter().any(|c| c
+            .as_str()
+            .is_some_and(|s| s.contains("Check token refresh too"))));
+        assert!(constraints
+            .iter()
+            .any(|c| c.as_str().is_some_and(|s| s.contains("Yes"))));
+    }
+
+    #[tokio::test]
+    async fn finish_grill_and_compare_carry_ledger_and_stage21_domain_doc_draft() {
+        let h = harness_for(
+            Script::Succeeds {
+                proposal: Box::new(sample_proposal("mcp")),
+                running_polls: 0,
+            },
+            true,
+        )
+        .await;
+        h.freeze().await;
+
+        let mut explore = h.explore_event(1).await;
+        explore.grill_questions = vec![OpenQuestion {
+            question_id: "g1".to_string(),
+            question: "Target branch?".to_string(),
+            options: vec!["develop".to_string()],
+            mandatory: true,
+            answer: None,
+            recommended: Some("develop".to_string()),
+            allow_custom_answer: false,
+        }];
+        explore.domain_doc_draft = Some(panel_protocol::domain::DomainDocDraft {
+            glossary_updates: vec![panel_protocol::domain::GlossaryEntryDraft {
+                term: "IntegrationWorktree".to_string(),
+                section: Some("Stage 3".to_string()),
+                definition: "Isolated Stage 3 worktree".to_string(),
+            }],
+            adr_drafts: vec![],
+        });
+        let reply = h
+            .engine
+            .apply_event(&WorkerEvent::Stage2ExploreCompleted(explore))
+            .await
+            .expect("grill");
+        let card = reply.card.expect("Stage2Grill card");
+
+        let mut res = h.resolve(&card, CARD_OPTION_FINISH_GRILL, "Keep repo_root clean");
+        res.open_question_answers = vec![panel_protocol::domain::QuestionAnswer {
+            question_id: "g1".to_string(),
+            answer: "develop".to_string(),
+        }];
+        h.engine.decide(&res).await.expect("finish grill");
+
+        let cmds = h.outbox().await;
+        let HubCommand::DispatchCompare(ref compare_cmd) = cmds.last().expect("DispatchCompare")
+        else {
+            panic!("expected DispatchCompare");
+        };
+        let carried_ledger = compare_cmd.grill_ledger.as_ref().expect("grill_ledger");
+        assert_eq!(carried_ledger.qa_history.len(), 1);
+        assert_eq!(carried_ledger.commander_notes, vec!["Keep repo_root clean"]);
+        let carried_draft = compare_cmd
+            .domain_doc_draft
+            .as_ref()
+            .expect("domain_doc_draft carried from Stage 2.1");
+        assert_eq!(
+            carried_draft.glossary_updates[0].term,
+            "IntegrationWorktree"
+        );
+
+        // Stage 2.3 report omits `domain_doc_draft`; Stage 2.1's draft must survive.
+        let mut compare_report = h.report(true, 1);
+        compare_report.domain_doc_draft = None;
+        let gate = h.publish_report(compare_report).await;
+        assert_eq!(gate.kind, AttentionKind::Stage2SpecGate);
+        let round_row = h.round_row(1).await.unwrap();
+        let stored_draft = round_row
+            .comparison_report
+            .and_then(|r| r.domain_doc_draft)
+            .expect("Stage 2.1 domain_doc_draft preserved on ComparisonReport");
+        assert_eq!(stored_draft.glossary_updates[0].term, "IntegrationWorktree");
     }
 }

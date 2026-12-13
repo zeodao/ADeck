@@ -41,6 +41,7 @@ import type {
   BatchResolveRequest,
   BriefDetailResponse,
   BriefSummary,
+  CancelBriefReply,
   CreateBriefReply,
   CreateBriefRequest,
   CreateProjectRequest,
@@ -357,11 +358,20 @@ export class PanelClient {
     );
   }
 
-  /** `DELETE /api/v1/attention-inbox/{card_id}`: remove a card from the Attention Inbox. */
-  deleteCard(cardId: string): Promise<DeleteCardReply> {
+  /** `DELETE /api/v1/attention-inbox/{card_id}`: remove a card (optionally cancel its brief). */
+  deleteCard(cardId: string, options?: { cancelBrief?: boolean }): Promise<DeleteCardReply> {
+    const query = options?.cancelBrief === true ? "?cancel_brief=true" : "";
     return this.request<DeleteCardReply>(
       "DELETE",
-      `/api/v1/attention-inbox/${encodeURIComponent(cardId)}`,
+      `/api/v1/attention-inbox/${encodeURIComponent(cardId)}${query}`,
+    );
+  }
+
+  /** `POST /api/v1/briefs/{brief_id}/cancel`: cancel an active requirement and clean worktrees. */
+  cancelBrief(briefId: string): Promise<CancelBriefReply> {
+    return this.request<CancelBriefReply>(
+      "POST",
+      `/api/v1/briefs/${encodeURIComponent(briefId)}/cancel`,
     );
   }
 

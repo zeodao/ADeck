@@ -63,6 +63,9 @@ pub const DEFAULT_MAX_IMPL_LINES: usize = 15;
 /// Placeholder that replaces the bound repository's absolute path.
 pub const REPO_ROOT_PLACEHOLDER: &str = "<REPO_ROOT>";
 
+/// Placeholder that replaces the configured global `worktrees_dir`.
+pub const WORKTREES_DIR_PLACEHOLDER: &str = "<WORKTREES_DIR>";
+
 /// Placeholder that replaces the developer's home directory.
 pub const HOME_PLACEHOLDER: &str = "<HOME>";
 
@@ -73,6 +76,10 @@ pub struct SanitizerConfig {
     pub repo_root: PathBuf,
     /// Absolute path of the developer's home directory, rewritten to `<HOME>`.
     pub home_dir: PathBuf,
+    /// Optional global `worktrees_dir`, rewritten to `<WORKTREES_DIR>`.
+    pub worktrees_dir: Option<PathBuf>,
+    /// Optional active Stage 2 snapshot or Stage 3 `IntegrationWorktree`, rewritten to `<REPO_ROOT>`.
+    pub active_worktree: Option<PathBuf>,
     /// Maximum number of contiguous implementation lines inside one brace body.
     pub max_impl_lines: usize,
 }
@@ -83,8 +90,22 @@ impl SanitizerConfig {
         Self {
             repo_root: repo_root.into(),
             home_dir: home_dir.into(),
+            worktrees_dir: None,
+            active_worktree: None,
             max_impl_lines: DEFAULT_MAX_IMPL_LINES,
         }
+    }
+
+    /// Configures the global `worktrees_dir` to rewrite to `<WORKTREES_DIR>`.
+    pub fn with_worktrees_dir(mut self, worktrees_dir: impl Into<PathBuf>) -> Self {
+        self.worktrees_dir = Some(worktrees_dir.into());
+        self
+    }
+
+    /// Configures an active session worktree or snapshot path to rewrite to `<REPO_ROOT>`.
+    pub fn with_active_worktree(mut self, active_worktree: impl Into<PathBuf>) -> Self {
+        self.active_worktree = Some(active_worktree.into());
+        self
     }
 
     /// Overrides the L3 threshold.
@@ -257,10 +278,45 @@ impl Sanitizer {
         violations
     }
 
-    /// Normalizes one string: `repo_root` → `<REPO_ROOT>`, then `home_dir` → `<HOME>`.
+    /// Normalizes one string most-specific-first: `active_worktree` → `<REPO_ROOT>`,
+    /// `repo_root` → `<REPO_ROOT>`, `worktrees_dir` → `<WORKTREES_DIR>`, `home_dir` → `<HOME>`.
     pub fn scrub_str(&self, text: &str) -> String {
-        let after_repo = replace_path(text, &self.config.repo_root, REPO_ROOT_PLACEHOLDER);
-        replace_path(&after_repo, &self.config.home_dir, HOME_PLACEHOLDER)
+        let mut replacements: Vec<(usize, u8, PathBuf, &'static str)> = Vec::new();
+        let mut push_path = |priority: u8, path: &PathBuf, placeholder: &'static str| {
+            let raw_len = path.to_string_lossy().trim_end_matches(['/', '\\']).len();
+            if raw_len > 0 {
+                replacements.push((raw_len, priority, path.clone(), placeholder));
+            }
+            if let Ok(canonical) = path.canonicalize() {
+                if canonical != *path {
+                    let canon_len = canonical
+                        .to_string_lossy()
+                        .trim_end_matches(['/', '\\'])
+                        .len();
+                    if canon_len > 0 {
+                        replacements.push((canon_len, priority, canonical, placeholder));
+                    }
+                }
+            }
+        };
+
+        if let Some(active) = &self.config.active_worktree {
+            push_path(0, active, REPO_ROOT_PLACEHOLDER);
+        }
+        push_path(1, &self.config.repo_root, REPO_ROOT_PLACEHOLDER);
+        if let Some(wt_dir) = &self.config.worktrees_dir {
+            push_path(2, wt_dir, WORKTREES_DIR_PLACEHOLDER);
+        }
+        push_path(3, &self.config.home_dir, HOME_PLACEHOLDER);
+
+        // Most-specific (longest path) first; priority breaks ties.
+        replacements.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+        let mut out = text.to_string();
+        for (_, _, path, placeholder) in replacements {
+            out = replace_path(&out, &path, placeholder);
+        }
+        out
     }
 
     fn scrub_node(
@@ -2503,5 +2559,39 @@ pub async fn settle(orders: &[Order], queue: &mut Queue, cap: u64) -> Result<Sum
             "adr_drafts[0].context",
             "sanitizer.implementation_code_block"
         )));
+    }
+
+    #[test]
+    fn normalizes_worktrees_dir_and_active_worktree_most_specific_first() {
+        // Case 1: worktrees_dir outside $HOME (e.g. /data/panel-wt)
+        let wt_dir = "/data/panel-wt";
+        let active_wt = "/data/panel-wt/proj-1/brief-1-integration";
+        let s1 = Sanitizer::new(
+            SanitizerConfig::new(REPO_ROOT, HOME)
+                .with_worktrees_dir(wt_dir)
+                .with_active_worktree(active_wt),
+        );
+        let input1 = format!(
+            "worktree={active_wt}/crates/foo.rs root={wt_dir}/other repo={REPO_ROOT}/src home={HOME}/.panel"
+        );
+        assert_eq!(
+            s1.scrub_str(&input1),
+            "worktree=<REPO_ROOT>/crates/foo.rs root=<WORKTREES_DIR>/other repo=<REPO_ROOT>/src home=<HOME>/.panel"
+        );
+
+        // Case 2: worktrees_dir inside $HOME (must beat <HOME>)
+        let home_wt = "/home/alice/.panel/worktrees";
+        let home_snap = "/home/alice/.panel/worktrees/proj-1/brief-1-stage2-explore-r1";
+        let s2 = Sanitizer::new(
+            SanitizerConfig::new(REPO_ROOT, HOME)
+                .with_worktrees_dir(home_wt)
+                .with_active_worktree(home_snap),
+        );
+        let input2 =
+            format!("snap={home_snap}/src/lib.rs wt={home_wt}/proj-2 home={HOME}/notes.txt");
+        assert_eq!(
+            s2.scrub_str(&input2),
+            "snap=<REPO_ROOT>/src/lib.rs wt=<WORKTREES_DIR>/proj-2 home=<HOME>/notes.txt"
+        );
     }
 }

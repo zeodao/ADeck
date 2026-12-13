@@ -64,6 +64,9 @@ pub struct McpSolutionInput {
     pub repo_facts: SanitizedRepoFacts,
     /// Optional steering hints; empty for the plain `submit_solution` path.
     pub focus_hints: Vec<String>,
+    /// Sanitized `/grill-with-docs` Q&A conclusions and Commander notes (`ADR-0017`).
+    #[serde(default)]
+    pub clarified_constraints: Vec<String>,
     /// Present only for a `refine_solution` round.
     pub refinement_context: Option<RefinementContext>,
 }
@@ -336,6 +339,7 @@ pub(crate) mod support {
             brief: sample_brief(),
             repo_facts: sample_repo_facts(),
             focus_hints: Vec::new(),
+            clarified_constraints: Vec::new(),
             refinement_context: None,
         }
     }

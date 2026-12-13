@@ -15,7 +15,11 @@ import { afterEach, describe, expect, test, vi } from "vitest";
 
 import type { AttentionCard } from "../src/api/client";
 import { PanelClient } from "../src/api/client";
-import { CARD_OPTION_STAGE4_REJECT_AND_REWORK } from "../src/api/hub_rest";
+import {
+  CARD_OPTION_CANCEL_BRIEF,
+  CARD_OPTION_STAGE3_COLD_RESUME,
+  CARD_OPTION_STAGE4_REJECT_AND_REWORK,
+} from "../src/api/hub_rest";
 import { SseStore } from "../src/api/sse_store";
 import { computeConnectedChain } from "../src/components/dag";
 import {
@@ -596,5 +600,107 @@ describe("PipelineDagBoard", () => {
       note: "Fix the edge case in handler.rs",
     });
     expect(await screen.findByTestId("sign-off-note")).toHaveTextContent(/Stage 3/i);
+  });
+
+  test("defaults Stage 4 target branch to project.default_target_branch", async () => {
+    const signOff = attentionCard({
+      card_id: "card-s4-branch",
+      brief_id: "brief-1",
+      kind: "stage4_sign_off",
+      tier: "tier_2",
+      title: "Stage 4 sign-off: panel/brief-1/integration",
+      options: [
+        { option_id: CARD_OPTION_ACCEPT_AND_MERGE, label: "Accept & Merge", description: "merge" },
+      ],
+    });
+    const projectWithBranch = projectResponse({
+      current_stage: "accept",
+      default_target_branch: "develop",
+    });
+    const hub = new MockHub()
+      .reply("GET", INBOX_PATH, { cards: [signOff], batches: [], generated_at_ms: 1 })
+      .reply("GET", PROJECTS_PATH, [projectWithBranch])
+      .reply("GET", PROJECT_PATH, { project: projectWithBranch, briefs: [briefSummary()] })
+      .reply("GET", BRIEF_PATH, briefDetail());
+
+    const { store, client } = await live(hub);
+    renderBoard(store, { client, bundle: acceptanceBundle() });
+
+    expect(screen.getByLabelText("Target branch")).toHaveValue("develop");
+    const gitBox = screen.getByTestId("stage4-git-commands");
+    expect(gitBox).toHaveTextContent("git log --oneline develop..panel/brief-1/integration");
+  });
+
+  test("renders Stage 3 recovery card and dispatches cold resume or cancel brief", async () => {
+    const user = userEvent.setup();
+    const recovery = attentionCard({
+      card_id: "card-s3-rec",
+      kind: "degraded_recovery",
+      tier: "tier_1",
+      title: "Stage 3 session lost",
+      question: "Cold-resume Stage 3 or cancel?",
+      options: [
+        { option_id: CARD_OPTION_STAGE3_COLD_RESUME, label: "Cold Resume", description: "" },
+        { option_id: CARD_OPTION_CANCEL_BRIEF, label: "Cancel Requirement", description: "" },
+      ],
+    });
+    const projectImpl = projectResponse({ current_stage: "implement" });
+    const briefImpl = briefSummary({ stage: "implement" });
+    const hub = new MockHub()
+      .reply("GET", INBOX_PATH, { cards: [recovery], batches: [], generated_at_ms: 1 })
+      .reply("GET", PROJECTS_PATH, [projectImpl])
+      .reply("GET", PROJECT_PATH, { project: projectImpl, briefs: [briefImpl] })
+      .reply("GET", BRIEF_PATH, briefDetail({ brief: briefImpl }))
+      .reply("POST", `/api/v1/attention-inbox/${recovery.card_id}/resolve`, {
+        card_id: recovery.card_id,
+        chosen_option_id: CARD_OPTION_STAGE3_COLD_RESUME,
+        resolved_card_ids: [recovery.card_id],
+        dispatched_ticket_ids: [],
+      });
+
+    const { store, client } = await live(hub);
+    renderBoard(store, { client });
+
+    expect(screen.getByTestId("stage3-recovery-card")).toBeInTheDocument();
+    await user.click(screen.getByTestId("stage3-cold-resume-btn"));
+
+    await waitFor(() =>
+      expect(
+        hub.requestsTo("POST", `/api/v1/attention-inbox/${recovery.card_id}/resolve`),
+      ).toHaveLength(1),
+    );
+    expect(
+      hub.requestsTo("POST", `/api/v1/attention-inbox/${recovery.card_id}/resolve`)[0]?.body,
+    ).toEqual({
+      chosen_option_id: CARD_OPTION_STAGE3_COLD_RESUME,
+    });
+  });
+
+  test("Cancel Requirement in PipelineDagBoard posts /cancel and shows cancelled banner", async () => {
+    const user = userEvent.setup();
+    const projectImpl = projectResponse({ current_stage: "implement" });
+    const briefImpl = briefSummary({ stage: "implement" });
+    const hub = new MockHub()
+      .reply("GET", INBOX_PATH, { cards: [], batches: [], generated_at_ms: 1 })
+      .reply("GET", PROJECTS_PATH, [projectImpl])
+      .reply("GET", PROJECT_PATH, { project: projectImpl, briefs: [briefImpl] })
+      .reply("GET", BRIEF_PATH, briefDetail({ brief: briefImpl }))
+      .reply("POST", "/api/v1/briefs/brief-1/cancel", {
+        brief_id: "brief-1",
+        stage: "cancelled",
+        closed_card_ids: [],
+      });
+
+    const { store, client } = await live(hub);
+    renderBoard(store, { client });
+
+    await user.click(screen.getByTestId("dag-cancel-brief-btn"));
+    const dialog = screen.getByTestId("dag-cancel-brief-confirm");
+    await user.click(within(dialog).getByRole("button", { name: "Confirm cancellation" }));
+
+    await waitFor(() =>
+      expect(hub.requestsTo("POST", "/api/v1/briefs/brief-1/cancel")).toHaveLength(1),
+    );
+    expect(await screen.findByTestId("dag-brief-cancelled-banner")).toBeInTheDocument();
   });
 });

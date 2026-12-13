@@ -94,7 +94,8 @@ impl Worker {
         self.config.worktrees_dir()
     }
 
-    /// Trigger graceful shutdown of [`Daemon::run`] and wait for it to drain and close IPC.
+    /// Trigger shutdown of [`Daemon::run`] without sending completion/cancellation to the Hub,
+    /// while aborting active in-process sessions and shutting down loopback IPC cleanly.
     pub async fn stop(mut self) {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());

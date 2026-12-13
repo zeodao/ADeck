@@ -8,6 +8,13 @@ node_token = "node_replace_with_hub_issued_token"
 pi_binary_path = "pi"
 max_concurrent_sessions = 4
 
+# 可选：自定义 Worktree 根目录（亦可通过环境变量 PANEL_WORKTREES_DIR 覆盖）
+# 默认 ~/.panel/worktrees；持久状态仍保存在 ~/.panel/ 下；在 WSL 下禁止指向 /mnt/<drive>
+# worktrees_dir = "~/.panel/worktrees"
+
+# 可选：Stage 3 /pi-matt-implement-flow 超时秒数；默认未设置或 0 表示无限制（支持 >24h 长任务）
+# implement_flow_timeout_secs = 0
+
 # 可选：企业 TLS CA 证书（PEM）与 L1 桥接扩展路径
 # custom_ca_cert_path = "/etc/ssl/certs/corp-ca.pem"
 # bridge_extension_path = "/opt/panel/packages/pi-panel-bridge/src/index.ts"

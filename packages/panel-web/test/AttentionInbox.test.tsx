@@ -28,6 +28,7 @@ import {
   quickBatchGroups,
   recommendedOption,
   stageTag,
+  targetPaneForCard,
   unlockBadge,
 } from "../src/views/AttentionInbox";
 import { attentionCard, quickBatch } from "./support/fixtures";
@@ -1034,5 +1035,51 @@ describe("AttentionInbox", () => {
         'Deleted "Stale grill question" from the Attention Inbox.',
       );
     });
+
+    test("gate-card delete allows cancelling the owning requirement via cancel_brief=true", async () => {
+      const user = userEvent.setup();
+      const card = attentionCard({
+        card_id: "card-gate-cancel",
+        brief_id: "brief-1",
+        kind: "stage2_spec_gate",
+        title: "Freeze spec",
+      });
+      const hub = new MockHub().reply(
+        "DELETE",
+        "/api/v1/attention-inbox/card-gate-cancel?cancel_brief=true",
+        {
+          card_id: "card-gate-cancel",
+          deleted: true,
+        },
+      );
+      renderState(stateWith([card]), signedInClient(hub));
+
+      await user.click(screen.getByTestId("delete-card-card-gate-cancel"));
+      const dialog = screen.getByTestId("delete-card-confirm");
+      await user.click(within(dialog).getByTestId("delete-card-cancel-brief"));
+
+      await waitFor(() =>
+        expect(
+          hub.requestsTo("DELETE", "/api/v1/attention-inbox/card-gate-cancel?cancel_brief=true"),
+        ).toHaveLength(1),
+      );
+      expect(await screen.findByRole("status")).toHaveTextContent(/cancelled/i);
+    });
+  });
+
+  test("targetPaneForCard routes Stage 3 recovery cards to pipeline-dag", () => {
+    const stage3Card = attentionCard({
+      kind: "degraded_recovery",
+      options: [
+        { option_id: "stage3_cold_resume", label: "Cold Resume Stage 3", description: "" },
+        { option_id: "cancel_brief", label: "Cancel Requirement", description: "" },
+      ],
+    });
+    const stage2Card = attentionCard({
+      kind: "degraded_recovery",
+      options: [{ option_id: "retry_mcp", label: "Retry MCP", description: "" }],
+    });
+    expect(targetPaneForCard(stage3Card)).toBe("pipeline-dag");
+    expect(targetPaneForCard(stage2Card)).toBe("spec-studio");
   });
 });

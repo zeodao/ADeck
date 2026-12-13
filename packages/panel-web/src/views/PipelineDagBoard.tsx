@@ -5,8 +5,8 @@
  * @see docs/specs/panel-web-ui-redesign.md §6.4
  */
 import "../i18n";
-import { Columns3, GitBranch, Lock, Network, Unlock } from "lucide-react";
-import { useState } from "react";
+import { Columns3, GitBranch, Lock, Network, ShieldAlert, Unlock } from "lucide-react";
+import { useEffect, useState } from "react";
 import type { ReactElement } from "react";
 import { useTranslation } from "react-i18next";
 
@@ -15,13 +15,26 @@ import type { PanelClient } from "../api/client";
 import {
   CARD_OPTION_ACCEPT_AND_MERGE,
   CARD_OPTION_ACCEPT_AND_TAG,
+  CARD_OPTION_CANCEL_BRIEF,
+  CARD_OPTION_STAGE3_COLD_RESUME,
   type TicketResponse,
 } from "../api/hub_rest";
 import type { PanelState } from "../api/sse_store";
 import { selectAgentFleet, selectOpenCards } from "../api/sse_store";
 import { DagSwimlanes, ImplementFlowLedgerPanel, Stage4Review } from "../components/dag";
 import { DagCanvas } from "../components/dag/DagCanvas";
-import { Badge, Card, EmptyState, StatusDot } from "../components/ui";
+import {
+  Badge,
+  Button,
+  CancelBriefButton,
+  CancelBriefDialog,
+  CancelBriefFeedback,
+  Card,
+  EmptyState,
+  StatusDot,
+  useCancelBrief,
+} from "../components/ui";
+import { messageOf } from "../lib/format";
 
 /**
  * Re-exported M1-generated Stage 4 option constants (`panel_protocol::CARD_OPTION_CONSTANTS`,
@@ -65,6 +78,10 @@ export function PipelineDagBoard({
 }: PipelineDagBoardProps): ReactElement {
   const { t } = useTranslation();
   const [viewMode, setViewMode] = useState<DagViewMode>(() => readDagViewMode());
+  const [resolvingRecoveryOption, setResolvingRecoveryOption] = useState<string | null>(null);
+  const [pendingRecoveryCardCancel, setPendingRecoveryCardCancel] = useState<AttentionCard | null>(
+    null,
+  );
 
   function switchViewMode(next: DagViewMode): void {
     setViewMode(next);
@@ -79,6 +96,15 @@ export function PipelineDagBoard({
   );
   const activeBriefId = briefId ?? briefs[0]?.brief_id;
   const brief = activeBriefId === undefined ? undefined : state.briefsById[activeBriefId];
+  const cancelBrief = useCancelBrief(
+    client,
+    activeBriefId,
+    brief?.stage,
+    t("dag.cancelBriefOutcome"),
+  );
+  useEffect(() => {
+    setPendingRecoveryCardCancel(null);
+  }, [activeBriefId]);
   const tickets =
     activeBriefId === undefined ? [] : Object.values(state.ticketsByBriefId[activeBriefId] ?? {});
   const layers = dagLayers(tickets);
@@ -182,6 +208,21 @@ export function PipelineDagBoard({
               </>
             )}
             </div>
+
+            {brief !== undefined &&
+              client !== undefined &&
+              !cancelBrief.isCancelled && (
+                <CancelBriefButton
+                  cancelling={cancelBrief.cancelling}
+                  label={t("dag.cancelBriefButton")}
+                  cancellingLabel={t("dag.cancellingBrief")}
+                  testId="dag-cancel-brief-btn"
+                  onClick={() => {
+                    setPendingRecoveryCardCancel(null);
+                    cancelBrief.openConfirm();
+                  }}
+                />
+              )}
           </div>
         </div>
 
@@ -203,6 +244,84 @@ export function PipelineDagBoard({
         )}
       </Card>
 
+      <CancelBriefFeedback
+        isCancelled={cancelBrief.isCancelled}
+        cancelledBanner={t("dag.cancelledBanner")}
+        cancelledBannerTestId="dag-brief-cancelled-banner"
+        outcome={cancelBrief.outcome}
+        error={cancelBrief.error}
+      />
+
+      {(() => {
+        const recoveryCard = stage3RecoveryCardFor(state, activeBriefId);
+        if (cancelBrief.isCancelled || recoveryCard === undefined) return null;
+        return (
+          <Card
+            className="border-danger-border bg-danger-bg/40 space-y-3"
+            data-testid="stage3-recovery-card"
+          >
+            <div className="flex items-start gap-2">
+              <ShieldAlert className="size-4 text-danger shrink-0 mt-0.5" aria-hidden="true" />
+              <div className="space-y-1 flex-1">
+                <h3 className="text-sm font-semibold text-ink m-0">{recoveryCard.title}</h3>
+                <p className="text-xs text-ink-secondary m-0">{recoveryCard.question}</p>
+              </div>
+            </div>
+            {client !== undefined && (
+              <div className="flex flex-wrap items-center gap-2">
+                {recoveryCard.options.some(
+                  (opt) => opt.option_id === CARD_OPTION_STAGE3_COLD_RESUME,
+                ) && (
+                  <Button
+                    type="button"
+                    variant="primary"
+                    size="sm"
+                    disabled={resolvingRecoveryOption !== null || cancelBrief.cancelling}
+                    data-testid="stage3-cold-resume-btn"
+                    onClick={async () => {
+                      cancelBrief.setError(null);
+                      cancelBrief.setOutcome(null);
+                      setResolvingRecoveryOption(CARD_OPTION_STAGE3_COLD_RESUME);
+                      try {
+                        await client.resolveCard(recoveryCard.card_id, {
+                          chosen_option_id: CARD_OPTION_STAGE3_COLD_RESUME,
+                        });
+                        cancelBrief.setOutcome(t("dag.stage3Recovery.resumedOutcome"));
+                      } catch (failure) {
+                        cancelBrief.setError(messageOf(failure));
+                      } finally {
+                        setResolvingRecoveryOption(null);
+                      }
+                    }}
+                  >
+                    {resolvingRecoveryOption === CARD_OPTION_STAGE3_COLD_RESUME
+                      ? t("dag.stage3Recovery.resuming")
+                      : t("dag.stage3Recovery.coldResume")}
+                  </Button>
+                )}
+                {recoveryCard.options.some(
+                  (opt) => opt.option_id === CARD_OPTION_CANCEL_BRIEF,
+                ) && (
+                  <Button
+                    type="button"
+                    variant="danger"
+                    size="sm"
+                    disabled={resolvingRecoveryOption !== null || cancelBrief.cancelling}
+                    data-testid="stage3-recovery-cancel-btn"
+                    onClick={() => {
+                      setPendingRecoveryCardCancel(recoveryCard);
+                      cancelBrief.openConfirm();
+                    }}
+                  >
+                    {t("dag.stage3Recovery.cancelBrief")}
+                  </Button>
+                )}
+              </div>
+            )}
+          </Card>
+        );
+      })()}
+
       {tickets.length === 0 ? (
         <EmptyState
           icon={<GitBranch className="size-5" strokeWidth={1.75} aria-hidden="true" />}
@@ -220,7 +339,40 @@ export function PipelineDagBoard({
 
       <ImplementFlowLedgerPanel ledger={ledger} sessions={managedSessions} client={client} />
 
-      <Stage4Review card={signOffCardFor(state, activeBriefId)} bundle={bundle} client={client} />
+      <Stage4Review
+        key={activeBriefId}
+        card={signOffCardFor(state, activeBriefId)}
+        bundle={bundle}
+        client={client}
+        defaultTargetBranch={project?.default_target_branch}
+      />
+
+      <CancelBriefDialog
+        open={cancelBrief.confirmOpen}
+        title={t("dag.cancelBriefTitle")}
+        description={t("dag.cancelBriefPrompt")}
+        confirmLabel={t("dag.cancelBriefConfirm")}
+        cancellingLabel={t("dag.cancellingBrief")}
+        cancelling={cancelBrief.cancelling}
+        testId="dag-cancel-brief-confirm"
+        onConfirm={() => {
+          const targetCard = pendingRecoveryCardCancel;
+          setPendingRecoveryCardCancel(null);
+          void cancelBrief.executeCancel(
+            targetCard !== null && client !== undefined
+              ? async () => {
+                  await client.resolveCard(targetCard.card_id, {
+                    chosen_option_id: CARD_OPTION_CANCEL_BRIEF,
+                  });
+                }
+              : undefined,
+          );
+        }}
+        onCancel={() => {
+          setPendingRecoveryCardCancel(null);
+          cancelBrief.closeConfirm();
+        }}
+      />
     </section>
   );
 }
@@ -284,6 +436,21 @@ export function ticketStatusLabel(status: TicketResponse["status"]): string {
     case "failed":
       return "Failed";
   }
+}
+
+/** The newest open Stage 3 recovery card (`stage3_cold_resume`) of `briefId`. */
+function stage3RecoveryCardFor(
+  state: PanelState,
+  briefId: string | undefined,
+): AttentionCard | undefined {
+  return selectOpenCards(state)
+    .filter(
+      (card) =>
+        card.kind === "degraded_recovery" &&
+        card.options.some((option) => option.option_id === CARD_OPTION_STAGE3_COLD_RESUME) &&
+        (briefId === undefined || card.brief_id === briefId),
+    )
+    .sort((a, b) => b.created_at_ms - a.created_at_ms)[0];
 }
 
 /** The newest open Stage 4 sign-off or finalize-recovery card of `briefId`. */

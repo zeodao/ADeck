@@ -195,6 +195,7 @@ pub fn render_spec_markdown(report: &ComparisonReport, brief: Option<&Requiremen
         .unwrap_or(&report.brief_id);
 
     let _ = writeln!(out, "# {title} (`{}`)\n", report.brief_id);
+    let _ = writeln!(out, "> **Status:** In Progress");
     let _ = writeln!(out, "> **Proposal Round:** {}", report.proposal_round);
     let _ = writeln!(out, "> **Base Commit:** `{}`\n", report.head_commit_sha);
 
@@ -403,7 +404,9 @@ pub fn apply_domain_doc_draft(
     Ok(applied)
 }
 
-/// Materializes `spec.md`, `issues/*.md`, and any `DomainDocDraft` from a Stage 2 report.
+/// Materializes `spec.md`, `issues/*.md`, and a `domain-doc-draft.md` preview strictly under
+/// gitignored `repo_root/.scratch/<brief_id>/`, leaving tracked `GLOSSARY.md` and `docs/adr/`
+/// in `repo_root` untouched (`ADR-0016`).
 pub fn materialize_stage2_artifacts(
     repo_root: &Path,
     report: &ComparisonReport,
@@ -411,15 +414,86 @@ pub fn materialize_stage2_artifacts(
 ) -> Result<MaterializedStage2, MaterializeError> {
     let spec_path = materialize_spec(repo_root, report, brief)?;
     let issue_paths = sync_ticket_dag(repo_root, &report.execution_plan)?;
-    let domain_docs = match &report.domain_doc_draft {
-        Some(draft) => apply_domain_doc_draft(repo_root, draft)?,
-        None => AppliedDomainDocs::default(),
-    };
+    if let Some(draft) = &report.domain_doc_draft {
+        let scratch_root = repo_root.join(".scratch");
+        let brief_dir = ensure_contained_path(&scratch_root, &report.brief_id, "brief_id")?;
+        let draft_path = ensure_contained_path(&brief_dir, "domain-doc-draft.md", "brief_id")?;
+        fs::write(
+            &draft_path,
+            render_domain_doc_draft_markdown(&report.brief_id, draft),
+        )?;
+    }
     Ok(MaterializedStage2 {
         spec_path,
         issue_paths,
-        domain_docs,
+        domain_docs: AppliedDomainDocs::default(),
     })
+}
+
+/// Updates the `> **Status:** ...` banner in `repo_root/.scratch/<brief_id>/spec.md`.
+/// Returns `Ok(false)` when the file does not exist.
+pub fn mark_scratch_spec_status(
+    repo_root: &Path,
+    brief_id: &str,
+    status: &str,
+) -> Result<bool, MaterializeError> {
+    validate_brief_id(brief_id)?;
+    let scratch_root = repo_root.join(".scratch");
+    let brief_dir = ensure_contained_path(&scratch_root, brief_id, "brief_id")?;
+    let spec_path = ensure_contained_path(&brief_dir, "spec.md", "brief_id")?;
+    if !spec_path.is_file() {
+        return Ok(false);
+    }
+    let existing = fs::read_to_string(&spec_path)?;
+    let banner = format!("> **Status:** {}", status.trim());
+    let mut lines: Vec<String> = existing.lines().map(str::to_string).collect();
+    if let Some(idx) = lines
+        .iter()
+        .position(|line| line.starts_with("> **Status:**"))
+    {
+        lines[idx] = banner;
+    } else if !lines.is_empty() {
+        lines.insert(1, banner);
+    } else {
+        lines.push(banner);
+    }
+    let mut updated = lines.join("\n");
+    if existing.ends_with('\n') || !updated.ends_with('\n') {
+        updated.push('\n');
+    }
+    fs::write(&spec_path, updated)?;
+    Ok(true)
+}
+
+fn render_domain_doc_draft_markdown(brief_id: &str, draft: &DomainDocDraft) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "# Domain Doc Draft (`{brief_id}`)\n");
+    let _ = writeln!(
+        out,
+        "> Preview only — applied and committed inside the isolated Stage 3 IntegrationWorktree.\n"
+    );
+    if !draft.glossary_updates.is_empty() {
+        let _ = writeln!(out, "## Glossary Updates\n");
+        for entry in &draft.glossary_updates {
+            let section = entry.section.as_deref().unwrap_or("Domain Terms");
+            let _ = writeln!(
+                out,
+                "- **{}** (section `{}`): {}",
+                entry.term, section, entry.definition
+            );
+        }
+        out.push('\n');
+    }
+    if !draft.adr_drafts.is_empty() {
+        let _ = writeln!(out, "## ADR Drafts\n");
+        for adr in &draft.adr_drafts {
+            let _ = writeln!(out, "### {} (`docs/adr/{}`)\n", adr.title, adr.filename);
+            let _ = writeln!(out, "- Status: {}", adr.status);
+            let _ = writeln!(out, "- Context: {}", adr.context);
+            let _ = writeln!(out, "- Decision: {}\n", adr.decision);
+        }
+    }
+    out
 }
 
 fn escape_table_cell(text: &str) -> String {
@@ -639,13 +713,32 @@ impl SpecQueryRunner {
     pub fn build_prompt(request: &SpecQueryRequest) -> String {
         format!(
             "You are a stateless, read-only specification assistant.\n\
-             Inspect `.scratch/{brief_id}/spec.md`, `.scratch/{brief_id}/issues/`, `GLOSSARY.md`, and `docs/adr/` in this repository.\n\
+             Inspect `.scratch/{brief_id}/spec.md`, `.scratch/{brief_id}/issues/`, `.scratch/{brief_id}/domain-doc-draft.md`, `GLOSSARY.md`, and `docs/adr/` in this repository.\n\
              Answer the question concisely in Markdown and cite relevant `<REPO_ROOT>/...` file paths.\n\
              Do not include secrets, private IP addresses, or implementation code blocks longer than 15 lines.\n\n\
              Question:\n{question}",
             brief_id = request.brief_id,
             question = request.question.trim()
         )
+    }
+
+    /// Builds a sanitized [`SpecQueryResult`] carrying a structured `error` when query execution
+    /// fails so the console clears its spinner cleanly (`ADR-0017`).
+    pub fn error_result(
+        sanitizer: &Sanitizer,
+        query_id: &str,
+        request: &SpecQueryRequest,
+        error: &str,
+    ) -> SpecQueryResult {
+        SpecQueryResult {
+            query_id: query_id.to_string(),
+            brief_id: request.brief_id.clone(),
+            question: sanitizer.scrub_str(&request.question),
+            answer: String::new(),
+            cited_files: Vec::new(),
+            answered_at_ms: now_unix_millis(),
+            error: Some(sanitizer.scrub_str(error)),
+        }
     }
 
     /// Executes a single stateless read-only `pi` query and returns a sanitized [`SpecQueryResult`].
@@ -714,6 +807,7 @@ impl SpecQueryRunner {
             answer: scrubbed_answer,
             cited_files,
             answered_at_ms: now_unix_millis(),
+            error: None,
         };
 
         if let Err(err) = sanitizer.scrub_and_validate(&mut result) {
@@ -878,9 +972,29 @@ mod tests {
 
         let spec = fs::read_to_string(&materialized.spec_path).unwrap();
         assert!(spec.contains("# Implement Flow Parity (`implement-flow-parity`)"));
+        assert!(spec.contains("> **Status:** In Progress"));
         assert!(spec.contains("## Ticket Index"));
         assert!(spec.contains("issues/01-contract-types.md"));
         assert!(spec.contains("issues/02-worker-materializer.md"));
+        assert!(
+            !dir.path().join("GLOSSARY.md").exists(),
+            "Stage 2 materialization must not dirty tracked GLOSSARY.md in repo_root"
+        );
+        assert!(
+            !dir.path().join("docs/adr/0016-spec-query.md").exists(),
+            "Stage 2 materialization must not write tracked docs/adr in repo_root"
+        );
+        let preview = fs::read_to_string(
+            dir.path()
+                .join(".scratch/implement-flow-parity/domain-doc-draft.md"),
+        )
+        .unwrap();
+        assert!(preview.contains("Spec Query"));
+        assert!(preview.contains("0016-spec-query.md"));
+
+        assert!(mark_scratch_spec_status(dir.path(), "implement-flow-parity", "Merged").unwrap());
+        let merged_spec = fs::read_to_string(&materialized.spec_path).unwrap();
+        assert!(merged_spec.contains("> **Status:** Merged"));
 
         assert_eq!(materialized.issue_paths.len(), 2);
         let issue2 = fs::read_to_string(&materialized.issue_paths[1]).unwrap();

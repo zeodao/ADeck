@@ -134,6 +134,9 @@ pub struct ExploreScript {
     /// prove the `422` in-turn self-repair loop. `None` in the happy path.
     #[serde(default)]
     pub poison: Option<Poison>,
+    /// Optional `DomainDocDraft` submitted in Stage 2.1 (`/grill-with-docs` carry-forward).
+    #[serde(default)]
+    pub domain_doc_draft: Option<serde_json::Value>,
     /// An absolute path the session waits for before it submits.
     ///
     /// This is how a scenario holds a round "mid-execution": the agent is exploring, has not spoken
@@ -310,6 +313,10 @@ pub struct ImplementFlowScript {
     /// When true, the initial run waits mid-turn for a `streamingBehavior: "steer"` prompt on stdin.
     #[serde(default)]
     pub await_steer_feedback: bool,
+    /// Optional marker file path that a `Cold Resume` invocation waits on before completing,
+    /// keeping the resumed Stage 3 session live until cancelled or released.
+    #[serde(default)]
+    pub cold_resume_hold_until: Option<String>,
     /// Files written and committed when resumed for `Stage 4 Reject & Rework`.
     #[serde(default)]
     pub rework_writes: Vec<(String, String)>,
@@ -424,6 +431,12 @@ pub struct SnapshotObservation {
     pub main_worktree_file: String,
     /// Whether the snapshot path sits inside the repository root (it must not).
     pub inside_repo_root: bool,
+    /// Absolute working directory path of the snapshot session.
+    #[serde(default)]
+    pub cwd: String,
+    /// Map of `<brief_id>` -> contents of `.scratch/<brief_id>/spec.md` visible inside the snapshot.
+    #[serde(default)]
+    pub scratch_specs: std::collections::BTreeMap<String, String>,
 }
 
 /// A session the child started for, recorded before it reads its first prompt.

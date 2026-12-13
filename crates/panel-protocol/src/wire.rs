@@ -83,6 +83,8 @@ pub enum HubCommand {
     FinalizeAcceptance(FinalizeAcceptanceCommand),
     /// Fleet Monitor: inject live steering feedback into one running managed session.
     InjectFeedback(InjectFeedbackCommand),
+    /// Requirement cancellation: abort sessions, clean worktrees/branches, and mark `.scratch/`.
+    CancelBrief(CancelBriefCommand),
 }
 
 impl HubCommand {
@@ -100,6 +102,7 @@ impl HubCommand {
             HubCommand::AbortSession(_) => "abort_session",
             HubCommand::FinalizeAcceptance(_) => "finalize_acceptance",
             HubCommand::InjectFeedback(_) => "inject_feedback",
+            HubCommand::CancelBrief(_) => "cancel_brief",
         }
     }
 }
@@ -162,6 +165,12 @@ pub struct DispatchCompareCommand {
     pub worker_proposal: ProposalBody,
     /// The blind external proposal; absent in fast-track mode.
     pub mcp_proposal: Option<ProposalBody>,
+    /// Sanitized `/grill-with-docs` Q&A ledger and Commander notes finalized in Stage 2.1b.
+    #[serde(default)]
+    pub grill_ledger: Option<Stage2GrillLedger>,
+    /// Stage 2.1 domain doc draft carried forward to Stage 2.3.
+    #[serde(default)]
+    pub domain_doc_draft: Option<DomainDocDraft>,
 }
 
 /// Stage 2: run a fresh read-only `pi` session over `.scratch/<brief_id>/`, `GLOSSARY.md`,
@@ -193,6 +202,12 @@ pub struct PrepareImplementFlowBranchCommand {
     /// Optional resolution from a `PreFlightDirtyTree` card.
     #[serde(default)]
     pub resolution: Option<AttentionResolution>,
+    /// Approved Stage 2 domain doc updates to commit inside the isolated `IntegrationWorktree`.
+    #[serde(default)]
+    pub domain_doc_draft: Option<DomainDocDraft>,
+    /// Optional target-branch commit SHA to base the integration branch on.
+    #[serde(default)]
+    pub base_commit_sha: Option<String>,
 }
 
 /// Stage 3: execute or resume session-mode `/pi-matt-implement-flow` (`ADR-0014`).
@@ -285,6 +300,17 @@ pub enum FinalizeAcceptanceMode {
     TagArchive,
 }
 
+/// Explicitly cancel an in-flight requirement and tear down its worktrees/branch (`ADR-0016`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CancelBriefCommand {
+    /// Owning project identifier.
+    pub project_id: String,
+    /// The requirement being cancelled.
+    pub brief_id: String,
+    /// `panel/<brief_id>/integration`, to delete if unmerged.
+    pub integration_branch: String,
+}
+
 // ---------------------------------------------------------------------------
 // Worker → Hub events
 // ---------------------------------------------------------------------------
@@ -320,6 +346,8 @@ pub enum WorkerEvent {
     ImplementFlowLedgerUpdated(ImplementFlowLedgerUpdatedEvent),
     /// Session-mode `/pi-matt-implement-flow` completed on `panel/<brief_id>/integration`.
     ImplementFlowCompleted(ImplementFlowCompletedEvent),
+    /// Session-mode `/pi-matt-implement-flow` exited or crashed unexpectedly (`ADR-0017`).
+    ImplementFlowFailed(ImplementFlowFailedEvent),
     /// A Stage 3 agent asks the Commander a structured question.
     HumanDecisionRequested(HumanDecisionRequestedEvent),
     /// Stage 4 evidence is ready for sign-off.
@@ -352,6 +380,7 @@ impl WorkerEvent {
             WorkerEvent::SpecQueryAnswered(_) => "spec_query_answered",
             WorkerEvent::ImplementFlowLedgerUpdated(_) => "implement_flow_ledger_updated",
             WorkerEvent::ImplementFlowCompleted(_) => "implement_flow_completed",
+            WorkerEvent::ImplementFlowFailed(_) => "implement_flow_failed",
             WorkerEvent::HumanDecisionRequested(_) => "human_decision_requested",
             WorkerEvent::AcceptanceBundleReady(_) => "acceptance_bundle_ready",
             WorkerEvent::AgentHeartbeat(_) => "agent_heartbeat",
@@ -575,6 +604,19 @@ pub struct ImplementFlowCompletedEvent {
     pub head_commit_sha: String,
     /// Final ledger snapshot at completion.
     pub snapshot: ImplementFlowLedgerSnapshot,
+}
+
+/// Session-mode `/pi-matt-implement-flow` crashed or exited with an unexpected failure (`ADR-0017`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ImplementFlowFailedEvent {
+    /// Owning project identifier.
+    pub project_id: String,
+    /// The requirement whose Stage 3 session failed.
+    pub brief_id: String,
+    /// `panel/<brief_id>/integration`.
+    pub integration_branch: String,
+    /// Sanitized failure diagnostic.
+    pub error: String,
 }
 
 /// A Stage 3 agent asks a structured question that only the Commander can answer.
@@ -816,9 +858,10 @@ pub const REFINE_SOLUTION_TOOL: &str = "refine_solution";
 
 /// Arguments of `submit_solution`.
 ///
-/// This is the blind-proposal boundary: it can carry the brief and the sanitized repository
-/// facts, and nothing else. There is deliberately no field able to transport a `ProposalBody` —
-/// combined with `deny_unknown_fields`, a client cannot smuggle a `worker_proposal` in.
+/// This is the blind-proposal boundary: it carries the brief, the sanitized repository facts,
+/// and sanitized `/grill-with-docs` `clarified_constraints`, and nothing else. There is
+/// deliberately no field able to transport a `ProposalBody` — combined with
+/// `deny_unknown_fields`, a client cannot smuggle a `worker_proposal` in.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SubmitSolutionArgs {
@@ -826,6 +869,9 @@ pub struct SubmitSolutionArgs {
     pub brief: RequirementBrief,
     /// The Stage 2.1 facts extracted for this requirement.
     pub repo_facts: SanitizedRepoFacts,
+    /// Sanitized `/grill-with-docs` Q&A conclusions and Commander notes (`ADR-0017`).
+    #[serde(default)]
+    pub clarified_constraints: Vec<String>,
 }
 
 /// Result of `submit_solution`: the job is queued, never awaited inline.
@@ -1232,6 +1278,8 @@ mod tests {
                     head_commit_sha: "c41031e".to_string(),
                     worker_proposal: sample_proposal(),
                     mcp_proposal: Some(sample_proposal()),
+                    grill_ledger: None,
+                    domain_doc_draft: None,
                 }),
             ),
             (
@@ -1255,6 +1303,8 @@ mod tests {
                     target_branch: "main".to_string(),
                     execution_plan: sample_dag(),
                     resolution: None,
+                    domain_doc_draft: None,
+                    base_commit_sha: None,
                 }),
             ),
             (
@@ -1301,6 +1351,14 @@ mod tests {
                     integration_commit_sha: "c41031e".to_string(),
                     target_branch: "main".to_string(),
                     mode: FinalizeAcceptanceMode::LocalMerge,
+                }),
+            ),
+            (
+                "cancel_brief",
+                HubCommand::CancelBrief(CancelBriefCommand {
+                    project_id: "project-7".to_string(),
+                    brief_id: "brief-42".to_string(),
+                    integration_branch: "panel/brief-42/integration".to_string(),
                 }),
             ),
         ]
@@ -1401,6 +1459,7 @@ mod tests {
                         answer: "Summary".to_string(),
                         cited_files: vec![],
                         answered_at_ms: 1_732_000_000_000,
+                        error: None,
                     },
                 }),
             ),
@@ -1419,6 +1478,15 @@ mod tests {
                     integration_branch: "panel/brief-42/integration".to_string(),
                     head_commit_sha: "c41031e".to_string(),
                     snapshot: sample_ledger_snapshot(),
+                }),
+            ),
+            (
+                "implement_flow_failed",
+                WorkerEvent::ImplementFlowFailed(ImplementFlowFailedEvent {
+                    project_id: "project-7".to_string(),
+                    brief_id: "brief-42".to_string(),
+                    integration_branch: "panel/brief-42/integration".to_string(),
+                    error: "orchestrator exited unexpectedly with status 1".to_string(),
                 }),
             ),
             (
@@ -1519,8 +1587,8 @@ mod tests {
         let commands = sample_commands();
         assert_eq!(
             commands.len(),
-            11,
-            "the control plane has eleven directives"
+            12,
+            "the control plane has twelve directives"
         );
 
         let mut seen = Vec::new();
@@ -1561,6 +1629,7 @@ mod tests {
             "abort_session",
             "finalize_acceptance",
             "inject_feedback",
+            "cancel_brief",
         ]
         .into_iter()
         .map(str::to_string)
@@ -1591,6 +1660,8 @@ mod tests {
             head_commit_sha: "c41031e".to_string(),
             worker_proposal: sample_proposal(),
             mcp_proposal: Some(sample_proposal()),
+            grill_ledger: None,
+            domain_doc_draft: None,
         });
         let json = round_trip(&envelope(2, standard));
         assert!(json["command"]["data"]["mcp_proposal"].is_object());
@@ -1602,6 +1673,8 @@ mod tests {
             head_commit_sha: "c41031e".to_string(),
             worker_proposal: sample_proposal(),
             mcp_proposal: None,
+            grill_ledger: None,
+            domain_doc_draft: None,
         });
         let json = round_trip(&envelope(3, fast_track));
         assert!(json["command"]["data"]["mcp_proposal"].is_null());
@@ -1686,7 +1759,7 @@ mod tests {
     #[test]
     fn worker_event_envelope_tags_every_event() {
         let events = sample_events();
-        assert_eq!(events.len(), 18, "every worker event is covered");
+        assert_eq!(events.len(), 19, "every worker event is covered");
 
         for (expected_tag, event) in events {
             assert_eq!(event.event_kind(), expected_tag);
@@ -2098,8 +2171,8 @@ mod tests {
 
         assert_eq!(
             properties,
-            vec!["brief", "repo_facts"],
-            "submit_solution accepts only the brief and the sanitized facts"
+            vec!["brief", "clarified_constraints", "repo_facts"],
+            "submit_solution accepts only the brief, clarified constraints, and sanitized facts"
         );
         assert_eq!(
             schema["additionalProperties"],
@@ -2122,11 +2195,24 @@ mod tests {
         let accepted = serde_json::json!({
             "brief": sample_brief(),
             "repo_facts": sample_repo_facts(),
+            "clarified_constraints": ["Keep WorkflowStage::Cancelled terminal"],
         });
         let args: SubmitSolutionArgs =
             serde_json::from_value(accepted).expect("the blind payload is accepted");
         assert_eq!(args.brief.brief_id, "brief-42");
         assert_eq!(args.repo_facts.brief_id, "brief-42");
+        assert_eq!(
+            args.clarified_constraints,
+            vec!["Keep WorkflowStage::Cancelled terminal"]
+        );
+
+        let omitted_constraints = serde_json::json!({
+            "brief": sample_brief(),
+            "repo_facts": sample_repo_facts(),
+        });
+        let legacy_args: SubmitSolutionArgs = serde_json::from_value(omitted_constraints)
+            .expect("omitting clarified_constraints defaults to empty");
+        assert!(legacy_args.clarified_constraints.is_empty());
     }
 
     #[test]
@@ -2317,6 +2403,7 @@ mod tests {
         let submit = SubmitSolutionArgs {
             brief: sample_brief(),
             repo_facts: sample_repo_facts(),
+            clarified_constraints: vec!["constraint".to_string()],
         };
         assert_conforms(
             SUBMIT_SOLUTION_ARGS_SCHEMA,

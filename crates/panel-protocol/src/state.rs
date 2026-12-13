@@ -88,9 +88,10 @@ fn transition(allowed: bool, from: &'static str, to: &'static str) -> Result<(),
 }
 
 wire_state_enum! {
-    /// The four macro phases of a requirement lifecycle.
+    /// The four macro phases of a requirement lifecycle, plus terminal cancellation.
     ///
-    /// `Discuss` (Stage 1) → `Specify` (Stage 2) → `Implement` (Stage 3) → `Accept` (Stage 4).
+    /// `Discuss` (Stage 1) → `Specify` (Stage 2) → `Implement` (Stage 3) → `Accept` (Stage 4),
+    /// with any active stage able to transition to terminal `Cancelled`.
     pub enum WorkflowStage {
         /// Stage 1: requirement alignment.
         Discuss => "discuss",
@@ -100,12 +101,14 @@ wire_state_enum! {
         Implement => "implement",
         /// Stage 4: sanitized acceptance sign-off.
         Accept => "accept",
+        /// Explicit abandonment (`CancelBrief`); terminal.
+        Cancelled => "cancelled",
     }
 }
 
 impl WorkflowStage {
     /// The workflow advances one stage at a time, plus `Accept → Implement` for Stage 4 rework
-    /// (`Stage4Rework`). Nothing replays itself.
+    /// (`Stage4Rework`), and any active stage may transition to terminal `Cancelled`.
     pub fn can_transition_to(self, next: WorkflowStage) -> Result<(), ProtocolError> {
         let allowed = matches!(
             (self, next),
@@ -113,6 +116,10 @@ impl WorkflowStage {
                 | (WorkflowStage::Specify, WorkflowStage::Implement)
                 | (WorkflowStage::Implement, WorkflowStage::Accept)
                 | (WorkflowStage::Accept, WorkflowStage::Implement)
+                | (WorkflowStage::Discuss, WorkflowStage::Cancelled)
+                | (WorkflowStage::Specify, WorkflowStage::Cancelled)
+                | (WorkflowStage::Implement, WorkflowStage::Cancelled)
+                | (WorkflowStage::Accept, WorkflowStage::Cancelled)
         );
 
         transition(allowed, self.as_str(), next.as_str())
@@ -380,12 +387,17 @@ mod tests {
         (TicketStatus::MergingIntegration, TicketStatus::Succeeded),
     ];
 
-    /// Workflow advances one stage at a time, plus `Accept → Implement` for Stage 4 rework.
+    /// Workflow advances one stage at a time, plus `Accept → Implement` for Stage 4 rework,
+    /// and any active stage may transition to terminal `Cancelled`.
     const WORKFLOW_LEGAL: &[(WorkflowStage, WorkflowStage)] = &[
         (WorkflowStage::Discuss, WorkflowStage::Specify),
         (WorkflowStage::Specify, WorkflowStage::Implement),
         (WorkflowStage::Implement, WorkflowStage::Accept),
         (WorkflowStage::Accept, WorkflowStage::Implement),
+        (WorkflowStage::Discuss, WorkflowStage::Cancelled),
+        (WorkflowStage::Specify, WorkflowStage::Cancelled),
+        (WorkflowStage::Implement, WorkflowStage::Cancelled),
+        (WorkflowStage::Accept, WorkflowStage::Cancelled),
     ];
 
     /// Decision D1: the agent run lifecycle, with `Completed` / `Failed` / `Aborted` terminal.
@@ -629,12 +641,25 @@ mod tests {
     }
 
     #[test]
-    fn workflow_stage_accept_only_allows_rework_to_implement() {
+    fn workflow_stage_accept_only_allows_rework_to_implement_or_cancelled() {
         use WorkflowStage::*;
 
         allowed(Accept.can_transition_to(Implement));
+        allowed(Accept.can_transition_to(Cancelled));
         for next in [Discuss, Specify, Accept] {
             rejected(Accept.can_transition_to(next));
+        }
+    }
+
+    #[test]
+    fn workflow_stage_cancelled_is_reachable_from_active_stages_and_is_terminal() {
+        use WorkflowStage::*;
+
+        for active in [Discuss, Specify, Implement, Accept] {
+            allowed(active.can_transition_to(Cancelled));
+        }
+        for &next in WorkflowStage::ALL {
+            rejected(Cancelled.can_transition_to(next));
         }
     }
 

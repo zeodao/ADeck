@@ -947,4 +947,38 @@ describe("SseStore", () => {
     expect(state().implementFlowLedgersByBriefId["brief-1"]?.state).toBe("complete");
     expect(state().implementFlowLedgersByBriefId["brief-1"]?.final_review_status).toBe("ready");
   });
+
+  test("stores spec_query_answered error payloads and cancelled brief stage transitions", async () => {
+    const { streams, state } = await live();
+
+    stream(streams).emit("spec_query_answered", {
+      type: "spec_query_answered",
+      data: {
+        project_id: "project-1",
+        result: {
+          query_id: "sq-err-1",
+          brief_id: "brief-1",
+          question: "Summarize ADR-0016",
+          answer: "",
+          cited_files: [],
+          answered_at_ms: 400,
+          error: "pi session exited with status 1",
+        },
+      },
+    });
+    expect(state().specQueriesByBriefId["brief-1"]?.[0]?.error).toBe(
+      "pi session exited with status 1",
+    );
+
+    stream(streams).emit("project_stage_changed", {
+      type: "project_stage_changed",
+      data: {
+        project_id: "project-1",
+        brief_id: "brief-1",
+        from: "discuss",
+        to: "cancelled",
+      },
+    });
+    expect(state().briefsById["brief-1"]?.stage).toBe("cancelled");
+  });
 });

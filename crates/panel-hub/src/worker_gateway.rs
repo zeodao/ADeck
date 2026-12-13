@@ -81,6 +81,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 // The upload response is the protocol's type, not a Hub-local one: `panel-worker` deserializes the
 // same definition, so the two sides of `POST /api/v1/worker/events` cannot drift apart.
+use panel_protocol::state::WorkflowStage;
 pub use panel_protocol::wire::EventsAccepted;
 use panel_protocol::wire::{
     ActiveSessionReport, HubCommand, HubCommandEnvelope, ReconcileDirective, ReconcileSnapshot,
@@ -363,13 +364,26 @@ impl WorkerGateway {
 
     /// Resolve a reconnect [`ReconcileSnapshot`] against the outbox.
     ///
-    /// See the module docs: a live session keeps its command in flight, a lost session hands the
-    /// command back to the poll queue, and a session no pending command accounts for is an orphan
-    /// to abort — except for `SessionScope::Unmanaged`, which is never the Hub's to kill.
+    /// See the module docs: a live session keeps its command in flight, a lost Stage 2 session
+    /// hands the command back to the poll queue, a lost Stage 3 session retires the command and
+    /// surfaces a recovery card instead of blind auto-relaunch, and a session no pending command
+    /// accounts for is an orphan to abort — except for `SessionScope::Unmanaged`, which is never
+    /// the Hub's to kill.
     pub async fn reconcile_directive(
         &self,
         snapshot: &ReconcileSnapshot,
     ) -> Result<ReconcileDirective, GatewayError> {
+        self.reconcile_directive_with_lost_stage3(snapshot)
+            .await
+            .map(|(directive, _)| directive)
+    }
+
+    /// Reconcile `snapshot` against `outbox_commands` and also return `brief_id`s whose Stage 3
+    /// `ImplementFlow` session vanished on Worker crash/reboot so the caller can open recovery cards.
+    pub async fn reconcile_directive_with_lost_stage3(
+        &self,
+        snapshot: &ReconcileSnapshot,
+    ) -> Result<(ReconcileDirective, Vec<String>), GatewayError> {
         let worker_id = snapshot.worker_id.as_str();
         // The Worker's own `reported_seq_id` is only ever diagnostic: what decides whether an event
         // still owes a state-machine effect is the Hub's ledger, not the Worker's belief.
@@ -380,26 +394,58 @@ impl WorkerGateway {
             envelopes.push(envelope_from_row(row)?);
         }
 
-        // Every command still owed to this Worker accounts for the sessions that serve it,
-        // whether or not the poll has handed it out yet.
-        let expected: Vec<SessionBinding> = envelopes
-            .iter()
-            .map(|envelope| session_binding(&envelope.command))
-            .collect();
-
+        let mut brief_stages: std::collections::HashMap<String, Option<WorkflowStage>> =
+            std::collections::HashMap::new();
+        let mut active_expected: Vec<SessionBinding> = Vec::new();
         let mut keep_waiting_cmd_ids = Vec::new();
         let mut reenqueue_commands = Vec::new();
+        let mut lost_stage3_brief_ids = Vec::new();
+        let mut retired_cmd_ids = Vec::new();
+
         for (row, envelope) in unacked.iter().zip(&envelopes) {
+            let binding = session_binding(&envelope.command);
+            let is_cancelled = match binding.brief_id() {
+                Some(brief_id) => {
+                    let stage = match brief_stages.get(brief_id) {
+                        Some(cached) => *cached,
+                        None => {
+                            let loaded = self.db.brief_stage(brief_id).await?;
+                            brief_stages.insert(brief_id.to_string(), loaded);
+                            loaded
+                        }
+                    };
+                    stage == Some(WorkflowStage::Cancelled)
+                }
+                None => false,
+            };
+            if is_cancelled && !matches!(envelope.command, HubCommand::CancelBrief(_)) {
+                retired_cmd_ids.push(row.cmd_id.clone());
+                continue;
+            }
+            active_expected.push(binding.clone());
             if row.dispatched_at_ms.is_none() {
                 // Not in flight: the next poll delivers it, so there is nothing to recover.
                 continue;
             }
-            if session_binding(&envelope.command).is_served_by(&snapshot.active_sessions) {
+            if binding.is_served_by(&snapshot.active_sessions) {
                 keep_waiting_cmd_ids.push(row.cmd_id.clone());
+            } else if let SessionBinding::ImplementFlow { brief_id } = binding {
+                // Stage 3 `ImplementFlow` crashes/reboots must clean up and surface a recovery card
+                // rather than silently re-launching from the outbox (`ADR-0017`).
+                retired_cmd_ids.push(row.cmd_id.clone());
+                if !lost_stage3_brief_ids.contains(&brief_id) {
+                    lost_stage3_brief_ids.push(brief_id);
+                }
             } else {
                 self.db.requeue_outbox_command(&row.cmd_id).await?;
                 reenqueue_commands.push(envelope.clone());
             }
+        }
+
+        if !retired_cmd_ids.is_empty() {
+            self.db
+                .ack_outbox_commands(worker_id, &retired_cmd_ids, now_ms())
+                .await?;
         }
 
         let mut abort_session_ids: Vec<String> = Vec::new();
@@ -407,7 +453,25 @@ impl WorkerGateway {
             if session.scope == SessionScope::Unmanaged {
                 continue;
             }
-            if expected.iter().any(|binding| binding.serves(session)) {
+            let brief_cancelled = match session.brief_id.as_deref() {
+                Some(brief_id) => {
+                    let stage = match brief_stages.get(brief_id) {
+                        Some(cached) => *cached,
+                        None => {
+                            let loaded = self.db.brief_stage(brief_id).await?;
+                            brief_stages.insert(brief_id.to_string(), loaded);
+                            loaded
+                        }
+                    };
+                    stage == Some(WorkflowStage::Cancelled)
+                }
+                None => false,
+            };
+            if !brief_cancelled
+                && active_expected
+                    .iter()
+                    .any(|binding| binding.serves(session))
+            {
                 continue;
             }
             if !abort_session_ids.contains(&session.session_id) {
@@ -415,15 +479,18 @@ impl WorkerGateway {
             }
         }
 
-        Ok(ReconcileDirective {
-            worker_id: worker_id.to_string(),
-            abort_session_ids,
-            keep_waiting_cmd_ids,
-            reenqueue_commands,
-            last_ack_seq_id: self.db.last_ack_seq_id(worker_id).await?,
-            replayed_seq_ids: pending.iter().map(|envelope| envelope.seq_id).collect(),
-            decided_at_ms: now_ms(),
-        })
+        Ok((
+            ReconcileDirective {
+                worker_id: worker_id.to_string(),
+                abort_session_ids,
+                keep_waiting_cmd_ids,
+                reenqueue_commands,
+                last_ack_seq_id: self.db.last_ack_seq_id(worker_id).await?,
+                replayed_seq_ids: pending.iter().map(|envelope| envelope.seq_id).collect(),
+                decided_at_ms: now_ms(),
+            },
+            lost_stage3_brief_ids,
+        ))
     }
 }
 
@@ -475,6 +542,9 @@ pub fn session_binding(command: &HubCommand) -> SessionBinding {
             brief_id: command.brief.brief_id.clone(),
             proposal_round: command.proposal_round,
         },
+        HubCommand::PrepareImplementFlowBranch(command) => SessionBinding::ImplementFlow {
+            brief_id: command.brief_id.clone(),
+        },
         HubCommand::DispatchImplementFlow(command) => SessionBinding::ImplementFlow {
             brief_id: command.brief_id.clone(),
         },
@@ -486,6 +556,15 @@ pub fn session_binding(command: &HubCommand) -> SessionBinding {
 }
 
 impl SessionBinding {
+    /// The `brief_id` this binding targets, if any.
+    pub fn brief_id(&self) -> Option<&str> {
+        match self {
+            SessionBinding::Stage2 { brief_id, .. }
+            | SessionBinding::ImplementFlow { brief_id } => Some(brief_id.as_str()),
+            SessionBinding::None => None,
+        }
+    }
+
     /// Whether `session` is the session this directive starts.
     pub fn serves(&self, session: &ActiveSessionReport) -> bool {
         match (self, session.scope) {
@@ -599,8 +678,21 @@ pub async fn reconcile(
     // computed, so `replayed_seq_ids` answers with what the Hub still owes rather than with what it
     // owed a moment ago.
     apply_pending_events(&state).await;
-    match state.gateway.reconcile_directive(&snapshot).await {
-        Ok(directive) => (StatusCode::OK, Json(directive)).into_response(),
+    match state
+        .gateway
+        .reconcile_directive_with_lost_stage3(&snapshot)
+        .await
+    {
+        Ok((directive, lost_stage3_brief_ids)) => {
+            for brief_id in lost_stage3_brief_ids {
+                if let Err(err) = state.web.on_stage3_session_lost(&brief_id).await {
+                    eprintln!(
+                        "panel-hub: could not open Stage 3 recovery card for `{brief_id}`: {err}"
+                    );
+                }
+            }
+            (StatusCode::OK, Json(directive)).into_response()
+        }
         Err(err) => err.into_response(),
     }
 }
@@ -1468,6 +1560,68 @@ mod tests {
                 brief_id: "brief-1".to_string()
             }
         );
+        assert_eq!(
+            session_binding(&HubCommand::PrepareImplementFlowBranch(
+                panel_protocol::wire::PrepareImplementFlowBranchCommand {
+                    project_id: "project-1".to_string(),
+                    brief_id: "brief-1".to_string(),
+                    integration_branch: "panel/brief-1/integration".to_string(),
+                    target_branch: "main".to_string(),
+                    execution_plan: panel_protocol::domain::TicketDAGDraft {
+                        brief_id: "brief-1".to_string(),
+                        tickets: vec![],
+                    },
+                    resolution: None,
+                    domain_doc_draft: None,
+                    base_commit_sha: None,
+                }
+            )),
+            SessionBinding::ImplementFlow {
+                brief_id: "brief-1".to_string()
+            }
+        );
         assert_eq!(session_binding(&scan_baseline()), SessionBinding::None);
+    }
+
+    #[tokio::test]
+    async fn reconcile_keeps_live_implement_flow_after_prepare_branch_and_opens_recovery_on_crash()
+    {
+        let h = harness().await;
+        let prep = h
+            .enqueue(HubCommand::PrepareImplementFlowBranch(
+                panel_protocol::wire::PrepareImplementFlowBranchCommand {
+                    project_id: "project-1".to_string(),
+                    brief_id: "brief-1".to_string(),
+                    integration_branch: "panel/brief-1/integration".to_string(),
+                    target_branch: "main".to_string(),
+                    execution_plan: panel_protocol::domain::TicketDAGDraft {
+                        brief_id: "brief-1".to_string(),
+                        tickets: vec![],
+                    },
+                    resolution: None,
+                    domain_doc_draft: None,
+                    base_commit_sha: None,
+                },
+            ))
+            .await;
+        let (status, _) = poll(&h, 25).await;
+        assert_eq!(status, StatusCode::OK);
+
+        // Reconnect while Stage 3 ImplementFlow session is alive -> never aborts it.
+        let (status, body) = post_reconcile(
+            &h,
+            &snapshot(&h, vec![implement_flow_session("brief-1", "sess-impl")]),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let decided = directive(body);
+        assert!(decided.abort_session_ids.is_empty());
+        assert_eq!(decided.keep_waiting_cmd_ids, vec![prep.cmd_id]);
+
+        // Genuine Worker crash: active_sessions is empty -> does NOT silently auto-reenqueue Stage 3.
+        let (status, body) = post_reconcile(&h, &snapshot(&h, vec![])).await;
+        assert_eq!(status, StatusCode::OK);
+        let crash_decided = directive(body);
+        assert!(crash_decided.reenqueue_commands.is_empty());
     }
 }

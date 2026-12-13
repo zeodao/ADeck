@@ -153,10 +153,22 @@ impl JobManager {
         repo_facts: SanitizedRepoFacts,
         permit: JobPermit,
     ) -> SubmitSolutionResult {
+        self.submit_with_constraints(brief, repo_facts, Vec::new(), permit)
+    }
+
+    /// Enqueues a blind proposal job carrying sanitized `/grill-with-docs` `clarified_constraints`.
+    pub fn submit_with_constraints(
+        &self,
+        brief: RequirementBrief,
+        repo_facts: SanitizedRepoFacts,
+        clarified_constraints: Vec<String>,
+        permit: JobPermit,
+    ) -> SubmitSolutionResult {
         let input = McpSolutionInput {
             brief,
             repo_facts,
             focus_hints: Vec::new(),
+            clarified_constraints,
             refinement_context: None,
         };
         let (task_id, status) = self.enqueue(input, permit);
@@ -176,7 +188,7 @@ impl JobManager {
         caller_token_id: &str,
         permit: JobPermit,
     ) -> Result<RefineSolutionResult, JobError> {
-        let (brief, repo_facts, previous_proposal) = {
+        let (brief, repo_facts, clarified_constraints, previous_proposal) = {
             let records = self.lock_records();
             let record = owned_record(&records, previous_task_id, caller_token_id)?;
             // A round that itself refined another round inherits that round's proposal, so a chain
@@ -198,6 +210,7 @@ impl JobManager {
             (
                 record.input.brief.clone(),
                 record.input.repo_facts.clone(),
+                record.input.clarified_constraints.clone(),
                 previous_proposal,
             )
         };
@@ -206,6 +219,7 @@ impl JobManager {
             brief,
             repo_facts,
             focus_hints: Vec::new(),
+            clarified_constraints,
             refinement_context: Some(RefinementContext {
                 previous_proposal,
                 human_feedback,

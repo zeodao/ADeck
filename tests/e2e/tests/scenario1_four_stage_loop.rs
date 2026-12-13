@@ -31,7 +31,6 @@ use panel_e2e::support::pi_script::{
 use panel_e2e::support::stack::{
     open_cards_of_kind, ticket_statuses, wait_and_finish_grill, wait_for, Stack, STEP_TIMEOUT,
 };
-use panel_protocol::CARD_OPTION_PREFLIGHT_STASH_UNRELATED_AND_COMMIT_DOCS;
 use serde_json::json;
 
 /// The requirement this scenario drives.
@@ -106,6 +105,7 @@ fn script_for(stack: &Stack, head: &str) -> PiScript {
                 .expect("facts serialise"),
             worker_proposal: serde_json::to_value(worker_proposal()).expect("proposal serialises"),
             poison: None,
+            domain_doc_draft: None,
             hold_until: None,
         },
         compare: CompareScript {
@@ -276,8 +276,12 @@ async fn assert_blind_round(stack: &Stack) {
         keys.sort();
         assert_eq!(
             keys,
-            vec!["brief".to_string(), "repo_facts".to_string()],
-            "submit_solution's input is the brief plus the sanitized facts"
+            vec![
+                "brief".to_string(),
+                "clarified_constraints".to_string(),
+                "repo_facts".to_string(),
+            ],
+            "submit_solution's input is the brief, clarified constraints, and sanitized facts"
         );
     }
     assert_eq!(
@@ -407,33 +411,8 @@ async fn approve_the_spec_gate(stack: &Stack) {
         "T4 is the join of both arms"
     );
 
-    // Pre-flight clean-tree check detects the developer's uncommitted edit in `crates/beta`
-    // and pauses with `pre_flight_dirty_tree` instead of silently touching it.
-    wait_for("the pre_flight_dirty_tree card", STEP_TIMEOUT, || async {
-        !open_cards_of_kind(stack, "pre_flight_dirty_tree")
-            .await
-            .is_empty()
-    })
-    .await;
-    let preflight_card = open_cards_of_kind(stack, "pre_flight_dirty_tree")
-        .await
-        .into_iter()
-        .next()
-        .expect("pre_flight_dirty_tree card");
-    let (status, preflight_res) = stack
-        .commander
-        .post(
-            &format!("/api/v1/attention-inbox/{preflight_card}/resolve"),
-            json!({
-                "chosen_option_id": CARD_OPTION_PREFLIGHT_STASH_UNRELATED_AND_COMMIT_DOCS,
-                "note": "stash dirty beta edit before opening implement-flow"
-            }),
-        )
-        .await;
-    assert!(
-        (200..300).contains(&status),
-        "resolving pre_flight_dirty_tree must succeed: {status} {preflight_res}"
-    );
+    // Under ADR-0016, dirty files in `repo_root` do not pause pre-flight (`pre_flight_dirty_tree`
+    // is retired); Stage 3 isolates into `<worktrees_dir>/<project_id>/<brief_id>-integration`.
 }
 
 /// Step 7: Stage 3 `implement_flow_orchestrator` lands all four diamond modules on
@@ -510,6 +489,18 @@ async fn assert_sanitized_bundle_and_sign_off(stack: &Stack, integration_head: &
         "the bundle describes the integration head"
     );
 
+    // Developer's uncommitted edit in `repo_root` stays untouched throughout Stage 3.
+    assert!(
+        std::fs::read_to_string(stack.repo.root().join("crates/beta/src/lib.rs"))
+            .unwrap()
+            .contains("uncommitted local edit"),
+        "developer's uncommitted edit must stay untouched during Stage 3"
+    );
+    // Clean up local dirty edit in `repo_root` before LocalMerge onto checked-out `main`.
+    let _ = stack
+        .repo
+        .git(&["checkout", "--", "crates/beta/src/lib.rs"]);
+
     let signoff = open_cards_of_kind(stack, "stage4_sign_off")
         .await
         .into_iter()
@@ -532,24 +523,16 @@ async fn assert_sanitized_bundle_and_sign_off(stack: &Stack, integration_head: &
         || async { stack.repo.git(&["rev-parse", "refs/heads/main"]) == integration_head },
     )
     .await;
-    assert!(
-        stack
-            .repo
-            .git(&["stash", "list"])
-            .contains("panel-preflight: stash unrelated changes"),
-        "the developer's uncommitted edit was safely stashed by pre-flight"
-    );
     assert_eq!(
         ticket_statuses(stack, BRIEF_ID).await.len(),
         4,
         "the frozen diamond instantiated four tickets"
     );
 
-    // Ack-only retirement proof (Finding 1): `FinalizeAcceptance` produces zero `WorkerEvent`s on
-    // success, so `Daemon::run`'s `HubLink::flush_loop` must flush an ack-only batch (`events: []`,
-    // non-empty `ack_cmd_ids`) and leave zero unacked outbox rows on the Hub.
+    // Post-finalize cleanup + auto baseline rescan retire `FinalizeAcceptance` cleanly with zero
+    // unacked outbox rows left on the Hub.
     wait_for(
-        "an ack-only batch to retire FinalizeAcceptance cleanly",
+        "FinalizeAcceptance to retire cleanly and update baseline",
         STEP_TIMEOUT,
         || async {
             let unacked = stack
@@ -561,18 +544,11 @@ async fn assert_sanitized_bundle_and_sign_off(stack: &Stack, integration_head: &
             if !unacked.is_empty() {
                 return false;
             }
-            stack
-                .hub
-                .tap
-                .bodies_for("/api/v1/worker/events")
-                .iter()
-                .filter_map(|body| serde_json::from_str::<serde_json::Value>(body).ok())
-                .any(|batch| {
-                    batch["events"].as_array().is_some_and(Vec::is_empty)
-                        && batch["ack_cmd_ids"]
-                            .as_array()
-                            .is_some_and(|acks| !acks.is_empty())
-                })
+            let (_, proj) = stack
+                .commander
+                .get(&format!("/api/v1/projects/{}", stack.project_id))
+                .await;
+            proj["project"]["baseline_commit_sha"].as_str() == Some(integration_head)
         },
     )
     .await;

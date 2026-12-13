@@ -337,6 +337,35 @@ pub fn restore_tree_write_permissions(root: &Path) -> Result<(), WorktreeError> 
     set_tree_mode(root, restore_owner_write_bit)
 }
 
+/// Recursively copies `src` into `dst`, skipping symlinks so host paths outside the tree are
+/// never followed or materialized inside a Stage 2 read-only snapshot (`ADR-0016`).
+pub fn copy_dir_skip_symlinks(src: &Path, dst: &Path) -> Result<(), WorktreeError> {
+    let meta = std::fs::symlink_metadata(src).map_err(|source| WorktreeError::io(src, source))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(dst).map_err(|source| WorktreeError::io(dst, source))?;
+    let entries = std::fs::read_dir(src).map_err(|source| WorktreeError::io(src, source))?;
+    for entry in entries {
+        let entry = entry.map_err(|source| WorktreeError::io(src, source))?;
+        let src_path = entry.path();
+        let entry_meta = std::fs::symlink_metadata(&src_path)
+            .map_err(|source| WorktreeError::io(&src_path, source))?;
+        let ft = entry_meta.file_type();
+        if ft.is_symlink() {
+            continue;
+        }
+        let dst_path = dst.join(entry.file_name());
+        if ft.is_dir() {
+            copy_dir_skip_symlinks(&src_path, &dst_path)?;
+        } else if ft.is_file() {
+            std::fs::copy(&src_path, &dst_path)
+                .map_err(|source| WorktreeError::io(&dst_path, source))?;
+        }
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Identifiers
 // ---------------------------------------------------------------------------
@@ -562,16 +591,243 @@ impl WorktreeManager {
         detect_wsl_mnt_path(&self.repo_root)
     }
 
-    /// Report the WSL warning for the bound repository on stderr, once, as one JSON line.
-    ///
-    /// This is the daemon's startup hook. `panel-protocol` has no `WorkerEvent` variant for a local
-    /// environment warning, so `panel-hub` cannot receive it yet; until that variant exists the
-    /// daemon's log is the only emission surface, and [`WslMountWarning::to_json_line`] keeps it a
-    /// structured record rather than prose.
+    /// The WSL `/mnt/[a-z]` performance/locking warning for `worktrees_dir`, if it applies (`ADR-0016`).
+    pub fn worktrees_wsl_warning(&self) -> Option<WslMountWarning> {
+        detect_wsl_mnt_path(&self.worktrees_dir)
+    }
+
+    /// Report the WSL warning for the bound repository and `worktrees_dir` on stderr as JSON lines.
     pub fn report_wsl_warning(&self) -> Option<WslMountWarning> {
-        let warning = self.wsl_warning()?;
-        eprintln!("{}", warning.to_json_line());
-        Some(warning)
+        let repo_warning = self.wsl_warning();
+        if let Some(warning) = &repo_warning {
+            eprintln!("{}", warning.to_json_line());
+        }
+        let wt_warning = self.worktrees_wsl_warning();
+        if let Some(warning) = &wt_warning {
+            eprintln!("{}", warning.to_json_line());
+        }
+        repo_warning.or(wt_warning)
+    }
+
+    /// `<worktrees_dir>/<project_id>/<brief_id>-integration`.
+    pub fn integration_worktree_path(
+        &self,
+        project_id: &str,
+        brief_id: &str,
+    ) -> Result<PathBuf, WorktreeError> {
+        validate_identifier("project_id", project_id)?;
+        validate_identifier("brief_id", brief_id)?;
+        Ok(self
+            .worktrees_dir
+            .join(project_id)
+            .join(format!("{brief_id}-integration")))
+    }
+
+    /// Creates or reattaches `<worktrees_dir>/<project_id>/<brief_id>-integration` on
+    /// `panel/<brief_id>/integration` without running `git checkout` in `repo_root` (`ADR-0016`).
+    pub async fn ensure_integration_worktree(
+        &self,
+        project_id: &str,
+        brief_id: &str,
+        target_branch: &str,
+        base_sha: Option<&str>,
+    ) -> Result<PathBuf, WorktreeError> {
+        if target_branch.trim().is_empty() {
+            return Err(WorktreeError::InvalidArgument {
+                field: "target_branch",
+                value: target_branch.to_string(),
+                detail: "target_branch must not be empty".to_string(),
+            });
+        }
+        let branch = self.integration_branch(brief_id)?;
+        let wt_path = self.integration_worktree_path(project_id, brief_id)?;
+
+        let resolved_base = match base_sha.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(sha) => {
+                self.resolve_commit(sha).await?;
+                sha.to_string()
+            }
+            None => {
+                let target_ref = format!("refs/heads/{}", target_branch.trim());
+                if self.branch_exists(&target_ref).await? {
+                    git(
+                        &self.repo_root,
+                        &self.git_program,
+                        &["rev-parse", "--verify", &target_ref],
+                    )
+                    .await?
+                } else {
+                    git(
+                        &self.repo_root,
+                        &self.git_program,
+                        &["rev-parse", "--verify", "HEAD"],
+                    )
+                    .await?
+                }
+            }
+        };
+        self.ensure_integration_branch(brief_id, &resolved_base)
+            .await?;
+
+        if wt_path.join(".git").exists() {
+            if let Ok(checked_out) = git(
+                &wt_path,
+                &self.git_program,
+                &["symbolic-ref", "-q", "--short", "HEAD"],
+            )
+            .await
+            {
+                if checked_out.trim() == branch {
+                    return Ok(wt_path);
+                }
+            }
+        }
+
+        self.prepare_worktree_dir(&wt_path).await?;
+        let path_str = path_arg(&wt_path)?;
+        git(
+            &self.repo_root,
+            &self.git_program,
+            &["worktree", "add", path_str, &branch],
+        )
+        .await?;
+        Ok(wt_path)
+    }
+
+    /// Surgically removes brief-owned worktrees under `<worktrees_dir>/<project_id>/<brief_id>-*`
+    /// and brief-owned `pi-worktree-*` checkouts (`extra_subagent_paths` and
+    /// `~/worktrees/<brief_id>-integration/pi-worktree-*` verified via `git worktree list
+    /// --porcelain`), runs `git worktree prune`, and optionally deletes `panel/<brief_id>/integration`.
+    /// Never touches sibling briefs or manual developer worktrees (`ADR-0016`).
+    pub async fn cleanup_brief_worktrees(
+        &self,
+        project_id: &str,
+        brief_id: &str,
+        extra_subagent_paths: &[PathBuf],
+        include_integration: bool,
+        delete_integration_branch: bool,
+    ) -> Result<(), WorktreeError> {
+        validate_identifier("project_id", project_id)?;
+        validate_identifier("brief_id", brief_id)?;
+        let integration_path = self.integration_worktree_path(project_id, brief_id)?;
+        let project_wt_dir = self.worktrees_dir.join(project_id);
+        let brief_prefix = format!("{brief_id}-");
+        let integration_dir_name = format!("{brief_id}-integration");
+        let branch_prefix = format!("refs/heads/{PANEL_BRANCH_PREFIX}/{brief_id}/");
+        let canonical_repo = self
+            .repo_root
+            .canonicalize()
+            .unwrap_or_else(|_| self.repo_root.clone());
+
+        let mut targets: Vec<PathBuf> = Vec::new();
+        let mut push_unique = |candidate: PathBuf| {
+            let cand_canon = candidate
+                .canonicalize()
+                .unwrap_or_else(|_| candidate.clone());
+            if cand_canon == canonical_repo {
+                return;
+            }
+            if !include_integration {
+                let int_canon = integration_path
+                    .canonicalize()
+                    .unwrap_or_else(|_| integration_path.clone());
+                if cand_canon == int_canon || candidate == integration_path {
+                    return;
+                }
+            }
+            if !targets.iter().any(|existing| {
+                existing == &candidate
+                    || existing.canonicalize().unwrap_or_else(|_| existing.clone()) == cand_canon
+            }) {
+                targets.push(candidate);
+            }
+        };
+
+        if project_wt_dir.is_dir() {
+            if let Ok(entries) = std::fs::read_dir(&project_wt_dir) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    if name.to_string_lossy().starts_with(&brief_prefix) {
+                        push_unique(entry.path());
+                    }
+                }
+            }
+        }
+
+        // Inspect registered git worktrees to locate brief-owned `pi-worktree-*` checkouts
+        // (including `~/worktrees/<brief_id>-integration/pi-worktree-*` or recorded paths).
+        if let Ok(porcelain) = git(
+            &self.repo_root,
+            &self.git_program,
+            &["worktree", "list", "--porcelain"],
+        )
+        .await
+        {
+            for (wt_path, wt_branch) in parse_porcelain_worktrees(&porcelain) {
+                let file_name = wt_path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let parent_name = wt_path
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let under_project_brief =
+                    wt_path.starts_with(&project_wt_dir) && file_name.starts_with(&brief_prefix);
+                let is_brief_pi_wt = file_name.starts_with("pi-worktree-")
+                    && (parent_name == integration_dir_name
+                        || wt_path.starts_with(&integration_path)
+                        || wt_branch
+                            .as_deref()
+                            .is_some_and(|b| b.starts_with(&branch_prefix))
+                        || extra_subagent_paths.iter().any(|extra| {
+                            extra == &wt_path
+                                || (extra.exists()
+                                    && wt_path.exists()
+                                    && extra.canonicalize().ok() == wt_path.canonicalize().ok())
+                        }));
+                if under_project_brief || is_brief_pi_wt {
+                    push_unique(wt_path);
+                }
+            }
+        }
+
+        for extra in extra_subagent_paths {
+            let file_name = extra
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if file_name.starts_with("pi-worktree-")
+                || extra.starts_with(&project_wt_dir)
+                || extra.starts_with(&integration_path)
+            {
+                push_unique(extra.clone());
+            }
+        }
+
+        for target in targets {
+            let restore_path = target.clone();
+            let _ =
+                tokio::task::spawn_blocking(move || restore_tree_write_permissions(&restore_path))
+                    .await;
+            let _ = self.remove_worktree(&target).await;
+        }
+
+        let _ = git(&self.repo_root, &self.git_program, &["worktree", "prune"]).await;
+
+        if delete_integration_branch {
+            let branch = self.integration_branch(brief_id)?;
+            if self.branch_exists(&format!("refs/heads/{branch}")).await? {
+                git(
+                    &self.repo_root,
+                    &self.git_program,
+                    &["branch", "-D", &branch],
+                )
+                .await?;
+            }
+        }
+        Ok(())
     }
 
     /// Ensure `panel/<brief_id>/integration` exists at `base_sha`, creating it when absent.
@@ -674,9 +930,16 @@ impl WorktreeManager {
             released: false,
         };
         let lock_path = path.clone();
-        let read_only = tokio::task::spawn_blocking(move || make_tree_read_only(&lock_path))
-            .await
-            .map_err(|error| WorktreeError::io(&path, std::io::Error::other(error.to_string())))?;
+        let scratch_src = self.repo_root.join(".scratch");
+        let scratch_dst = path.join(".scratch");
+        let read_only = tokio::task::spawn_blocking(move || {
+            if scratch_src.is_dir() {
+                copy_dir_skip_symlinks(&scratch_src, &scratch_dst)?;
+            }
+            make_tree_read_only(&lock_path)
+        })
+        .await
+        .map_err(|error| WorktreeError::io(&path, std::io::Error::other(error.to_string())))?;
         if let Err(error) = read_only {
             // A half-locked tree is worse than no tree: undo the checkout before reporting.
             let restore_path = path.clone();
@@ -801,7 +1064,7 @@ impl WorktreeManager {
     /// directory behind, so the fallback deletes it and prunes the stale registration. Reclaim
     /// (`prepare_worktree_dir`) and [`ReadOnlyWorktreeGuard::release`] share this one path on
     /// purpose: a fix to either must reach both.
-    async fn remove_worktree(&self, path: &Path) -> Result<(), WorktreeError> {
+    pub async fn remove_worktree(&self, path: &Path) -> Result<(), WorktreeError> {
         let path_str = path_arg(path)?;
         let git_error = match git(
             &self.repo_root,
@@ -826,6 +1089,35 @@ impl WorktreeManager {
             Err(_) => Err(git_error),
         }
     }
+}
+
+fn parse_porcelain_worktrees(porcelain: &str) -> Vec<(PathBuf, Option<String>)> {
+    let mut entries = Vec::new();
+    let mut current_path: Option<PathBuf> = None;
+    let mut current_branch: Option<String> = None;
+    for line in porcelain.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            if let Some(path) = current_path.take() {
+                entries.push((path, current_branch.take()));
+            }
+            current_branch = None;
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("worktree ") {
+            if let Some(path) = current_path.take() {
+                entries.push((path, current_branch.take()));
+            }
+            current_path = Some(PathBuf::from(rest));
+            current_branch = None;
+        } else if let Some(rest) = trimmed.strip_prefix("branch ") {
+            current_branch = Some(rest.to_string());
+        }
+    }
+    if let Some(path) = current_path {
+        entries.push((path, current_branch));
+    }
+    entries
 }
 
 fn validate_round(round: u32) -> Result<(), WorktreeError> {
@@ -1859,5 +2151,155 @@ mod tests {
             "a ticket starts from the integration branch head"
         );
         guard.release().await.expect("release");
+    }
+
+    #[tokio::test]
+    async fn readonly_snapshot_mirrors_scratch_and_skips_symlinks() {
+        let repo = TempRepo::init();
+        let base = repo.head_sha();
+        let scratch_brief = repo.root().join(".scratch").join("brief-a");
+        std::fs::create_dir_all(&scratch_brief).unwrap();
+        std::fs::write(
+            scratch_brief.join("spec.md"),
+            "# Spec A\n> **Status:** In Progress\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("/etc/passwd", scratch_brief.join("escape-link")).unwrap();
+
+        let manager = manager(&repo);
+        let guard = manager
+            .create_readonly_snapshot("project-7", "brief-b", "explore", &base, 1)
+            .await
+            .expect("snapshot");
+
+        let mirrored = guard.path().join(".scratch/brief-a/spec.md");
+        assert!(
+            mirrored.is_file(),
+            "in-flight .scratch spec must be readable"
+        );
+        assert!(std::fs::read_to_string(&mirrored)
+            .unwrap()
+            .contains("Spec A"));
+        assert!(
+            !guard.path().join(".scratch/brief-a/escape-link").exists(),
+            "symlinks inside .scratch must be skipped"
+        );
+        assert_eq!(
+            std::fs::metadata(&mirrored).unwrap().permissions().mode() & 0o222,
+            0,
+            "mirrored .scratch files must be read-only"
+        );
+        guard.release().await.expect("release");
+    }
+
+    #[tokio::test]
+    async fn integration_worktree_and_surgical_cleanup_isolate_repo_root_and_sibling_briefs() {
+        let repo = TempRepo::init();
+        let base = repo.head_sha();
+        repo.git(&["branch", "develop", &base]);
+        // Keep repo_root on another branch with uncommitted changes.
+        repo.git(&["checkout", "-b", "dev-local"]);
+        std::fs::write(repo.root().join("dirty.txt"), "uncommitted\n").unwrap();
+
+        let manager = manager(&repo);
+        let int_a = manager
+            .ensure_integration_worktree("project-7", "brief-a", "develop", None)
+            .await
+            .expect("integration worktree A");
+        let int_b = manager
+            .ensure_integration_worktree("project-7", "brief-b", "develop", None)
+            .await
+            .expect("integration worktree B");
+
+        assert!(int_a.is_dir());
+        assert!(int_b.is_dir());
+        assert_eq!(
+            repo.git(&["rev-parse", "--abbrev-ref", "HEAD"]),
+            "dev-local"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.root().join("dirty.txt")).unwrap(),
+            "uncommitted\n"
+        );
+
+        // Create a child pi-worktree-* checkout and a manual developer worktree.
+        let child_pi = repo
+            .temp_dir()
+            .join("brief-a-integration")
+            .join("pi-worktree-coder-1");
+        std::fs::create_dir_all(child_pi.parent().unwrap()).unwrap();
+        repo.git(&[
+            "worktree",
+            "add",
+            "--detach",
+            child_pi.to_str().unwrap(),
+            &base,
+        ]);
+        let manual_wt = repo.temp_dir().join("manual-dev-wt");
+        repo.git(&[
+            "worktree",
+            "add",
+            "--detach",
+            manual_wt.to_str().unwrap(),
+            &base,
+        ]);
+
+        // AbortSession cleanup (`include_integration: false`) keeps int_a while cleaning child pi-worktree-*.
+        manager
+            .cleanup_brief_worktrees(
+                "project-7",
+                "brief-a",
+                std::slice::from_ref(&child_pi),
+                false,
+                false,
+            )
+            .await
+            .expect("abort cleanup");
+        assert!(
+            int_a.is_dir(),
+            "integration worktree preserved on AbortSession"
+        );
+        assert!(!child_pi.exists(), "child pi-worktree-* removed");
+        assert!(int_b.is_dir(), "sibling brief untouched");
+        assert!(manual_wt.is_dir(), "manual developer worktree untouched");
+
+        // Full cleanup (`include_integration: true, delete_integration_branch: true`).
+        manager
+            .cleanup_brief_worktrees("project-7", "brief-a", &[], true, true)
+            .await
+            .expect("full cleanup");
+        assert!(!int_a.exists());
+        assert!(int_b.is_dir(), "sibling brief still untouched");
+        assert!(
+            manual_wt.is_dir(),
+            "manual developer worktree still untouched"
+        );
+        assert!(!manager
+            .branch_exists("refs/heads/panel/brief-a/integration")
+            .await
+            .unwrap());
+        assert!(manager
+            .branch_exists("refs/heads/panel/brief-b/integration")
+            .await
+            .unwrap());
+
+        // Cleanup remaining test worktrees cleanly.
+        manager
+            .cleanup_brief_worktrees("project-7", "brief-b", &[], true, true)
+            .await
+            .expect("cleanup b");
+        let _ = manager.remove_worktree(&manual_wt).await;
+    }
+
+    #[test]
+    fn worktrees_wsl_warning_detects_mnt_drive() {
+        let repo = TempRepo::init();
+        let manager = WorktreeManager::with_worktrees_dir(repo.root(), "/mnt/d/panel-worktrees");
+        let warning = manager
+            .worktrees_wsl_warning()
+            .expect("wsl warning on /mnt/d");
+        assert_eq!(warning.drive_letter, 'd');
+        assert_eq!(warning.mount_root, PathBuf::from("/mnt/d"));
     }
 }

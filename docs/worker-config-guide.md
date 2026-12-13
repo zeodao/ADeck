@@ -30,6 +30,8 @@
 | `ipc_port` | — | 否 | `0`（随机端口） | `PANEL_IPC_PORT` | 本地回环（`127.0.0.1`）IPC 监听端口，范围 `0..=65535`，通常保持默认或省略即可。 |
 | `custom_ca_cert_path` | `hub_ca_cert` | 否 | 无 | `PANEL_HUB_CA_CERT` | 仅在企业 TLS 代理/自签名证书环境下需要，填写 PEM 根证书路径（支持 `~/`）。 |
 | `bridge_extension_path` | `bridge_extension` | 否 | 自动探测 `packages/pi-panel-bridge/src/index.ts` | `PANEL_BRIDGE_EXTENSION` | 可选。L1 桥接扩展入口文件绝对路径（如 `/opt/panel/packages/pi-panel-bridge/src/index.ts`）。 |
+| `worktrees_dir` | `worktree_dir` | 否 | `~/.panel/worktrees` | `PANEL_WORKTREES_DIR` | 可选。集中存放 Stage 2 只读快照与 Stage 3 隔离 worktree（`<worktrees_dir>/<project_id>/...`），支持 `~/`。WSL 下严禁指向 `/mnt/<drive>`；耐久状态（`stage4-offered`、`worker-state.db`、`ipc.token`）仍留在 `~/.panel/`。`SIGHUP` 热重载仅对新启动会话生效。 |
+| `implement_flow_timeout_secs` | — | 否 | 未设置 / `0`（无限制） | `PANEL_IMPLEMENT_FLOW_TIMEOUT_SECS` | 可选。Stage 3 `/pi-matt-implement-flow` 单次执行超时秒数；未设置或 `0` 表示无超时限制（支持 `>24h` 长时间编排与人工阻塞等待）。 |
 
 > 注意：若同名环境变量存在且非空，环境变量优先级高于配置文件中的顶层字段。
 
@@ -92,7 +94,7 @@
 2. 检查目标仓库路径是否存在且为有效 Git 仓库：`git -C <repo_root> rev-parse --is-inside-work-tree`。
 3. 确认默认分支：`git -C <repo_root> branch --list main master` 与当前分支 `git -C <repo_root> branch --show-current`。
 4. 检查仓库根目录构建/测试配置文件（`Cargo.toml`、`package.json`、`pyproject.toml`、`Makefile` 等），生成建议的 `name` 和 `acceptance_cmds`。
-5. 若工作电脑为 WSL 环境，确认仓库路径**不在** `/mnt/<drive>`（9p 挂载下 Git 文件锁不可靠）。
+5. 若工作电脑为 WSL 环境，确认仓库路径与 `worktrees_dir` **不在** `/mnt/<drive>`（9p 挂载下 Git 文件锁与 I/O 性能极差）。
 
 ### 第 3 步：生成配置文件并遵守内置 TOML 解析器约束
 `panel-worker` 使用内置零依赖 TOML 解析器，生成配置时必须遵守：
@@ -119,6 +121,10 @@ worker_id = "work-linux-01"
 node_token = "node_replace_with_hub_issued_token"
 pi_binary_path = "pi"
 max_concurrent_sessions = 4
+
+# 可选：自定义集中 Worktree 存储目录与 Stage 3 超时（0 或省略为无限制）
+# worktrees_dir = "~/.panel/worktrees"
+# implement_flow_timeout_secs = 0
 
 # 可选：企业 TLS CA 证书与 L1 桥接扩展路径
 # custom_ca_cert_path = "/etc/ssl/certs/corp-ca.pem"

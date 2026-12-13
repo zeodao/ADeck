@@ -238,7 +238,10 @@ const FRAMES = {
       !isRecord(result) ||
       typeof result["query_id"] !== "string" ||
       typeof result["brief_id"] !== "string" ||
-      typeof result["answer"] !== "string"
+      typeof result["answer"] !== "string" ||
+      (result["error"] !== undefined &&
+        result["error"] !== null &&
+        typeof result["error"] !== "string")
     ) {
       return null;
     }

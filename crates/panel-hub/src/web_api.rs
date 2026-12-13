@@ -136,18 +136,19 @@ use panel_protocol::domain::{
 };
 use panel_protocol::state::{AgentRunState, Stage2SubState, TicketStatus, WorkflowStage};
 use panel_protocol::wire::{
-    AbortSessionCommand, AcceptanceFinalizeFailedEvent, AgentHeartbeatEvent, DecisionReplyCommand,
-    DispatchImplementFlowCommand, FinalizeAcceptanceCommand, FinalizeAcceptanceMode, HubCommand,
-    HumanDecisionRequestedEvent, ImplementFlowCompletedEvent, ImplementFlowLedgerUpdatedEvent,
-    InjectFeedbackCommand, PreFlightDirtyTreeEvent, PrepareImplementFlowBranchCommand,
-    ReworkStage4Command, RunSpecQueryCommand, ScanBaselineCommand, SessionEndedEvent,
-    SpecQueryAnsweredEvent, WorkerEvent, WorkerEventEnvelope, WslMountWarningEvent,
+    AbortSessionCommand, AcceptanceFinalizeFailedEvent, AgentHeartbeatEvent, CancelBriefCommand,
+    DecisionReplyCommand, DispatchImplementFlowCommand, FinalizeAcceptanceCommand,
+    FinalizeAcceptanceMode, HubCommand, HumanDecisionRequestedEvent, ImplementFlowCompletedEvent,
+    ImplementFlowFailedEvent, ImplementFlowLedgerUpdatedEvent, InjectFeedbackCommand,
+    PreFlightDirtyTreeEvent, PrepareImplementFlowBranchCommand, ReworkStage4Command,
+    RunSpecQueryCommand, ScanBaselineCommand, SessionEndedEvent, SpecQueryAnsweredEvent,
+    WorkerEvent, WorkerEventEnvelope, WslMountWarningEvent,
 };
 pub use panel_protocol::{
-    CARD_OPTION_ACCEPT_AND_MERGE, CARD_OPTION_ACCEPT_AND_TAG, CARD_OPTION_PREFLIGHT_COMMIT_ALL,
-    CARD_OPTION_PREFLIGHT_RETRY_AFTER_MANUAL_CLEANUP,
-    CARD_OPTION_PREFLIGHT_STASH_UNRELATED_AND_COMMIT_DOCS, CARD_OPTION_STAGE4_REJECT_AND_REWORK,
-    CARD_OPTION_TIER2_APPROVE, CARD_OPTION_TIER2_DENY,
+    CARD_OPTION_ACCEPT_AND_MERGE, CARD_OPTION_ACCEPT_AND_TAG, CARD_OPTION_CANCEL_BRIEF,
+    CARD_OPTION_PREFLIGHT_COMMIT_ALL, CARD_OPTION_PREFLIGHT_RETRY_AFTER_MANUAL_CLEANUP,
+    CARD_OPTION_PREFLIGHT_STASH_UNRELATED_AND_COMMIT_DOCS, CARD_OPTION_STAGE3_COLD_RESUME,
+    CARD_OPTION_STAGE4_REJECT_AND_REWORK, CARD_OPTION_TIER2_APPROVE, CARD_OPTION_TIER2_DENY,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -444,6 +445,8 @@ pub struct ProjectResponse {
     pub worker_id: Option<String>,
     /// The macro stage the project sits in.
     pub current_stage: WorkflowStage,
+    /// The local branch Stage 3/4 targets when no override is supplied.
+    pub default_target_branch: String,
     /// The commit the last baseline scan reported.
     pub baseline_commit_sha: Option<String>,
     /// The sanitized baseline facts, once a Worker has uploaded them.
@@ -457,6 +460,7 @@ impl From<&crate::db::ProjectRow> for ProjectResponse {
             name: row.name.clone(),
             worker_id: row.worker_id.clone(),
             current_stage: row.current_stage,
+            default_target_branch: row.default_target_branch.clone(),
             baseline_commit_sha: row.baseline_commit_sha.clone(),
             baseline_facts: row.baseline_facts.clone(),
         }
@@ -747,6 +751,7 @@ impl ImplementFlowScheduler {
             WorkerEvent::ImplementFlowCompleted(event) => {
                 self.on_implement_flow_completed(event).await
             }
+            WorkerEvent::ImplementFlowFailed(event) => self.on_implement_flow_failed(event).await,
             WorkerEvent::HumanDecisionRequested(event) => {
                 self.on_human_decision_requested(event).await
             }
@@ -905,6 +910,11 @@ impl ImplementFlowScheduler {
             },
         ];
         let worker_id = self.project_worker(&brief.project_id).await?;
+        let target_branch = self.project_target_branch(&brief.project_id).await?;
+        let domain_doc_draft = report
+            .domain_doc_draft
+            .clone()
+            .or_else(|| stage2_round.domain_doc_draft.clone());
         self.gateway
             .enqueue_command(
                 &worker_id,
@@ -913,9 +923,11 @@ impl ImplementFlowScheduler {
                     project_id: brief.project_id.clone(),
                     brief_id: brief.brief_id.clone(),
                     integration_branch,
-                    target_branch: self.config.target_branch.clone(),
+                    target_branch,
                     execution_plan: draft,
                     resolution: None,
+                    domain_doc_draft,
+                    base_commit_sha: None,
                 }),
             )
             .await?;
@@ -953,21 +965,39 @@ impl ImplementFlowScheduler {
             .await?
             .ok_or_else(|| HubError::UnknownBrief(card.brief_id.clone()))?;
         let worker_id = self.project_worker(&brief.project_id).await?;
-        let execution_plan = if let Some(frozen) = self.db.frozen_spec(&brief.brief_id).await? {
-            frozen
-        } else {
-            let round = card.proposal_round.unwrap_or(brief.active_round);
-            let stage2_round = self
-                .db
-                .stage2_round(&brief.brief_id, round)
-                .await?
-                .ok_or_else(|| missing_artifact(&brief.brief_id, round, "stage2_rounds row"))?;
-            stage2_round
-                .comparison_report
-                .map(|r| r.execution_plan)
-                .ok_or_else(|| missing_artifact(&brief.brief_id, round, "comparison_report"))?
-        };
+        let (execution_plan, domain_doc_draft) =
+            if let Some(frozen) = self.db.frozen_spec(&brief.brief_id).await? {
+                let round = card.proposal_round.unwrap_or(brief.active_round);
+                let draft_docs = self
+                    .db
+                    .stage2_round(&brief.brief_id, round)
+                    .await?
+                    .and_then(|r| {
+                        r.comparison_report
+                            .and_then(|rep| rep.domain_doc_draft)
+                            .or(r.domain_doc_draft)
+                    });
+                (frozen, draft_docs)
+            } else {
+                let round = card.proposal_round.unwrap_or(brief.active_round);
+                let stage2_round = self
+                    .db
+                    .stage2_round(&brief.brief_id, round)
+                    .await?
+                    .ok_or_else(|| missing_artifact(&brief.brief_id, round, "stage2_rounds row"))?;
+                let draft_docs = stage2_round
+                    .comparison_report
+                    .as_ref()
+                    .and_then(|r| r.domain_doc_draft.clone())
+                    .or(stage2_round.domain_doc_draft);
+                let plan = stage2_round
+                    .comparison_report
+                    .map(|r| r.execution_plan)
+                    .ok_or_else(|| missing_artifact(&brief.brief_id, round, "comparison_report"))?;
+                (plan, draft_docs)
+            };
 
+        let target_branch = self.project_target_branch(&brief.project_id).await?;
         self.record_resolution(card, resolution).await?;
         self.gateway
             .enqueue_command(
@@ -977,9 +1007,11 @@ impl ImplementFlowScheduler {
                     project_id: brief.project_id.clone(),
                     brief_id: brief.brief_id.clone(),
                     integration_branch: integration_branch(&brief.brief_id),
-                    target_branch: self.config.target_branch.clone(),
+                    target_branch,
                     execution_plan,
                     resolution: Some(resolution.clone()),
+                    domain_doc_draft,
+                    base_commit_sha: None,
                 }),
             )
             .await?;
@@ -1064,6 +1096,132 @@ impl ImplementFlowScheduler {
             integration_branch: event.integration_branch.clone(),
             head_commit_sha: event.head_commit_sha.clone(),
             snapshot: event.snapshot.clone(),
+        }])
+    }
+
+    /// Stage 3 `/pi-matt-implement-flow` exited or crashed unexpectedly: open a recovery
+    /// `AttentionCard` offering `Cold Resume` or `CancelBrief` (`ADR-0017`).
+    async fn on_implement_flow_failed(
+        &self,
+        event: &ImplementFlowFailedEvent,
+    ) -> Result<Vec<HubEvent>, HubError> {
+        let brief = self
+            .db
+            .brief(&event.brief_id)
+            .await?
+            .ok_or_else(|| HubError::UnknownBrief(event.brief_id.clone()))?;
+        if brief.project_id != event.project_id {
+            return Err(HubError::BundleMismatch {
+                brief_id: event.brief_id.clone(),
+                project_id: event.project_id.clone(),
+            });
+        }
+        self.open_stage3_recovery_card(&brief, &event.integration_branch, &event.error)
+            .await
+    }
+
+    /// Reconcile discovered that an in-flight Stage 3 session disappeared after Worker crash/reboot:
+    /// open a recovery `AttentionCard` (`Cold Resume` or `CancelBrief`) if the brief is still in
+    /// `Implement` and has no open recovery card yet.
+    pub async fn on_stage3_session_lost(&self, brief_id: &str) -> Result<Vec<HubEvent>, HubError> {
+        let Some(brief) = self.db.brief(brief_id).await? else {
+            return Ok(Vec::new());
+        };
+        if brief.stage != WorkflowStage::Implement {
+            return Ok(Vec::new());
+        }
+        let branch = integration_branch(brief_id);
+        self.open_stage3_recovery_card(
+            &brief,
+            &branch,
+            "Worker restarted before Stage 3 completed (session no longer running)",
+        )
+        .await
+    }
+
+    async fn open_stage3_recovery_card(
+        &self,
+        brief: &BriefRow,
+        integration_branch_name: &str,
+        reason: &str,
+    ) -> Result<Vec<HubEvent>, HubError> {
+        if brief.stage == WorkflowStage::Cancelled {
+            return Ok(Vec::new());
+        }
+        let already_open = self
+            .db
+            .brief_attention_cards(&brief.brief_id)
+            .await?
+            .into_iter()
+            .any(|card| {
+                card.status == AttentionStatus::Open
+                    && card.kind == AttentionKind::DegradedRecovery
+                    && card
+                        .options
+                        .iter()
+                        .any(|opt| opt.option_id == CARD_OPTION_STAGE3_COLD_RESUME)
+            });
+        if already_open {
+            return Ok(Vec::new());
+        }
+        let tickets = self.db.tickets(&brief.brief_id).await?;
+        let card =
+            stage3_recovery_card(brief, tickets.len() as u32, integration_branch_name, reason);
+        self.db.insert_attention_card(&card).await?;
+        Ok(vec![HubEvent::AttentionCardCreated { card }])
+    }
+
+    /// Resolve a Stage 3 recovery card via `CARD_OPTION_STAGE3_COLD_RESUME`.
+    pub async fn cold_resume_stage3(
+        &self,
+        card: &AttentionCard,
+        resolution: &AttentionResolution,
+    ) -> Result<Vec<HubEvent>, HubError> {
+        let brief = self
+            .db
+            .brief(&card.brief_id)
+            .await?
+            .ok_or_else(|| HubError::UnknownBrief(card.brief_id.clone()))?;
+        if brief.stage != WorkflowStage::Implement {
+            return Err(HubError::InvalidRequest(format!(
+                "stage 3 cold resume requires brief `{}` in `implement` stage (found `{}`)",
+                brief.brief_id,
+                brief.stage.as_str()
+            )));
+        }
+        let worker_id = self.project_worker(&brief.project_id).await?;
+        let target_branch = self.project_target_branch(&brief.project_id).await?;
+        let (resolved, _) = self
+            .db
+            .resolve_attention_cards_resuming_tickets(
+                std::slice::from_ref(resolution),
+                resolution.resolved_at_ms,
+                &[],
+            )
+            .await?;
+        if resolved == 0 {
+            return Err(HubError::CardNotOpen {
+                card_id: card.card_id.clone(),
+                status: status_name(card.status),
+            });
+        }
+        self.gateway
+            .enqueue_command(
+                &worker_id,
+                Some(&brief.project_id),
+                HubCommand::DispatchImplementFlow(DispatchImplementFlowCommand {
+                    brief_id: brief.brief_id.clone(),
+                    spec_path: format!(".scratch/{}/spec.md", brief.brief_id),
+                    integration_branch: integration_branch(&brief.brief_id),
+                    target_branch,
+                    resume: Some(resolution.clone()),
+                }),
+            )
+            .await?;
+        Ok(vec![HubEvent::AttentionCardResolved {
+            card_id: card.card_id.clone(),
+            card_kind: card.kind,
+            resolution: resolution.clone(),
         }])
     }
 
@@ -1268,6 +1426,10 @@ impl ImplementFlowScheduler {
             .ok_or_else(|| HubError::MissingAcceptanceBundle(card.brief_id.clone()))?;
         let worker_id = self.project_worker(&card.project_id).await?;
 
+        let resolved_target_branch = match target_branch {
+            Some(branch) if !branch.trim().is_empty() => branch,
+            _ => self.project_target_branch(&card.project_id).await?,
+        };
         self.gateway
             .enqueue_command(
                 &worker_id,
@@ -1277,8 +1439,7 @@ impl ImplementFlowScheduler {
                     brief_id: card.brief_id.clone(),
                     integration_branch: bundle.integration_branch.clone(),
                     integration_commit_sha: bundle.head_commit_sha.clone(),
-                    target_branch: target_branch
-                        .unwrap_or_else(|| self.config.target_branch.clone()),
+                    target_branch: resolved_target_branch,
                     mode,
                 }),
             )
@@ -1314,6 +1475,7 @@ impl ImplementFlowScheduler {
             .map(|b| b.integration_branch)
             .unwrap_or_else(|| integration_branch(&brief.brief_id));
 
+        let target_branch = self.project_target_branch(&brief.project_id).await?;
         self.record_resolution(card, resolution).await?;
         self.db
             .transition_brief_stage(&brief.brief_id, brief.stage, WorkflowStage::Implement)
@@ -1327,7 +1489,7 @@ impl ImplementFlowScheduler {
                     brief_id: brief.brief_id.clone(),
                     spec_path: format!(".scratch/{}/spec.md", brief.brief_id),
                     integration_branch: branch,
-                    target_branch: self.config.target_branch.clone(),
+                    target_branch,
                     feedback: resolution.note.clone(),
                 }),
             )
@@ -1369,8 +1531,11 @@ impl ImplementFlowScheduler {
         Ok(recorded.frames)
     }
 
-    /// Record one Commander gesture's resolutions and re-dispatch `DispatchImplementFlow` with
-    /// `resume: Some(resolution)` for any `Stage3BlockedQuestion` card (Cold Resume).
+    /// Record one Commander gesture's resolutions and, for any `Stage3BlockedQuestion` card whose
+    /// asking session is no longer live, re-dispatch `DispatchImplementFlow` with
+    /// `resume: Some(resolution)` (Cold Resume). When the asking session is still live in
+    /// `agent_sessions` (`ended_at_ms == None`), `DecisionReply` wakes it in place without a
+    /// duplicate `DispatchImplementFlow` (`ADR-0017`).
     async fn record_resolutions(
         &self,
         gesture: &[(&AttentionCard, &AttentionResolution)],
@@ -1378,7 +1543,19 @@ impl ImplementFlowScheduler {
     ) -> Result<RecordedResolutions, HubError> {
         for (card, resolution) in gesture {
             if card.kind == AttentionKind::Stage3BlockedQuestion {
+                let session_live = match card.answer_to.as_ref() {
+                    Some(ask) if !ask.session_id.is_empty() => self
+                        .db
+                        .agent_session(&ask.session_id)
+                        .await?
+                        .is_some_and(|row| row.ended_at_ms.is_none()),
+                    _ => false,
+                };
+                if session_live {
+                    continue;
+                }
                 let worker_id = self.project_worker(&card.project_id).await?;
+                let target_branch = self.project_target_branch(&card.project_id).await?;
                 self.gateway
                     .enqueue_command(
                         &worker_id,
@@ -1387,7 +1564,7 @@ impl ImplementFlowScheduler {
                             brief_id: card.brief_id.clone(),
                             spec_path: format!(".scratch/{}/spec.md", card.brief_id),
                             integration_branch: integration_branch(&card.brief_id),
-                            target_branch: self.config.target_branch.clone(),
+                            target_branch,
                             resume: Some((*resolution).clone()),
                         }),
                     )
@@ -1420,6 +1597,22 @@ impl ImplementFlowScheduler {
             .worker_id
             .clone()
             .ok_or_else(|| HubError::UnboundProject(project_id.to_string()))
+    }
+
+    /// The configured target branch for `project_id`, falling back to `self.config.target_branch`
+    /// only if the project's `default_target_branch` is empty.
+    async fn project_target_branch(&self, project_id: &str) -> Result<String, HubError> {
+        let project = self
+            .db
+            .project(project_id)
+            .await?
+            .ok_or_else(|| HubError::UnknownProject(project_id.to_string()))?;
+        let trimmed = project.default_target_branch.trim();
+        if trimmed.is_empty() {
+            Ok(self.config.target_branch.clone())
+        } else {
+            Ok(trimmed.to_string())
+        }
     }
 }
 
@@ -1679,6 +1872,62 @@ fn stage4_finalize_failed_card(
     }
 }
 
+/// High-priority Stage 3 recovery card opened on `ImplementFlowFailed` or lost Stage 3 session
+/// during Worker crash/reboot reconcile (`ADR-0017`).
+fn stage3_recovery_card(
+    brief: &crate::db::BriefRow,
+    downstream_blocked_count: u32,
+    integration_branch_name: &str,
+    reason: &str,
+) -> AttentionCard {
+    AttentionCard {
+        card_id: format!("card_{}", random_hex(8)),
+        answer_to: None,
+        tier2_approval: None,
+        project_id: brief.project_id.clone(),
+        brief_id: brief.brief_id.clone(),
+        proposal_round: None,
+        ticket_id: None,
+        kind: AttentionKind::DegradedRecovery,
+        tier: AttentionTier::TierTwo,
+        status: AttentionStatus::Open,
+        title: format!("Stage 3 recovery required: {}", brief.requirement.title),
+        question: format!(
+            "Stage 3 execution on `{integration_branch_name}` stopped: {reason}. Cold-resume \
+             from saved ledger/worktree state or cancel this requirement?"
+        ),
+        options: vec![
+            AttentionOption {
+                option_id: CARD_OPTION_STAGE3_COLD_RESUME.to_string(),
+                label: "Cold Resume Stage 3".to_string(),
+                description: format!(
+                    "Re-attach the isolated IntegrationWorktree on `{integration_branch_name}` \
+                     and resume /pi-matt-implement-flow."
+                ),
+            },
+            AttentionOption {
+                option_id: CARD_OPTION_CANCEL_BRIEF.to_string(),
+                label: "Cancel Requirement".to_string(),
+                description: format!(
+                    "Abort sessions, remove worktrees and `{integration_branch_name}`, and mark \
+                     brief cancelled."
+                ),
+            },
+        ],
+        priority: AttentionPriorityFactors {
+            downstream_blocked_count,
+            stage_weight: 2.0,
+            quick_win_speed: 0.5,
+            business_priority: 0.0,
+            wait_age_ms: 0,
+        },
+        priority_score: 0.0,
+        batch_group_id: None,
+        created_at_ms: now_ms(),
+        resolved_at_ms: None,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Web runtime: decisions, the inbox and the event stream
 // ---------------------------------------------------------------------------
@@ -1697,6 +1946,10 @@ enum ResolveRoute {
     /// `stage4_reject_and_rework` on a `Stage4SignOff`: transition `Accept -> Implement` and
     /// dispatch `HubCommand::ReworkStage4`.
     Stage4Rework,
+    /// `stage3_cold_resume` on a Stage 3 `DegradedRecovery` card: cold-resume `DispatchImplementFlow`.
+    Stage3ColdResume,
+    /// `cancel_brief` on a recovery card: cancel the requirement and tear down worktrees.
+    CancelBrief,
     /// Anything else: record the answer — and reply to the Worker when the card carries an ask,
     /// and/or cold-resume `DispatchImplementFlow` for `Stage3BlockedQuestion`.
     DecisionReply,
@@ -1704,6 +1957,12 @@ enum ResolveRoute {
 
 /// The owner of `option_id` on `card`.
 fn resolve_route(card: &AttentionCard, option_id: &str) -> ResolveRoute {
+    if option_id == CARD_OPTION_CANCEL_BRIEF {
+        return ResolveRoute::CancelBrief;
+    }
+    if card.kind == AttentionKind::DegradedRecovery && option_id == CARD_OPTION_STAGE3_COLD_RESUME {
+        return ResolveRoute::Stage3ColdResume;
+    }
     if card.kind == AttentionKind::Stage2SpecGate && option_id == CARD_OPTION_APPROVE_AND_FREEZE {
         return ResolveRoute::FreezeSpec;
     }
@@ -1812,6 +2071,25 @@ pub struct DeleteCardReply {
     pub card_id: String,
     /// Always `true` when the request succeeded.
     pub deleted: bool,
+}
+
+/// Optional query parameters for `DELETE /api/v1/attention-inbox/{card_id}`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct DeleteCardQuery {
+    /// When `true`, cancelling the card also cancels its owning requirement brief.
+    #[serde(default)]
+    pub cancel_brief: bool,
+}
+
+/// Reply for `POST /api/v1/briefs/{brief_id}/cancel`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CancelBriefReply {
+    /// The requirement cancelled.
+    pub brief_id: String,
+    /// The terminal stage (`"cancelled"`).
+    pub stage: WorkflowStage,
+    /// Open cards closed as part of cancelling the brief.
+    pub closed_card_ids: Vec<String>,
 }
 
 /// One Quick Batch decision, as `panel-web` posts it.
@@ -2065,6 +2343,7 @@ impl WebRuntime {
                             &envelope.worker_id,
                             &descriptor.project_id,
                             &descriptor.name,
+                            &descriptor.default_target_branch,
                         )
                         .await?;
                     if let Some(row) = self.db.project(&descriptor.project_id).await? {
@@ -2573,7 +2852,9 @@ impl WebRuntime {
         let before_cards = self.db.brief_attention_cards(&card.brief_id).await?;
 
         let option_id = resolution.chosen_option_id.clone().unwrap_or_default();
-        let mut events = match resolve_route(&card, &option_id) {
+        let route = resolve_route(&card, &option_id);
+        let is_cancel_brief = matches!(route, ResolveRoute::CancelBrief);
+        let mut events = match route {
             ResolveRoute::FreezeSpec => {
                 self.scheduler
                     .freeze_spec(&card, request.ticket_dag.clone(), &resolution)
@@ -2591,13 +2872,24 @@ impl WebRuntime {
                     .await?
             }
             ResolveRoute::Stage4Rework => self.scheduler.rework_stage4(&card, &resolution).await?,
+            ResolveRoute::Stage3ColdResume => {
+                self.scheduler
+                    .cold_resume_stage3(&card, &resolution)
+                    .await?
+            }
+            ResolveRoute::CancelBrief => {
+                let (_, cancel_events) = self.cancel_brief_inner(&card.brief_id).await?;
+                cancel_events
+            }
             ResolveRoute::Stage2 => self.decide_stage2(&card, &resolution).await?,
             ResolveRoute::DecisionReply => self.reply(&card, &resolution).await?,
         };
 
         events.extend(self.substate_change(before_brief, &card.brief_id).await?);
-        let after_cards = self.db.brief_attention_cards(&card.brief_id).await?;
-        events.extend(superseded_frames(&before_cards, &after_cards));
+        if !is_cancel_brief {
+            let after_cards = self.db.brief_attention_cards(&card.brief_id).await?;
+            events.extend(superseded_frames(&before_cards, &after_cards));
+        }
 
         let dispatched_ticket_ids = events
             .iter()
@@ -2648,6 +2940,112 @@ impl WebRuntime {
             card_id: card.card_id,
             deleted: true,
         })
+    }
+
+    /// Surface a Stage 3 recovery card after Worker crash/reboot reconciliation.
+    pub async fn on_stage3_session_lost(&self, brief_id: &str) -> Result<(), HubError> {
+        let events = self.scheduler.on_stage3_session_lost(brief_id).await?;
+        self.publish(events).await;
+        Ok(())
+    }
+
+    /// Cancel an in-flight requirement (`POST /api/v1/briefs/{brief_id}/cancel`): transition
+    /// `briefs.stage` to `Cancelled`, close all open cards for the brief, abort active sessions,
+    /// and enqueue `HubCommand::CancelBrief`.
+    pub async fn cancel_brief(&self, brief_id: &str) -> Result<CancelBriefReply, HubError> {
+        let (reply, events) = self.cancel_brief_inner(brief_id).await?;
+        self.publish(events).await;
+        Ok(reply)
+    }
+
+    async fn cancel_brief_inner(
+        &self,
+        brief_id: &str,
+    ) -> Result<(CancelBriefReply, Vec<HubEvent>), HubError> {
+        let brief = self
+            .db
+            .brief(brief_id)
+            .await?
+            .ok_or_else(|| HubError::UnknownBrief(brief_id.to_string()))?;
+        brief
+            .stage
+            .can_transition_to(WorkflowStage::Cancelled)
+            .map_err(HubError::Transition)?;
+
+        let cancelled_at_ms = now_ms();
+        let closed_cards = self
+            .db
+            .cancel_brief(&brief.brief_id, cancelled_at_ms)
+            .await?;
+        let closed_card_ids: Vec<String> = closed_cards
+            .iter()
+            .map(|card| card.card_id.clone())
+            .collect();
+
+        if let Some(project) = self.db.project(&brief.project_id).await? {
+            if let Some(worker_id) = project.worker_id {
+                let mut aborted_sessions = BTreeSet::new();
+                for card in &closed_cards {
+                    if let Some(ask) = &card.answer_to {
+                        if !ask.session_id.is_empty()
+                            && aborted_sessions.insert(ask.session_id.clone())
+                        {
+                            if let Some(session) = self.db.agent_session(&ask.session_id).await? {
+                                if session.ended_at_ms.is_none() {
+                                    self.gateway
+                                        .enqueue_command(
+                                            &worker_id,
+                                            Some(&brief.project_id),
+                                            HubCommand::AbortSession(AbortSessionCommand {
+                                                session_id: ask.session_id.clone(),
+                                                reason: format!(
+                                                    "requirement `{}` cancelled",
+                                                    brief.brief_id
+                                                ),
+                                            }),
+                                        )
+                                        .await?;
+                                }
+                            }
+                        }
+                    }
+                }
+                self.gateway
+                    .enqueue_command(
+                        &worker_id,
+                        Some(&brief.project_id),
+                        HubCommand::CancelBrief(CancelBriefCommand {
+                            project_id: brief.project_id.clone(),
+                            brief_id: brief.brief_id.clone(),
+                            integration_branch: integration_branch(&brief.brief_id),
+                        }),
+                    )
+                    .await?;
+            }
+        }
+
+        let mut events = vec![HubEvent::ProjectStageChanged {
+            project_id: brief.project_id,
+            brief_id: Some(brief.brief_id.clone()),
+            from: brief.stage,
+            to: WorkflowStage::Cancelled,
+        }];
+        for card in closed_cards {
+            events.push(HubEvent::AttentionCardSuperseded {
+                card_id: card.card_id,
+                brief_id: card.brief_id,
+                proposal_round: card.proposal_round,
+                superseded_at_ms: cancelled_at_ms,
+            });
+        }
+        Ok((
+            CancelBriefReply {
+                brief_id: brief.brief_id,
+                stage: WorkflowStage::Cancelled,
+                closed_card_ids,
+            },
+            events,
+        ))
     }
 
     /// Resolve every selected card of one Quick Batch, in one transaction.
@@ -3203,13 +3601,38 @@ pub async fn resolve_card_route(
     ))
 }
 
-/// `DELETE /api/v1/attention-inbox/{card_id}`: remove a card from the Attention Inbox.
+/// `DELETE /api/v1/attention-inbox/{card_id}`: remove a card from the Attention Inbox (and
+/// optionally cancel its owning brief when `?cancel_brief=true`).
 pub async fn delete_card_route(
     State(state): State<AppState>,
     Path(card_id): Path<String>,
+    Query(query): Query<DeleteCardQuery>,
     _session: WebSession,
 ) -> Result<Json<DeleteCardReply>, WebError> {
+    if query.cancel_brief {
+        let card = state
+            .db
+            .attention_card(&card_id)
+            .await
+            .map_err(HubError::from)?
+            .ok_or_else(|| HubError::UnknownCard(card_id.clone()))?;
+        let _ = state.web.cancel_brief(&card.brief_id).await?;
+        return Ok(Json(DeleteCardReply {
+            card_id,
+            deleted: true,
+        }));
+    }
     Ok(Json(state.web.delete_card(&card_id).await?))
+}
+
+/// `POST /api/v1/briefs/{brief_id}/cancel`: cancel an active requirement and tear down its
+/// Worker worktrees/branch.
+pub async fn cancel_brief_route(
+    State(state): State<AppState>,
+    Path(brief_id): Path<String>,
+    _session: WebSession,
+) -> Result<Json<CancelBriefReply>, WebError> {
+    Ok(Json(state.web.cancel_brief(&brief_id).await?))
 }
 
 /// `POST /api/v1/attention-inbox/batch-resolve`: one Quick Batch decision.
@@ -5476,6 +5899,7 @@ mod tests {
                     answer: "T1 owns state.rs.".to_string(),
                     cited_files: vec!["<REPO_ROOT>/crates/panel-protocol/src/state.rs".to_string()],
                     answered_at_ms: now_ms(),
+                    error: None,
                 },
             },
         )])
@@ -6211,6 +6635,261 @@ mod tests {
         let (event_name, payload) = parse_frame(text).expect("sse event");
         assert_eq!(event_name, "attention_card_superseded");
         assert_eq!(payload["data"]["card_id"], card_id);
+    }
+
+    #[tokio::test]
+    async fn project_sync_persists_default_target_branch_and_stage3_4_use_it() {
+        let h = harness().await;
+        h.publish(vec![WorkerEvent::ProjectSync(
+            panel_protocol::wire::ProjectSyncEvent {
+                projects: vec![panel_protocol::wire::WorkerProjectDescriptor {
+                    project_id: h.project_id.clone(),
+                    name: "panel".to_string(),
+                    default_target_branch: "develop".to_string(),
+                }],
+            },
+        )])
+        .await;
+
+        let (status, project_json) = h
+            .get_json(&format!("/api/v1/projects/{}", h.project_id))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{project_json}");
+        assert_eq!(project_json["project"]["default_target_branch"], "develop");
+
+        h.approve_diamond(&h.brief).await;
+        let commands = h.poll().await;
+        let prep = commands
+            .iter()
+            .find_map(|c| match c {
+                HubCommand::PrepareImplementFlowBranch(p) => Some(p),
+                _ => None,
+            })
+            .expect("PrepareImplementFlowBranch");
+        assert_eq!(prep.target_branch, "develop");
+
+        h.publish(vec![WorkerEvent::AcceptanceBundleReady(
+            AcceptanceBundleReadyEvent {
+                bundle: h.bundle(&h.brief, "commit-1"),
+            },
+        )])
+        .await;
+        let sign_off = h.open_card(&h.brief.brief_id, "stage4_sign_off").await;
+        h.resolve_option(&sign_off, CARD_OPTION_ACCEPT_AND_MERGE)
+            .await;
+        let finalize_cmds = h.poll().await;
+        let finalize = finalize_cmds
+            .iter()
+            .find_map(|c| match c {
+                HubCommand::FinalizeAcceptance(f) => Some(f),
+                _ => None,
+            })
+            .expect("FinalizeAcceptance");
+        assert_eq!(finalize.target_branch, "develop");
+    }
+
+    #[tokio::test]
+    async fn live_stage3_question_sends_decision_reply_without_duplicate_cold_resume() {
+        let h = harness().await;
+        h.approve_diamond(&h.brief).await;
+        let _ = h.poll().await;
+
+        // Session is live in agent_sessions (`ended_at_ms == None`).
+        h.publish(vec![WorkerEvent::AgentHeartbeat(AgentHeartbeatEvent {
+            session_id: "sess-T1".to_string(),
+            managed: true,
+            state: AgentRunState::AwaitingHuman,
+            active_tool: Some("ask_human_decision".to_string()),
+            cwd: Some("<REPO_ROOT>".to_string()),
+            reported_at_ms: now_ms(),
+        })])
+        .await;
+
+        let card_id = h.t1_asks(&AGENT_OPTIONS).await;
+        h.resolve_option(&card_id, AGENT_OPTIONS[0]).await;
+
+        let commands = h.poll().await;
+        assert!(commands
+            .iter()
+            .any(|c| matches!(c, HubCommand::DecisionReply(_))));
+        assert!(
+            Harness::resumed(&commands).is_empty(),
+            "live session must be woken in place via DecisionReply without duplicate DispatchImplementFlow: {commands:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn implement_flow_failed_and_crash_reconcile_open_stage3_recovery_cards() {
+        let h = harness().await;
+        h.approve_diamond(&h.brief).await;
+        let _ = h.poll().await;
+
+        // Crash reconcile: Stage 3 command was in flight (`poll` already marked dispatched_at_ms),
+        // and Worker comes back with empty active_sessions.
+        let (status, _) = h.reconcile().await;
+        assert_eq!(status, StatusCode::OK);
+        let recovery_card_id = h.open_card(&h.brief.brief_id, "degraded_recovery").await;
+        let inbox = h.inbox().await;
+        let card = inbox["cards"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["card_id"] == json!(recovery_card_id))
+            .unwrap();
+        let option_ids: Vec<&str> = card["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|o| o["option_id"].as_str())
+            .collect();
+        assert_eq!(
+            option_ids,
+            vec![CARD_OPTION_STAGE3_COLD_RESUME, CARD_OPTION_CANCEL_BRIEF]
+        );
+
+        // Cold Resume resolves the recovery card and dispatches DispatchImplementFlow.
+        h.resolve_option(&recovery_card_id, CARD_OPTION_STAGE3_COLD_RESUME)
+            .await;
+        let resumed_cmds = h.poll().await;
+        assert!(!Harness::resumed(&resumed_cmds).is_empty());
+
+        // Subsequent ImplementFlowFailed opens a fresh Stage 3 recovery card.
+        h.publish(vec![WorkerEvent::ImplementFlowFailed(
+            ImplementFlowFailedEvent {
+                project_id: h.project_id.clone(),
+                brief_id: h.brief.brief_id.clone(),
+                integration_branch: integration_branch(&h.brief.brief_id),
+                error: "pi process crashed with SIGSEGV".to_string(),
+            },
+        )])
+        .await;
+        let failed_card_id = h.open_card(&h.brief.brief_id, "degraded_recovery").await;
+        assert_ne!(failed_card_id, recovery_card_id);
+    }
+
+    #[tokio::test]
+    async fn cancel_brief_endpoint_transitions_stage_closes_cards_and_enqueues_cancel_command() {
+        let h = harness().await;
+        let card_id = h.reach_spec_gate(&h.brief).await;
+        assert!(!card_id.is_empty());
+
+        let (status, body) = h
+            .post_json(
+                &format!("/api/v1/briefs/{}/cancel", h.brief.brief_id),
+                &json!({}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["brief_id"], h.brief.brief_id);
+        assert_eq!(body["stage"], "cancelled");
+        assert_eq!(body["closed_card_ids"], json!([card_id]));
+
+        let inbox = h.inbox().await;
+        assert!(inbox["cards"].as_array().unwrap().is_empty());
+
+        let (_, detail) = h
+            .get_json(&format!("/api/v1/briefs/{}", h.brief.brief_id))
+            .await;
+        assert_eq!(detail["brief"]["stage"], "cancelled");
+
+        let commands = h.poll().await;
+        assert!(commands.iter().any(|c| matches!(
+            c,
+            HubCommand::CancelBrief(cancel)
+                if cancel.brief_id == h.brief.brief_id
+                    && cancel.project_id == h.project_id
+                    && cancel.integration_branch == integration_branch(&h.brief.brief_id)
+        )));
+    }
+
+    #[tokio::test]
+    async fn spec_query_error_is_persisted_and_broadcast() {
+        let h = harness().await;
+        h.freeze(&h.brief).await;
+
+        h.publish(vec![WorkerEvent::SpecQueryAnswered(
+            SpecQueryAnsweredEvent {
+                project_id: h.project_id.clone(),
+                result: SpecQueryResult {
+                    query_id: "sq-err-1".to_string(),
+                    brief_id: h.brief.brief_id.clone(),
+                    question: "Summarize".to_string(),
+                    answer: String::new(),
+                    cited_files: vec![],
+                    answered_at_ms: now_ms(),
+                    error: Some("pi exited with code 1".to_string()),
+                },
+            },
+        )])
+        .await;
+
+        let (status, detail) = h
+            .get_json(&format!("/api/v1/briefs/{}", h.brief.brief_id))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{detail}");
+        assert_eq!(
+            detail["spec_queries"][0]["error"],
+            json!("pi exited with code 1")
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_card_cancel_brief_emits_single_superseded_and_cold_resume_guards_open_card() {
+        let h = harness().await;
+        h.approve_diamond(&h.brief).await;
+        let _ = h.poll().await;
+        let (status, _) = h.reconcile().await;
+        assert_eq!(status, StatusCode::OK);
+        let recovery_card_id = h.open_card(&h.brief.brief_id, "degraded_recovery").await;
+
+        let sse_response = h
+            .app
+            .clone()
+            .oneshot(with_session(
+                empty_request("GET", "/api/v1/events/stream"),
+                &h.cookie,
+            ))
+            .await
+            .expect("route");
+        assert_eq!(sse_response.status(), StatusCode::OK);
+        let mut stream = sse_response.into_body();
+
+        let (status, reply) = h
+            .post_json(
+                &format!("/api/v1/attention-inbox/{recovery_card_id}/resolve"),
+                &json!({ "chosen_option_id": CARD_OPTION_CANCEL_BRIEF }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        assert_eq!(reply["chosen_option_id"], json!(CARD_OPTION_CANCEL_BRIEF));
+
+        let mut superseded_ids = Vec::new();
+        while let Ok(Some(Ok(frame))) =
+            tokio::time::timeout(Duration::from_millis(100), stream.frame()).await
+        {
+            if let Ok(data) = frame.into_data() {
+                if let Ok(text) = std::str::from_utf8(&data) {
+                    if let Some((name, payload)) = parse_frame(text) {
+                        if name == "attention_card_superseded" {
+                            if let Some(id) = payload["data"]["card_id"].as_str() {
+                                superseded_ids.push(id.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(superseded_ids, vec![recovery_card_id.clone()]);
+
+        // Attempting a second resolve (Cold Resume) against a closed card returns 409 Conflict
+        // and does not enqueue DispatchImplementFlow.
+        let (status, err_body) = h
+            .post_json(
+                &format!("/api/v1/attention-inbox/{recovery_card_id}/resolve"),
+                &json!({ "chosen_option_id": CARD_OPTION_STAGE3_COLD_RESUME }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{err_body}");
     }
 
     /// One SSE frame's event name and JSON payload; `None` for a keep-alive comment.

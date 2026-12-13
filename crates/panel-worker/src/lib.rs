@@ -58,7 +58,7 @@
 //! drivers::AgentTelemetryEvent typed stdout JSONL events broadcast to subscribers
 //!
 //! owned_paths::path_is_owned             the one `owned_paths` boundary check (L1 gate + Phase A)
-//! worktree_mgr::WorktreeManager          where worktrees live (``~/.panel/worktrees``)
+//! worktree_mgr::WorktreeManager          where worktrees live (`worktrees_dir`, default `~/.panel/worktrees`)
 //! worktree_mgr::ReadOnlyWorktreeGuard    one Stage 2 snapshot: `chmod -R a-w`, restore, remove
 //! worktree_mgr::WslMountWarning          the structured `/mnt/<drive>` performance warning
 //! explore_compare_runner::ExploreCompareRunner  Stage 2.1/2.3 execution loop
@@ -89,6 +89,7 @@ pub use baseline_scanner::{BaselineScanError, BaselineScanner};
 pub use daemon::{
     Daemon, DaemonConfig, DaemonError, LiveSessionGuard, LiveSessionHandle, ProjectConfig,
     SessionRegistry, WorkerConfigFile, DEFAULT_MAX_CONCURRENT_SESSIONS,
+    IMPLEMENT_FLOW_TIMEOUT_SECS_ENV, WORKTREES_DIR_ENV,
 };
 pub use explore_compare_runner::{
     ExploreCompareRunner, Stage2IpcEndpoint, Stage2RoundKind, Stage2RunError, Stage2RunOutcome,
@@ -108,19 +109,19 @@ pub use implement_flow_runner::{
 pub use local_ipc::{LocalIpcConfig, LocalIpcError, LocalIpcServer, RunningLocalIpc};
 pub use sanitizer::{
     Sanitizer, SanitizerConfig, SanitizerError, SanitizerViolation, DEFAULT_MAX_IMPL_LINES,
-    HOME_PLACEHOLDER, REPO_ROOT_PLACEHOLDER,
+    HOME_PLACEHOLDER, REPO_ROOT_PLACEHOLDER, WORKTREES_DIR_PLACEHOLDER,
 };
 pub use spec_materializer::{
-    apply_domain_doc_draft, materialize_spec, materialize_stage2_artifacts, sync_ticket_dag,
-    AppliedDomainDocs, MaterializeError, MaterializedStage2, SpecQueryError, SpecQueryRunner,
-    DEFAULT_SPEC_QUERY_TIMEOUT,
+    apply_domain_doc_draft, mark_scratch_spec_status, materialize_spec,
+    materialize_stage2_artifacts, sync_ticket_dag, AppliedDomainDocs, MaterializeError,
+    MaterializedStage2, SpecQueryError, SpecQueryRunner, DEFAULT_SPEC_QUERY_TIMEOUT,
 };
 pub use worktree_mgr::{
     detect_wsl_mnt_path, is_wsl_mnt_path, ReadOnlyWorktreeGuard, TicketWorktreeGuard,
     WorktreeError, WorktreeManager, WslMountWarning,
 };
 
-/// The `~/.panel` directory the daemon owns (state database, IPC token, worktrees).
+/// The `~/.panel` directory the daemon owns (state database, IPC token, `state/` markers, default worktrees).
 ///
 /// Returns `None` when the process has no `HOME`: without it the daemon has nowhere private to
 /// keep the IPC token or the offline event buffer, so callers must treat that as fatal rather

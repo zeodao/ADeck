@@ -6,17 +6,16 @@
 //! 1. Stage 1 `RequirementBrief` (`fast_track: false`).
 //! 2. Stage 2 multi-round `/grill-with-docs` (`continue_grill` -> `finish_grill`), `OpenQuestion`
 //!    with `recommended` + `allow_custom_answer: true` + custom answer, and `DomainDocDraft`
-//!    materialized locally to `GLOSSARY.md`, `docs/adr/0016-parity-test.md`, and
-//!    `.scratch/<brief_id>/{spec.md,issues/*.md}`.
+//!    saved cleanly under `.scratch/<brief_id>/domain-doc-draft.md` without dirtying `repo_root`.
 //! 3. Stateless `SpecQuery` (`POST /api/v1/briefs/{brief_id}/spec-query` -> `RunSpecQuery` ->
 //!    `SpecQueryAnswered` persisted on the brief).
-//! 4. `Approve & Freeze Spec` with `PreFlightDirtyTree` pause & resolve
-//!    (`stash_unrelated_and_commit_docs`) + pre-worktree Git commit of `GLOSSARY.md` and
-//!    `docs/adr/0016-parity-test.md` onto `panel/<brief_id>/integration`.
+//! 4. `Approve & Freeze Spec` with dirty `unrelated.txt` untouched in `repo_root` (`ADR-0016` —
+//!    no `PreFlightDirtyTree`), isolated `IntegrationWorktree`, and pre-Session Git commit of
+//!    `GLOSSARY.md` and `docs/adr/0016-parity-test.md` onto `panel/<brief_id>/integration`.
 //! 5. Stage 3 `ImplementFlow` session: L1 `ask_human_decision` + silent `ledger.md` pause-fallback
 //!    Cold Resume + `ImplementFlowLedgerUpdated` projection.
 //! 6. Stage 4 `Reject & Rework` (`CARD_OPTION_STAGE4_REJECT_AND_REWORK` -> `ReworkStage4`) ->
-//!    updated `AcceptanceBundleReady` & `LocalMerge` onto `main`.
+//!    final `AcceptanceBundleReady` & clean `LocalMerge` onto `main`.
 
 use std::time::Duration;
 
@@ -32,7 +31,7 @@ use panel_e2e::support::stack::{open_cards_of_kind, wait_for, Stack, STEP_TIMEOU
 use panel_protocol::{
     AdrDraft, DomainDocDraft, GlossaryEntryDraft, CARD_OPTION_ACCEPT_AND_MERGE,
     CARD_OPTION_APPROVE_AND_FREEZE, CARD_OPTION_CONTINUE_GRILL, CARD_OPTION_FINISH_GRILL,
-    CARD_OPTION_PREFLIGHT_STASH_UNRELATED_AND_COMMIT_DOCS, CARD_OPTION_STAGE4_REJECT_AND_REWORK,
+    CARD_OPTION_STAGE4_REJECT_AND_REWORK,
 };
 use serde_json::json;
 
@@ -107,6 +106,7 @@ async fn implement_flow_parity_full_happy_and_recovery_path() {
                 .expect("facts serialise"),
             worker_proposal: serde_json::to_value(worker_proposal()).expect("proposal serialises"),
             poison: None,
+            domain_doc_draft: None,
             hold_until: None,
         },
         compare: CompareScript {
@@ -211,7 +211,7 @@ async fn implement_flow_parity_full_happy_and_recovery_path() {
         .await;
     assert!((200..300).contains(&status), "finish_grill: {status} {fin}");
 
-    // Wait for Stage 2.3 spec gate & verify local materialization of domain docs + .scratch/.
+    // Wait for Stage 2.3 spec gate & verify Stage 2 leaves repo_root clean while writing .scratch/.
     wait_for("stage2_spec_gate card", STEP_TIMEOUT, || async {
         !open_cards_of_kind(&stack, "stage2_spec_gate")
             .await
@@ -219,18 +219,24 @@ async fn implement_flow_parity_full_happy_and_recovery_path() {
     })
     .await;
     assert!(
-        stack.repo.root().join("GLOSSARY.md").exists(),
-        "GLOSSARY.md must be materialized locally before WaitDecision"
-    );
-    assert!(
-        stack
+        !stack
             .repo
             .root()
             .join("docs")
             .join("adr")
             .join(ADR_FILENAME)
             .exists(),
-        "docs/adr/{ADR_FILENAME} must be materialized locally"
+        "docs/adr/{ADR_FILENAME} must NOT be written into repo_root during Stage 2 (ADR-0016)"
+    );
+    assert!(
+        stack
+            .repo
+            .root()
+            .join(".scratch")
+            .join(BRIEF_ID)
+            .join("domain-doc-draft.md")
+            .exists(),
+        ".scratch/{BRIEF_ID}/domain-doc-draft.md must be materialized locally"
     );
     assert!(
         stack
@@ -287,7 +293,7 @@ async fn implement_flow_parity_full_happy_and_recovery_path() {
         "SpecQuery answer must be persisted: {sq}"
     );
 
-    // -- Step 4: Approve & Freeze with PreFlightDirtyTree + domain doc commit -
+    // -- Step 4: Approve & Freeze leaves dirty repo_root untouched (ADR-0016) --
     stack
         .repo
         .write("unrelated.txt", "uncommitted local developer scratch\n");
@@ -312,32 +318,6 @@ async fn implement_flow_parity_full_happy_and_recovery_path() {
     assert!(
         (200..300).contains(&status),
         "approve_and_freeze: {status} {frozen}"
-    );
-
-    wait_for("pre_flight_dirty_tree card", STEP_TIMEOUT, || async {
-        !open_cards_of_kind(&stack, "pre_flight_dirty_tree")
-            .await
-            .is_empty()
-    })
-    .await;
-    let preflight_card = open_cards_of_kind(&stack, "pre_flight_dirty_tree")
-        .await
-        .into_iter()
-        .next()
-        .expect("pre_flight_dirty_tree card");
-    let (status, pf_res) = stack
-        .commander
-        .post(
-            &format!("/api/v1/attention-inbox/{preflight_card}/resolve"),
-            json!({
-                "chosen_option_id": CARD_OPTION_PREFLIGHT_STASH_UNRELATED_AND_COMMIT_DOCS,
-                "note": "stash unrelated.txt and commit domain docs"
-            }),
-        )
-        .await;
-    assert!(
-        (200..300).contains(&status),
-        "resolve pre_flight_dirty_tree: {status} {pf_res}"
     );
 
     // -- Step 5: Stage 3 ImplementFlow (ask_human_decision + silent pause Cold Resume) -
@@ -489,6 +469,14 @@ async fn implement_flow_parity_full_happy_and_recovery_path() {
         "Stage 4 Reject & Rework prompt was delivered"
     );
 
+    assert_eq!(
+        std::fs::read_to_string(stack.repo.root().join("unrelated.txt")).unwrap(),
+        "uncommitted local developer scratch\n",
+        "dirty unrelated.txt in repo_root must remain completely untouched during Stage 3"
+    );
+
+    // Clean up unrelated.txt before LocalMerge onto checked-out main.
+    std::fs::remove_file(stack.repo.root().join("unrelated.txt")).expect("remove unrelated");
     let branch = integration_branch();
     let rework_head = stack
         .repo

@@ -38,10 +38,11 @@ use std::time::Duration;
 
 use panel_protocol::{
     AcceptanceFinalizeFailedEvent, ActiveSessionReport, AgentHeartbeatEvent, AgentRunState,
-    AttentionResolution, FinalizeAcceptanceCommand, HubCommand, HubCommandEnvelope,
-    ProjectSyncEvent, ProposalBody, ReconcileDirective, RepoBaselineFacts, RequirementBrief,
-    SessionEndedEvent, SessionScope, SpecQueryAnsweredEvent, Stage2FailedEvent, Stage2GrillLedger,
-    Stage2SubState, WorkerEvent, WorkerProjectDescriptor, WslMountWarningEvent,
+    AttentionResolution, DomainDocDraft, FinalizeAcceptanceCommand, FinalizeAcceptanceMode,
+    HubCommand, HubCommandEnvelope, ImplementFlowFailedEvent, ProjectSyncEvent, ProposalBody,
+    ReconcileDirective, RepoBaselineFacts, RequirementBrief, SessionEndedEvent, SessionScope,
+    SpecQueryAnsweredEvent, Stage2FailedEvent, Stage2GrillLedger, Stage2SubState, WorkerEvent,
+    WorkerProjectDescriptor, WslMountWarningEvent,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, mpsc, Semaphore};
@@ -86,6 +87,10 @@ pub const TARGET_BRANCH_ENV: &str = "PANEL_TARGET_BRANCH";
 pub const ACCEPTANCE_CMDS_ENV: &str = "PANEL_ACCEPTANCE_CMDS";
 /// Optional path to `worker.toml` / `worker.json` multi-project configuration file.
 pub const WORKER_CONFIG_ENV: &str = "PANEL_WORKER_CONFIG";
+/// Optional worktree storage root (`worktrees_dir` in `worker.toml`, default `~/.panel/worktrees`).
+pub const WORKTREES_DIR_ENV: &str = "PANEL_WORKTREES_DIR";
+/// Optional Stage 3 `/pi-matt-implement-flow` timeout in seconds (`0` or unset = unbounded).
+pub const IMPLEMENT_FLOW_TIMEOUT_SECS_ENV: &str = "PANEL_IMPLEMENT_FLOW_TIMEOUT_SECS";
 /// Optional global concurrency cap for Stage 2 / Stage 3 managed sessions (default `4`).
 pub const MAX_CONCURRENT_SESSIONS_ENV: &str = "PANEL_MAX_CONCURRENT_SESSIONS";
 /// Optional path to the L1 `pi-panel-bridge` extension entry point passed as `--extension <path>`.
@@ -232,6 +237,13 @@ pub struct WorkerConfigFile {
     /// Optional global concurrent-session cap (overridden by `PANEL_MAX_CONCURRENT_SESSIONS`).
     #[serde(default)]
     pub max_concurrent_sessions: Option<usize>,
+    /// Optional worktrees storage root (`alias = "worktree_dir"`, overridden by `PANEL_WORKTREES_DIR`).
+    #[serde(default, alias = "worktree_dir")]
+    pub worktrees_dir: Option<PathBuf>,
+    /// Optional Stage 3 orchestrator timeout in seconds (`0` or unset = unbounded; overridden by
+    /// `PANEL_IMPLEMENT_FLOW_TIMEOUT_SECS`).
+    #[serde(default)]
+    pub implement_flow_timeout_secs: Option<u64>,
     /// Bound projects served by this single Worker process.
     #[serde(default)]
     pub projects: Vec<ProjectConfig>,
@@ -270,6 +282,10 @@ pub struct DaemonConfig {
     pub bridge_extension_path: Option<PathBuf>,
     /// Optional path to the config file (`worker.toml` / `.json`) reloaded on `SIGHUP`.
     pub worker_config_path: Option<PathBuf>,
+    /// Optional configured worktrees root (`None` defaults to `<panel_dir>/worktrees`).
+    pub worktrees_dir: Option<PathBuf>,
+    /// Optional Stage 3 orchestrator turn timeout (`None` = unbounded `>24h`).
+    pub implement_flow_timeout: Option<Duration>,
 }
 
 /// Why the daemon could not be configured or started.
@@ -511,6 +527,9 @@ impl DaemonConfig {
                     .map(|path| expand_tilde(&path.to_string_lossy(), &home_dir))
             });
         let bridge_extension_path = resolve_bridge_extension(explicit_bridge)?;
+        let worktrees_dir =
+            resolve_worktrees_dir(&panel_dir, &home_dir, file_cfg.as_ref(), &lookup);
+        let implement_flow_timeout = resolve_implement_flow_timeout(file_cfg.as_ref(), &lookup)?;
 
         Ok(Self {
             hub_base_url,
@@ -528,6 +547,8 @@ impl DaemonConfig {
             max_concurrent_sessions,
             bridge_extension_path,
             worker_config_path,
+            worktrees_dir: Some(worktrees_dir),
+            implement_flow_timeout,
         })
     }
 
@@ -560,9 +581,17 @@ impl DaemonConfig {
         self.panel_dir.join("ipc.token")
     }
 
-    /// The `~/.panel/worktrees` root every Stage 2 snapshot and ticket worktree lives under.
+    /// The durable state directory (`~/.panel/state`) for `stage4-offered` markers.
+    pub fn state_dir(&self) -> PathBuf {
+        self.panel_dir.join("state")
+    }
+
+    /// The configured worktrees root (`worktrees_dir` / `PANEL_WORKTREES_DIR`, default
+    /// `~/.panel/worktrees`) every Stage 2 snapshot and Stage 3 worktree lives under.
     pub fn worktrees_dir(&self) -> PathBuf {
-        self.panel_dir.join("worktrees")
+        self.worktrees_dir
+            .clone()
+            .unwrap_or_else(|| self.panel_dir.join("worktrees"))
     }
 
     /// The real home directory used for `<HOME>` normalization.
@@ -606,12 +635,23 @@ impl DaemonConfig {
     }
 
     /// The sanitizer for one project's `repo_root`: canonicalizes `repo_root` when it exists on
-    /// disk and uses the real `$HOME` (from `HOME` env / `panel_dir.parent()`).
+    /// disk, maps `worktrees_dir` -> `<WORKTREES_DIR>`, and uses the real `$HOME`.
     pub fn sanitizer_for_repo(&self, repo_root: &Path) -> Sanitizer {
+        self.sanitizer_for_repo_with_worktrees(repo_root, self.worktrees_dir())
+    }
+
+    /// Like [`Self::sanitizer_for_repo`] with an explicit active `worktrees_dir` (e.g. post-SIGHUP).
+    pub fn sanitizer_for_repo_with_worktrees(
+        &self,
+        repo_root: &Path,
+        worktrees_dir: PathBuf,
+    ) -> Sanitizer {
         let canonical_repo =
             std::fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
         let home_dir = self.home_dir();
-        Sanitizer::new(SanitizerConfig::new(canonical_repo, home_dir))
+        Sanitizer::new(
+            SanitizerConfig::new(canonical_repo, home_dir).with_worktrees_dir(worktrees_dir),
+        )
     }
 
     /// The sanitizer for the primary bound repository.
@@ -674,6 +714,44 @@ fn probe_default_bridge_extension() -> Option<PathBuf> {
         }
     }
     None
+}
+
+fn resolve_worktrees_dir<F>(
+    panel_dir: &Path,
+    home_dir: &Path,
+    file_cfg: Option<&WorkerConfigFile>,
+    lookup: &F,
+) -> PathBuf
+where
+    F: Fn(&str) -> Option<String>,
+{
+    optional(lookup, WORKTREES_DIR_ENV)
+        .filter(|raw| !raw.trim().is_empty())
+        .map(|raw| expand_tilde(&raw, home_dir))
+        .or_else(|| {
+            file_cfg
+                .and_then(|cfg| cfg.worktrees_dir.as_ref())
+                .filter(|path| !path.as_os_str().is_empty())
+                .map(|path| expand_tilde(&path.to_string_lossy(), home_dir))
+        })
+        .unwrap_or_else(|| panel_dir.join("worktrees"))
+}
+
+fn resolve_implement_flow_timeout<F>(
+    file_cfg: Option<&WorkerConfigFile>,
+    lookup: &F,
+) -> Result<Option<Duration>, DaemonError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let secs = match optional(lookup, IMPLEMENT_FLOW_TIMEOUT_SECS_ENV) {
+        Some(raw) => Some(raw.trim().parse::<u64>().map_err(|_| DaemonError::Config {
+            variable: IMPLEMENT_FLOW_TIMEOUT_SECS_ENV,
+            why: "must be a non-negative integer number of seconds (0 = unbounded)",
+        })?),
+        None => file_cfg.and_then(|cfg| cfg.implement_flow_timeout_secs),
+    };
+    Ok(secs.filter(|&n| n > 0).map(Duration::from_secs))
 }
 
 /// Parse `PANEL_ACCEPTANCE_CMDS` as a JSON string array, `;;`/newline-delimited list, or legacy
@@ -932,6 +1010,12 @@ fn apply_root_key(
                 .map_err(|_| format!("line {line_no}: `max_concurrent_sessions` overflow"))?;
             config.max_concurrent_sessions = Some(cap);
         }
+        "worktrees_dir" | "worktree_dir" => {
+            config.worktrees_dir = Some(PathBuf::from(parse_toml_string(value, line_no)?));
+        }
+        "implement_flow_timeout_secs" => {
+            config.implement_flow_timeout_secs = Some(parse_toml_u64(value, line_no)?);
+        }
         other => {
             return Err(format!("line {line_no}: unknown top-level key `{other}`"));
         }
@@ -1138,6 +1222,7 @@ fn parse_toml_string_array(raw: &str, line_no: usize) -> Result<Vec<String>, Str
 struct SessionEntry {
     handle: Option<JoinHandle<()>>,
     live: Option<LiveSessionHandle>,
+    ack_cmd_id: Option<String>,
 }
 
 impl std::fmt::Debug for SessionEntry {
@@ -1158,20 +1243,27 @@ impl std::fmt::Debug for SessionEntry {
 #[derive(Debug, Default)]
 pub struct SessionRegistry {
     running: Mutex<HashMap<String, SessionEntry>>,
+    cancelled: Mutex<HashSet<String>>,
 }
 
 impl SessionRegistry {
     /// Register the task serving `session_id`, replacing a stale entry.
     pub fn track(&self, session_id: impl Into<String>, handle: JoinHandle<()>) {
         let session_id = session_id.into();
+        self.cancelled
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&session_id);
         let mut running = self.lock();
         let entry = running.entry(session_id).or_insert(SessionEntry {
             handle: None,
             live: None,
+            ack_cmd_id: None,
         });
         if let Some(previous) = entry.handle.replace(handle) {
             previous.abort();
         }
+        entry.ack_cmd_id = None;
     }
 
     /// Atomically register `handle` only if `session_id` does not already have a live task.
@@ -1179,6 +1271,16 @@ impl SessionRegistry {
     /// Returns `true` when registered, or `false` when a live session is already running (leaving
     /// it untouched and aborting the redundant `handle`).
     pub fn try_track(&self, session_id: impl Into<String>, handle: JoinHandle<()>) -> bool {
+        self.try_track_with_cmd(session_id, handle, None)
+    }
+
+    /// Atomically register `handle` and its originating `ack_cmd_id` if no live task serves `session_id`.
+    pub fn try_track_with_cmd(
+        &self,
+        session_id: impl Into<String>,
+        handle: JoinHandle<()>,
+        ack_cmd_id: Option<String>,
+    ) -> bool {
         let session_id = session_id.into();
         let mut running = self.lock();
         if running
@@ -1189,11 +1291,17 @@ impl SessionRegistry {
             handle.abort();
             return false;
         }
+        self.cancelled
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&session_id);
         let entry = running.entry(session_id).or_insert(SessionEntry {
             handle: None,
             live: None,
+            ack_cmd_id: None,
         });
         entry.handle = Some(handle);
+        entry.ack_cmd_id = ack_cmd_id;
         true
     }
 
@@ -1206,6 +1314,7 @@ impl SessionRegistry {
             .or_insert(SessionEntry {
                 handle: None,
                 live: None,
+                ack_cmd_id: None,
             });
         entry.live = Some(session);
     }
@@ -1253,19 +1362,36 @@ impl SessionRegistry {
         self.lock().remove(session_id);
     }
 
+    /// Whether `session_id` was explicitly aborted or cancelled via [`Self::abort`]/[`Self::abort_with_cmd`].
+    pub fn was_cancelled(&self, session_id: &str) -> bool {
+        self.cancelled
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains(session_id)
+    }
+
+    /// Abort the session the Hub asked to stop, returning `(handle, ack_cmd_id)` so callers can
+    /// await task unwind and optionally retire its originating command.
+    pub fn abort_with_cmd(
+        &self,
+        session_id: &str,
+    ) -> Option<(Option<JoinHandle<()>>, Option<String>)> {
+        self.cancelled
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(session_id.to_string());
+        self.lock().remove(session_id).map(|entry| {
+            if let Some(ref handle) = entry.handle {
+                handle.abort();
+            }
+            (entry.handle, entry.ack_cmd_id)
+        })
+    }
+
     /// Abort the session the Hub asked to stop. Returns whether a live session was found.
     pub fn abort(&self, session_id: &str) -> bool {
-        match self.lock().remove(session_id) {
-            Some(entry) => {
-                if let Some(handle) = entry.handle {
-                    handle.abort();
-                    true
-                } else {
-                    false
-                }
-            }
-            None => false,
-        }
+        self.abort_with_cmd(session_id)
+            .is_some_and(|(handle, _)| handle.is_some())
     }
 
     /// Abort every tracked session task and drop all live session handles.
@@ -1441,6 +1567,18 @@ impl Stage2IpcEndpoint for WeakStage2IpcEndpoint {
             None => broadcast::channel(1).1,
         }
     }
+
+    fn register_session_sanitizer(&self, session_id: &str, sanitizer: Sanitizer) {
+        if let Some(ipc) = self.ipc.upgrade() {
+            ipc.register_session_sanitizer(session_id, sanitizer);
+        }
+    }
+
+    fn unregister_session_sanitizer(&self, session_id: &str) {
+        if let Some(ipc) = self.ipc.upgrade() {
+            ipc.unregister_session_sanitizer(session_id);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1510,6 +1648,8 @@ pub struct Daemon {
     ipc: Arc<RunningLocalIpc>,
     driver: Arc<dyn AgentDriver>,
     projects: RwLock<ProjectRegistry>,
+    active_worktrees_dir: RwLock<PathBuf>,
+    active_implement_flow_timeout: RwLock<Option<Duration>>,
     brief_projects: Mutex<HashMap<String, String>>,
     briefs: Mutex<HashMap<String, RequirementBrief>>,
     sessions: Arc<SessionRegistry>,
@@ -1573,6 +1713,8 @@ impl Daemon {
             .await?,
         );
 
+        let active_worktrees_dir = RwLock::new(config.worktrees_dir());
+        let active_implement_flow_timeout = RwLock::new(config.implement_flow_timeout);
         let sessions = Arc::new(SessionRegistry::default());
         let daemon = Self {
             config,
@@ -1580,6 +1722,8 @@ impl Daemon {
             ipc,
             driver,
             projects: RwLock::new(ProjectRegistry::default()),
+            active_worktrees_dir,
+            active_implement_flow_timeout,
             brief_projects: Mutex::new(HashMap::new()),
             briefs: Mutex::new(HashMap::new()),
             sessions,
@@ -1591,12 +1735,32 @@ impl Daemon {
         Ok(daemon)
     }
 
-    fn build_project_runtime(&self, project: ProjectConfig) -> Arc<ProjectRuntime> {
+    fn current_worktrees_dir(&self) -> PathBuf {
+        self.active_worktrees_dir
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    fn current_implement_flow_timeout(&self) -> Option<Duration> {
+        *self
+            .active_implement_flow_timeout
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn build_project_runtime(
+        &self,
+        project: ProjectConfig,
+        worktrees_dir: &Path,
+        implement_flow_timeout: Option<Duration>,
+    ) -> Arc<ProjectRuntime> {
         let canonical_repo_root =
             std::fs::canonicalize(&project.repo_root).unwrap_or_else(|_| project.repo_root.clone());
-        let sanitizer = self.config.sanitizer_for_repo(&canonical_repo_root);
-        let worktrees =
-            WorktreeManager::with_worktrees_dir(&canonical_repo_root, self.config.worktrees_dir());
+        let sanitizer = self
+            .config
+            .sanitizer_for_repo_with_worktrees(&canonical_repo_root, worktrees_dir.to_path_buf());
+        let worktrees = WorktreeManager::with_worktrees_dir(&canonical_repo_root, worktrees_dir);
         let extension_paths = self.config.extension_paths();
         let outbound: Arc<dyn OutboundEventSink> =
             Arc::clone(&self.link) as Arc<dyn OutboundEventSink>;
@@ -1628,6 +1792,8 @@ impl Daemon {
                 sanitizer.clone(),
                 agent,
             )
+            .with_state_dir(self.config.state_dir())
+            .with_optional_agent_turn_timeout(implement_flow_timeout)
             .with_extension_paths(extension_paths)
             .with_session_registry(Arc::clone(&self.sessions))
             .with_local_ipc(Arc::clone(&self.ipc)),
@@ -1650,6 +1816,8 @@ impl Daemon {
     }
 
     fn install_projects(&self, configs: Vec<ProjectConfig>) -> Vec<Arc<ProjectRuntime>> {
+        let worktrees_dir = self.current_worktrees_dir();
+        let implement_flow_timeout = self.current_implement_flow_timeout();
         let mut newly_added = Vec::new();
         let mut registry = self
             .projects
@@ -1663,9 +1831,16 @@ impl Daemon {
             let canonical = std::fs::canonicalize(&config.repo_root)
                 .unwrap_or_else(|_| config.repo_root.clone());
             let runtime = match previous.get(&id) {
-                // Keep the existing `VerifyLoop` (and its per-brief locks) when the repository
-                // path has not changed across a `SIGHUP` reload; update mutable metadata cleanly.
-                Some(existing) if existing.canonical_repo_root == canonical => {
+                // Keep existing runners (and in-flight session tear-down `WorktreeManager`s)
+                // when `repo_root`, `worktrees_dir`, and Stage 3 timeout have not changed across
+                // a `SIGHUP` reload; otherwise build a new runtime so new sessions pick up the
+                // updated `worktrees_dir` while active sessions still finish on their old one.
+                Some(existing)
+                    if existing.canonical_repo_root == canonical
+                        && existing.worktrees.worktrees_dir() == worktrees_dir
+                        && existing.implement_flow.agent_turn_timeout()
+                            == implement_flow_timeout =>
+                {
                     Arc::new(ProjectRuntime {
                         config,
                         canonical_repo_root: existing.canonical_repo_root.clone(),
@@ -1678,7 +1853,8 @@ impl Daemon {
                     })
                 }
                 _ => {
-                    let built = self.build_project_runtime(config);
+                    let built =
+                        self.build_project_runtime(config, &worktrees_dir, implement_flow_timeout);
                     newly_added.push(Arc::clone(&built));
                     built
                 }
@@ -1697,7 +1873,7 @@ impl Daemon {
     fn check_and_emit_wsl_warning(&self, project: &ProjectRuntime) {
         if let Some(warning) = project.worktrees.report_wsl_warning() {
             eprintln!(
-                "panel-worker: project `{}` repository is on the WSL 9P mount {} ({})",
+                "panel-worker: project `{}` path is on the WSL 9P mount {} ({})",
                 project.config.project_id,
                 warning.mount_root.display(),
                 warning.remediation
@@ -1745,15 +1921,40 @@ impl Daemon {
         projects
     }
 
-    /// Reload projects from `worker.toml` / `.json` (invoked on `SIGHUP`), emit
-    /// `WorkerEvent::ProjectSync`, scan baselines for all configured projects, and reconcile
-    /// Stage 4 expectations.
+    /// Reload projects, `worktrees_dir`, and `implement_flow_timeout_secs` from `worker.toml` /
+    /// `.json` (invoked on `SIGHUP`), emit `WorkerEvent::ProjectSync`, and re-scan baselines.
+    /// Changed `worktrees_dir` applies only to newly constructed runtimes / sessions while active
+    /// sessions finish and tear down on their existing `WorktreeManager`.
     pub async fn reload_projects(&self) -> Result<Vec<WorkerProjectDescriptor>, DaemonError> {
         if let Some(path) = &self.config.worker_config_path {
-            let loaded = load_worker_config_file(path, &self.config.home_dir())?;
-            if !loaded.projects.is_empty() {
-                self.install_projects(loaded.projects);
-            }
+            let home_dir = self.config.home_dir();
+            let loaded = load_worker_config_file(path, &home_dir)?;
+            let lookup = |name: &str| std::env::var(name).ok();
+            let next_worktrees_dir =
+                resolve_worktrees_dir(&self.config.panel_dir, &home_dir, Some(&loaded), &lookup);
+            let next_timeout = resolve_implement_flow_timeout(Some(&loaded), &lookup)?;
+
+            *self
+                .active_worktrees_dir
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = next_worktrees_dir;
+            *self
+                .active_implement_flow_timeout
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = next_timeout;
+
+            let next_projects = if !loaded.projects.is_empty() {
+                loaded.projects
+            } else {
+                self.projects
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .all_ordered()
+                    .into_iter()
+                    .map(|p| p.config.clone())
+                    .collect()
+            };
+            self.install_projects(next_projects);
         }
         let descriptors = self.emit_project_sync();
         self.report_all_baselines().await;
@@ -1804,12 +2005,15 @@ impl Daemon {
     ) -> Result<RepoBaselineFacts, DaemonError> {
         let scanner = project.baseline.clone();
         let repo_root = project.canonical_repo_root.clone();
-        let facts = tokio::task::spawn_blocking(move || scanner.scan(&repo_root))
-            .await
-            .map_err(|source| DaemonError::TaskJoin {
-                task: "baseline scan",
-                source,
-            })??;
+        let target_branch = project.config.target_branch.clone();
+        let facts = tokio::task::spawn_blocking(move || {
+            scanner.scan_branch(&repo_root, Some(target_branch.as_str()))
+        })
+        .await
+        .map_err(|source| DaemonError::TaskJoin {
+            task: "baseline scan",
+            source,
+        })??;
         self.emit_with_sanitizer(
             &project.sanitizer,
             WorkerEvent::BaselineScanned(panel_protocol::BaselineScannedEvent {
@@ -1917,13 +2121,30 @@ impl Daemon {
         None
     }
 
+    async fn stop_session(&self, session_id: &str, ack_command: bool) -> bool {
+        let _ = self.ipc.cancel_session_asks(session_id);
+        self.link.untrack_session(session_id);
+        match self.sessions.abort_with_cmd(session_id) {
+            Some((handle, ack_cmd_id)) => {
+                if let Some(handle) = handle {
+                    let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+                }
+                if ack_command {
+                    if let Some(id) = ack_cmd_id {
+                        self.link.ack_command(id);
+                    }
+                }
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Apply a [`ReconcileDirective`] delivered by [`HubLink::run`] upon reconnect: abort any
     /// sessions the Hub declared orphaned and dispatch every re-enqueued command.
     pub async fn apply_reconcile(&self, directive: ReconcileDirective) {
         for session_id in directive.abort_session_ids {
-            let aborted = self.sessions.abort(&session_id);
-            self.link.untrack_session(&session_id);
-            if aborted {
+            if self.stop_session(&session_id, true).await {
                 eprintln!(
                     "panel-worker: aborted orphaned session `{session_id}` per Hub reconcile"
                 );
@@ -1934,30 +2155,41 @@ impl Daemon {
         }
     }
 
-    /// Apply one directive from the Hub, acknowledging `cmd_id` only after execution returns.
+    /// Apply one directive from the Hub, acknowledging `cmd_id` only after its synchronous work
+    /// or spawned background session completes (or parks into an explicit card).
     pub async fn dispatch(&self, envelope: HubCommandEnvelope) {
-        let cmd_id = envelope.cmd_id.clone();
-        self.execute(envelope.command).await;
-        self.link.ack_command(cmd_id);
+        self.execute_command(envelope.command, Some(envelope.cmd_id))
+            .await;
     }
 
     /// Apply one directive without acknowledging it.
     pub async fn execute(&self, command: HubCommand) {
+        self.execute_command(command, None).await;
+    }
+
+    async fn execute_command(&self, command: HubCommand, ack_cmd_id: Option<String>) {
+        let ack_sync = |daemon: &Self, cmd_id: Option<String>| {
+            if let Some(id) = cmd_id {
+                daemon.link.ack_command(id);
+            }
+        };
+
         match command {
             HubCommand::ScanBaseline(command) => {
-                let Some(project) = self.project_runtime(&command.project_id) else {
+                if let Some(project) = self.project_runtime(&command.project_id) {
+                    if let Err(error) = self.report_baseline_for_runtime(&project).await {
+                        eprintln!(
+                            "panel-worker: baseline scan for `{}` failed: {error}",
+                            command.project_id
+                        );
+                    }
+                } else {
                     eprintln!(
                         "panel-worker: ignoring ScanBaseline for unconfigured project `{}`",
                         command.project_id
                     );
-                    return;
-                };
-                if let Err(error) = self.report_baseline_for_runtime(&project).await {
-                    eprintln!(
-                        "panel-worker: baseline scan for `{}` failed: {error}",
-                        command.project_id
-                    );
                 }
+                ack_sync(self, ack_cmd_id);
             }
             HubCommand::DispatchExplore(command) => {
                 let project_id = command.brief.project_id.clone();
@@ -1977,13 +2209,20 @@ impl Daemon {
                             ),
                         }),
                     );
+                    ack_sync(self, ack_cmd_id);
                     return;
                 };
                 self.remember_brief(&command.brief);
+                let head_commit_sha = resolve_branch_commit_sha(
+                    &project.canonical_repo_root,
+                    &project.config.target_branch,
+                )
+                .await
+                .unwrap_or(command.head_commit_sha);
                 let prompt = stage2_explore_prompt(
                     &command.brief,
                     command.proposal_round,
-                    &command.head_commit_sha,
+                    &head_commit_sha,
                     command.grill_round,
                     command.grill_ledger.as_ref(),
                 );
@@ -1991,10 +2230,10 @@ impl Daemon {
                     project_id,
                     command.brief.brief_id,
                     command.proposal_round,
-                    command.head_commit_sha,
+                    head_commit_sha,
                     prompt,
                 );
-                self.spawn_stage2(project, request).await;
+                self.spawn_stage2(project, request, ack_cmd_id).await;
             }
             HubCommand::DispatchCompare(command) => {
                 let project_id = command.brief.project_id.clone();
@@ -2014,6 +2253,7 @@ impl Daemon {
                             ),
                         }),
                     );
+                    ack_sync(self, ack_cmd_id);
                     return;
                 };
                 self.remember_brief(&command.brief);
@@ -2023,6 +2263,8 @@ impl Daemon {
                     &command.head_commit_sha,
                     &command.worker_proposal,
                     command.mcp_proposal.as_ref(),
+                    command.grill_ledger.as_ref(),
+                    command.domain_doc_draft.as_ref(),
                 );
                 let request = Stage2RunRequest::compare(
                     project_id,
@@ -2030,8 +2272,9 @@ impl Daemon {
                     command.proposal_round,
                     command.head_commit_sha,
                     prompt,
-                );
-                self.spawn_stage2(project, request).await;
+                )
+                .with_domain_doc_draft(command.domain_doc_draft);
+                self.spawn_stage2(project, request, ack_cmd_id).await;
             }
             HubCommand::RunSpecQuery(command) => {
                 let Some(project) = self.project_runtime(&command.project_id) else {
@@ -2039,10 +2282,11 @@ impl Daemon {
                         "panel-worker: ignoring RunSpecQuery for unconfigured project `{}`",
                         command.project_id
                     );
+                    ack_sync(self, ack_cmd_id);
                     return;
                 };
                 self.remember_brief_project(&command.request.brief_id, &command.project_id);
-                match project
+                let result = match project
                     .spec_query
                     .run_query(
                         project.worktrees.repo_root(),
@@ -2052,22 +2296,28 @@ impl Daemon {
                     )
                     .await
                 {
-                    Ok(result) => {
-                        self.emit_with_sanitizer(
-                            &project.sanitizer,
-                            WorkerEvent::SpecQueryAnswered(SpecQueryAnsweredEvent {
-                                project_id: command.project_id,
-                                result,
-                            }),
-                        );
-                    }
+                    Ok(result) => result,
                     Err(error) => {
                         eprintln!(
                             "panel-worker: SpecQuery `{}` for brief `{}` failed: {error}",
                             command.query_id, command.request.brief_id
                         );
+                        SpecQueryRunner::error_result(
+                            &project.sanitizer,
+                            &command.query_id,
+                            &command.request,
+                            &error.to_string(),
+                        )
                     }
-                }
+                };
+                self.emit_with_sanitizer(
+                    &project.sanitizer,
+                    WorkerEvent::SpecQueryAnswered(SpecQueryAnsweredEvent {
+                        project_id: command.project_id,
+                        result,
+                    }),
+                );
+                ack_sync(self, ack_cmd_id);
             }
             HubCommand::PrepareImplementFlowBranch(command) => {
                 let Some(project) = self.project_runtime(&command.project_id) else {
@@ -2075,12 +2325,26 @@ impl Daemon {
                         "panel-worker: ignoring PrepareImplementFlowBranch for unconfigured project `{}`",
                         command.project_id
                     );
+                    let mut failed = ImplementFlowFailedEvent {
+                        project_id: command.project_id,
+                        brief_id: command.brief_id,
+                        integration_branch: command.integration_branch,
+                        error: format!(
+                            "project is not configured on worker `{}`",
+                            self.config.worker_id
+                        ),
+                    };
+                    let sanitizer = self.config.sanitizer();
+                    if sanitizer.scrub_and_validate(&mut failed).is_ok() {
+                        let _ = self.link.enqueue(WorkerEvent::ImplementFlowFailed(failed));
+                    }
+                    ack_sync(self, ack_cmd_id);
                     return;
                 };
                 self.remember_brief_project(&command.brief_id, &command.project_id);
                 match project.implement_flow.prepare_branch(&command).await {
                     Ok(PreFlightOutcome::DirtyTreePaused(_)) => {
-                        // `PreFlightDirtyTree` already queued; wait for Commander card resolution.
+                        ack_sync(self, ack_cmd_id);
                     }
                     Ok(PreFlightOutcome::ReadyToRun {
                         integration_branch, ..
@@ -2093,6 +2357,7 @@ impl Daemon {
                             integration_branch,
                             command.target_branch,
                             ImplementFlowMode::Initial,
+                            ack_cmd_id,
                         )
                         .await;
                     }
@@ -2101,15 +2366,44 @@ impl Daemon {
                             "panel-worker: PrepareImplementFlowBranch for `{}` failed: {error}",
                             command.brief_id
                         );
+                        project.implement_flow.emit_implement_flow_failed(
+                            &command.project_id,
+                            &command.brief_id,
+                            &command.integration_branch,
+                            &error.to_string(),
+                        );
+                        ack_sync(self, ack_cmd_id);
                     }
                 }
             }
             HubCommand::DispatchImplementFlow(command) => {
+                // Attempt in-place wakeup before launching Cold Resume so live parked sessions
+                // are resumed directly without spawning a competing second process (`ADR-0017`).
+                if let Some(ref resolution) = command.resume {
+                    if self.ipc.resolve_human_ask(resolution.clone()) {
+                        ack_sync(self, ack_cmd_id);
+                        return;
+                    }
+                }
                 let Some(project) = self.resolve_project_for_brief(&command.brief_id).await else {
                     eprintln!(
                         "panel-worker: ignoring DispatchImplementFlow for brief `{}` (no matching project)",
                         command.brief_id
                     );
+                    let mut failed = ImplementFlowFailedEvent {
+                        project_id: String::new(),
+                        brief_id: command.brief_id,
+                        integration_branch: command.integration_branch,
+                        error: format!(
+                            "no configured project owns brief on worker `{}`",
+                            self.config.worker_id
+                        ),
+                    };
+                    let sanitizer = self.config.sanitizer();
+                    if sanitizer.scrub_and_validate(&mut failed).is_ok() {
+                        let _ = self.link.enqueue(WorkerEvent::ImplementFlowFailed(failed));
+                    }
+                    ack_sync(self, ack_cmd_id);
                     return;
                 };
                 let mode = match command.resume {
@@ -2123,6 +2417,7 @@ impl Daemon {
                     command.integration_branch,
                     command.target_branch,
                     mode,
+                    ack_cmd_id,
                 )
                 .await;
             }
@@ -2132,6 +2427,20 @@ impl Daemon {
                         "panel-worker: ignoring ReworkStage4 for unconfigured project `{}`",
                         command.project_id
                     );
+                    let mut failed = ImplementFlowFailedEvent {
+                        project_id: command.project_id,
+                        brief_id: command.brief_id,
+                        integration_branch: command.integration_branch,
+                        error: format!(
+                            "project is not configured on worker `{}`",
+                            self.config.worker_id
+                        ),
+                    };
+                    let sanitizer = self.config.sanitizer();
+                    if sanitizer.scrub_and_validate(&mut failed).is_ok() {
+                        let _ = self.link.enqueue(WorkerEvent::ImplementFlowFailed(failed));
+                    }
+                    ack_sync(self, ack_cmd_id);
                     return;
                 };
                 self.remember_brief_project(&command.brief_id, &command.project_id);
@@ -2144,6 +2453,7 @@ impl Daemon {
                     ImplementFlowMode::Stage4Rework {
                         feedback: command.feedback,
                     },
+                    ack_cmd_id,
                 )
                 .await;
             }
@@ -2151,40 +2461,83 @@ impl Daemon {
                 for resolution in command.resolutions {
                     self.handle_decision_reply(resolution);
                 }
+                ack_sync(self, ack_cmd_id);
             }
             HubCommand::AbortSession(command) => {
-                self.link.untrack_session(&command.session_id);
-                if !self.sessions.abort(&command.session_id) {
+                let brief_id = self
+                    .link
+                    .active_sessions()
+                    .into_iter()
+                    .find(|s| s.session_id == command.session_id)
+                    .and_then(|s| s.brief_id)
+                    .or_else(|| {
+                        command
+                            .session_id
+                            .strip_prefix("implement-flow-")
+                            .map(str::to_string)
+                    });
+                if !self.stop_session(&command.session_id, true).await {
                     eprintln!(
                         "panel-worker: abort requested for `{}` ({}), which is not running here",
                         command.session_id, command.reason
                     );
                 }
-            }
-            HubCommand::FinalizeAcceptance(command) => {
-                if let Err(error) = self.finalize(command.clone()).await {
-                    eprintln!("panel-worker: finalizing acceptance failed: {error}");
-                    // `VerifyLoopError::MergeConflict` already queued `AcceptanceFinalizeFailed`.
-                    // Surface every other finalize failure (missing project, stale SHA, etc.) too.
-                    if !matches!(
-                        error,
-                        DaemonError::ImplementFlow(ImplementFlowError::MergeConflict { .. })
-                    ) {
-                        let sanitizer = self
-                            .project_runtime(&command.project_id)
-                            .map(|project| project.sanitizer.clone())
-                            .unwrap_or_else(|| self.config.sanitizer());
-                        self.emit_with_sanitizer(
-                            &sanitizer,
-                            WorkerEvent::AcceptanceFinalizeFailed(AcceptanceFinalizeFailedEvent {
-                                brief_id: command.brief_id,
-                                target_branch: command.target_branch,
-                                head_commit_sha: command.integration_commit_sha,
-                                reason: error.to_string(),
-                            }),
-                        );
+                if command.session_id.starts_with("implement-flow-") {
+                    if let Some(brief_id) = brief_id {
+                        if let Some(project) = self.resolve_project_for_brief(&brief_id).await {
+                            project
+                                .implement_flow
+                                .cleanup_aborted_session_worktrees(
+                                    &project.config.project_id,
+                                    &brief_id,
+                                )
+                                .await;
+                        }
                     }
                 }
+                ack_sync(self, ack_cmd_id);
+            }
+            HubCommand::FinalizeAcceptance(command) => {
+                let is_local_merge = matches!(command.mode, FinalizeAcceptanceMode::LocalMerge);
+                match self.finalize(command.clone()).await {
+                    Ok(()) => {
+                        if is_local_merge {
+                            if let Some(project) = self.project_runtime(&command.project_id) {
+                                if let Err(err) = self.report_baseline_for_runtime(&project).await {
+                                    eprintln!(
+                                        "panel-worker: post-merge baseline rescan failed for `{}`: {err}",
+                                        command.project_id
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        eprintln!("panel-worker: finalizing acceptance failed: {error}");
+                        let already_emitted = matches!(
+                            &error,
+                            DaemonError::ImplementFlow(inner) if inner.already_emitted_finalize_failed()
+                        );
+                        if !already_emitted {
+                            let sanitizer = self
+                                .project_runtime(&command.project_id)
+                                .map(|project| project.sanitizer.clone())
+                                .unwrap_or_else(|| self.config.sanitizer());
+                            self.emit_with_sanitizer(
+                                &sanitizer,
+                                WorkerEvent::AcceptanceFinalizeFailed(
+                                    AcceptanceFinalizeFailedEvent {
+                                        brief_id: command.brief_id,
+                                        target_branch: command.target_branch,
+                                        head_commit_sha: command.integration_commit_sha,
+                                        reason: error.to_string(),
+                                    },
+                                ),
+                            );
+                        }
+                    }
+                }
+                ack_sync(self, ack_cmd_id);
             }
             HubCommand::InjectFeedback(command) => {
                 match self
@@ -2213,6 +2566,33 @@ impl Daemon {
                         );
                     }
                 }
+                ack_sync(self, ack_cmd_id);
+            }
+            HubCommand::CancelBrief(command) => {
+                let mut session_ids: HashSet<String> = self
+                    .link
+                    .active_sessions()
+                    .into_iter()
+                    .filter(|s| s.brief_id.as_deref() == Some(command.brief_id.as_str()))
+                    .map(|s| s.session_id)
+                    .collect();
+                session_ids.insert(implement_flow_session_id(&command.brief_id));
+
+                for sid in session_ids {
+                    let _ = self.stop_session(&sid, true).await;
+                }
+
+                let project = match self.project_runtime(&command.project_id) {
+                    Some(rt) => Some(rt),
+                    None => self.resolve_project_for_brief(&command.brief_id).await,
+                };
+                if let Some(project) = project {
+                    project
+                        .implement_flow
+                        .cancel_brief(&project.config.project_id, &command.brief_id)
+                        .await;
+                }
+                ack_sync(self, ack_cmd_id);
             }
         }
     }
@@ -2349,7 +2729,12 @@ impl Daemon {
 
     /// Run one Stage 2 round in the background, deduplicated by `(brief_id, round, kind)`,
     /// bounded by `session_semaphore`, and tracked in both `SessionRegistry` and `HubLink`.
-    async fn spawn_stage2(&self, project: Arc<ProjectRuntime>, request: Stage2RunRequest) {
+    async fn spawn_stage2(
+        &self,
+        project: Arc<ProjectRuntime>,
+        request: Stage2RunRequest,
+        ack_cmd_id: Option<String>,
+    ) {
         let session_id = request.session_id();
         if self.sessions.is_stage2_running(
             &request.brief_id,
@@ -2361,6 +2746,9 @@ impl Daemon {
                  (session `{session_id}`); ignoring duplicate directive",
                 request.round_kind, request.brief_id, request.proposal_round
             );
+            if let Some(id) = ack_cmd_id {
+                self.link.ack_command(id);
+            }
             return;
         }
 
@@ -2369,6 +2757,7 @@ impl Daemon {
         let brief_snapshot = self.brief_snapshot(&request.brief_id);
         let sessions = Arc::clone(&self.sessions);
         let link = Arc::clone(&self.link);
+        let ack_link = Arc::clone(&self.link);
         let semaphore = Arc::clone(&self.session_semaphore);
         let tracked = session_id.clone();
 
@@ -2381,9 +2770,13 @@ impl Daemon {
             state: AgentRunState::Running,
             started_at_ms: now_unix_millis(),
         };
-        link.track_session(report);
+        let (start_tx, start_rx) = tokio::sync::oneshot::channel::<()>();
+        let ack_for_task = ack_cmd_id.clone();
 
         let handle = tokio::spawn(async move {
+            if start_rx.await.is_err() {
+                return;
+            }
             let mut cleanup = SessionCleanupGuard::new(tracked.clone(), sessions, link);
             let Ok(_permit) = semaphore.acquire_owned().await else {
                 return;
@@ -2392,32 +2785,17 @@ impl Daemon {
             match runner.run(request).await {
                 Ok(outcome) => {
                     cleanup.final_state = AgentRunState::Completed;
-                    match &outcome.event {
-                        WorkerEvent::Stage2ExploreCompleted(ev) => {
-                            if let Some(ref draft) = ev.domain_doc_draft {
-                                if let Err(err) =
-                                    spec_materializer::apply_domain_doc_draft(&repo_root, draft)
-                                {
-                                    eprintln!(
-                                        "panel-worker: failed to apply Stage 2 domain doc draft for `{}`: {err}",
-                                        ev.brief_id
-                                    );
-                                }
-                            }
+                    if let WorkerEvent::Stage2CompareCompleted(ev) = &outcome.event {
+                        if let Err(err) = spec_materializer::materialize_stage2_artifacts(
+                            &repo_root,
+                            &ev.report,
+                            brief_snapshot.as_ref(),
+                        ) {
+                            eprintln!(
+                                "panel-worker: failed to materialize Stage 2 artifacts for `{}`: {err}",
+                                ev.brief_id
+                            );
                         }
-                        WorkerEvent::Stage2CompareCompleted(ev) => {
-                            if let Err(err) = spec_materializer::materialize_stage2_artifacts(
-                                &repo_root,
-                                &ev.report,
-                                brief_snapshot.as_ref(),
-                            ) {
-                                eprintln!(
-                                    "panel-worker: failed to materialize Stage 2 artifacts for `{}`: {err}",
-                                    ev.brief_id
-                                );
-                            }
-                        }
-                        _ => {}
                     }
                     if let Some(failure) = outcome.snapshot_teardown_failure {
                         eprintln!(
@@ -2432,9 +2810,21 @@ impl Daemon {
                     eprintln!("panel-worker: Stage 2 session {tracked} failed: {error}");
                 }
             }
+            if let Some(id) = ack_for_task {
+                ack_link.ack_command(id);
+            }
         });
-        if !self.sessions.try_track(session_id.clone(), handle) {
-            // A concurrent duplicate won the race; leave its tracking intact.
+        if self
+            .sessions
+            .try_track_with_cmd(session_id.clone(), handle, ack_cmd_id.clone())
+        {
+            self.link.track_session(report);
+            let _ = start_tx.send(());
+        } else {
+            // A concurrent duplicate won the race; leave its tracking intact and retire our dupe.
+            if let Some(id) = ack_cmd_id {
+                self.link.ack_command(id);
+            }
             eprintln!(
                 "panel-worker: Stage 2 session `{session_id}` raced with an active runner; \
                  dropped duplicate"
@@ -2444,6 +2834,7 @@ impl Daemon {
 
     /// Run session-mode `/pi-matt-implement-flow` in the background, bounded by
     /// `session_semaphore` and tracked in both `SessionRegistry` and `HubLink`.
+    #[allow(clippy::too_many_arguments)]
     async fn spawn_implement_flow(
         &self,
         project: Arc<ProjectRuntime>,
@@ -2452,6 +2843,7 @@ impl Daemon {
         integration_branch: String,
         target_branch: String,
         mode: ImplementFlowMode,
+        ack_cmd_id: Option<String>,
     ) {
         let session_id = implement_flow_session_id(&brief_id);
         if self.sessions.is_running(&session_id) {
@@ -2459,12 +2851,16 @@ impl Daemon {
                 "panel-worker: ImplementFlow session `{session_id}` for brief `{brief_id}` \
                  is already running; ignoring duplicate directive"
             );
+            if let Some(id) = ack_cmd_id {
+                self.link.ack_command(id);
+            }
             return;
         }
 
         let implement_flow = Arc::clone(&project.implement_flow);
         let sessions = Arc::clone(&self.sessions);
         let link = Arc::clone(&self.link);
+        let ack_link = Arc::clone(&self.link);
         let semaphore = Arc::clone(&self.session_semaphore);
         let project_id = project.config.project_id.clone();
         let acceptance_cmds = project.config.acceptance_cmds.clone();
@@ -2479,9 +2875,13 @@ impl Daemon {
             state: AgentRunState::Running,
             started_at_ms: now_unix_millis(),
         };
-        link.track_session(report);
+        let (start_tx, start_rx) = tokio::sync::oneshot::channel::<()>();
+        let ack_for_task = ack_cmd_id.clone();
 
         let handle = tokio::spawn(async move {
+            if start_rx.await.is_err() {
+                return;
+            }
             let mut cleanup =
                 SessionCleanupGuard::new(tracked.clone(), sessions, Arc::clone(&link));
             let Ok(_permit) = semaphore.acquire_owned().await else {
@@ -2506,15 +2906,55 @@ impl Daemon {
                 Err(error) => {
                     cleanup.final_state = AgentRunState::Failed;
                     eprintln!("panel-worker: ImplementFlow session {tracked} failed: {error}");
+                    implement_flow.emit_implement_flow_failed(
+                        &project_id,
+                        &brief_id,
+                        &integration_branch,
+                        &error.to_string(),
+                    );
                 }
             }
+            if let Some(id) = ack_for_task {
+                ack_link.ack_command(id);
+            }
         });
-        if !self.sessions.try_track(session_id.clone(), handle) {
+        if self
+            .sessions
+            .try_track_with_cmd(session_id.clone(), handle, ack_cmd_id.clone())
+        {
+            self.link.track_session(report);
+            let _ = start_tx.send(());
+        } else {
+            if let Some(id) = ack_cmd_id {
+                self.link.ack_command(id);
+            }
             eprintln!(
                 "panel-worker: ImplementFlow session `{session_id}` raced with an active runner; \
                  dropped duplicate"
             );
         }
+    }
+}
+
+async fn resolve_branch_commit_sha(repo_root: &Path, target_branch: &str) -> Option<String> {
+    let trimmed = target_branch.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let reference = format!("refs/heads/{trimmed}");
+    let out = tokio::process::Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["rev-parse", "--verify", "--quiet", &reference])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .await
+        .ok()?;
+    if out.status.success() {
+        let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        (!sha.is_empty()).then_some(sha)
+    } else {
+        None
     }
 }
 
@@ -2540,6 +2980,84 @@ async fn repo_has_ref(repo_root: &Path, reference: &str) -> bool {
 /// without dropping any field.
 fn render_proposal_body(proposal: &ProposalBody) -> String {
     serde_json::to_string_pretty(proposal).unwrap_or_else(|_| format!("{proposal:?}"))
+}
+
+fn format_grill_ledger_section(
+    heading: &str,
+    effective_grill_round: Option<u32>,
+    grill_ledger: Option<&Stage2GrillLedger>,
+) -> String {
+    let Some(ledger) = grill_ledger else {
+        return String::new();
+    };
+    if ledger.exposed_files.is_empty()
+        && ledger.qa_history.is_empty()
+        && ledger.commander_notes.is_empty()
+    {
+        return String::new();
+    }
+    let files = if ledger.exposed_files.is_empty() {
+        "- (none)".to_string()
+    } else {
+        ledger
+            .exposed_files
+            .iter()
+            .map(|path| format!("- {path}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let qa = if ledger.qa_history.is_empty() {
+        "- (none)".to_string()
+    } else {
+        ledger
+            .qa_history
+            .iter()
+            .map(|entry| {
+                let round_num = effective_grill_round
+                    .map(|cap| cap.min(entry.grill_round))
+                    .unwrap_or(entry.grill_round);
+                format!(
+                    "- [Grill {}.{}: {}] {} => {}",
+                    round_num,
+                    entry.question_id,
+                    entry.question,
+                    entry.options.join(" | "),
+                    entry.answer.as_deref().unwrap_or("(unanswered)")
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let notes = if ledger.commander_notes.is_empty() {
+        "- (none)".to_string()
+    } else {
+        ledger
+            .commander_notes
+            .iter()
+            .map(|note| format!("- {note}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    format!(
+        "\n{heading}:\n\
+         Exposed files:\n{files}\n\
+         Clarified Q&A decisions:\n{qa}\n\
+         Commander notes:\n{notes}\n"
+    )
+}
+
+fn format_domain_doc_draft_section(domain_doc_draft: Option<&DomainDocDraft>) -> String {
+    let Some(draft) = domain_doc_draft else {
+        return String::new();
+    };
+    if draft.glossary_updates.is_empty() && draft.adr_drafts.is_empty() {
+        return String::new();
+    }
+    let rendered = serde_json::to_string_pretty(draft).unwrap_or_default();
+    format!(
+        "\nPrior Stage 2.1 `domain_doc_draft` (carry forward or refine rather than dropping unless contradicted by code):\n\
+         ```json\n{rendered}\n```\n"
+    )
 }
 
 /// The Stage 2.1 prompt: instructs the read-only explorer to use `git_ro_query` and submit
@@ -2568,60 +3086,11 @@ pub fn stage2_explore_prompt(
             .join("\n")
     };
     let effective_grill_round = grill_round.max(1);
-    let prior_context = match grill_ledger {
-        Some(ledger)
-            if !ledger.exposed_files.is_empty()
-                || !ledger.qa_history.is_empty()
-                || !ledger.commander_notes.is_empty() =>
-        {
-            let files = if ledger.exposed_files.is_empty() {
-                "- (none)".to_string()
-            } else {
-                ledger
-                    .exposed_files
-                    .iter()
-                    .map(|path| format!("- {path}"))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            };
-            let qa = if ledger.qa_history.is_empty() {
-                "- (none)".to_string()
-            } else {
-                ledger
-                    .qa_history
-                    .iter()
-                    .map(|entry| {
-                        format!(
-                            "- [Grill {}.{}: {}] {} => {}",
-                            effective_grill_round.min(entry.grill_round),
-                            entry.question_id,
-                            entry.question,
-                            entry.options.join(" | "),
-                            entry.answer.as_deref().unwrap_or("(unanswered)")
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            };
-            let notes = if ledger.commander_notes.is_empty() {
-                "- (none)".to_string()
-            } else {
-                ledger
-                    .commander_notes
-                    .iter()
-                    .map(|note| format!("- {note}"))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            };
-            format!(
-                "\nPrior `/grill-with-docs` context (carry forward and build on these):\n\
-                 Exposed files from prior rounds:\n{files}\n\
-                 Prior Q&A decisions:\n{qa}\n\
-                 Commander notes:\n{notes}\n"
-            )
-        }
-        _ => String::new(),
-    };
+    let prior_context = format_grill_ledger_section(
+        "Prior `/grill-with-docs` context (carry forward and build on these)",
+        Some(effective_grill_round),
+        grill_ledger,
+    );
     format!(
         "You are the local Stage 2.1 explorer for project `{project_id}`, requirement `{brief_id}` \
          (round {proposal_round}.{effective_grill_round}, HEAD `{head_commit_sha}`): {title}.\n\
@@ -2631,6 +3100,9 @@ pub fn stage2_explore_prompt(
          {prior_context}\n\
          Work inside this read-only snapshot only. Inspect files with read/grep/find/ls and use \
          the `git_ro_query` tool for read-only Git queries (status, log, show, diff, blame).\n\
+         If `<REPO_ROOT>/.scratch/*/spec.md` exists, inspect those specs to distinguish active \
+         concurrent requirements (`Status: In Progress`) from historical/abandoned ones \
+         (`Status: Merged`, `Archived`, or `Cancelled`), and coordinate scope cleanly with active specs.\n\
          \n\
          When ready, submit your `SanitizedRepoFacts` (`repo_facts`, under 24 KB, public contract \
          signatures only — no implementation bodies >15 lines), your complete `ProposalBody` \
@@ -2673,6 +3145,8 @@ pub fn stage2_compare_prompt(
     head_commit_sha: &str,
     worker_proposal: &ProposalBody,
     mcp_proposal: Option<&ProposalBody>,
+    grill_ledger: Option<&Stage2GrillLedger>,
+    domain_doc_draft: Option<&DomainDocDraft>,
 ) -> String {
     let modules = if brief.target_modules.is_empty() {
         "(none specified)".to_string()
@@ -2709,6 +3183,12 @@ pub fn stage2_compare_prompt(
     };
 
     let worker_json = render_proposal_body(worker_proposal);
+    let grill_section = format_grill_ledger_section(
+        "Commander `/grill-with-docs` clarifications & notes (mandatory constraints)",
+        None,
+        grill_ledger,
+    );
+    let domain_draft_section = format_domain_doc_draft_section(domain_doc_draft);
     let external_section = match mcp_proposal {
         Some(proposal) => format!(
             "Blind external proposal (`mcp_proposal`, authored from sanitized facts alone):\n\
@@ -2725,6 +3205,8 @@ pub fn stage2_compare_prompt(
          Target modules: {modules}\n\
          Constraints:\n{constraints}\n\
          {mode_summary}\n\
+         {grill_section}\
+         {domain_draft_section}\
          \n\
          Your Stage 2.1 proposal (`worker_proposal`):\n\
          ```json\n{worker_json}\n```\n\
@@ -2751,6 +3233,8 @@ pub fn stage2_compare_prompt(
         modules = modules,
         constraints = constraints,
         mode_summary = mode_summary,
+        grill_section = grill_section,
+        domain_draft_section = domain_draft_section,
         worker_json = worker_json,
         external_section = external_section,
         is_fast_track = is_fast_track,
@@ -2829,6 +3313,8 @@ mod tests {
             max_concurrent_sessions: DEFAULT_MAX_CONCURRENT_SESSIONS,
             bridge_extension_path: None,
             worker_config_path: None,
+            worktrees_dir: None,
+            implement_flow_timeout: None,
         }
     }
 
@@ -3247,8 +3733,9 @@ mod tests {
             "explore prompt must never instruct raw HTTP POST: {explore}"
         );
 
-        // Standard dual-proposal compare carries all 7 fields for BOTH proposals.
-        let compared = stage2_compare_prompt(&brief, 2, head, &worker_prop, Some(&mcp_prop));
+        // Standard dual-proposal compare carries all 7 fields for BOTH proposals plus grill ledger & draft.
+        let compared =
+            stage2_compare_prompt(&brief, 2, head, &worker_prop, Some(&mcp_prop), None, None);
         assert!(compared.contains("project-1"));
         assert!(compared.contains("brief-7"));
         assert!(compared.contains(head));
@@ -3282,16 +3769,49 @@ mod tests {
         }
 
         // Degraded single-proposal (fast_track == false && mcp_proposal == None).
-        let degraded = stage2_compare_prompt(&brief, 2, head, &worker_prop, None);
+        let degraded = stage2_compare_prompt(&brief, 2, head, &worker_prop, None, None, None);
         assert!(degraded.contains("degraded_single_proposal: true"));
         assert!(degraded.contains("fast_track: false"));
 
         // Fast-track (fast_track == true && mcp_proposal == None).
         let mut fast_brief = brief;
         fast_brief.fast_track = true;
-        let fast = stage2_compare_prompt(&fast_brief, 1, head, &worker_prop, None);
+        let fast = stage2_compare_prompt(&fast_brief, 1, head, &worker_prop, None, None, None);
         assert!(fast.contains("fast_track: true"));
         assert!(fast.contains("degraded_single_proposal: false"));
+
+        // With grill_ledger and domain_doc_draft -> both injected cleanly into compare prompt.
+        let ledger = Stage2GrillLedger {
+            exposed_files: vec!["<REPO_ROOT>/crates/alpha/src/lib.rs".to_string()],
+            qa_history: vec![panel_protocol::Stage2GrillQaEntry {
+                grill_round: 1,
+                question_id: "gq-1".to_string(),
+                question: "Keep async?".to_string(),
+                options: vec!["Yes".to_string(), "No".to_string()],
+                answer: Some("Yes".to_string()),
+            }],
+            commander_notes: vec!["Reuse existing helper".to_string()],
+        };
+        let draft = DomainDocDraft {
+            glossary_updates: vec![panel_protocol::GlossaryEntryDraft {
+                term: "IntegrationWorktree".to_string(),
+                section: Some("Stage 3".to_string()),
+                definition: "Isolated integration checkout".to_string(),
+            }],
+            adr_drafts: vec![],
+        };
+        let with_ctx = stage2_compare_prompt(
+            &fast_brief,
+            1,
+            head,
+            &worker_prop,
+            None,
+            Some(&ledger),
+            Some(&draft),
+        );
+        assert!(with_ctx.contains("Keep async?"));
+        assert!(with_ctx.contains("Reuse existing helper"));
+        assert!(with_ctx.contains("IntegrationWorktree"));
     }
 
     // -- SessionRegistry & live steering tests -----------------------------
@@ -3347,6 +3867,12 @@ mod tests {
         active_count: AtomicUsize,
         max_active_seen: AtomicUsize,
         feedback_received: Mutex<Vec<(String, String)>>,
+        channels: Mutex<
+            Vec<(
+                String,
+                broadcast::Sender<crate::drivers::AgentTelemetryEvent>,
+            )>,
+        >,
         spawned_notify: Notify,
     }
 
@@ -3357,7 +3883,17 @@ mod tests {
                 active_count: AtomicUsize::new(0),
                 max_active_seen: AtomicUsize::new(0),
                 feedback_received: Mutex::new(Vec::new()),
+                channels: Mutex::new(Vec::new()),
                 spawned_notify: Notify::new(),
+            }
+        }
+
+        fn end_all(&self) {
+            for (session_id, tx) in self.channels.lock().unwrap().drain(..) {
+                let _ = tx.send(crate::drivers::AgentTelemetryEvent::SessionEnded {
+                    session_id,
+                    will_retry: false,
+                });
             }
         }
     }
@@ -3399,6 +3935,11 @@ mod tests {
                 .fetch_max(now_active, Ordering::SeqCst);
             self.0.spawned_notify.notify_waiters();
             let (events, _) = broadcast::channel(16);
+            self.0
+                .channels
+                .lock()
+                .unwrap()
+                .push((cfg.session_id.clone(), events.clone()));
             Ok(Box::new(HoldingSession {
                 session_id: cfg.session_id,
                 driver: Arc::clone(&self.0),
@@ -4077,22 +4618,144 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn prepare_implement_flow_branch_pauses_on_dirty_tree_and_creates_branch_when_clean() {
+    async fn run_spec_query_failure_emits_error_result_event() {
         let dir = tempfile::tempdir().expect("temp dir");
         let (daemon, link) = queued_daemon(dir.path()).await;
-        let repo = daemon.config().repo_root.clone();
+
+        daemon
+            .execute(HubCommand::RunSpecQuery(
+                panel_protocol::RunSpecQueryCommand {
+                    project_id: "project-7".to_string(),
+                    query_id: "q-err".to_string(),
+                    request: panel_protocol::SpecQueryRequest {
+                        brief_id: "brief-q".to_string(),
+                        proposal_round: Some(1),
+                        question: "Summarize".to_string(),
+                    },
+                },
+            ))
+            .await;
+
+        assert!(queued_events(&link).iter().any(|ev| matches!(
+            &ev.event,
+            WorkerEvent::SpecQueryAnswered(ans)
+                if ans.result.query_id == "q-err"
+                    && ans.result.answer.is_empty()
+                    && ans.result.error.is_some()
+        )));
+    }
+
+    #[test]
+    fn worker_toml_parses_worktrees_dir_and_unbounded_implement_flow_timeout() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let panel_dir = tmp.path().join("home/.panel");
+        let toml_path = panel_dir.join("worker.toml");
+        let repo_root = tmp.path().join("repo");
+        init_temp_repo(&repo_root);
+        std::fs::create_dir_all(&panel_dir).unwrap();
+        std::fs::write(
+            &toml_path,
+            format!(
+                r#"
+hub_base_url = "https://hub.example"
+worker_id = "w-1"
+node_token = "tok"
+pi_binary_path = "/bin/true"
+worktrees_dir = "~/custom-wt"
+implement_flow_timeout_secs = 0
+
+[[projects]]
+project_id = "p-1"
+name = "proj"
+repo_root = "{}"
+"#,
+                repo_root.display()
+            ),
+        )
+        .unwrap();
+
+        let home_str = tmp.path().join("home").display().to_string();
+        let cfg = DaemonConfig::from_lookup_in(panel_dir, move |key| match key {
+            "HOME" => Some(home_str.clone()),
+            _ => None,
+        })
+        .expect("parse config");
+        assert_eq!(cfg.worktrees_dir(), tmp.path().join("home/custom-wt"));
+        assert!(cfg.implement_flow_timeout.is_none());
+    }
+
+    #[tokio::test]
+    async fn sighup_reload_updates_worktrees_dir_for_new_runtimes_without_breaking_active_ones() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let panel_dir = tmp.path().join("home/.panel");
+        let toml_path = panel_dir.join("worker.toml");
+        let repo_root = tmp.path().join("repo");
+        init_temp_repo(&repo_root);
+        std::fs::create_dir_all(&panel_dir).unwrap();
+
+        let write_cfg = |wt_dir: &Path| {
+            std::fs::write(
+                &toml_path,
+                format!(
+                    r#"
+hub_base_url = "https://hub.example"
+worker_id = "w-1"
+node_token = "tok"
+pi_binary_path = "/bin/true"
+worktrees_dir = "{}"
+
+[[projects]]
+project_id = "p-1"
+name = "proj"
+repo_root = "{}"
+"#,
+                    wt_dir.display(),
+                    repo_root.display()
+                ),
+            )
+            .unwrap();
+        };
+
+        let old_wt = tmp.path().join("wt-old");
+        let new_wt = tmp.path().join("wt-new");
+        write_cfg(&old_wt);
+
+        let home_str = tmp.path().join("home").display().to_string();
+        let cfg = DaemonConfig::from_lookup_in(panel_dir.clone(), move |key| match key {
+            "HOME" => Some(home_str.clone()),
+            _ => None,
+        })
+        .expect("config");
+        let daemon = Daemon::start_with_driver(
+            cfg,
+            Arc::new(ArcHoldingDriver(Arc::new(HoldingDriver::new()))),
+        )
+        .await
+        .expect("daemon");
+        let old_rt = daemon.project_runtime("p-1").expect("old runtime");
+        assert_eq!(old_rt.worktrees.worktrees_dir(), old_wt);
+
+        // Update worktrees_dir on disk and trigger reload (`SIGHUP`).
+        write_cfg(&new_wt);
+        daemon.reload_projects().await.expect("reload");
+
+        // Old runtime keeps its old WorktreeManager for in-flight teardown, while newly resolved
+        // runtime uses the reloaded `worktrees_dir`.
+        assert_eq!(old_rt.worktrees.worktrees_dir(), old_wt);
+        let new_rt = daemon.project_runtime("p-1").expect("new runtime");
+        assert_eq!(new_rt.worktrees.worktrees_dir(), new_wt);
+    }
+
+    #[tokio::test]
+    async fn prepare_implement_flow_branch_isolates_worktree_and_completion_acks() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let repo = dir.path().join("repo");
+        init_temp_repo(&repo);
         std::fs::write(repo.join(".gitignore"), ".scratch/\n.pi/\n").expect("gitignore");
-        let add_out = std::process::Command::new("git")
-            .arg("-C")
-            .arg(&repo)
-            .args(["add", ".gitignore"])
-            .output()
-            .expect("git add");
-        assert!(add_out.status.success());
-        let commit_out = std::process::Command::new("git")
-            .arg("-C")
-            .arg(&repo)
-            .args([
+        run_git(&repo, &["add", ".gitignore"]);
+        run_git(
+            &repo,
+            &[
                 "-c",
                 "user.name=Test",
                 "-c",
@@ -4100,13 +4763,21 @@ mod tests {
                 "commit",
                 "-m",
                 "add gitignore",
-            ])
-            .output()
-            .expect("git commit");
-        assert!(commit_out.status.success());
+            ],
+        );
 
-        // Dirty unrelated file pauses pre-flight without creating the branch.
+        // Dirty unrelated file stays untouched on `repo`.
         std::fs::write(repo.join("dirty.txt"), "wip\n").expect("dirty");
+
+        // Driver stays parked while running, then ends cleanly so spawned Stage 3 finishes and acks `cmd-pf`.
+        let holder = Arc::new(HoldingDriver::new());
+        let driver = Arc::new(ArcHoldingDriver(Arc::clone(&holder)));
+        let mut cfg = single_project_config(dir.path(), repo.clone());
+        cfg.worktrees_dir = Some(dir.path().join("worktrees"));
+        let daemon = Daemon::start_with_driver(cfg, driver)
+            .await
+            .expect("daemon start");
+
         let cmd = panel_protocol::PrepareImplementFlowBranchCommand {
             project_id: "project-7".to_string(),
             brief_id: "brief-pf".to_string(),
@@ -4117,23 +4788,264 @@ mod tests {
                 tickets: vec![],
             },
             resolution: None,
+            domain_doc_draft: None,
+            base_commit_sha: None,
         };
         daemon
-            .execute(HubCommand::PrepareImplementFlowBranch(cmd.clone()))
+            .dispatch(HubCommandEnvelope {
+                cmd_id: "cmd-pf".to_string(),
+                worker_id: "work-wsl-01".to_string(),
+                seq_id: 1,
+                issued_at_ms: 1_732_000_000_000,
+                command: HubCommand::PrepareImplementFlowBranch(cmd),
+            })
             .await;
-        assert!(!branch_exists(&repo, "panel/brief-pf/integration"));
-        assert!(queued_events(&link).iter().any(|ev| matches!(
-            &ev.event,
-            WorkerEvent::PreFlightDirtyTree(pf)
-                if pf.brief_id == "brief-pf"
-                    && pf.dirty_paths == vec!["<REPO_ROOT>/dirty.txt"]
-        )));
 
-        // Clean up and re-run -> creates `panel/brief-pf/integration`.
-        std::fs::remove_file(repo.join("dirty.txt")).expect("remove dirty");
-        daemon
-            .execute(HubCommand::PrepareImplementFlowBranch(cmd))
-            .await;
         assert!(branch_exists(&repo, "panel/brief-pf/integration"));
+        assert_eq!(
+            std::fs::read_to_string(repo.join("dirty.txt")).unwrap(),
+            "wip\n"
+        );
+        assert!(dir
+            .path()
+            .join("worktrees/project-7/brief-pf-integration")
+            .is_dir());
+        assert!(
+            daemon.hub_link().pending_acks().is_empty(),
+            "session-spawning command must NOT ack immediately on tokio::spawn"
+        );
+
+        // Wait until session spawns, then finish it -> command acked!
+        for _ in 0..40 {
+            if holder.spawn_count.load(Ordering::SeqCst) > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        holder.end_all();
+        for _ in 0..40 {
+            if daemon
+                .hub_link()
+                .pending_acks()
+                .contains(&"cmd-pf".to_string())
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(daemon
+            .hub_link()
+            .pending_acks()
+            .contains(&"cmd-pf".to_string()));
+    }
+
+    #[tokio::test]
+    async fn cancel_brief_aborts_session_cancels_ipc_asks_and_cleans_worktrees() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (daemon, _link) = queued_daemon(dir.path()).await;
+        let repo = daemon.config().repo_root.clone();
+        std::fs::create_dir_all(repo.join(".scratch/brief-cancel")).unwrap();
+        std::fs::write(
+            repo.join(".scratch/brief-cancel/spec.md"),
+            "# Spec\n\n> **Status:** In Progress\n",
+        )
+        .unwrap();
+
+        let project = daemon.project_runtime("project-7").expect("project");
+        let wt = project
+            .worktrees
+            .ensure_integration_worktree("project-7", "brief-cancel", "main", None)
+            .await
+            .expect("wt");
+        assert!(wt.is_dir());
+        assert!(branch_exists(&repo, "panel/brief-cancel/integration"));
+
+        let (_tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let sid = implement_flow_session_id("brief-cancel");
+        daemon.sessions.track(
+            sid.clone(),
+            tokio::spawn(async move {
+                let _ = rx.await;
+            }),
+        );
+
+        daemon
+            .execute(HubCommand::CancelBrief(
+                panel_protocol::CancelBriefCommand {
+                    project_id: "project-7".to_string(),
+                    brief_id: "brief-cancel".to_string(),
+                    integration_branch: "panel/brief-cancel/integration".to_string(),
+                },
+            ))
+            .await;
+
+        assert!(!daemon.sessions.is_running(&sid));
+        assert!(!wt.exists(), "integration worktree removed");
+        assert!(!branch_exists(&repo, "panel/brief-cancel/integration"));
+        assert!(
+            std::fs::read_to_string(repo.join(".scratch/brief-cancel/spec.md"))
+                .unwrap()
+                .contains("> **Status:** Cancelled")
+        );
+    }
+
+    #[tokio::test]
+    async fn abort_session_acks_command_and_preserves_integration_worktree() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let repo = dir.path().join("repo");
+        init_temp_repo(&repo);
+        let mut cfg = single_project_config(dir.path(), repo.clone());
+        cfg.worktrees_dir = Some(dir.path().join("worktrees"));
+
+        let holder = Arc::new(HoldingDriver::new());
+        let daemon =
+            Daemon::start_with_driver(cfg, Arc::new(ArcHoldingDriver(Arc::clone(&holder))))
+                .await
+                .expect("daemon");
+
+        let wt = daemon
+            .project_runtime("project-7")
+            .unwrap()
+            .worktrees
+            .ensure_integration_worktree("project-7", "brief-ab", "main", None)
+            .await
+            .expect("wt");
+
+        daemon
+            .dispatch(HubCommandEnvelope {
+                cmd_id: "cmd-ab".to_string(),
+                worker_id: "work-wsl-01".to_string(),
+                seq_id: 1,
+                issued_at_ms: 1_732_000_000_000,
+                command: HubCommand::DispatchImplementFlow(
+                    panel_protocol::DispatchImplementFlowCommand {
+                        brief_id: "brief-ab".to_string(),
+                        spec_path: ".scratch/brief-ab/spec.md".to_string(),
+                        integration_branch: "panel/brief-ab/integration".to_string(),
+                        target_branch: "main".to_string(),
+                        resume: None,
+                    },
+                ),
+            })
+            .await;
+
+        for _ in 0..40 {
+            if holder.spawn_count.load(Ordering::SeqCst) > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(daemon.hub_link().pending_acks().is_empty());
+
+        daemon
+            .dispatch(HubCommandEnvelope {
+                cmd_id: "cmd-stop".to_string(),
+                worker_id: "work-wsl-01".to_string(),
+                seq_id: 2,
+                issued_at_ms: 1_732_000_000_001,
+                command: HubCommand::AbortSession(panel_protocol::AbortSessionCommand {
+                    session_id: implement_flow_session_id("brief-ab"),
+                    reason: "operator pause".to_string(),
+                }),
+            })
+            .await;
+
+        let acks = daemon.hub_link().pending_acks();
+        assert!(
+            acks.contains(&"cmd-ab".to_string()),
+            "explicit AbortSession must retire orig command: {acks:?}"
+        );
+        assert!(acks.contains(&"cmd-stop".to_string()));
+        assert!(
+            wt.is_dir(),
+            "AbortSession must preserve <brief_id>-integration for Cold Resume"
+        );
+    }
+
+    #[tokio::test]
+    async fn dispatch_implement_flow_wakes_live_ipc_ask_without_spawning_cold_resume() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let repo = dir.path().join("repo");
+        init_temp_repo(&repo);
+        let holder = Arc::new(HoldingDriver::new());
+        let daemon = Daemon::start_with_driver(
+            single_project_config(dir.path(), repo),
+            Arc::new(ArcHoldingDriver(Arc::clone(&holder))),
+        )
+        .await
+        .expect("daemon");
+
+        let sid = implement_flow_session_id("brief-wake");
+        let ipc_url = daemon.ipc().base_url();
+        let ipc_tok = daemon.ipc().token().to_string();
+        let ask_req = panel_protocol::LocalIpcRequest::HumanAsk(panel_protocol::HumanAskRequest {
+            session_id: sid.clone(),
+            ticket_id: Some("T1".to_string()),
+            question: "Proceed?".to_string(),
+            options: vec!["Yes".to_string()],
+            recommended_option: "Yes".to_string(),
+            context: "live check".to_string(),
+        });
+        let ask_handle = tokio::spawn(async move {
+            let client = reqwest::Client::new();
+            client
+                .post(format!("{ipc_url}/ipc/v1/human/ask"))
+                .header(panel_protocol::IPC_TOKEN_HEADER, ipc_tok)
+                .json(&ask_req)
+                .send()
+                .await
+                .expect("ask")
+                .status()
+                .as_u16()
+        });
+        for _ in 0..40 {
+            if daemon.ipc().has_open_human_ask(&sid) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(daemon.ipc().has_open_human_ask(&sid));
+
+        daemon
+            .dispatch(HubCommandEnvelope {
+                cmd_id: "cmd-wake".to_string(),
+                worker_id: "work-wsl-01".to_string(),
+                seq_id: 3,
+                issued_at_ms: 1_732_000_000_000,
+                command: HubCommand::DispatchImplementFlow(
+                    panel_protocol::DispatchImplementFlowCommand {
+                        brief_id: "brief-wake".to_string(),
+                        spec_path: ".scratch/brief-wake/spec.md".to_string(),
+                        integration_branch: "panel/brief-wake/integration".to_string(),
+                        target_branch: "main".to_string(),
+                        resume: Some(AttentionResolution {
+                            card_id: "card-wake".to_string(),
+                            answer_to: Some(panel_protocol::HumanAskIdentity {
+                                session_id: sid.clone(),
+                                ask_id: None,
+                            }),
+                            tier2_approval: None,
+                            resolution_kind: panel_protocol::AttentionResolutionKind::Resolved,
+                            chosen_option_id: Some("Yes".to_string()),
+                            open_question_answers: vec![],
+                            note: "Go".to_string(),
+                            resolved_by: "commander".to_string(),
+                            resolved_at_ms: 1_732_000_000_000,
+                        }),
+                    },
+                ),
+            })
+            .await;
+
+        assert_eq!(ask_handle.await.unwrap(), 200);
+        assert_eq!(
+            holder.spawn_count.load(Ordering::SeqCst),
+            0,
+            "in-place wakeup must NOT spawn a competing Cold Resume session"
+        );
+        assert!(daemon
+            .hub_link()
+            .pending_acks()
+            .contains(&"cmd-wake".to_string()));
     }
 }

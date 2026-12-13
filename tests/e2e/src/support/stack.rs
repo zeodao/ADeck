@@ -223,17 +223,29 @@ impl Stack {
             max_concurrent_sessions: DEFAULT_MAX_CONCURRENT_SESSIONS,
             bridge_extension_path: None,
             worker_config_path: None,
+            worktrees_dir: Some(self.repo.temp_dir().join("worktrees")),
+            implement_flow_timeout: None,
         }
     }
 
     /// Start the Worker daemon; its startup `ProjectSync` and baseline scan run inside
     /// [`panel_worker::Daemon::run`].
     pub async fn start_worker(&mut self) {
+        self.start_worker_with(self.worker_config()).await;
+    }
+
+    /// Start the Worker daemon with an explicit [`DaemonConfig`].
+    pub async fn start_worker_with(&mut self, config: DaemonConfig) {
         if self.worker.is_some() {
             return;
         }
-        let worker = Worker::start(self.worker_config()).await;
+        let worker = Worker::start(config).await;
         self.worker = Some(worker);
+    }
+
+    /// Detach the running [`Worker`] handle (for shutdown or crash-abort tests).
+    pub fn take_worker(&mut self) -> Option<Worker> {
+        self.worker.take()
     }
 
     /// The running Worker, panicking when the scenario forgot to start it.

@@ -389,6 +389,28 @@ impl DecisionInbox {
         self.lock().waiters.len()
     }
 
+    fn has_open_ask(&self, session_id: &str) -> bool {
+        self.lock()
+            .waiters
+            .values()
+            .any(|waiter| waiter.session_id == session_id && !waiter.sender.is_closed())
+    }
+
+    fn cancel_session_asks(&self, session_id: &str) -> usize {
+        let mut pending = self.lock();
+        let matching: Vec<String> = pending
+            .waiters
+            .iter()
+            .filter(|(_, waiter)| waiter.session_id == session_id)
+            .map(|(ask_id, _)| ask_id.clone())
+            .collect();
+        let count = matching.len();
+        for ask_id in matching {
+            pending.waiters.remove(&ask_id);
+        }
+        count
+    }
+
     fn subscribe(&self) -> broadcast::Receiver<String> {
         self.ask_events.subscribe()
     }
@@ -498,14 +520,15 @@ pub struct LocalIpcConfig {
     pub token_path: PathBuf,
     /// Where the `0600` bound base URL is written, for unmanaged `pi` discovery.
     pub addr_path: PathBuf,
-    /// The outbound sanitizer applied to every submitted artifact.
+    /// The default fallback outbound sanitizer applied when a session has no registered sanitizer.
     pub sanitizer: Sanitizer,
-    /// How long `/ipc/v1/human/ask` waits for the Commander.
-    pub human_ask_timeout: Duration,
+    /// Optional timeout for `/ipc/v1/human/ask`. `None` (default) holds the ask open indefinitely
+    /// until answered or explicitly cancelled (`ADR-0017`).
+    pub human_ask_timeout: Option<Duration>,
 }
 
 impl LocalIpcConfig {
-    /// A config on `127.0.0.1:0`.
+    /// A config on `127.0.0.1:0` with unbounded `/ipc/v1/human/ask` waiting (`None`).
     pub fn new(
         token_path: impl Into<PathBuf>,
         repo_root: impl Into<PathBuf>,
@@ -522,7 +545,7 @@ impl LocalIpcConfig {
             token_path,
             addr_path,
             sanitizer: Sanitizer::new(crate::sanitizer::SanitizerConfig::new(repo_root, home_dir)),
-            human_ask_timeout: DEFAULT_HUMAN_ASK_TIMEOUT,
+            human_ask_timeout: None,
         }
     }
 
@@ -559,6 +582,12 @@ impl LocalIpcConfig {
 
     /// Overrides how long a human `ask` waits for the Commander.
     pub fn with_human_ask_timeout(mut self, human_ask_timeout: Duration) -> Self {
+        self.human_ask_timeout = Some(human_ask_timeout);
+        self
+    }
+
+    /// Overrides the `/ipc/v1/human/ask` timeout (`None` = unbounded wait).
+    pub fn with_human_ask_timeout_opt(mut self, human_ask_timeout: Option<Duration>) -> Self {
         self.human_ask_timeout = human_ask_timeout;
         self
     }
@@ -584,7 +613,19 @@ struct IpcState {
     accepted: broadcast::Sender<AcceptedStage2Artifact>,
     heartbeats: Arc<Mutex<HeartbeatLedger>>,
     session_briefs: Arc<Mutex<HashMap<String, String>>>,
-    human_ask_timeout: Duration,
+    session_sanitizers: Arc<Mutex<HashMap<String, Sanitizer>>>,
+    human_ask_timeout: Option<Duration>,
+}
+
+impl IpcState {
+    fn sanitizer_for_session(&self, session_id: &str) -> Sanitizer {
+        self.session_sanitizers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(session_id)
+            .cloned()
+            .unwrap_or_else(|| self.sanitizer.clone())
+    }
 }
 
 /// A running IPC server: its address, its token, and its shutdown handle.
@@ -596,6 +637,7 @@ pub struct RunningLocalIpc {
     decisions: Arc<DecisionInbox>,
     heartbeats: Arc<Mutex<HeartbeatLedger>>,
     session_briefs: Arc<Mutex<HashMap<String, String>>>,
+    session_sanitizers: Arc<Mutex<HashMap<String, Sanitizer>>>,
     accepted: broadcast::Sender<AcceptedStage2Artifact>,
     shutdown: Option<oneshot::Sender<()>>,
     join: tokio::task::JoinHandle<()>,
@@ -669,6 +711,34 @@ impl RunningLocalIpc {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(session_id);
+    }
+
+    /// Registers a per-session [`Sanitizer`] bound to the session's project `repo_root`,
+    /// `worktrees_dir`, and active worktree/snapshot path (`ADR-0016`).
+    pub fn register_session_sanitizer(&self, session_id: impl Into<String>, sanitizer: Sanitizer) {
+        self.session_sanitizers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(session_id.into(), sanitizer);
+    }
+
+    /// Removes a session's registered [`Sanitizer`] once the session terminates.
+    pub fn unregister_session_sanitizer(&self, session_id: &str) {
+        self.session_sanitizers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(session_id);
+    }
+
+    /// Whether `session_id` currently has a parked `/ipc/v1/human/ask` waiter.
+    pub fn has_open_human_ask(&self, session_id: &str) -> bool {
+        self.decisions.has_open_ask(session_id)
+    }
+
+    /// Cancels all parked `/ipc/v1/human/ask` waiters belonging to `session_id` (e.g. on
+    /// `AbortSession` or `CancelBrief`), returning how many waiters were cancelled.
+    pub fn cancel_session_asks(&self, session_id: &str) -> usize {
+        self.decisions.cancel_session_asks(session_id)
     }
 
     /// How many `/ipc/v1/human/ask` requests are currently waiting for a Commander.
@@ -749,6 +819,7 @@ impl LocalIpcServer {
         let decisions = Arc::new(DecisionInbox::default());
         let heartbeats = Arc::new(Mutex::new(HeartbeatLedger::default()));
         let session_briefs = Arc::new(Mutex::new(HashMap::new()));
+        let session_sanitizers = Arc::new(Mutex::new(HashMap::new()));
         let state = IpcState {
             token: Arc::new(token.clone()),
             sanitizer: config.sanitizer,
@@ -757,6 +828,7 @@ impl LocalIpcServer {
             accepted: accepted_tx.clone(),
             heartbeats: Arc::clone(&heartbeats),
             session_briefs: Arc::clone(&session_briefs),
+            session_sanitizers: Arc::clone(&session_sanitizers),
             human_ask_timeout: config.human_ask_timeout,
         };
 
@@ -778,6 +850,7 @@ impl LocalIpcServer {
             decisions,
             heartbeats,
             session_briefs,
+            session_sanitizers,
             accepted: accepted_tx,
             shutdown: Some(shutdown_tx),
             join,
@@ -1184,28 +1257,21 @@ async fn handle_explore(state: IpcState, request: Stage2ExploreSubmitRequest) ->
         "domain_doc_draft",
         domain_doc_draft.as_ref(),
     ));
+    let sanitizer = state.sanitizer_for_session(&request.session_id);
+    violations.extend(scrub_artifact(&sanitizer, "repo_facts", &mut repo_facts));
+    violations.extend(scrub_artifact(&sanitizer, "worker_proposal", &mut proposal));
     violations.extend(scrub_artifact(
-        &state.sanitizer,
-        "repo_facts",
-        &mut repo_facts,
-    ));
-    violations.extend(scrub_artifact(
-        &state.sanitizer,
-        "worker_proposal",
-        &mut proposal,
-    ));
-    violations.extend(scrub_artifact(
-        &state.sanitizer,
+        &sanitizer,
         "grill_questions",
         &mut grill_questions,
     ));
     violations.extend(scrub_artifact(
-        &state.sanitizer,
+        &sanitizer,
         "exposed_files",
         &mut exposed_files,
     ));
     violations.extend(scrub_artifact(
-        &state.sanitizer,
+        &sanitizer,
         "domain_doc_draft",
         &mut domain_doc_draft,
     ));
@@ -1340,10 +1406,12 @@ async fn handle_compare(state: IpcState, request: Stage2CompareSubmitRequest) ->
         "echo the PANEL_SESSION_ID the Worker injected into this session",
     )]);
 
+    let sanitizer = state.sanitizer_for_session(&request.session_id);
     let mut report = request.report.clone();
-    // Structural first: `ComparisonReport::validate` runs `TicketDAGDraft::validate` on the
-    // execution plan, so a cyclic or overlapping DAG is reported against the tickets the agent
-    // has to rewrite.
+    // Normalize L2 paths (`active_worktree` / `repo_root` -> `<REPO_ROOT>`, `worktrees_dir` ->
+    // `<WORKTREES_DIR>`) before `ComparisonReport::validate()` so raw checkout citations satisfy
+    // `<REPO_ROOT>/...` validation rules (`ADR-0016`).
+    violations.extend(scrub_artifact(&sanitizer, "", &mut report));
     if let Err(error) = report.validate() {
         violations.push(ViolationEntry::from_report_error(&error));
     }
@@ -1351,7 +1419,6 @@ async fn handle_compare(state: IpcState, request: Stage2CompareSubmitRequest) ->
         "domain_doc_draft",
         report.domain_doc_draft.as_ref(),
     ));
-    violations.extend(scrub_artifact(&state.sanitizer, "", &mut report));
 
     if !violations.is_empty() {
         return validation_response(Some(request.session_id), violations);
@@ -1472,8 +1539,9 @@ async fn handle_human_ask(state: IpcState, request: HumanAskRequest) -> Response
         ));
     }
 
+    let sanitizer = state.sanitizer_for_session(&request.session_id);
     let mut scrubbed = request.clone();
-    violations.extend(scrub_artifact(&state.sanitizer, "", &mut scrubbed));
+    violations.extend(scrub_artifact(&sanitizer, "", &mut scrubbed));
     if !violations.is_empty() {
         return validation_response(Some(request.session_id), violations);
     }
@@ -1503,12 +1571,25 @@ async fn handle_human_ask(state: IpcState, request: HumanAskRequest) -> Response
         return *response;
     }
 
-    let resolution = match tokio::time::timeout(state.human_ask_timeout, receiver).await {
-        Ok(Ok(resolution)) => resolution,
-        Ok(Err(_)) | Err(_) => {
-            state.decisions.forget(&ask_id);
-            unanswered_resolution(&scrubbed.session_id, Some(&ask_id), state.human_ask_timeout)
-        }
+    let resolution = match state.human_ask_timeout {
+        Some(budget) => match tokio::time::timeout(budget, receiver).await {
+            Ok(Ok(resolution)) => resolution,
+            Ok(Err(_)) => {
+                state.decisions.forget(&ask_id);
+                cancelled_resolution(&scrubbed.session_id, Some(&ask_id))
+            }
+            Err(_) => {
+                state.decisions.forget(&ask_id);
+                unanswered_resolution(&scrubbed.session_id, Some(&ask_id), budget)
+            }
+        },
+        None => match receiver.await {
+            Ok(resolution) => resolution,
+            Err(_) => {
+                state.decisions.forget(&ask_id);
+                cancelled_resolution(&scrubbed.session_id, Some(&ask_id))
+            }
+        },
     };
 
     ipc_response(LocalIpcResponse::HumanAnswered(HumanAskAnswer {
@@ -1528,18 +1609,15 @@ async fn handle_human_ask(state: IpcState, request: HumanAskRequest) -> Response
 fn forwarded_cwd(cwd: Option<&str>) -> Option<String> {
     let cwd = cwd?;
     let normalized = cwd.starts_with(crate::sanitizer::REPO_ROOT_PLACEHOLDER)
+        || cwd.starts_with(crate::sanitizer::WORKTREES_DIR_PLACEHOLDER)
         || cwd.starts_with(crate::sanitizer::HOME_PLACEHOLDER);
     normalized.then(|| cwd.to_string())
 }
 
-/// The resolution returned when no Commander answer arrived in time.
-///
-/// `Superseded` is the honest wire value: the card left the inbox without a decision, so the agent
-/// must not proceed as if one had been made.
-fn unanswered_resolution(
+fn superseded_resolution(
     session_id: &str,
     ask_id: Option<&str>,
-    budget: Duration,
+    note: String,
 ) -> AttentionResolution {
     AttentionResolution {
         card_id: format!("ipc-ask-{session_id}"),
@@ -1554,13 +1632,37 @@ fn unanswered_resolution(
         resolution_kind: AttentionResolutionKind::Superseded,
         chosen_option_id: None,
         open_question_answers: Vec::new(),
-        note: format!(
-            "no Commander answer within {}s; the ask was superseded — stop and wait for a reply",
-            budget.as_secs()
-        ),
+        note,
         resolved_by: WORKER_RESOLVER.to_string(),
         resolved_at_ms: now_unix_millis(),
     }
+}
+
+fn cancelled_resolution(session_id: &str, ask_id: Option<&str>) -> AttentionResolution {
+    superseded_resolution(
+        session_id,
+        ask_id,
+        "human ask was cancelled before receiving a Commander reply".to_string(),
+    )
+}
+
+/// The resolution returned when no Commander answer arrived in time.
+///
+/// `Superseded` is the honest wire value: the card left the inbox without a decision, so the agent
+/// must not proceed as if one had been made.
+fn unanswered_resolution(
+    session_id: &str,
+    ask_id: Option<&str>,
+    budget: Duration,
+) -> AttentionResolution {
+    superseded_resolution(
+        session_id,
+        ask_id,
+        format!(
+            "no Commander answer within {}s; the ask was superseded — stop and wait for a reply",
+            budget.as_secs()
+        ),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1596,8 +1698,9 @@ async fn handle_heartbeat(state: IpcState, request: UnmanagedHeartbeatRequest) -
         ));
     }
 
+    let sanitizer = state.sanitizer_for_session(&request.session_id);
     let mut scrubbed = request.clone();
-    violations.extend(scrub_artifact(&state.sanitizer, "", &mut scrubbed));
+    violations.extend(scrub_artifact(&sanitizer, "", &mut scrubbed));
     if !violations.is_empty() {
         return validation_response(Some(request.session_id), violations);
     }
@@ -2857,7 +2960,7 @@ mod tests {
             std::net::IpAddr::V4(Ipv4Addr::LOCALHOST),
             "the default bind is loopback"
         );
-        assert_eq!(config.human_ask_timeout, DEFAULT_HUMAN_ASK_TIMEOUT);
+        assert_eq!(config.human_ask_timeout, None);
         assert_eq!(
             config.addr_path,
             PathBuf::from("/home/dev/.panel").join(IPC_ADDR_FILE),
@@ -3060,6 +3163,121 @@ mod tests {
                 .iter()
                 .any(|v| v["code"] == "sanitizer.private_network_leak"),
             "expected private_network_leak in {violations:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn compare_normalizes_checkout_paths_before_validation_and_routes_per_session_sanitizer()
+    {
+        let ipc = TestIpc::start().await;
+        let mut accepted_rx = ipc.server.subscribe();
+
+        // Register a second project with its own repo_root, worktrees_dir, and snapshot checkout.
+        let proj2_repo = ipc._dir.path().join("proj2");
+        let worktrees_dir = ipc._dir.path().join("custom-wt");
+        let snapshot_dir = worktrees_dir
+            .join("proj-2")
+            .join("brief-2-stage2-compare-r1");
+        std::fs::create_dir_all(&proj2_repo).unwrap();
+        std::fs::create_dir_all(&snapshot_dir).unwrap();
+        let session_sanitizer = Sanitizer::new(
+            crate::sanitizer::SanitizerConfig::new(&proj2_repo, &ipc.home_dir)
+                .with_worktrees_dir(&worktrees_dir)
+                .with_active_worktree(&snapshot_dir),
+        );
+        ipc.server
+            .register_session_sanitizer("sess-proj2", session_sanitizer);
+
+        // Submit raw checkout path in reality_checks[0].code_reference and rejected_from_mcp[0].
+        // Before normalization, this does NOT start with `<REPO_ROOT>/`; normalizing first must make
+        // `ComparisonReport::validate()` pass!
+        let raw_ref = format!("{}/src/lib.rs:42", snapshot_dir.display());
+        let mut report = sample_report();
+        report.brief_id = "brief-2".to_string();
+        report.execution_plan.brief_id = "brief-2".to_string();
+        report.reality_checks[0].code_reference = raw_ref.clone();
+        report.rejected_from_mcp[0].code_reference = raw_ref;
+
+        let req = LocalIpcRequest::Stage2SubmitCompare(Stage2CompareSubmitRequest {
+            session_id: "sess-proj2".to_string(),
+            brief_id: "brief-2".to_string(),
+            proposal_round: 1,
+            head_commit_sha: "c41031e".to_string(),
+            report,
+        });
+        let (status, body) = ipc.post(&req).await;
+        assert_eq!(
+            status, 200,
+            "expected 200 after pre-validate L2 norm, got {body}"
+        );
+
+        let artifact = accepted_rx.try_recv().expect("accepted artifact");
+        let AcceptedStage2Artifact::Compare(accepted) = artifact else {
+            panic!("expected Compare");
+        };
+        assert_eq!(
+            accepted.scrubbed_report.reality_checks[0].code_reference,
+            "<REPO_ROOT>/src/lib.rs:42"
+        );
+        assert_eq!(
+            accepted.scrubbed_report.rejected_from_mcp[0].code_reference,
+            "<REPO_ROOT>/src/lib.rs:42"
+        );
+    }
+
+    #[tokio::test]
+    async fn human_ask_with_no_timeout_stays_open_until_cancelled_or_resolved() {
+        let ipc = TestIpc::start().await;
+        assert_eq!(ipc.server.pending_human_asks(), 0);
+        assert!(!ipc.server.has_open_human_ask("sess-unbounded"));
+
+        let mut asks = ipc.server.subscribe_human_asks();
+        let client = reqwest::Client::new();
+        let url = format!("{}/ipc/v1/human/ask", ipc.server.base_url());
+        let token = ipc.server.token().to_string();
+        let req = LocalIpcRequest::HumanAsk(HumanAskRequest {
+            session_id: "sess-unbounded".to_string(),
+            ticket_id: None,
+            question: "Proceed?".to_string(),
+            options: vec!["yes".to_string(), "no".to_string()],
+            recommended_option: "yes".to_string(),
+            context: "waiting indefinitely".to_string(),
+        });
+
+        let handle = tokio::spawn(async move {
+            client
+                .post(&url)
+                .header(IPC_TOKEN_HEADER, token)
+                .json(&req)
+                .send()
+                .await
+                .unwrap()
+                .json::<LocalIpcResponse>()
+                .await
+                .unwrap()
+        });
+
+        let _ask_id = tokio::time::timeout(Duration::from_secs(2), asks.recv())
+            .await
+            .expect("ask registered")
+            .expect("ask id");
+        assert!(ipc.server.has_open_human_ask("sess-unbounded"));
+
+        // Remains open past a short sleep without timing out.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(ipc.server.has_open_human_ask("sess-unbounded"));
+        assert!(!handle.is_finished());
+
+        // Cancelling wakes the parked request with Superseded.
+        assert_eq!(ipc.server.cancel_session_asks("sess-unbounded"), 1);
+        assert!(!ipc.server.has_open_human_ask("sess-unbounded"));
+        let resp = handle.await.unwrap();
+        let LocalIpcResponse::HumanAnswered(ans) = resp else {
+            panic!("expected HumanAnswered, got {resp:?}");
+        };
+        assert_eq!(
+            ans.resolution.resolution_kind,
+            AttentionResolutionKind::Superseded
         );
     }
 }

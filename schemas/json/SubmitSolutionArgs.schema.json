@@ -145,11 +145,19 @@
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
-  "description": "Arguments of `submit_solution`.\n\nThis is the blind-proposal boundary: it can carry the brief and the sanitized repository\nfacts, and nothing else. There is deliberately no field able to transport a `ProposalBody` —\ncombined with `deny_unknown_fields`, a client cannot smuggle a `worker_proposal` in.",
+  "description": "Arguments of `submit_solution`.\n\nThis is the blind-proposal boundary: it carries the brief, the sanitized repository facts,\nand sanitized `/grill-with-docs` `clarified_constraints`, and nothing else. There is\ndeliberately no field able to transport a `ProposalBody` — combined with\n`deny_unknown_fields`, a client cannot smuggle a `worker_proposal` in.",
   "properties": {
     "brief": {
       "$ref": "#/$defs/RequirementBrief",
       "description": "The frozen Stage 1 output."
+    },
+    "clarified_constraints": {
+      "default": [],
+      "description": "Sanitized `/grill-with-docs` Q&A conclusions and Commander notes (`ADR-0017`).",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
     },
     "repo_facts": {
       "$ref": "#/$defs/SanitizedRepoFacts",

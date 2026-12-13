@@ -1,27 +1,25 @@
-//! Session-mode Stage 3 `/pi-matt-implement-flow` runner, pre-flight branch preparation,
-//! incremental ledger projection, and Stage 4 acceptance / rework (`ADR-0014`, `ADR-0015`).
+//! Session-mode Stage 3 `/pi-matt-implement-flow` runner, isolated `IntegrationWorktree`
+//! preparation (`ADR-0016`), incremental ledger projection, single-card `ask_human_decision` pause
+//! catching (`ADR-0017`), and branch-aware Stage 4 acceptance / teardown.
 //!
-//! Replaces the legacy per-ticket `VerifyLoop` Phase A/B state machine:
-//!
-//! 1. **Pre-flight (`prepare_branch`)**: syncs `.scratch/<brief_id>/issues/` via
-//!    [`spec_materializer::sync_ticket_dag`], inspects `repo_root` with `git status --porcelain`,
-//!    pauses with [`WorkerEvent::PreFlightDirtyTree`] if unrelated dirty files exist, or checks out
-//!    / creates `panel/<brief_id>/integration` and commits `GLOSSARY.md` + `docs/adr/`.
+//! 1. **Isolated preparation (`prepare_branch`)**: syncs `.scratch/<brief_id>/issues/` via
+//!    [`spec_materializer::sync_ticket_dag`], ensures `<worktrees_dir>/<project_id>/<brief_id>-integration`
+//!    on `panel/<brief_id>/integration` cut from `refs/heads/<target_branch>` without running
+//!    `git checkout` in `repo_root`, mirrors `.scratch/<brief_id>/` into it, and commits
+//!    `command.domain_doc_draft` (`GLOSSARY.md` + `docs/adr/`) inside that isolated worktree.
 //! 2. **Orchestrator session (`run_session`)**: spawns a managed `pi` process with
-//!    `PANEL_PROFILE=implement_flow_orchestrator` and `PANEL_ORCHESTRATOR_PID=<child pid>`, prompts
-//!    it to run `/pi-matt-implement-flow` against `.scratch/<brief_id>/spec.md`, and tails
+//!    `cwd = <brief_id>-integration`, `PANEL_PROFILE=implement_flow_orchestrator`, and
+//!    unbounded timeout by default (`agent_turn_timeout: None`), tailing
 //!    `.pi/matt-implement/<brief_id>/events.jsonl` and `ledger.md` into sanitized
 //!    [`WorkerEvent::ImplementFlowLedgerUpdated`] events.
-//! 3. **Two-channel human pause catching**: L1 `ask_human_decision` via `local_ipc`, plus a
-//!    turn-end/exit check on `.pi/matt-implement/<brief_id>/ledger.md` and `notes.md` that emits
-//!    [`WorkerEvent::HumanDecisionRequested`] when `state != complete` so the Commander can resume
-//!    via Cold Resume (`DispatchImplementFlow { resume: Some(...) }`).
-//! 4. **Stage 4 acceptance & rework**: when `ledger.md` reaches `state: complete` (`final: ready`),
-//!    emits [`WorkerEvent::ImplementFlowCompleted`], runs `global_acceptance_cmds` on a detached
-//!    checkout of `panel/<brief_id>/integration`, and emits [`WorkerEvent::AcceptanceBundleReady`].
-//!    Preserves `finalize_acceptance` (`LocalMerge` / `TagArchive`) and supports `ReworkStage4`
-//!    (clearing `stage4-offered`, checking out `panel/<brief_id>/integration`, and resuming with
-//!    Commander feedback).
+//! 3. **Single-card pause catching**: L1 `ask_human_decision` via `local_ipc`, suppressing any
+//!    duplicate turn-end fallback [`WorkerEvent::HumanDecisionRequested`] while an open L1 ask is
+//!    already parked or when the session was cancelled/aborted.
+//! 4. **Branch-aware Stage 4 acceptance, rework & teardown**: runs `global_acceptance_cmds` on a
+//!    detached checkout, merges safely (`git merge` directly in `repo_root` when cleanly checked out
+//!    on `target_branch`, failing with `AcceptanceFinalizeFailed` if dirty, or detached CAS merge
+//!    when on another branch), archives `.pi/matt-implement/<brief_id>/`, marks `.scratch/<brief_id>/spec.md`,
+//!    and surgically cleans up brief-owned worktrees.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -34,18 +32,16 @@ use panel_protocol::{
     AcceptanceBundle, AcceptanceBundleReadyEvent, AcceptanceFinalizeFailedEvent,
     AttentionResolution, ContractChange, ContractDiffSummary, FileDiffSummary,
     FinalizeAcceptanceCommand, FinalizeAcceptanceMode, HumanDecisionRequestedEvent,
-    ImplementFlowCompletedEvent, ImplementFlowLedgerSnapshot, ImplementFlowLedgerUpdatedEvent,
-    ImplementFlowRunState, ImplementFlowTicketRow, PreFlightDirtyTreeEvent,
-    PrepareImplementFlowBranchCommand, VerifyCmdResult, VerifyPhase, VerifyReport, WorkerEvent,
-    WorkerEventEnvelope, CARD_OPTION_PREFLIGHT_COMMIT_ALL,
-    CARD_OPTION_PREFLIGHT_RETRY_AFTER_MANUAL_CLEANUP,
-    CARD_OPTION_PREFLIGHT_STASH_UNRELATED_AND_COMMIT_DOCS,
+    ImplementFlowCompletedEvent, ImplementFlowFailedEvent, ImplementFlowLedgerSnapshot,
+    ImplementFlowLedgerUpdatedEvent, ImplementFlowRunState, ImplementFlowTicketRow,
+    PreFlightDirtyTreeEvent, PrepareImplementFlowBranchCommand, VerifyCmdResult, VerifyPhase,
+    VerifyReport, WorkerEvent, WorkerEventEnvelope,
 };
 use serde_json::Value;
 use tokio::process::Command;
 use tokio::sync::{broadcast, Mutex};
 
-use crate::daemon::SessionRegistry;
+use crate::daemon::{LiveSessionGuard, SessionRegistry};
 use crate::drivers::process_group;
 use crate::drivers::{
     AgentDriver, AgentSessionProfile, AgentTelemetryEvent, DriverError, ManagedAgentSession,
@@ -58,7 +54,7 @@ use crate::sanitizer::{Sanitizer, SanitizerError, REPO_ROOT_PLACEHOLDER};
 use crate::spec_materializer::{self, MaterializeError};
 use crate::worktree_mgr::{WorktreeError, WorktreeManager};
 
-/// Default timeout for one orchestrator turn/run before aborting.
+/// Legacy default timeout constant retained for backwards compatibility.
 pub const DEFAULT_IMPLEMENT_FLOW_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 
 /// Default timeout for a single `global_acceptance_cmds` entry.
@@ -76,7 +72,7 @@ pub const TIMED_OUT_EXIT_CODE: i32 = 124;
 /// Default interval for incremental `.pi/matt-implement/<brief_id>/` tailing.
 pub const DEFAULT_LEDGER_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
-/// Marker written under `~/.panel/worktrees/<project_id>/<brief_id>/stage4-offered`.
+/// Marker written under `~/.panel/state/<project_id>/<brief_id>/stage4-offered`.
 const STAGE4_OFFER_MARKER: &str = "stage4-offered";
 
 const ACCEPTANCE_CHECKOUT_SUFFIX: &str = "acceptance";
@@ -293,6 +289,17 @@ pub enum ImplementFlowError {
         /// Tag name.
         tag: String,
     },
+    /// `LocalMerge` refused to advance `target_branch` because `repo_root` has it checked out
+    /// with uncommitted developer modifications or conflicts.
+    #[error(
+        "cannot local-merge into checked-out `{target_branch}` with uncommitted changes: {reason}"
+    )]
+    DirtyTargetCheckout {
+        /// Checked-out target branch name.
+        target_branch: String,
+        /// Sanitized diagnostic explaining what files blocked the merge.
+        reason: String,
+    },
 }
 
 impl ImplementFlowError {
@@ -302,11 +309,21 @@ impl ImplementFlowError {
             source,
         }
     }
+
+    /// Whether [`ImplementFlowRunner::finalize_acceptance`] has already emitted a
+    /// [`WorkerEvent::AcceptanceFinalizeFailed`] for this error.
+    pub fn already_emitted_finalize_failed(&self) -> bool {
+        matches!(
+            self,
+            Self::MergeConflict { .. } | Self::DirtyTargetCheckout { .. }
+        )
+    }
 }
 
 /// Session-mode Stage 3 `/pi-matt-implement-flow` runner and Stage 4 acceptance handler.
 pub struct ImplementFlowRunner {
     worktrees: WorktreeManager,
+    state_dir: PathBuf,
     driver: Arc<dyn AgentDriver>,
     outbound: Arc<dyn OutboundEventSink>,
     sanitizer: Sanitizer,
@@ -314,7 +331,7 @@ pub struct ImplementFlowRunner {
     extension_paths: Vec<PathBuf>,
     sessions: Option<Arc<SessionRegistry>>,
     ipc: Option<Arc<RunningLocalIpc>>,
-    agent_turn_timeout: Duration,
+    agent_turn_timeout: Option<Duration>,
     verify_cmd_timeout: Duration,
     log_tail_lines: usize,
     ledger_poll_interval: Duration,
@@ -340,8 +357,14 @@ impl ImplementFlowRunner {
         sanitizer: Sanitizer,
         agent: AgentSpawnDefaults,
     ) -> Self {
+        let state_dir = worktrees
+            .worktrees_dir()
+            .parent()
+            .unwrap_or_else(|| worktrees.worktrees_dir())
+            .join("state");
         Self {
             worktrees,
+            state_dir,
             driver,
             outbound,
             sanitizer,
@@ -349,11 +372,17 @@ impl ImplementFlowRunner {
             extension_paths: Vec::new(),
             sessions: None,
             ipc: None,
-            agent_turn_timeout: DEFAULT_IMPLEMENT_FLOW_TIMEOUT,
+            agent_turn_timeout: None,
             verify_cmd_timeout: DEFAULT_VERIFY_CMD_TIMEOUT,
             log_tail_lines: DEFAULT_LOG_TAIL_LINES,
             ledger_poll_interval: DEFAULT_LEDGER_POLL_INTERVAL,
         }
+    }
+
+    /// Overrides the durable state directory (`~/.panel/state`) for `stage4-offered` markers.
+    pub fn with_state_dir(mut self, state_dir: impl Into<PathBuf>) -> Self {
+        self.state_dir = state_dir.into();
+        self
     }
 
     /// Attaches L1 extension paths passed via `--extension`.
@@ -374,10 +403,21 @@ impl ImplementFlowRunner {
         self
     }
 
-    /// Overrides the orchestrator turn timeout.
+    /// Overrides the orchestrator turn timeout (`Some(duration)`).
     pub fn with_agent_turn_timeout(mut self, timeout: Duration) -> Self {
+        self.agent_turn_timeout = Some(timeout);
+        self
+    }
+
+    /// Configures an optional orchestrator turn timeout (`None` = unbounded wait).
+    pub fn with_optional_agent_turn_timeout(mut self, timeout: Option<Duration>) -> Self {
         self.agent_turn_timeout = timeout;
         self
+    }
+
+    /// Returns the configured Stage 3 orchestrator turn timeout, if any.
+    pub fn agent_turn_timeout(&self) -> Option<Duration> {
+        self.agent_turn_timeout
     }
 
     /// Overrides the per-command `global_acceptance_cmds` timeout.
@@ -412,10 +452,18 @@ impl ImplementFlowRunner {
         self.sanitizer.scrub_str(raw)
     }
 
-    /// Path to the durable Stage 4 offer marker (`~/.panel/worktrees/<project>/<brief>/stage4-offered`).
+    /// Builds a per-session sanitizer mapping `active_worktree` and `repo_root` -> `<REPO_ROOT>`,
+    /// `worktrees_dir` -> `<WORKTREES_DIR>`, and `home_dir` -> `<HOME>`.
+    pub fn session_sanitizer(&self, active_worktree: &Path) -> Sanitizer {
+        let mut cfg = self.sanitizer.config().clone();
+        cfg.worktrees_dir = Some(self.worktrees.worktrees_dir().to_path_buf());
+        cfg.active_worktree = Some(active_worktree.to_path_buf());
+        Sanitizer::new(cfg)
+    }
+
+    /// Path to the durable Stage 4 offer marker (`~/.panel/state/<project>/<brief>/stage4-offered`).
     pub fn stage4_offer_path(&self, project_id: &str, brief_id: &str) -> PathBuf {
-        self.worktrees
-            .worktrees_dir()
+        self.state_dir
             .join(project_id)
             .join(brief_id)
             .join(STAGE4_OFFER_MARKER)
@@ -450,15 +498,14 @@ impl ImplementFlowRunner {
         }
     }
 
-    /// Stage 2->3 pre-flight (`ADR-0015`):
+    /// Stage 2->3 pre-flight (`ADR-0016`):
     ///
-    /// 1. Sync `command.execution_plan` into `.scratch/<brief_id>/issues/`.
-    /// 2. Inspect `repo_root` via `git status --porcelain`.
-    /// 3. If unrelated dirty files exist, apply `command.resolution` (`commit_all`,
-    ///    `stash_unrelated_and_commit_docs`, or `retry_after_manual_cleanup`) or emit
-    ///    `WorkerEvent::PreFlightDirtyTree` and pause.
-    /// 4. Checkout/create `panel/<brief_id>/integration` and commit `GLOSSARY.md` + `docs/adr/`
-    ///    if modified.
+    /// 1. Sync `command.execution_plan` into `repo_root/.scratch/<brief_id>/issues/`.
+    /// 2. Ensure `<worktrees_dir>/<project_id>/<brief_id>-integration` on `panel/<brief_id>/integration`
+    ///    cut from `refs/heads/<target_branch>` without running `git checkout` in `repo_root`.
+    /// 3. Mirror `repo_root/.scratch/<brief_id>/` into the integration worktree.
+    /// 4. Apply and commit `command.domain_doc_draft` (`GLOSSARY.md` + `docs/adr/`) inside the
+    ///    integration worktree so `repo_root` stays untouched on the developer's current checkout.
     pub async fn prepare_branch(
         &self,
         command: &PrepareImplementFlowBranchCommand,
@@ -474,117 +521,33 @@ impl ImplementFlowRunner {
         let repo_root = self.worktrees.repo_root();
         spec_materializer::sync_ticket_dag(repo_root, &command.execution_plan)?;
 
-        let git = self.git();
-        let mut status = inspect_git_status(&git).await?;
-
-        if !status.unrelated.is_empty() {
-            let chosen = command
-                .resolution
-                .as_ref()
-                .and_then(|res| res.chosen_option_id.as_deref());
-            match chosen {
-                Some(CARD_OPTION_PREFLIGHT_COMMIT_ALL) => {
-                    git.run(&["add", "-A"]).await?;
-                    let has_staged = !git
-                        .execute(repo_root, &["diff", "--cached", "--quiet"])
-                        .await?
-                        .status
-                        .success();
-                    if has_staged {
-                        let msg = format!(
-                            "chore(panel): commit working tree before implement-flow ({})",
-                            command.brief_id
-                        );
-                        git.run(&["commit", "-m", &msg]).await?;
-                    }
-                    status = inspect_git_status(&git).await?;
-                }
-                Some(CARD_OPTION_PREFLIGHT_STASH_UNRELATED_AND_COMMIT_DOCS) => {
-                    let mut args: Vec<&str> = vec![
-                        "stash",
-                        "push",
-                        "-u",
-                        "-m",
-                        "panel-preflight: stash unrelated changes",
-                        "--",
-                    ];
-                    for path in &status.unrelated {
-                        args.push(path.as_str());
-                    }
-                    git.run(&args).await?;
-                    status = inspect_git_status(&git).await?;
-                }
-                Some(CARD_OPTION_PREFLIGHT_RETRY_AFTER_MANUAL_CLEANUP) | Some(_) | None => {
-                    // Re-checked already via `inspect_git_status` above; if still dirty, pause below.
-                }
-            }
-
-            if !status.unrelated.is_empty() {
-                let mut event = PreFlightDirtyTreeEvent {
-                    project_id: command.project_id.clone(),
-                    brief_id: command.brief_id.clone(),
-                    integration_branch: integration_branch.clone(),
-                    target_branch: command.target_branch.clone(),
-                    dirty_paths: status
-                        .unrelated
-                        .iter()
-                        .map(|p| format!("{REPO_ROOT_PLACEHOLDER}/{p}"))
-                        .collect(),
-                    summary: format!(
-                        "{} unrelated uncommitted file(s) in repository root before starting {}",
-                        status.unrelated.len(),
-                        integration_branch
-                    ),
-                };
-                self.sanitizer.scrub_and_validate(&mut event)?;
-                self.emit(WorkerEvent::PreFlightDirtyTree(event.clone()))?;
-                return Ok(PreFlightOutcome::DirtyTreePaused(event));
-            }
-        }
-
-        // Checkout or create `panel/<brief_id>/integration`.
-        let branch_ref = format!("refs/heads/{integration_branch}");
-        let branch_exists = git
-            .execute(
-                repo_root,
-                &["rev-parse", "--verify", "--quiet", &branch_ref],
+        let integration_worktree = self
+            .worktrees
+            .ensure_integration_worktree(
+                &command.project_id,
+                &command.brief_id,
+                &command.target_branch,
+                command.base_commit_sha.as_deref(),
             )
-            .await?
-            .status
-            .success();
-        if branch_exists {
-            git.run(&["checkout", &integration_branch]).await?;
-        } else {
-            let target_ref = format!("refs/heads/{}", command.target_branch);
-            let start_point = if !command.target_branch.trim().is_empty()
-                && git
-                    .execute(
-                        repo_root,
-                        &["rev-parse", "--verify", "--quiet", &target_ref],
-                    )
-                    .await?
-                    .status
-                    .success()
-            {
-                command.target_branch.as_str()
-            } else {
-                "HEAD"
-            };
-            git.run(&["checkout", "-b", &integration_branch, start_point])
-                .await?;
+            .await?;
+
+        sync_scratch_to_worktree(repo_root, &integration_worktree, &command.brief_id)?;
+
+        if let Some(ref draft) = command.domain_doc_draft {
+            spec_materializer::apply_domain_doc_draft(&integration_worktree, draft)?;
         }
 
-        // Commit modified/untracked `GLOSSARY.md` + `docs/adr/` onto `integration_branch`.
-        let docs_status = inspect_git_status(&git).await?;
+        let git = self.git();
+        let docs_status = inspect_git_status_in(&git, &integration_worktree).await?;
         let mut committed_docs = false;
         if !docs_status.domain_docs.is_empty() {
             let mut add_args: Vec<&str> = vec!["add", "--"];
             for doc in &docs_status.domain_docs {
                 add_args.push(doc.as_str());
             }
-            git.run(&add_args).await?;
+            git.run_in(&integration_worktree, &add_args).await?;
             let has_staged = !git
-                .execute(repo_root, &["diff", "--cached", "--quiet"])
+                .execute(&integration_worktree, &["diff", "--cached", "--quiet"])
                 .await?
                 .status
                 .success();
@@ -593,7 +556,8 @@ impl ImplementFlowRunner {
                     "docs(panel): materialize Stage 2 glossary & ADRs for {}",
                     command.brief_id
                 );
-                git.run(&["commit", "-m", &msg]).await?;
+                git.run_in(&integration_worktree, &["commit", "-m", &msg])
+                    .await?;
                 committed_docs = true;
             }
         }
@@ -604,7 +568,26 @@ impl ImplementFlowRunner {
         })
     }
 
-    /// Runs session-mode `/pi-matt-implement-flow` on `panel/<brief_id>/integration`.
+    /// Emits a sanitized `WorkerEvent::ImplementFlowFailed` event (`ADR-0017`).
+    pub fn emit_implement_flow_failed(
+        &self,
+        project_id: &str,
+        brief_id: &str,
+        integration_branch: &str,
+        error: &str,
+    ) {
+        let mut event = ImplementFlowFailedEvent {
+            project_id: project_id.to_string(),
+            brief_id: brief_id.to_string(),
+            integration_branch: integration_branch.to_string(),
+            error: error.to_string(),
+        };
+        if self.sanitizer.scrub_and_validate(&mut event).is_ok() {
+            let _ = self.emit(WorkerEvent::ImplementFlowFailed(event));
+        }
+    }
+
+    /// Runs session-mode `/pi-matt-implement-flow` inside `<worktrees_dir>/<project_id>/<brief_id>-integration`.
     #[allow(clippy::too_many_arguments)]
     pub async fn run_session(
         &self,
@@ -624,19 +607,32 @@ impl ImplementFlowRunner {
             if let Err(err) = self.clear_stage4_offer(project_id, brief_id) {
                 eprintln!("panel-worker: could not clear stage4-offered for {brief_id}: {err}");
             }
-            git.run(&["checkout", integration_branch]).await?;
         }
+
+        let integration_worktree = self
+            .worktrees
+            .ensure_integration_worktree(project_id, brief_id, target_branch, None)
+            .await?;
+        sync_scratch_to_worktree(repo_root, &integration_worktree, brief_id)?;
+        let session_sanitizer = self.session_sanitizer(&integration_worktree);
 
         let session_id = implement_flow_session_id(brief_id);
-        if let Some(ref ipc) = self.ipc {
+        let _ipc_guard = if let Some(ref ipc) = self.ipc {
             ipc.register_session_brief(session_id.clone(), brief_id.to_string());
-        }
+            ipc.register_session_sanitizer(session_id.clone(), session_sanitizer.clone());
+            Some(SessionIpcGuard {
+                ipc: Arc::clone(ipc),
+                session_id: session_id.clone(),
+            })
+        } else {
+            None
+        };
 
-        let spawn_result = self
+        let boxed_session = self
             .driver
             .spawn(SpawnConfig {
                 session_id: session_id.clone(),
-                cwd: repo_root.to_path_buf(),
+                cwd: integration_worktree.clone(),
                 profile: AgentSessionProfile::ImplementFlowOrchestrator,
                 ipc_url: self.agent.ipc_url.clone(),
                 ipc_token: self.agent.ipc_token.clone(),
@@ -644,46 +640,39 @@ impl ImplementFlowRunner {
                 extension_paths: self.extension_paths.clone(),
                 brief_id: Some(brief_id.to_string()),
             })
-            .await;
-
-        let boxed_session = match spawn_result {
-            Ok(session) => session,
-            Err(err) => {
-                if let Some(ref ipc) = self.ipc {
-                    ipc.unregister_session_brief(&session_id);
-                }
-                return Err(err.into());
-            }
-        };
+            .await?;
 
         let session = Arc::new(Mutex::new(boxed_session));
-        let _live_guard = self
-            .sessions
-            .as_ref()
-            .map(|registry| registry.attach_live_session(&session_id, Arc::clone(&session)));
+        let _live_guard = self.sessions.as_ref().map(|registry| {
+            registry.attach_live_session(&session_id, Arc::clone(&session));
+            LiveSessionGuard::new(Arc::clone(registry), session_id.clone())
+        });
 
         let prompt = build_implement_flow_prompt(brief_id, spec_path, integration_branch, &mode);
-        let run_result = self
-            .drive_and_tail(
-                project_id,
-                brief_id,
-                integration_branch,
-                &session,
-                &session_id,
-                &prompt,
-            )
-            .await;
+        let flow_dir = integration_worktree
+            .join(".pi")
+            .join("matt-implement")
+            .join(brief_id);
+        self.drive_and_tail(
+            project_id,
+            brief_id,
+            integration_branch,
+            &flow_dir,
+            &session_sanitizer,
+            &session,
+            &session_id,
+            &prompt,
+        )
+        .await?;
 
-        if let Some(ref ipc) = self.ipc {
-            ipc.unregister_session_brief(&session_id);
-        }
-
-        run_result?;
-
-        // Inspect `.pi/matt-implement/<brief_id>/ledger.md` and `notes.md` after turn-end/exit.
-        let flow_dir = repo_root.join(".pi").join("matt-implement").join(brief_id);
-        let snapshot =
-            read_ledger_snapshot(&flow_dir, brief_id, integration_branch, "", &self.sanitizer)?;
+        // Inspect `.pi/matt-implement/<brief_id>/ledger.md` and `notes.md` inside the integration worktree.
+        let snapshot = read_ledger_snapshot(
+            &flow_dir,
+            brief_id,
+            integration_branch,
+            "",
+            &session_sanitizer,
+        )?;
 
         if snapshot.as_ref().is_some_and(is_ledger_complete) {
             let final_snapshot = snapshot.expect("checked is_some_and");
@@ -701,7 +690,7 @@ impl ImplementFlowRunner {
                 head_commit_sha: head_commit_sha.clone(),
                 snapshot: final_snapshot.clone(),
             };
-            self.sanitizer.scrub_and_validate(&mut completed_event)?;
+            session_sanitizer.scrub_and_validate(&mut completed_event)?;
             self.emit(WorkerEvent::ImplementFlowCompleted(completed_event))?;
 
             let acceptance = self
@@ -719,6 +708,16 @@ impl ImplementFlowRunner {
                 bundle: acceptance.bundle,
             })
         } else {
+            // If an L1 `/ipc/v1/human/ask` card is already open for this session, or the session
+            // was explicitly cancelled/aborted, suppress any duplicate fallback pause card (`ADR-0017`).
+            let has_open_ask = self
+                .ipc
+                .as_ref()
+                .is_some_and(|ipc| ipc.has_open_human_ask(&session_id));
+            let was_cancelled = self
+                .sessions
+                .as_ref()
+                .is_some_and(|registry| registry.was_cancelled(&session_id));
             let notes_blocker = snapshot
                 .as_ref()
                 .map(|s| s.notes_excerpt.trim().to_string())
@@ -728,7 +727,7 @@ impl ImplementFlowRunner {
                         .to_string()
                 });
             let mut question_event = HumanDecisionRequestedEvent {
-                session_id,
+                session_id: session_id.clone(),
                 ask_id: String::new(),
                 brief_id: Some(brief_id.to_string()),
                 ticket_id: String::new(),
@@ -739,8 +738,10 @@ impl ImplementFlowRunner {
                 recommended_option: "Acknowledge & Resume".to_string(),
                 context: notes_blocker,
             };
-            self.sanitizer.scrub_and_validate(&mut question_event)?;
-            self.emit(WorkerEvent::HumanDecisionRequested(question_event.clone()))?;
+            session_sanitizer.scrub_and_validate(&mut question_event)?;
+            if !has_open_ask && !was_cancelled {
+                self.emit(WorkerEvent::HumanDecisionRequested(question_event.clone()))?;
+            }
 
             Ok(ImplementFlowRunOutcome::PausedForHuman {
                 question: question_event,
@@ -749,21 +750,18 @@ impl ImplementFlowRunner {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn drive_and_tail(
         &self,
         project_id: &str,
         brief_id: &str,
         integration_branch: &str,
+        flow_dir: &Path,
+        sanitizer: &Sanitizer,
         session: &Arc<Mutex<Box<dyn ManagedAgentSession>>>,
         session_id: &str,
         prompt: &str,
     ) -> Result<(), ImplementFlowError> {
-        let flow_dir = self
-            .worktrees
-            .repo_root()
-            .join(".pi")
-            .join("matt-implement")
-            .join(brief_id);
         let mut events_offset: u64 = 0;
         let mut active_summary = String::new();
         let mut last_emitted: Option<ImplementFlowLedgerSnapshot> = None;
@@ -775,18 +773,19 @@ impl ImplementFlowRunner {
             events
         };
 
-        let deadline = Instant::now() + self.agent_turn_timeout;
+        let deadline = self
+            .agent_turn_timeout
+            .map(|budget| tokio::time::Instant::now() + budget);
         let mut tick = tokio::time::interval(self.ledger_poll_interval);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(ImplementFlowError::AgentTurnTimedOut {
-                    session_id: session_id.to_string(),
-                    after: self.agent_turn_timeout,
-                });
-            }
+            let sleep_until_deadline = async {
+                match deadline {
+                    Some(dl) => tokio::time::sleep_until(dl).await,
+                    None => std::future::pending::<()>().await,
+                }
+            };
 
             tokio::select! {
                 _ = tick.tick() => {
@@ -794,65 +793,69 @@ impl ImplementFlowRunner {
                         project_id,
                         brief_id,
                         integration_branch,
-                        &flow_dir,
+                        flow_dir,
+                        sanitizer,
                         &mut events_offset,
                         &mut active_summary,
                         &mut last_emitted,
                     );
                 }
-                recv = tokio::time::timeout(remaining, events.recv()) => {
+                _ = sleep_until_deadline => {
+                    return Err(ImplementFlowError::AgentTurnTimedOut {
+                        session_id: session_id.to_string(),
+                        after: self.agent_turn_timeout.unwrap_or_default(),
+                    });
+                }
+                recv = events.recv() => {
                     match recv {
-                        Err(_) => {
-                            return Err(ImplementFlowError::AgentTurnTimedOut {
-                                session_id: session_id.to_string(),
-                                after: self.agent_turn_timeout,
-                            });
-                        }
-                        Ok(Ok(AgentTelemetryEvent::TurnCompleted { session_id: turned, .. }))
+                        Ok(AgentTelemetryEvent::TurnCompleted { session_id: turned, .. })
                             if turned == session_id =>
                         {
                             self.poll_and_emit_ledger(
                                 project_id,
                                 brief_id,
                                 integration_branch,
-                                &flow_dir,
+                                flow_dir,
+                                sanitizer,
                                 &mut events_offset,
                                 &mut active_summary,
                                 &mut last_emitted,
                             );
                         }
-                        Ok(Ok(AgentTelemetryEvent::SessionEnded {
+                        Ok(AgentTelemetryEvent::SessionEnded {
                             session_id: ended,
                             will_retry,
-                        })) if ended == session_id && !will_retry => {
+                        }) if ended == session_id && !will_retry => {
                             self.poll_and_emit_ledger(
                                 project_id,
                                 brief_id,
                                 integration_branch,
-                                &flow_dir,
+                                flow_dir,
+                                sanitizer,
                                 &mut events_offset,
                                 &mut active_summary,
                                 &mut last_emitted,
                             );
                             return Ok(());
                         }
-                        Ok(Ok(AgentTelemetryEvent::CommandRejected {
+                        Ok(AgentTelemetryEvent::CommandRejected {
                             session_id: rejected,
                             error,
                             ..
-                        })) if rejected == session_id => {
+                        }) if rejected == session_id => {
                             return Err(ImplementFlowError::AgentCommandRejected {
                                 session_id: session_id.to_string(),
                                 error,
                             });
                         }
-                        Ok(Ok(_)) | Ok(Err(broadcast::error::RecvError::Lagged(_))) => {}
-                        Ok(Err(broadcast::error::RecvError::Closed)) => {
+                        Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(broadcast::error::RecvError::Closed) => {
                             self.poll_and_emit_ledger(
                                 project_id,
                                 brief_id,
                                 integration_branch,
-                                &flow_dir,
+                                flow_dir,
+                                sanitizer,
                                 &mut events_offset,
                                 &mut active_summary,
                                 &mut last_emitted,
@@ -872,6 +875,7 @@ impl ImplementFlowRunner {
         brief_id: &str,
         integration_branch: &str,
         flow_dir: &Path,
+        sanitizer: &Sanitizer,
         events_offset: &mut u64,
         active_summary: &mut String,
         last_emitted: &mut Option<ImplementFlowLedgerSnapshot>,
@@ -884,7 +888,7 @@ impl ImplementFlowRunner {
             brief_id,
             integration_branch,
             active_summary,
-            &self.sanitizer,
+            sanitizer,
         ) else {
             return;
         };
@@ -895,7 +899,7 @@ impl ImplementFlowRunner {
         if !changed {
             return;
         }
-        if self.sanitizer.scrub_and_validate(&mut snapshot).is_err() {
+        if sanitizer.scrub_and_validate(&mut snapshot).is_err() {
             return;
         }
         let _ = self.emit(WorkerEvent::ImplementFlowLedgerUpdated(
@@ -976,7 +980,9 @@ impl ImplementFlowRunner {
         Ok(Stage4Acceptance { bundle, envelope })
     }
 
-    /// Finishes the accepted requirement locally (`LocalMerge` or `TagArchive`).
+    /// Finishes the accepted requirement locally (`LocalMerge` or `TagArchive`), then archives
+    /// `.pi/matt-implement/<brief_id>/`, updates `.scratch/<brief_id>/spec.md`, tears down
+    /// brief-owned worktrees, and clears `stage4-offered`.
     pub async fn finalize_acceptance(
         &self,
         command: FinalizeAcceptanceCommand,
@@ -989,6 +995,7 @@ impl ImplementFlowRunner {
             )));
         }
         let git = self.git();
+        let repo_root = self.worktrees.repo_root();
         let actual = git
             .run(&[
                 "rev-parse",
@@ -1004,13 +1011,68 @@ impl ImplementFlowRunner {
             });
         }
 
-        match command.mode {
+        let outcome = match command.mode {
             FinalizeAcceptanceMode::LocalMerge => {
                 let target_ref = format!("refs/heads/{}", command.target_branch);
                 let target_head = git.run(&["rev-parse", "--verify", &target_ref]).await?;
                 if is_ancestor(
                     &git,
-                    self.worktrees.repo_root(),
+                    repo_root,
+                    &command.integration_commit_sha,
+                    &target_head,
+                )
+                .await?
+                {
+                    return Err(ImplementFlowError::NotFastForward {
+                        target_branch: command.target_branch,
+                        target_head,
+                        integration_commit_sha: command.integration_commit_sha,
+                    });
+                }
+                let checked_out_branch = current_checked_out_branch(&git, repo_root).await?;
+
+                if checked_out_branch.as_deref() == Some(command.target_branch.as_str()) {
+                    // `repo_root` itself is checked out on `target_branch`: never run raw
+                    // `update-ref` behind a live working tree; refuse dirty trees cleanly and
+                    // perform `git merge` inside `repo_root` so HEAD, index, and files stay aligned.
+                    let status = inspect_git_status_in(&git, repo_root).await?;
+                    if !status.domain_docs.is_empty() || !status.unrelated.is_empty() {
+                        let dirty: Vec<String> = status
+                            .domain_docs
+                            .iter()
+                            .chain(status.unrelated.iter())
+                            .map(|p| format!("{REPO_ROOT_PLACEHOLDER}/{p}"))
+                            .collect();
+                        let reason = self.scrubbed_text(&format!(
+                            "repository root has `{}` checked out with uncommitted changes in: {}",
+                            command.target_branch,
+                            dirty.join(", ")
+                        ));
+                        let _ = self.emit(WorkerEvent::AcceptanceFinalizeFailed(
+                            AcceptanceFinalizeFailedEvent {
+                                brief_id: command.brief_id.clone(),
+                                target_branch: command.target_branch.clone(),
+                                head_commit_sha: command.integration_commit_sha.clone(),
+                                reason: reason.clone(),
+                            },
+                        ));
+                        return Err(ImplementFlowError::DirtyTargetCheckout {
+                            target_branch: command.target_branch,
+                            reason,
+                        });
+                    }
+                    let merged_sha = self
+                        .run_git_merge_in(&git, repo_root, &command, &target_head)
+                        .await?;
+                    FinalizeOutcome {
+                        mode: command.mode,
+                        commit_sha: merged_sha,
+                        target_branch: Some(command.target_branch.clone()),
+                        tag: None,
+                    }
+                } else if is_ancestor(
+                    &git,
+                    repo_root,
                     &target_head,
                     &command.integration_commit_sha,
                 )
@@ -1023,150 +1085,57 @@ impl ImplementFlowRunner {
                         &target_head,
                     ])
                     .await?;
-                    return Ok(FinalizeOutcome {
+                    FinalizeOutcome {
                         mode: command.mode,
-                        commit_sha: command.integration_commit_sha,
-                        target_branch: Some(command.target_branch),
+                        commit_sha: command.integration_commit_sha.clone(),
+                        target_branch: Some(command.target_branch.clone()),
                         tag: None,
-                    });
-                }
-
-                if is_ancestor(
-                    &git,
-                    self.worktrees.repo_root(),
-                    &command.integration_commit_sha,
-                    &target_head,
-                )
-                .await?
-                {
-                    return Err(ImplementFlowError::NotFastForward {
-                        target_branch: command.target_branch,
-                        target_head,
-                        integration_commit_sha: command.integration_commit_sha,
-                    });
-                }
-
-                let merge_dir = self.worktrees.ticket_worktree_path(
-                    &command.project_id,
-                    &command.brief_id,
-                    FINALIZE_CHECKOUT_SUFFIX,
-                )?;
-                if let Some(parent) = merge_dir.parent() {
-                    fs::create_dir_all(parent)
-                        .map_err(|source| ImplementFlowError::io(parent, source))?;
-                }
-                if merge_dir.exists() {
-                    Self::remove_checkout(&git, &merge_dir).await;
-                }
-                let merge_dir_str = utf8_path(&merge_dir)?;
-                git.run(&["worktree", "add", "--detach", merge_dir_str, &target_head])
-                    .await?;
-
-                let merge_message = format!(
-                    "merge {} into {}",
-                    command.integration_branch, command.target_branch
-                );
-                let merge_output = git
-                    .execute(
-                        &merge_dir,
-                        &[
-                            "merge",
-                            "--no-edit",
-                            "-m",
-                            &merge_message,
-                            &command.integration_commit_sha,
-                        ],
-                    )
-                    .await;
-
-                let merge_output = match merge_output {
-                    Ok(output) => output,
-                    Err(error) => {
-                        Self::remove_checkout(&git, &merge_dir).await;
-                        return Err(error);
                     }
-                };
+                } else {
+                    let merge_dir = self.worktrees.ticket_worktree_path(
+                        &command.project_id,
+                        &command.brief_id,
+                        FINALIZE_CHECKOUT_SUFFIX,
+                    )?;
+                    if let Some(parent) = merge_dir.parent() {
+                        fs::create_dir_all(parent)
+                            .map_err(|source| ImplementFlowError::io(parent, source))?;
+                    }
+                    if merge_dir.exists() {
+                        Self::remove_checkout(&git, &merge_dir).await;
+                    }
+                    let merge_dir_str = utf8_path(&merge_dir)?;
+                    git.run(&["worktree", "add", "--detach", merge_dir_str, &target_head])
+                        .await?;
 
-                if !merge_output.status.success() {
-                    let stderr = String::from_utf8_lossy(&merge_output.stderr)
-                        .trim()
-                        .to_string();
-                    let stdout = String::from_utf8_lossy(&merge_output.stdout)
-                        .trim()
-                        .to_string();
-                    let files: Vec<String> = git
-                        .run_in(&merge_dir, &["diff", "--name-only", "--diff-filter=U"])
+                    let merged_sha = match self
+                        .run_git_merge_in(&git, &merge_dir, &command, &target_head)
                         .await
-                        .unwrap_or_default()
-                        .lines()
-                        .map(|line| line.trim().to_string())
-                        .filter(|line| !line.is_empty())
-                        .collect();
-                    let _ = git.execute(&merge_dir, &["merge", "--abort"]).await;
-                    Self::remove_checkout(&git, &merge_dir).await;
-
-                    let conflict_detail = if !stderr.is_empty() { stderr } else { stdout };
-                    let raw_reason = if files.is_empty() {
-                        format!(
-                            "merge into `{}` failed: {}",
-                            command.target_branch, conflict_detail
-                        )
-                    } else {
-                        let rendered_files: Vec<String> = files
-                            .iter()
-                            .map(|file| format!("{REPO_ROOT_PLACEHOLDER}/{file}"))
-                            .collect();
-                        format!(
-                            "merge conflict against `{}` in {}: {}",
-                            command.target_branch,
-                            rendered_files.join(", "),
-                            conflict_detail
-                        )
+                    {
+                        Ok(sha) => {
+                            Self::remove_checkout(&git, &merge_dir).await;
+                            sha
+                        }
+                        Err(err) => {
+                            Self::remove_checkout(&git, &merge_dir).await;
+                            return Err(err);
+                        }
                     };
-                    let reason = self.scrubbed_text(&raw_reason);
-                    let _ = self.emit(WorkerEvent::AcceptanceFinalizeFailed(
-                        AcceptanceFinalizeFailedEvent {
-                            brief_id: command.brief_id.clone(),
-                            target_branch: command.target_branch.clone(),
-                            head_commit_sha: command.integration_commit_sha.clone(),
-                            reason: reason.clone(),
-                        },
-                    ));
-                    return Err(ImplementFlowError::MergeConflict {
-                        target_branch: command.target_branch,
-                        target_head,
-                        integration_commit_sha: command.integration_commit_sha,
-                        files,
-                        reason,
-                    });
-                }
-
-                let merged_sha = match git.run_in(&merge_dir, &["rev-parse", "HEAD"]).await {
-                    Ok(sha) => sha,
-                    Err(error) => {
-                        Self::remove_checkout(&git, &merge_dir).await;
-                        return Err(error);
+                    git.run(&["update-ref", &target_ref, &merged_sha, &target_head])
+                        .await?;
+                    FinalizeOutcome {
+                        mode: command.mode,
+                        commit_sha: merged_sha,
+                        target_branch: Some(command.target_branch.clone()),
+                        tag: None,
                     }
-                };
-                Self::remove_checkout(&git, &merge_dir).await;
-
-                git.run(&["update-ref", &target_ref, &merged_sha, &target_head])
-                    .await?;
-                Ok(FinalizeOutcome {
-                    mode: command.mode,
-                    commit_sha: merged_sha,
-                    target_branch: Some(command.target_branch),
-                    tag: None,
-                })
+                }
             }
             FinalizeAcceptanceMode::TagArchive => {
                 let tag = acceptance_tag(&command.brief_id);
                 let tag_ref = format!("refs/tags/{tag}");
                 let exists = git
-                    .execute(
-                        self.worktrees.repo_root(),
-                        &["rev-parse", "--verify", "--quiet", &tag_ref],
-                    )
+                    .execute(repo_root, &["rev-parse", "--verify", "--quiet", &tag_ref])
                     .await?
                     .status
                     .success();
@@ -1175,14 +1144,207 @@ impl ImplementFlowRunner {
                 }
                 git.run(&["tag", &tag, &command.integration_commit_sha])
                     .await?;
-                Ok(FinalizeOutcome {
+                FinalizeOutcome {
                     mode: command.mode,
-                    commit_sha: command.integration_commit_sha,
+                    commit_sha: command.integration_commit_sha.clone(),
                     target_branch: None,
                     tag: Some(tag),
-                })
+                }
+            }
+        };
+
+        let merged = matches!(command.mode, FinalizeAcceptanceMode::LocalMerge);
+        self.brief_teardown(
+            &command.project_id,
+            &command.brief_id,
+            if merged { "Merged" } else { "Archived" },
+            merged,
+        )
+        .await;
+
+        Ok(outcome)
+    }
+
+    async fn run_git_merge_in(
+        &self,
+        git: &Git,
+        dir: &Path,
+        command: &FinalizeAcceptanceCommand,
+        target_head: &str,
+    ) -> Result<String, ImplementFlowError> {
+        let merge_message = format!(
+            "merge {} into {}",
+            command.integration_branch, command.target_branch
+        );
+        let merge_output = git
+            .execute(
+                dir,
+                &[
+                    "merge",
+                    "--no-edit",
+                    "-m",
+                    &merge_message,
+                    &command.integration_commit_sha,
+                ],
+            )
+            .await?;
+
+        if !merge_output.status.success() {
+            let stderr = String::from_utf8_lossy(&merge_output.stderr)
+                .trim()
+                .to_string();
+            let stdout = String::from_utf8_lossy(&merge_output.stdout)
+                .trim()
+                .to_string();
+            let files: Vec<String> = git
+                .run_in(dir, &["diff", "--name-only", "--diff-filter=U"])
+                .await
+                .unwrap_or_default()
+                .lines()
+                .map(|line| line.trim().to_string())
+                .filter(|line| !line.is_empty())
+                .collect();
+            let _ = git.execute(dir, &["merge", "--abort"]).await;
+
+            let conflict_detail = if !stderr.is_empty() { stderr } else { stdout };
+            let raw_reason = if files.is_empty() {
+                format!(
+                    "merge into `{}` failed: {}",
+                    command.target_branch, conflict_detail
+                )
+            } else {
+                let rendered_files: Vec<String> = files
+                    .iter()
+                    .map(|file| format!("{REPO_ROOT_PLACEHOLDER}/{file}"))
+                    .collect();
+                format!(
+                    "merge conflict against `{}` in {}: {}",
+                    command.target_branch,
+                    rendered_files.join(", "),
+                    conflict_detail
+                )
+            };
+            let reason = self.scrubbed_text(&raw_reason);
+            let _ = self.emit(WorkerEvent::AcceptanceFinalizeFailed(
+                AcceptanceFinalizeFailedEvent {
+                    brief_id: command.brief_id.clone(),
+                    target_branch: command.target_branch.clone(),
+                    head_commit_sha: command.integration_commit_sha.clone(),
+                    reason: reason.clone(),
+                },
+            ));
+            return Err(ImplementFlowError::MergeConflict {
+                target_branch: command.target_branch.clone(),
+                target_head: target_head.to_string(),
+                integration_commit_sha: command.integration_commit_sha.clone(),
+                files,
+                reason,
+            });
+        }
+
+        git.run_in(dir, &["rev-parse", "HEAD"]).await
+    }
+
+    async fn brief_teardown(
+        &self,
+        project_id: &str,
+        brief_id: &str,
+        spec_status: &str,
+        delete_branch: bool,
+    ) {
+        let repo_root = self.worktrees.repo_root();
+        let extra_paths = self.archive_and_collect_subagent_worktrees(project_id, brief_id);
+        if let Err(err) =
+            spec_materializer::mark_scratch_spec_status(repo_root, brief_id, spec_status)
+        {
+            eprintln!(
+                "panel-worker: could not mark .scratch/{brief_id}/spec.md as {spec_status}: {err}"
+            );
+        }
+        if let Err(err) = self
+            .worktrees
+            .cleanup_brief_worktrees(project_id, brief_id, &extra_paths, true, delete_branch)
+            .await
+        {
+            eprintln!(
+                "panel-worker: worktree teardown for {brief_id} ({spec_status}) failed: {err}"
+            );
+        }
+        if let Err(err) = self.clear_stage4_offer(project_id, brief_id) {
+            eprintln!("panel-worker: could not clear stage4-offered for {brief_id}: {err}");
+        }
+    }
+
+    /// Cleans up a requirement on explicit cancellation (`CancelBrief`): archives any
+    /// `.pi/matt-implement/<brief_id>/` trace back to `repo_root`, collects recorded child
+    /// `pi-worktree-*` paths, removes `<brief_id>-*` worktrees and `panel/<brief_id>/integration`,
+    /// clears `stage4-offered`, and marks `repo_root/.scratch/<brief_id>/spec.md` as `Cancelled`.
+    pub async fn cancel_brief(&self, project_id: &str, brief_id: &str) {
+        self.brief_teardown(project_id, brief_id, "Cancelled", true)
+            .await;
+    }
+
+    /// Removes transient subagent child `pi-worktree-*` checkouts on `AbortSession` while
+    /// preserving `<brief_id>-integration` for Cold Resume (`ADR-0016`).
+    pub async fn cleanup_aborted_session_worktrees(&self, project_id: &str, brief_id: &str) {
+        let extra_paths = self.collect_flow_subagent_worktrees(project_id, brief_id);
+        if let Err(err) = self
+            .worktrees
+            .cleanup_brief_worktrees(project_id, brief_id, &extra_paths, false, false)
+            .await
+        {
+            eprintln!(
+                "panel-worker: AbortSession child worktree cleanup for {brief_id} failed: {err}"
+            );
+        }
+    }
+
+    fn collect_flow_subagent_worktrees(&self, project_id: &str, brief_id: &str) -> Vec<PathBuf> {
+        let mut paths = Vec::new();
+        if let Ok(wt) = self
+            .worktrees
+            .integration_worktree_path(project_id, brief_id)
+        {
+            paths.extend(collect_recorded_worktree_paths(
+                &wt.join(".pi").join("matt-implement").join(brief_id),
+            ));
+        }
+        paths.extend(collect_recorded_worktree_paths(
+            &self
+                .worktrees
+                .repo_root()
+                .join(".pi")
+                .join("matt-implement")
+                .join(brief_id),
+        ));
+        paths
+    }
+
+    fn archive_and_collect_subagent_worktrees(
+        &self,
+        project_id: &str,
+        brief_id: &str,
+    ) -> Vec<PathBuf> {
+        if let Ok(wt) = self
+            .worktrees
+            .integration_worktree_path(project_id, brief_id)
+        {
+            let src = wt.join(".pi").join("matt-implement").join(brief_id);
+            if src.is_dir() {
+                let dst = self
+                    .worktrees
+                    .repo_root()
+                    .join(".pi")
+                    .join("matt-implement")
+                    .join(brief_id);
+                if let Err(err) = crate::worktree_mgr::copy_dir_skip_symlinks(&src, &dst) {
+                    eprintln!(
+                        "panel-worker: could not archive .pi/matt-implement/{brief_id}: {err}"
+                    );
+                }
             }
         }
+        self.collect_flow_subagent_worktrees(project_id, brief_id)
     }
 
     async fn run_global_acceptance(
@@ -1749,16 +1911,90 @@ fn is_ignored_panel_scratch(path: &str) -> bool {
     path == ".scratch" || path.starts_with(".scratch/") || path == ".pi" || path.starts_with(".pi/")
 }
 
-async fn inspect_git_status(git: &Git) -> Result<GitStatusPartition, ImplementFlowError> {
+async fn inspect_git_status_in(
+    git: &Git,
+    dir: &Path,
+) -> Result<GitStatusPartition, ImplementFlowError> {
     // Do NOT `.trim()` stdout: `git status --porcelain` uses a leading space in column 0
     // (e.g. ` M GLOSSARY.md`), and trimming stdout would shift every column on the first line.
     let args = ["status", "--porcelain", "--untracked-files=all"];
-    let output = git.execute(git.repo_root.as_path(), &args).await?;
+    let output = git.execute(dir, &args).await?;
     if !output.status.success() {
-        return Err(git.error(git.repo_root.as_path(), &args, &output));
+        return Err(git.error(dir, &args, &output));
     }
     let text = String::from_utf8_lossy(&output.stdout);
     Ok(partition_porcelain_output(&text))
+}
+
+async fn current_checked_out_branch(
+    git: &Git,
+    repo_root: &Path,
+) -> Result<Option<String>, ImplementFlowError> {
+    let output = git
+        .execute(repo_root, &["symbolic-ref", "-q", "--short", "HEAD"])
+        .await?;
+    if output.status.success() {
+        let name = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        Ok((!name.is_empty()).then_some(name))
+    } else {
+        Ok(None)
+    }
+}
+
+struct SessionIpcGuard {
+    ipc: Arc<RunningLocalIpc>,
+    session_id: String,
+}
+
+impl Drop for SessionIpcGuard {
+    fn drop(&mut self) {
+        self.ipc.unregister_session_brief(&self.session_id);
+        self.ipc.unregister_session_sanitizer(&self.session_id);
+    }
+}
+
+fn sync_scratch_to_worktree(
+    repo_root: &Path,
+    integration_worktree: &Path,
+    brief_id: &str,
+) -> Result<(), ImplementFlowError> {
+    let src = repo_root.join(".scratch").join(brief_id);
+    if !src.is_dir() {
+        return Ok(());
+    }
+    let dst = integration_worktree.join(".scratch").join(brief_id);
+    crate::worktree_mgr::copy_dir_skip_symlinks(&src, &dst)?;
+    Ok(())
+}
+
+fn collect_recorded_worktree_paths(flow_dir: &Path) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    for file_name in ["events.jsonl", "ledger.md"] {
+        let Ok(content) = fs::read_to_string(flow_dir.join(file_name)) else {
+            continue;
+        };
+        for line in content.lines() {
+            if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(line) {
+                for key in ["worktree", "worktree_path", "cwd", "path"] {
+                    if let Some(raw) = map.get(key).and_then(Value::as_str) {
+                        if raw.contains("pi-worktree-") {
+                            paths.push(PathBuf::from(raw));
+                        }
+                    }
+                }
+            }
+            for token in
+                line.split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | '`' | ';'))
+            {
+                if token.contains("pi-worktree-")
+                    && (token.starts_with('/') || token.starts_with("~/"))
+                {
+                    paths.push(PathBuf::from(token));
+                }
+            }
+        }
+    }
+    paths
 }
 
 fn partition_porcelain_output(output: &str) -> GitStatusPartition {
@@ -2156,19 +2392,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn preflight_commits_domain_docs_and_syncs_issues_when_tree_is_clean() {
+    async fn preflight_commits_domain_docs_and_syncs_issues_in_isolated_integration_worktree() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let repo = tmp.path().join("repo");
         init_repo(&repo);
 
-        // Stage 2 wrote GLOSSARY.md and docs/adr/0016-test.md locally.
+        // Developer has uncommitted work on another checked-out branch in `repo`.
+        git_out(&repo, &["checkout", "-b", "feature/wip"]);
+        std::fs::write(repo.join("wip.txt"), "uncommitted developer work\n").expect("wip");
+
+        // Pre-seed `.scratch/brief-1/spec.md` as Stage 2 did.
+        std::fs::create_dir_all(repo.join(".scratch/brief-1")).expect("scratch");
         std::fs::write(
-            repo.join("GLOSSARY.md"),
-            "# Glossary\n- **Widget**: a thing\n",
+            repo.join(".scratch/brief-1/spec.md"),
+            "# Brief\n\n> **Status:** In Progress\n",
         )
-        .expect("glossary");
-        std::fs::create_dir_all(repo.join("docs/adr")).expect("adr dir");
-        std::fs::write(repo.join("docs/adr/0016-test.md"), "# ADR 0016\n").expect("adr");
+        .expect("spec.md");
 
         let sink = Arc::new(RecordingSink::default());
         let driver = Arc::new(ScriptedDriver::new(vec![]));
@@ -2181,6 +2420,22 @@ mod tests {
             target_branch: "main".to_string(),
             execution_plan: sample_dag("brief-1"),
             resolution: None,
+            domain_doc_draft: Some(panel_protocol::DomainDocDraft {
+                glossary_updates: vec![panel_protocol::GlossaryEntryDraft {
+                    term: "Widget".to_string(),
+                    section: Some("Core".to_string()),
+                    definition: "A thing".to_string(),
+                }],
+                adr_drafts: vec![panel_protocol::AdrDraft {
+                    filename: "0016-test.md".to_string(),
+                    title: "ADR 0016".to_string(),
+                    status: "Accepted".to_string(),
+                    context: "Context".to_string(),
+                    decision: "Decision".to_string(),
+                    consequences: vec!["Clean".to_string()],
+                }],
+            }),
+            base_commit_sha: None,
         };
 
         let outcome = runner.prepare_branch(&cmd).await.expect("prepare_branch");
@@ -2192,99 +2447,35 @@ mod tests {
             }
         );
 
+        // Developer's repo_root stays on feature/wip with uncommitted wip.txt intact & clean of domain docs.
         assert_eq!(
             git_out(&repo, &["rev-parse", "--abbrev-ref", "HEAD"]),
+            "feature/wip"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.join("wip.txt")).unwrap(),
+            "uncommitted developer work\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.join("GLOSSARY.md")).unwrap(),
+            "# Glossary\n"
+        );
+        assert!(!repo.join("docs/adr/0016-test.md").exists());
+
+        // Integration worktree holds panel/brief-1/integration with mirrored .scratch & committed domain docs!
+        let wt = tmp.path().join("worktrees/proj-1/brief-1-integration");
+        assert!(wt.is_dir());
+        assert_eq!(
+            git_out(&wt, &["rev-parse", "--abbrev-ref", "HEAD"]),
             "panel/brief-1/integration"
         );
-        assert!(
-            git_out(&repo, &["status", "--porcelain"]).is_empty(),
-            "working tree must be clean for pi-matt-implement-flow worktrees"
-        );
-        assert!(repo
+        assert!(git_out(&wt, &["status", "--porcelain"]).is_empty());
+        assert!(wt.join(".scratch/brief-1/spec.md").is_file());
+        assert!(wt
             .join(".scratch/brief-1/issues/01-add-widget.md")
             .is_file());
-    }
-
-    #[tokio::test]
-    async fn preflight_dirty_tree_pauses_and_resolves_all_three_card_options() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let repo = tmp.path().join("repo");
-        init_repo(&repo);
-
-        // Dirty unrelated file + modified domain doc.
-        std::fs::write(repo.join("scratch_wip.txt"), "uncommitted developer work\n")
-            .expect("dirty file");
-        std::fs::write(repo.join("GLOSSARY.md"), "# Glossary\n- **New**: term\n")
-            .expect("glossary");
-
-        let sink = Arc::new(RecordingSink::default());
-        let driver = Arc::new(ScriptedDriver::new(vec![]));
-        let runner = make_runner(tmp.path(), &repo, driver, Arc::clone(&sink));
-
-        let base_cmd = PrepareImplementFlowBranchCommand {
-            project_id: "proj-1".to_string(),
-            brief_id: "brief-dirty".to_string(),
-            integration_branch: "panel/brief-dirty/integration".to_string(),
-            target_branch: "main".to_string(),
-            execution_plan: sample_dag("brief-dirty"),
-            resolution: None,
-        };
-
-        // 1. No resolution -> emits PreFlightDirtyTree and pauses.
-        let out1 = runner.prepare_branch(&base_cmd).await.expect("pause");
-        assert!(matches!(out1, PreFlightOutcome::DirtyTreePaused(_)));
-        assert!(matches!(
-            sink.events().last(),
-            Some(WorkerEvent::PreFlightDirtyTree(ev))
-                if ev.dirty_paths == vec!["<REPO_ROOT>/scratch_wip.txt"]
-        ));
-
-        let make_res = |opt: &str| AttentionResolution {
-            card_id: "card-pf".to_string(),
-            answer_to: None,
-            tier2_approval: None,
-            resolution_kind: AttentionResolutionKind::Resolved,
-            chosen_option_id: Some(opt.to_string()),
-            open_question_answers: vec![],
-            note: String::new(),
-            resolved_by: "commander".to_string(),
-            resolved_at_ms: 1_732_000_000_000,
-        };
-
-        // 2. Retry after manual cleanup while still dirty -> re-emits PreFlightDirtyTree.
-        let mut retry_cmd = base_cmd.clone();
-        retry_cmd.resolution = Some(make_res(CARD_OPTION_PREFLIGHT_RETRY_AFTER_MANUAL_CLEANUP));
-        let out2 = runner
-            .prepare_branch(&retry_cmd)
-            .await
-            .expect("still dirty");
-        assert!(matches!(out2, PreFlightOutcome::DirtyTreePaused(_)));
-
-        // 3. Stash unrelated and commit docs -> stashes scratch_wip.txt, commits GLOSSARY.md!
-        let mut stash_cmd = base_cmd.clone();
-        stash_cmd.resolution = Some(make_res(
-            CARD_OPTION_PREFLIGHT_STASH_UNRELATED_AND_COMMIT_DOCS,
-        ));
-        let out3 = runner
-            .prepare_branch(&stash_cmd)
-            .await
-            .expect("stash & commit");
-        assert_eq!(
-            out3,
-            PreFlightOutcome::ReadyToRun {
-                integration_branch: "panel/brief-dirty/integration".to_string(),
-                committed_docs: true,
-            }
-        );
-        assert!(git_out(&repo, &["status", "--porcelain"]).is_empty());
-        assert!(
-            !repo.join("scratch_wip.txt").exists(),
-            "unrelated file was stashed"
-        );
-        assert!(
-            git_out(&repo, &["stash", "list"]).contains("panel-preflight"),
-            "stash entry recorded"
-        );
+        assert!(wt.join("GLOSSARY.md").is_file());
+        assert!(wt.join("docs/adr/0016-test.md").is_file());
     }
 
     #[tokio::test]
@@ -2292,7 +2483,12 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         let repo = tmp.path().join("repo");
         init_repo(&repo);
-        git_out(&repo, &["checkout", "-b", "panel/brief-flow/integration"]);
+        std::fs::create_dir_all(repo.join(".scratch/brief-flow")).expect("scratch");
+        std::fs::write(
+            repo.join(".scratch/brief-flow/spec.md"),
+            "# Flow\n\n> **Status:** In Progress\n",
+        )
+        .expect("spec");
 
         // Action 1: orchestrator writes running ledger + events.jsonl + notes.md blocker, then exits/pauses.
         let action_pause: ScriptAction = Box::new(|cwd, _session_id| {
@@ -2402,6 +2598,10 @@ mod tests {
             cfgs[0].profile,
             AgentSessionProfile::ImplementFlowOrchestrator
         );
+        assert_eq!(
+            cfgs[0].cwd,
+            tmp.path().join("worktrees/proj-1/brief-flow-integration")
+        );
 
         // Verify ImplementFlowLedgerUpdated was emitted and sanitized.
         assert!(sink.events().iter().any(|ev| matches!(
@@ -2411,7 +2611,7 @@ mod tests {
                     && u.snapshot.active_summary.contains("<REPO_ROOT>")
         )));
 
-        // 2. Cold Resume completes -> emits ImplementFlowCompleted + AcceptanceBundleReady & sets stage4-offered.
+        // 2. Cold Resume completes -> emits ImplementFlowCompleted + AcceptanceBundleReady & sets stage4-offered under state/.
         let resolution = AttentionResolution {
             card_id: "card-ask".to_string(),
             answer_to: None,
@@ -2445,13 +2645,18 @@ mod tests {
         };
         assert!(bundle1.global_verify_report.passed);
         assert!(runner.stage4_offered("proj-1", "brief-flow"));
+        assert!(
+            runner
+                .stage4_offer_path("proj-1", "brief-flow")
+                .starts_with(tmp.path().join("state")),
+            "stage4-offered must live under state/, not worktrees_dir"
+        );
         assert!(bundle1
             .contract_diffs
             .iter()
             .any(|c| c.item_path.contains("widget") && c.change == ContractChange::Added));
 
-        // 3. Stage 4 Reject & Rework clears stage4-offered, checks out integration branch, and re-bundles.
-        git_out(&repo, &["checkout", "main"]);
+        // 3. Stage 4 Reject & Rework clears stage4-offered, runs inside integration worktree, and re-bundles.
         let out3 = runner
             .run_session(
                 "proj-1",
@@ -2480,10 +2685,11 @@ mod tests {
         assert_ne!(head1, head2);
         assert_eq!(
             git_out(&repo, &["rev-parse", "--abbrev-ref", "HEAD"]),
-            "panel/brief-flow/integration"
+            "main"
         );
 
-        // 4. FinalizeAcceptance LocalMerge lands on main.
+        // 4. FinalizeAcceptance LocalMerge lands cleanly on checked-out `main`, archives flow dir,
+        // marks spec.md Merged, removes integration worktree & branch, and clears stage4-offered.
         let finalized = runner
             .finalize_acceptance(FinalizeAcceptanceCommand {
                 project_id: "proj-1".to_string(),
@@ -2497,8 +2703,286 @@ mod tests {
             .expect("finalize LocalMerge");
         assert_eq!(finalized.commit_sha, head2);
         assert_eq!(git_out(&repo, &["rev-parse", "refs/heads/main"]), head2);
+        assert!(git_out(&repo, &["status", "--porcelain"]).is_empty());
+        assert!(
+            std::fs::read_to_string(repo.join("src/lib.rs"))
+                .unwrap()
+                .contains("99"),
+            "checked-out repo working tree must advance cleanly on LocalMerge"
+        );
+        assert!(repo
+            .join(".pi/matt-implement/brief-flow/ledger.md")
+            .is_file());
+        assert!(
+            std::fs::read_to_string(repo.join(".scratch/brief-flow/spec.md"))
+                .unwrap()
+                .contains("> **Status:** Merged")
+        );
+        assert!(!tmp
+            .path()
+            .join("worktrees/proj-1/brief-flow-integration")
+            .exists());
+        assert!(!runner.stage4_offered("proj-1", "brief-flow"));
 
         // Silence unused helper warning in test.
         let _ = driver.prompts();
+    }
+
+    #[tokio::test]
+    async fn local_merge_refuses_dirty_target_checkout_without_touching_refs_or_files() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo = tmp.path().join("repo");
+        init_repo(&repo);
+        let main_before = git_out(&repo, &["rev-parse", "refs/heads/main"]);
+
+        let sink = Arc::new(RecordingSink::default());
+        let runner = make_runner(
+            tmp.path(),
+            &repo,
+            Arc::new(ScriptedDriver::new(vec![])),
+            Arc::clone(&sink),
+        );
+        let wt = runner
+            .worktrees
+            .ensure_integration_worktree("proj-1", "brief-dirty-merge", "main", None)
+            .await
+            .expect("integration wt");
+        std::fs::write(wt.join("src/lib.rs"), "pub fn base() -> u32 { 2 }\n").expect("write");
+        git_out(&wt, &["add", "src/lib.rs"]);
+        git_out(&wt, &["commit", "-m", "feat: update base"]);
+        let int_sha = git_out(&wt, &["rev-parse", "HEAD"]);
+
+        // Make checked-out `main` dirty in `repo`.
+        std::fs::write(repo.join("uncommitted.txt"), "hands off\n").expect("dirty");
+
+        let err = runner
+            .finalize_acceptance(FinalizeAcceptanceCommand {
+                project_id: "proj-1".to_string(),
+                brief_id: "brief-dirty-merge".to_string(),
+                integration_branch: "panel/brief-dirty-merge/integration".to_string(),
+                integration_commit_sha: int_sha,
+                target_branch: "main".to_string(),
+                mode: FinalizeAcceptanceMode::LocalMerge,
+            })
+            .await
+            .expect_err("dirty checked-out main must fail finalize cleanly");
+        assert!(matches!(
+            err,
+            ImplementFlowError::DirtyTargetCheckout { .. }
+        ));
+        assert_eq!(
+            git_out(&repo, &["rev-parse", "refs/heads/main"]),
+            main_before
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.join("uncommitted.txt")).unwrap(),
+            "hands off\n"
+        );
+        assert!(sink
+            .events()
+            .iter()
+            .any(|ev| matches!(ev, WorkerEvent::AcceptanceFinalizeFailed(_))));
+
+        runner.cancel_brief("proj-1", "brief-dirty-merge").await;
+    }
+
+    #[tokio::test]
+    async fn open_ipc_human_ask_suppresses_duplicate_turn_end_pause_card() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo = tmp.path().join("repo");
+        init_repo(&repo);
+        let sink = Arc::new(RecordingSink::default());
+
+        let ipc_cfg = crate::local_ipc::LocalIpcConfig::new(
+            tmp.path().join("ipc.token"),
+            repo.clone(),
+            tmp.path().to_path_buf(),
+        );
+        let ipc = Arc::new(
+            crate::local_ipc::LocalIpcServer::start(
+                ipc_cfg,
+                Arc::clone(&sink) as Arc<dyn OutboundEventSink>,
+            )
+            .await
+            .expect("start ipc"),
+        );
+
+        let action_exit_while_open: ScriptAction = Box::new(|cwd, _session_id| {
+            let flow_dir = cwd.join(".pi/matt-implement/brief-ask");
+            std::fs::create_dir_all(&flow_dir).expect("flow dir");
+            std::fs::write(
+                flow_dir.join("ledger.md"),
+                "---\nstate: running\nfinal: pending\n---\n",
+            )
+            .expect("ledger");
+        });
+        let driver = Arc::new(ScriptedDriver::new(vec![action_exit_while_open]));
+        let worktrees = WorktreeManager::with_worktrees_dir(&repo, tmp.path().join("worktrees"));
+        let sanitizer = Sanitizer::new(
+            SanitizerConfig::new(&repo, tmp.path())
+                .with_worktrees_dir(tmp.path().join("worktrees")),
+        );
+        let runner = ImplementFlowRunner::new(
+            worktrees,
+            driver,
+            Arc::clone(&sink) as Arc<dyn OutboundEventSink>,
+            sanitizer,
+            AgentSpawnDefaults {
+                ipc_url: ipc.base_url(),
+                ipc_token: ipc.token().to_string(),
+                pi_binary_path: PathBuf::from("/bin/true"),
+            },
+        )
+        .with_state_dir(tmp.path().join("state"))
+        .with_local_ipc(Arc::clone(&ipc))
+        .with_ledger_poll_interval(Duration::from_millis(20));
+
+        assert!(
+            runner.agent_turn_timeout().is_none(),
+            "default runtime is unbounded"
+        );
+
+        // Park an L1 ask for the orchestrator session while `run_session` exits without ledger completion.
+        let ipc_url = ipc.base_url();
+        let ipc_tok = ipc.token().to_string();
+        let ask_req = panel_protocol::LocalIpcRequest::HumanAsk(panel_protocol::HumanAskRequest {
+            session_id: implement_flow_session_id("brief-ask"),
+            ticket_id: Some("01".to_string()),
+            question: "Pick API".to_string(),
+            options: vec!["A".to_string(), "B".to_string()],
+            recommended_option: "A".to_string(),
+            context: "Choice".to_string(),
+        });
+        let ask_task = tokio::spawn(async move {
+            let client = reqwest::Client::new();
+            let _ = client
+                .post(format!("{ipc_url}/ipc/v1/human/ask"))
+                .header(panel_protocol::IPC_TOKEN_HEADER, ipc_tok)
+                .json(&ask_req)
+                .send()
+                .await;
+        });
+
+        // Wait until ask waiter is parked in IPC.
+        for _ in 0..40 {
+            if ipc.has_open_human_ask(&implement_flow_session_id("brief-ask")) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(ipc.has_open_human_ask(&implement_flow_session_id("brief-ask")));
+
+        let out = runner
+            .run_session(
+                "proj-1",
+                "brief-ask",
+                ".scratch/brief-ask/spec.md",
+                "panel/brief-ask/integration",
+                "main",
+                &[],
+                ImplementFlowMode::Initial,
+            )
+            .await
+            .expect("paused");
+        assert!(matches!(
+            out,
+            ImplementFlowRunOutcome::PausedForHuman { .. }
+        ));
+
+        let human_ask_count = sink
+            .events()
+            .iter()
+            .filter(|ev| matches!(ev, WorkerEvent::HumanDecisionRequested(_)))
+            .count();
+        assert_eq!(
+            human_ask_count, 1,
+            "duplicate turn-end HumanDecisionRequested must be suppressed while L1 ask is open"
+        );
+
+        ipc.cancel_session_asks(&implement_flow_session_id("brief-ask"));
+        let _ = ask_task.await;
+        if let Ok(owned_ipc) = Arc::try_unwrap(ipc) {
+            owned_ipc.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn checked_out_local_merge_conflict_aborts_cleanly_and_emits_failure() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo = tmp.path().join("repo");
+        init_repo(&repo);
+        let main_before = git_out(&repo, &["rev-parse", "refs/heads/main"]);
+
+        let sink = Arc::new(RecordingSink::default());
+        let runner = make_runner(
+            tmp.path(),
+            &repo,
+            Arc::new(ScriptedDriver::new(vec![])),
+            Arc::clone(&sink),
+        );
+        let wt = runner
+            .worktrees
+            .ensure_integration_worktree("proj-1", "brief-conf", "main", None)
+            .await
+            .expect("wt");
+
+        // Advance `main` cleanly in `repo`.
+        std::fs::write(repo.join("src/lib.rs"), "pub fn base() -> u32 { 100 }\n").unwrap();
+        git_out(&repo, &["add", "src/lib.rs"]);
+        git_out(
+            &repo,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "main advance",
+            ],
+        );
+        let main_mid = git_out(&repo, &["rev-parse", "refs/heads/main"]);
+        assert_ne!(main_before, main_mid);
+
+        // Conflicting change on `panel/brief-conf/integration` inside `wt`.
+        std::fs::write(wt.join("src/lib.rs"), "pub fn base() -> u32 { 200 }\n").unwrap();
+        git_out(&wt, &["add", "src/lib.rs"]);
+        git_out(
+            &wt,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "int advance",
+            ],
+        );
+        let int_sha = git_out(&wt, &["rev-parse", "HEAD"]);
+
+        let err = runner
+            .finalize_acceptance(FinalizeAcceptanceCommand {
+                project_id: "proj-1".to_string(),
+                brief_id: "brief-conf".to_string(),
+                integration_branch: "panel/brief-conf/integration".to_string(),
+                integration_commit_sha: int_sha,
+                target_branch: "main".to_string(),
+                mode: FinalizeAcceptanceMode::LocalMerge,
+            })
+            .await
+            .expect_err("merge conflict must fail closed");
+        assert!(matches!(err, ImplementFlowError::MergeConflict { .. }));
+        assert_eq!(git_out(&repo, &["rev-parse", "refs/heads/main"]), main_mid);
+        assert!(
+            git_out(&repo, &["status", "--porcelain"]).is_empty(),
+            "merge --abort must leave checked-out repo clean"
+        );
+        assert!(sink
+            .events()
+            .iter()
+            .any(|ev| matches!(ev, WorkerEvent::AcceptanceFinalizeFailed(_))));
+
+        runner.cancel_brief("proj-1", "brief-conf").await;
     }
 }

@@ -3,7 +3,7 @@
   "description": "Sanitized answer returned by a read-only `SpecQuery` `pi` session.",
   "properties": {
     "answer": {
-      "description": "Sanitized markdown answer/summary from `pi`.",
+      "description": "Sanitized markdown answer/summary from `pi`; empty when `error` is `Some(...)`.",
       "type": "string"
     },
     "answered_at_ms": {
@@ -22,6 +22,14 @@
         "type": "string"
       },
       "type": "array"
+    },
+    "error": {
+      "default": null,
+      "description": "Structured error diagnostic when the read-only `SpecQuery` session failed.",
+      "type": [
+        "string",
+        "null"
+      ]
     },
     "query_id": {
       "description": "Stable query identifier.",

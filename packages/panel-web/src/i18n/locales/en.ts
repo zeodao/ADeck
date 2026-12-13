@@ -147,9 +147,14 @@ export const en = {
     delete: "Delete",
     deleteTitle: "Delete card",
     deletePrompt: "Remove \"{{title}}\" from the Attention Inbox? This cannot be undone.",
+    deleteGatePrompt:
+      "Dismiss \"{{title}}\" only, or cancel the owning requirement and clean up its worktrees?",
     deleteConfirm: "Delete",
+    deleteCancelBrief: "Cancel requirement & clean worktrees",
     deleting: "Deleting…",
     deletedOutcome: "Deleted \"{{title}}\" from the Attention Inbox.",
+    deletedAndBriefCancelledOutcome:
+      "Deleted \"{{title}}\", cancelled its requirement, and queued worktree cleanup.",
     decidingOption: "Deciding {{label}}…",
     unlocks_one: "Unlocks {{count}} downstream ticket",
     unlocks_other: "Unlocks {{count}} downstream tickets",
@@ -194,6 +199,8 @@ export const en = {
       title: "Stage 1 · Requirement brief",
       waitingBaseline: "Waiting for this project's baseline scan from the Worker…",
       baselineTitle: "RepoBaselineFacts",
+      refreshBaseline: "Refresh baseline",
+      refreshingBaseline: "Refreshing…",
       modulesHeading: "Modules",
       modulesHint: "Pick the modules this requirement may touch; they become the brief's scope.",
       moduleDependsOn: "(depends on {{deps}})",
@@ -217,6 +224,15 @@ export const en = {
       title: "Stage 2 · Proposal review",
       roundPrefix: "Round {{round}}",
       frozenNotice: "The spec is frozen; the ticket DAG is dispatching.",
+      cancelledBanner:
+        "This requirement was cancelled; open gate cards were closed and worktree cleanup has been queued.",
+      cancelBriefButton: "Cancel Requirement",
+      cancellingBrief: "Cancelling…",
+      cancelBriefTitle: "Cancel requirement",
+      cancelBriefPrompt:
+        "Cancel \"{{title}}\", close open gate cards, and tear down active worktrees?",
+      cancelBriefConfirm: "Confirm cancellation",
+      cancelBriefOutcome: "Cancelled \"{{title}}\" and queued worktree cleanup.",
       runningNotice:
         "Round {{round}} is running: {{substate}}. The proposals appear here the moment the Hub has a comparison report.",
       substate: {
@@ -386,6 +402,22 @@ export const en = {
   dag: {
     title: "Pipeline",
     stagePrefix: "stage",
+    cancelledBanner:
+      "This requirement was cancelled; open Stage 3/4 gate cards were closed and worktrees are being cleaned up.",
+    cancelBriefButton: "Cancel Requirement",
+    cancellingBrief: "Cancelling…",
+    cancelBriefTitle: "Cancel requirement",
+    cancelBriefPrompt:
+      "Cancel this requirement, abort active Stage 3 runs, and tear down worktrees?",
+    cancelBriefConfirm: "Confirm cancellation",
+    cancelBriefOutcome: "Cancelled requirement and queued worktree cleanup.",
+    stage3Recovery: {
+      title: "Stage 3 Recovery Required",
+      coldResume: "Cold Resume Stage 3",
+      resuming: "Resuming…",
+      cancelBrief: "Cancel Requirement",
+      resumedOutcome: "Dispatched Stage 3 cold resume.",
+    },
     mergeLockLabel: "IntegrationMergeLock",
     mergeLockFree: "free",
     mergeLockHeldBy: "held by {{ticketId}}",

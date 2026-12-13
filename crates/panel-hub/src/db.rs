@@ -127,7 +127,12 @@ pub const CORE_TABLES: [&str; 11] = [
 /// additive schema change is listed here as `(table, column, ddl)` and [`Db::init`] applies the ones
 /// the file is still missing. A fresh file already has the column from [`SCHEMA_SQL`] and the entry
 /// becomes a no-op, which is what makes the migration idempotent.
-const MIGRATIONS: [(&str, &str, &str); 9] = [
+const MIGRATIONS: [(&str, &str, &str); 11] = [
+    (
+        "projects",
+        "default_target_branch",
+        "ALTER TABLE projects ADD COLUMN default_target_branch TEXT NOT NULL DEFAULT 'main'",
+    ),
     (
         "briefs",
         "stage",
@@ -174,6 +179,11 @@ const MIGRATIONS: [(&str, &str, &str); 9] = [
         "briefs",
         "implement_flow_ledger_json",
         "ALTER TABLE briefs ADD COLUMN implement_flow_ledger_json TEXT",
+    ),
+    (
+        "spec_queries",
+        "error",
+        "ALTER TABLE spec_queries ADD COLUMN error TEXT",
     ),
 ];
 
@@ -250,12 +260,13 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_workers_active_name
     ON workers (name) WHERE revoked_at_ms IS NULL;
 
 CREATE TABLE IF NOT EXISTS projects (
-    project_id          TEXT PRIMARY KEY,
-    name                TEXT NOT NULL,
-    worker_id           TEXT REFERENCES workers(worker_id),
-    current_stage       TEXT NOT NULL,
-    baseline_facts_json TEXT,
-    baseline_commit_sha TEXT
+    project_id            TEXT PRIMARY KEY,
+    name                  TEXT NOT NULL,
+    worker_id             TEXT REFERENCES workers(worker_id),
+    current_stage         TEXT NOT NULL,
+    default_target_branch TEXT NOT NULL DEFAULT 'main',
+    baseline_facts_json   TEXT,
+    baseline_commit_sha   TEXT
 );
 
 CREATE TABLE IF NOT EXISTS briefs (
@@ -293,7 +304,8 @@ CREATE TABLE IF NOT EXISTS spec_queries (
     question         TEXT NOT NULL,
     answer           TEXT NOT NULL,
     cited_files_json TEXT NOT NULL,
-    answered_at_ms   INTEGER NOT NULL
+    answered_at_ms   INTEGER NOT NULL,
+    error            TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_spec_queries_brief
@@ -500,6 +512,8 @@ pub struct ProjectRow {
     pub worker_id: Option<String>,
     /// The macro stage the project currently sits in.
     pub current_stage: WorkflowStage,
+    /// The local branch Stage 3/4 targets when no override is supplied (`ProjectSync`).
+    pub default_target_branch: String,
     /// The last scanned [`RepoBaselineFacts`], when a Worker has uploaded them.
     pub baseline_facts: Option<RepoBaselineFacts>,
     /// The commit those facts were scanned at.
@@ -756,6 +770,10 @@ pub struct CarriedStage2Explore<'a> {
     pub repo_facts: &'a SanitizedRepoFacts,
     /// The Worker's own proposal of the round being refined.
     pub worker_proposal: &'a ProposalBody,
+    /// Optional grill ledger accumulated prior to refinement.
+    pub grill_ledger: Option<&'a Stage2GrillLedger>,
+    /// Optional domain doc draft produced during Stage 2.1 exploration.
+    pub domain_doc_draft: Option<&'a DomainDocDraft>,
 }
 
 /// One `round + 1` advance, applied as a single transaction by [`Db::advance_stage2_round`].
@@ -1269,6 +1287,32 @@ impl Db {
         Ok(pending.is_some())
     }
 
+    /// Retire `cmd_ids` from `worker_id`'s outbox as acknowledged at `now_ms`.
+    pub async fn ack_outbox_commands(
+        &self,
+        worker_id: &str,
+        cmd_ids: &[String],
+        now_ms: i64,
+    ) -> Result<()> {
+        if cmd_ids.is_empty() {
+            return Ok(());
+        }
+        let mut tx = self.pool.begin().await?;
+        for cmd_id in cmd_ids {
+            sqlx::query(
+                "UPDATE outbox_commands SET acked_at_ms = COALESCE(acked_at_ms, ?) \
+                 WHERE worker_id = ? AND cmd_id = ?",
+            )
+            .bind(now_ms)
+            .bind(worker_id)
+            .bind(cmd_id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// Hand a command back to the poll queue: it is still unacknowledged, but no longer in flight.
     ///
     /// Used by reconcile for a command whose session the Worker lost. Returns whether the row
@@ -1618,8 +1662,8 @@ impl Db {
         ensure_worker_live_tx(&mut tx, worker_id).await?;
         sqlx::query(
             "INSERT INTO projects \
-             (project_id, name, worker_id, current_stage, baseline_facts_json, baseline_commit_sha) \
-             VALUES (?, ?, ?, ?, NULL, NULL)",
+             (project_id, name, worker_id, current_stage, default_target_branch, baseline_facts_json, baseline_commit_sha) \
+             VALUES (?, ?, ?, ?, 'main', NULL, NULL)",
         )
         .bind(&project_id)
         .bind(name)
@@ -1664,30 +1708,40 @@ impl Db {
         worker_id: &str,
         project_id: &str,
         name: &str,
+        default_target_branch: &str,
     ) -> Result<bool> {
+        let target_branch = if default_target_branch.trim().is_empty() {
+            "main"
+        } else {
+            default_target_branch.trim()
+        };
         let mut tx = self.pool.begin().await?;
         ensure_worker_live_tx(&mut tx, worker_id).await?;
         let created = sqlx::query(
             "INSERT INTO projects \
-             (project_id, name, worker_id, current_stage, baseline_facts_json, baseline_commit_sha) \
-             VALUES (?, ?, ?, ?, NULL, NULL) \
+             (project_id, name, worker_id, current_stage, default_target_branch, baseline_facts_json, baseline_commit_sha) \
+             VALUES (?, ?, ?, ?, ?, NULL, NULL) \
              ON CONFLICT (project_id) DO NOTHING",
         )
         .bind(project_id)
         .bind(name)
         .bind(worker_id)
         .bind(wire(&WorkflowStage::Discuss, "projects.current_stage")?)
+        .bind(target_branch)
         .execute(&mut *tx)
         .await?
         .rows_affected()
             > 0;
         if !created {
-            sqlx::query("UPDATE projects SET name = ?, worker_id = ? WHERE project_id = ?")
-                .bind(name)
-                .bind(worker_id)
-                .bind(project_id)
-                .execute(&mut *tx)
-                .await?;
+            sqlx::query(
+                "UPDATE projects SET name = ?, worker_id = ?, default_target_branch = ? WHERE project_id = ?",
+            )
+            .bind(name)
+            .bind(worker_id)
+            .bind(target_branch)
+            .bind(project_id)
+            .execute(&mut *tx)
+            .await?;
         }
         tx.commit().await?;
         Ok(created)
@@ -1701,8 +1755,8 @@ impl Db {
         let project_id = format!("project_{}", random_hex(8));
         sqlx::query(
             "INSERT INTO projects \
-             (project_id, name, worker_id, current_stage, baseline_facts_json, baseline_commit_sha) \
-             VALUES (?, ?, NULL, ?, NULL, NULL)",
+             (project_id, name, worker_id, current_stage, default_target_branch, baseline_facts_json, baseline_commit_sha) \
+             VALUES (?, ?, NULL, ?, 'main', NULL, NULL)",
         )
         .bind(&project_id)
         .bind(name)
@@ -1715,8 +1769,8 @@ impl Db {
     /// Load one project with its Stage 1 baseline cache.
     pub async fn project(&self, project_id: &str) -> Result<Option<ProjectRow>> {
         let row = sqlx::query(
-            "SELECT project_id, name, worker_id, current_stage, baseline_facts_json, \
-                    baseline_commit_sha \
+            "SELECT project_id, name, worker_id, current_stage, default_target_branch, \
+                    baseline_facts_json, baseline_commit_sha \
              FROM projects WHERE project_id = ?",
         )
         .bind(project_id)
@@ -1728,8 +1782,8 @@ impl Db {
     /// Every bound project, in bind order — the `GET /api/v1/projects` read model.
     pub async fn projects(&self) -> Result<Vec<ProjectRow>> {
         let rows = sqlx::query(
-            "SELECT project_id, name, worker_id, current_stage, baseline_facts_json, \
-                    baseline_commit_sha \
+            "SELECT project_id, name, worker_id, current_stage, default_target_branch, \
+                    baseline_facts_json, baseline_commit_sha \
              FROM projects ORDER BY rowid ASC",
         )
         .fetch_all(&self.pool)
@@ -1874,6 +1928,52 @@ impl Db {
             .execute(&self.pool)
             .await?;
         Ok(result.rows_affected() > 0)
+    }
+
+    /// Transition `brief_id` to `WorkflowStage::Cancelled` and supersede all `Open` attention
+    /// cards belonging to it in one transaction, returning the superseded cards.
+    pub async fn cancel_brief(
+        &self,
+        brief_id: &str,
+        cancelled_at_ms: i64,
+    ) -> Result<Vec<AttentionCard>> {
+        let mut tx = self.pool.begin().await?;
+        // Acquire the WAL write lock on the first statement so SQLite's busy_timeout applies
+        // rather than hitting immediate SQLITE_BUSY on a deferred read->write upgrade.
+        sqlx::query("UPDATE briefs SET stage = ? WHERE brief_id = ?")
+            .bind(wire(&WorkflowStage::Cancelled, "briefs.stage")?)
+            .bind(brief_id)
+            .execute(&mut *tx)
+            .await?;
+        let open_rows = sqlx::query(
+            "SELECT payload_json, status, resolved_at_ms FROM attention_cards \
+             WHERE brief_id = ? AND status = ? ORDER BY created_at_ms ASC, card_id ASC",
+        )
+        .bind(brief_id)
+        .bind(wire(&AttentionStatus::Open, "attention_cards.status")?)
+        .fetch_all(&mut *tx)
+        .await?;
+        let cards: Vec<AttentionCard> = open_rows
+            .iter()
+            .map(card_from_row)
+            .collect::<Result<Vec<_>>>()?;
+
+        sqlx::query(
+            "UPDATE attention_cards SET status = ?, resolved_at_ms = ? \
+             WHERE brief_id = ? AND status = ?",
+        )
+        .bind(wire(
+            &AttentionStatus::Superseded,
+            "attention_cards.status",
+        )?)
+        .bind(cancelled_at_ms)
+        .bind(brief_id)
+        .bind(wire(&AttentionStatus::Open, "attention_cards.status")?)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        Ok(cards)
     }
 
     /// Move `brief_id` from `expected` to `next` as a compare-and-set.
@@ -2329,6 +2429,24 @@ impl Db {
                     column: "stage2_rounds.worker_proposal_json",
                     source,
                 })?,
+                carried
+                    .grill_ledger
+                    .map(|ledger| {
+                        serde_json::to_string(ledger).map_err(|source| DbError::Json {
+                            column: "stage2_rounds.grill_ledger_json",
+                            source,
+                        })
+                    })
+                    .transpose()?,
+                carried
+                    .domain_doc_draft
+                    .map(|draft| {
+                        serde_json::to_string(draft).map_err(|source| DbError::Json {
+                            column: "stage2_rounds.domain_doc_draft_json",
+                            source,
+                        })
+                    })
+                    .transpose()?,
             )),
             None => None,
         };
@@ -2362,13 +2480,16 @@ impl Db {
         .execute(&mut *tx)
         .await?;
 
-        if let Some((facts_json, proposal_json)) = carried {
+        if let Some((facts_json, proposal_json, grill_json, draft_json)) = carried {
             sqlx::query(
-                "UPDATE stage2_rounds SET repo_facts_json = ?, worker_proposal_json = ? \
+                "UPDATE stage2_rounds SET repo_facts_json = ?, worker_proposal_json = ?, \
+                 grill_ledger_json = ?, domain_doc_draft_json = ? \
                  WHERE brief_id = ? AND round = ?",
             )
             .bind(facts_json)
             .bind(proposal_json)
+            .bind(grill_json)
+            .bind(draft_json)
             .bind(advance.brief_id)
             .bind(i64::from(advance.next_round))
             .execute(&mut *tx)
@@ -2954,13 +3075,14 @@ impl Db {
             })?;
         sqlx::query(
             "INSERT INTO spec_queries \
-             (query_id, brief_id, question, answer, cited_files_json, answered_at_ms) \
-             VALUES (?, ?, ?, ?, ?, ?) \
+             (query_id, brief_id, question, answer, cited_files_json, answered_at_ms, error) \
+             VALUES (?, ?, ?, ?, ?, ?, ?) \
              ON CONFLICT(query_id) DO UPDATE SET \
                  question = excluded.question, \
                  answer = excluded.answer, \
                  cited_files_json = excluded.cited_files_json, \
-                 answered_at_ms = excluded.answered_at_ms",
+                 answered_at_ms = excluded.answered_at_ms, \
+                 error = excluded.error",
         )
         .bind(&result.query_id)
         .bind(&result.brief_id)
@@ -2968,6 +3090,7 @@ impl Db {
         .bind(&result.answer)
         .bind(cited_files_json)
         .bind(result.answered_at_ms)
+        .bind(&result.error)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -2976,7 +3099,7 @@ impl Db {
     /// All persisted `SpecQueryResult` entries for `brief_id`, oldest first.
     pub async fn spec_queries(&self, brief_id: &str) -> Result<Vec<SpecQueryResult>> {
         let rows = sqlx::query(
-            "SELECT query_id, brief_id, question, answer, cited_files_json, answered_at_ms \
+            "SELECT query_id, brief_id, question, answer, cited_files_json, answered_at_ms, error \
              FROM spec_queries WHERE brief_id = ? ORDER BY answered_at_ms ASC, query_id ASC",
         )
         .bind(brief_id)
@@ -2993,6 +3116,7 @@ impl Db {
                     answer: row.get("answer"),
                     cited_files,
                     answered_at_ms: row.get("answered_at_ms"),
+                    error: row.get("error"),
                 })
             })
             .collect()
@@ -3190,6 +3314,7 @@ fn project_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<ProjectRow> {
             "projects.current_stage",
             &row.get::<String, _>("current_stage"),
         )?,
+        default_target_branch: row.get("default_target_branch"),
         baseline_facts: optional_json_column(
             "projects.baseline_facts_json",
             row.get("baseline_facts_json"),
@@ -4117,7 +4242,7 @@ mod tests {
         let (_dir, db, worker_id) = stage2_db().await;
 
         assert!(
-            db.upsert_worker_project(&worker_id, "project_declared", "panel")
+            db.upsert_worker_project(&worker_id, "project_declared", "panel", "develop")
                 .await
                 .expect("register the declared project"),
             "a project the Hub has never seen is created"
@@ -4136,7 +4261,7 @@ mod tests {
             .expect("baseline"));
 
         assert!(
-            !db.upsert_worker_project(&worker_id, "project_declared", "panel-renamed")
+            !db.upsert_worker_project(&worker_id, "project_declared", "panel-renamed", "trunk")
                 .await
                 .expect("re-sync"),
             "a second sync updates the row instead of creating another"
@@ -4147,6 +4272,7 @@ mod tests {
             .expect("load")
             .expect("the project exists");
         assert_eq!(row.name, "panel-renamed");
+        assert_eq!(row.default_target_branch, "trunk");
         assert_eq!(row.worker_id, Some(worker_id.clone()));
         assert_eq!(
             row.baseline_facts,
@@ -4157,7 +4283,7 @@ mod tests {
 
         assert!(db.revoke_worker(&worker_id, 9).await.expect("revoke"));
         assert!(matches!(
-            db.upsert_worker_project(&worker_id, "project_other", "other")
+            db.upsert_worker_project(&worker_id, "project_other", "other", "main")
                 .await
                 .expect_err("a revoked worker declares nothing"),
             DbError::WorkerRevoked { .. }
@@ -4605,11 +4731,18 @@ mod tests {
         // The shape a Hub released before the hardening wrote: no `briefs.stage`, no
         // `tickets.landed_at_ms`, no dead-letter columns.
         sqlx::raw_sql(
-            "CREATE TABLE briefs (\
+            "CREATE TABLE projects (\
+                 project_id TEXT PRIMARY KEY, name TEXT NOT NULL, worker_id TEXT, \
+                 current_stage TEXT NOT NULL, baseline_facts_json TEXT, baseline_commit_sha TEXT);\
+             CREATE TABLE briefs (\
                  brief_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, \
                  requirement_json TEXT NOT NULL, fast_track INTEGER NOT NULL, \
                  stage2_substate TEXT NOT NULL, active_round INTEGER NOT NULL, \
                  frozen_spec_json TEXT, acceptance_bundle_json TEXT);\
+             CREATE TABLE spec_queries (\
+                 query_id TEXT PRIMARY KEY, brief_id TEXT NOT NULL, \
+                 question TEXT NOT NULL, answer TEXT NOT NULL, \
+                 cited_files_json TEXT NOT NULL, answered_at_ms INTEGER NOT NULL);\
              CREATE TABLE tickets (\
                  ticket_id TEXT NOT NULL, brief_id TEXT NOT NULL, \
                  depends_on_json TEXT NOT NULL, spec_json TEXT NOT NULL, status TEXT NOT NULL, \
@@ -4629,7 +4762,9 @@ mod tests {
         db.init().await.expect("a second boot changes nothing");
 
         for (table, column) in [
+            ("projects", "default_target_branch"),
             ("briefs", "stage"),
+            ("spec_queries", "error"),
             ("tickets", "landed_at_ms"),
             ("worker_event_log", "dead_lettered_at_ms"),
             ("worker_event_log", "last_error"),

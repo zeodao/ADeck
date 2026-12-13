@@ -1,6 +1,16 @@
 export { AlertBanner, type AlertBannerProps, type AlertTone } from "./AlertBanner";
 export { Badge, type BadgeProps, type BadgeTone } from "./Badge";
 export { Button, type ButtonProps, type ButtonSize, type ButtonVariant } from "./Button";
+export {
+  CancelBriefButton,
+  CancelBriefDialog,
+  CancelBriefFeedback,
+  useCancelBrief,
+  type CancelBriefButtonProps,
+  type CancelBriefDialogProps,
+  type CancelBriefFeedbackProps,
+  type UseCancelBriefState,
+} from "./CancelBriefControl";
 export { Card, type CardProps, type CardSurface } from "./Card";
 export { ConfirmDialog, type ConfirmDialogProps } from "./ConfirmDialog";
 export { DisclosureCard, type DisclosureCardProps } from "./DisclosureCard";

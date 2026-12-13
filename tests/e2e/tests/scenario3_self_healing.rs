@@ -93,6 +93,7 @@ async fn implement_flow_self_heals_without_human_escalation() {
                 .expect("facts serialise"),
             worker_proposal: serde_json::to_value(worker_proposal()).expect("proposal serialises"),
             poison: None,
+            domain_doc_draft: None,
             hold_until: None,
         },
         compare: CompareScript {
@@ -336,6 +337,8 @@ async fn part_b_runner_seam_completes_without_escalation(stack: &Stack) {
                 }],
             },
             resolution: None,
+            domain_doc_draft: None,
+            base_commit_sha: None,
         })
         .await
         .expect("prepare_branch succeeds");

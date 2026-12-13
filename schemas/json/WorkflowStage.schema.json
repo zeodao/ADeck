@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "The four macro phases of a requirement lifecycle.\n\n`Discuss` (Stage 1) → `Specify` (Stage 2) → `Implement` (Stage 3) → `Accept` (Stage 4).",
+  "description": "The four macro phases of a requirement lifecycle, plus terminal cancellation.\n\n`Discuss` (Stage 1) → `Specify` (Stage 2) → `Implement` (Stage 3) → `Accept` (Stage 4),\nwith any active stage able to transition to terminal `Cancelled`.",
   "oneOf": [
     {
       "const": "discuss",
@@ -20,6 +20,11 @@
     {
       "const": "accept",
       "description": "Stage 4: sanitized acceptance sign-off.",
+      "type": "string"
+    },
+    {
+      "const": "cancelled",
+      "description": "Explicit abandonment (`CancelBrief`); terminal.",
       "type": "string"
     }
   ],

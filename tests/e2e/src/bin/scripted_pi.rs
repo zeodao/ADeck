@@ -216,7 +216,7 @@ impl<'a> SessionContext<'a> {
 
         // The tool's own arguments, exactly as `pi` would pass them to `submit_stage2_explore`: the
         // bridge adds `session_id` from `PANEL_SESSION_ID` and owns the IPC envelope.
-        let params = serde_json::json!({
+        let mut params = serde_json::json!({
             "brief_id": brief_id,
             "proposal_round": 1,
             "head_commit_sha": head_commit_sha,
@@ -227,6 +227,11 @@ impl<'a> SessionContext<'a> {
             .expect("facts serialize"),
             "worker_proposal": serde_json::to_value(&proposal).expect("proposal serializes"),
         });
+        if let Some(draft) = &explore.domain_doc_draft {
+            if let Some(obj) = params.as_object_mut() {
+                obj.insert("domain_doc_draft".to_string(), draft.clone());
+            }
+        }
         let refused = self
             .submit_through_bridge(1, "submit_stage2_explore", params)
             .await;
@@ -322,7 +327,11 @@ impl<'a> SessionContext<'a> {
             return;
         }
 
-        if !is_cold_resume {
+        if is_cold_resume {
+            if let Some(hold) = &script.cold_resume_hold_until {
+                hold_until(Path::new(hold));
+            }
+        } else {
             if let Some(ask) = &script.ask_human_decision {
                 let params = serde_json::json!({
                     "question": ask.question,
@@ -330,9 +339,12 @@ impl<'a> SessionContext<'a> {
                     "recommended_option": ask.recommended_option,
                     "context": ask.context,
                 });
-                let _ = self
+                let failed = self
                     .submit_through_bridge(1, "ask_human_decision", params)
                     .await;
+                if failed {
+                    return;
+                }
             }
 
             if script.await_steer_feedback {
@@ -903,6 +915,14 @@ fn observe_snapshot(cwd: &Path, script: &PiScript) -> SnapshotObservation {
     // The same file in both checkouts: the snapshot's copy is whatever the base commit carries, and
     // the main working tree's copy is the developer's uncommitted edit.
     let relative = "crates/beta/src/lib.rs";
+    let mut scratch_specs = std::collections::BTreeMap::new();
+    if let Ok(entries) = std::fs::read_dir(cwd.join(".scratch")) {
+        for entry in entries.flatten() {
+            if let Ok(spec) = std::fs::read_to_string(entry.path().join("spec.md")) {
+                scratch_specs.insert(entry.file_name().to_string_lossy().into_owned(), spec);
+            }
+        }
+    }
     SnapshotObservation {
         head_ref,
         head_sha,
@@ -912,6 +932,8 @@ fn observe_snapshot(cwd: &Path, script: &PiScript) -> SnapshotObservation {
         main_worktree_file: std::fs::read_to_string(script.repo_root.join(relative))
             .unwrap_or_default(),
         inside_repo_root: cwd.starts_with(&script.repo_root),
+        cwd: cwd.display().to_string(),
+        scratch_specs,
     }
 }
 

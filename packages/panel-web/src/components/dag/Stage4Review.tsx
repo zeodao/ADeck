@@ -11,7 +11,7 @@ import {
   Terminal,
   XCircle,
 } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type { ReactElement } from "react";
 import { useTranslation } from "react-i18next";
 
@@ -30,6 +30,7 @@ export interface Stage4ReviewProps {
   card: AttentionCard | undefined;
   bundle: AcceptanceBundle | null;
   client: PanelClient | undefined;
+  defaultTargetBranch?: string;
 }
 
 /** The Stage 4 review: the sanitized `AcceptanceBundle`, target branch, and acceptance actions. */
@@ -37,9 +38,24 @@ export function Stage4Review({
   card,
   bundle,
   client,
+  defaultTargetBranch,
 }: Stage4ReviewProps): ReactElement | null {
   const { t } = useTranslation();
-  const [targetBranch, setTargetBranch] = useState("main");
+  const briefId = card?.brief_id;
+  const resolvedDefaultBranch = defaultTargetBranch?.trim() || "main";
+  const [targetBranch, setTargetBranch] = useState(resolvedDefaultBranch);
+  const [branchTouched, setBranchTouched] = useState(false);
+
+  useEffect(() => {
+    setBranchTouched(false);
+    setTargetBranch(resolvedDefaultBranch);
+  }, [briefId]);
+
+  useEffect(() => {
+    if (!branchTouched) {
+      setTargetBranch(resolvedDefaultBranch);
+    }
+  }, [branchTouched, resolvedDefaultBranch]);
   const [reworkFeedback, setReworkFeedback] = useState("");
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [signingOffOption, setSigningOffOption] = useState<string | null>(null);
@@ -189,7 +205,10 @@ export function Stage4Review({
               type="text"
               value={targetBranch}
               disabled={busy}
-              onChange={(event) => setTargetBranch(event.target.value)}
+              onChange={(event) => {
+                setBranchTouched(true);
+                setTargetBranch(event.target.value);
+              }}
               className="font-mono-tabular h-9 w-full rounded-[8px] border border-border-subtle bg-canvas px-3 text-sm text-ink focus-visible:border-accent"
             />
           </div>

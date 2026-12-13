@@ -24,7 +24,11 @@ import { useTranslation } from "react-i18next";
 
 import type { PanelClient } from "../api/client";
 import type { AttentionCard, AttentionKind, AttentionOption } from "../api/client";
-import { CARD_OPTION_ACCEPT_AND_MERGE, CARD_OPTION_ACCEPT_AND_TAG } from "../api/hub_rest";
+import {
+  CARD_OPTION_ACCEPT_AND_MERGE,
+  CARD_OPTION_ACCEPT_AND_TAG,
+  CARD_OPTION_STAGE3_COLD_RESUME,
+} from "../api/hub_rest";
 import type { PanelState } from "../api/sse_store";
 import { selectOpenCards } from "../api/sse_store";
 import {
@@ -59,9 +63,32 @@ export function isStage4OfferCard(card: AttentionCard): boolean {
   );
 }
 
+/** Whether `card` is a Stage 3 recovery card (`stage3_cold_resume` option). */
+export function isStage3RecoveryCard(card: AttentionCard): boolean {
+  return (
+    card.kind === "degraded_recovery" &&
+    card.options.some((option) => option.option_id === CARD_OPTION_STAGE3_COLD_RESUME)
+  );
+}
+
+/** Whether deleting `card` affects an active requirement gate that can also cancel its brief. */
+function isGateCardWithBrief(card: AttentionCard): boolean {
+  if (card.brief_id.trim() === "") return false;
+  switch (card.kind) {
+    case "stage2_grill":
+    case "stage2_spec_gate":
+    case "stage3_blocked_question":
+    case "stage4_sign_off":
+    case "degraded_recovery":
+      return true;
+    case "pre_flight_dirty_tree":
+      return false;
+  }
+}
+
 /** Which detail pane a card's "Inspect" action opens. */
 export function targetPaneForCard(card: AttentionCard): InspectTargetPane {
-  if (isStage4OfferCard(card)) return "pipeline-dag";
+  if (isStage4OfferCard(card) || isStage3RecoveryCard(card)) return "pipeline-dag";
   switch (card.kind) {
     case "stage2_grill":
     case "stage2_spec_gate":
@@ -331,13 +358,17 @@ export function AttentionInbox({
   );
 
   const deleteCard = useCallback(
-    async (card: AttentionCard) => {
+    async (card: AttentionCard, options?: { cancelBrief?: boolean }) => {
       setError(null);
       setOutcome(null);
       setDeletingCardId(card.card_id);
       try {
-        await client.deleteCard(card.card_id);
-        setOutcome(t("inbox.deletedOutcome", { title: card.title }));
+        await client.deleteCard(card.card_id, options);
+        setOutcome(
+          options?.cancelBrief === true
+            ? t("inbox.deletedAndBriefCancelledOutcome", { title: card.title })
+            : t("inbox.deletedOutcome", { title: card.title }),
+        );
       } catch (failure) {
         setError(messageOf(failure));
       } finally {
@@ -755,12 +786,20 @@ export function AttentionInbox({
         description={
           pendingDeleteCard === null
             ? ""
-            : t("inbox.deletePrompt", { title: pendingDeleteCard.title })
+            : isGateCardWithBrief(pendingDeleteCard)
+              ? t("inbox.deleteGatePrompt", { title: pendingDeleteCard.title })
+              : t("inbox.deletePrompt", { title: pendingDeleteCard.title })
         }
         confirmLabel={
           deletingCardId !== null ? t("inbox.deleting") : t("inbox.deleteConfirm")
         }
         cancelLabel={t("common.cancel")}
+        secondaryLabel={
+          pendingDeleteCard !== null && isGateCardWithBrief(pendingDeleteCard)
+            ? t("inbox.deleteCancelBrief")
+            : undefined
+        }
+        secondaryTestId="delete-card-cancel-brief"
         destructive
         busy={deletingCardId !== null}
         testId="delete-card-confirm"
@@ -769,6 +808,13 @@ export function AttentionInbox({
           setPendingDeleteCard(null);
           if (target !== null) {
             void deleteCard(target);
+          }
+        }}
+        onSecondary={() => {
+          const target = pendingDeleteCard;
+          setPendingDeleteCard(null);
+          if (target !== null) {
+            void deleteCard(target, { cancelBrief: true });
           }
         }}
         onCancel={() => setPendingDeleteCard(null)}

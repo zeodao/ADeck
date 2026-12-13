@@ -84,6 +84,10 @@ pub trait Stage2IpcEndpoint: Send + Sync {
     fn ipc_token(&self) -> String;
     /// A fresh subscription to accepted Stage 2 artifacts.
     fn subscribe_accepted(&self) -> broadcast::Receiver<AcceptedStage2Artifact>;
+    /// Registers a per-session [`Sanitizer`] (bound to the project `repo_root` and active snapshot).
+    fn register_session_sanitizer(&self, _session_id: &str, _sanitizer: Sanitizer) {}
+    /// Removes a session's registered [`Sanitizer`] on exit.
+    fn unregister_session_sanitizer(&self, _session_id: &str) {}
 }
 
 impl Stage2IpcEndpoint for RunningLocalIpc {
@@ -97,6 +101,14 @@ impl Stage2IpcEndpoint for RunningLocalIpc {
 
     fn subscribe_accepted(&self) -> broadcast::Receiver<AcceptedStage2Artifact> {
         self.subscribe()
+    }
+
+    fn register_session_sanitizer(&self, session_id: &str, sanitizer: Sanitizer) {
+        RunningLocalIpc::register_session_sanitizer(self, session_id, sanitizer);
+    }
+
+    fn unregister_session_sanitizer(&self, session_id: &str) {
+        RunningLocalIpc::unregister_session_sanitizer(self, session_id);
     }
 }
 
@@ -144,6 +156,9 @@ pub struct Stage2RunRequest {
     pub head_commit_sha: String,
     /// The structured prompt handed to the agent.
     pub prompt: String,
+    /// Optional Stage 2.1 `DomainDocDraft` carried forward into Stage 2.3 so local
+    /// materialization preserves it even if the compare response omits `domain_doc_draft`.
+    pub domain_doc_draft: Option<DomainDocDraft>,
 }
 
 impl Stage2RunRequest {
@@ -162,6 +177,7 @@ impl Stage2RunRequest {
             proposal_round,
             head_commit_sha: head_commit_sha.into(),
             prompt: prompt.into(),
+            domain_doc_draft: None,
         }
     }
 
@@ -183,6 +199,12 @@ impl Stage2RunRequest {
                 prompt,
             )
         }
+    }
+
+    /// Attach the Stage 2.1 `DomainDocDraft` carry-forward onto a Stage 2.3 compare request.
+    pub fn with_domain_doc_draft(mut self, draft: Option<DomainDocDraft>) -> Self {
+        self.domain_doc_draft = draft;
+        self
     }
 
     /// The `PANEL_SESSION_ID` injected into the agent, and the only correlation key a submission
@@ -427,6 +449,29 @@ impl ExploreCompareRunner {
         // after the subscription, and an agent can submit before `send_prompt` returns.
         let mut accepted = self.ipc.subscribe_accepted();
 
+        let mut session_sanitizer_config = match &self.sanitizer {
+            Some(base) => base.config().clone(),
+            None => {
+                let home = std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| {
+                        self.worktrees
+                            .repo_root()
+                            .parent()
+                            .unwrap_or(self.worktrees.repo_root())
+                            .to_path_buf()
+                    });
+                crate::sanitizer::SanitizerConfig::new(self.worktrees.repo_root(), home)
+            }
+        };
+        if session_sanitizer_config.worktrees_dir.is_none() {
+            session_sanitizer_config.worktrees_dir =
+                Some(self.worktrees.worktrees_dir().to_path_buf());
+        }
+        session_sanitizer_config.active_worktree = Some(snapshot_path.clone());
+        self.ipc
+            .register_session_sanitizer(&session_id, Sanitizer::new(session_sanitizer_config));
+
         let spawn_config = SpawnConfig {
             session_id: session_id.clone(),
             cwd: snapshot_path.clone(),
@@ -443,6 +488,7 @@ impl ExploreCompareRunner {
         let session = match self.driver.spawn(spawn_config).await {
             Ok(session) => Arc::new(tokio::sync::Mutex::new(session)),
             Err(error) => {
+                self.ipc.unregister_session_sanitizer(&session_id);
                 let _ = snapshot.release().await;
                 let error = Stage2RunError::from(error);
                 self.log_report_failure(&request, &session_id, &error);
@@ -475,6 +521,7 @@ impl ExploreCompareRunner {
         // before its working directory disappears, then reclaim the snapshot.
         drop(live_guard);
         let _ = session.lock().await.abort().await;
+        self.ipc.unregister_session_sanitizer(&session_id);
         let released = snapshot.release().await;
 
         // A failed round still owes the Hub an event: `Stage2Failed` is what reaches the Hub's
@@ -712,6 +759,9 @@ fn compare_completed_event(
     report.project_id = request.project_id.clone();
     report.brief_id = request.brief_id.clone();
     report.proposal_round = request.proposal_round;
+    if report.domain_doc_draft.is_none() {
+        report.domain_doc_draft = request.domain_doc_draft.clone();
+    }
     WorkerEvent::Stage2CompareCompleted(Stage2CompareCompletedEvent {
         brief_id: request.brief_id.clone(),
         proposal_round: request.proposal_round,

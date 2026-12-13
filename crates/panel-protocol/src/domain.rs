@@ -403,13 +403,16 @@ pub struct SpecQueryResult {
     pub brief_id: String,
     /// The question that was asked.
     pub question: String,
-    /// Sanitized markdown answer/summary from `pi`.
+    /// Sanitized markdown answer/summary from `pi`; empty when `error` is `Some(...)`.
     pub answer: String,
     /// `<REPO_ROOT>/...` files cited in the answer.
     #[serde(default)]
     pub cited_files: Vec<String>,
     /// Completion timestamp in Unix milliseconds.
     pub answered_at_ms: i64,
+    /// Structured error diagnostic when the read-only `SpecQuery` session failed.
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 /// The executable ticket graph produced in Stage 2 and frozen at `SpecFrozen`.
@@ -1473,8 +1476,22 @@ mod tests {
             answer: "Plan summary".to_string(),
             cited_files: vec!["<REPO_ROOT>/GLOSSARY.md".to_string()],
             answered_at_ms: 1_732_000_000_000,
+            error: None,
         };
         round_trip(&res);
+
+        let err_res = SpecQueryResult {
+            query_id: "q-2".to_string(),
+            brief_id: "brief-42".to_string(),
+            question: "Summarize the plan".to_string(),
+            answer: String::new(),
+            cited_files: vec![],
+            answered_at_ms: 1_732_000_000_001,
+            error: Some("pi exited with status 1".to_string()),
+        };
+        let err_json = round_trip(&err_res);
+        assert_eq!(err_json["error"], "pi exited with status 1");
+        assert_eq!(err_json["answer"], "");
 
         let snapshot = ImplementFlowLedgerSnapshot {
             brief_id: "brief-42".to_string(),

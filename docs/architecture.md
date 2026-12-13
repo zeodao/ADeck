@@ -35,9 +35,9 @@
 1. **低人为介入 + 决策优先**：将人工从“盯终端”解放为“按 ROI 处理高杠杆决策”（Spec 与工票门控、阻塞卡点、最终签收），局部报错由本地自动验证闭环消化。
 2. **无缝衔接的四阶段工作流**：
    * **Stage 1 `Discuss`（基于项目基线画像的需求讨论）**：借助 Worker 预先同步的脱敏项目基线缓存（`RepoBaselineFacts`），在 `panel-web` 对齐模块边界与目标，冻结 `RequirementBrief`（可选标记 `fast_track = true/false`）。
-   * **Stage 2 `Specify`（只读快照探索 + 双盲方案对比 + `/grill-with-docs` 与本地物化）**：Worker 在只读快照 Worktree 中探索代码并提交初稿 → 外网 `solution-mcp` 隔离初稿独立出方案 → Worker 基于证据核查假设、融合优胜设计并产出 `TicketDAGDraft` 与 `DomainDocDraft`（`GLOSSARY.md`、`docs/adr/NNNN-*.md`）；进入 `WaitDecision` 时本地物化到 `repo_root` 与 `.scratch/<brief_id>/{spec.md,issues/*.md}`，支持无状态只读 `SpecQuery`（`POST /api/v1/briefs/{brief_id}/spec-query`）与逐题 `recommended` / `allow_custom_answer` 决策后冻结 `SpecFrozen`。
-   * **Stage 3 `Implement`（预检建支 + 会话级 `/pi-matt-implement-flow` 编排）**：冻结后先经 `PrepareImplementFlowBranch` 执行工作区干净检查（若存在无关脏文件则以 `PreFlightDirtyTree` 暂停等待人工处理），在 `panel/<brief_id>/integration` 提交 `GLOSSARY.md` 与 `docs/adr/` 后，由 `ImplementFlowScheduler`（`DispatchImplementFlow`）与 `ImplementFlowRunner` 启动会话模式 `/pi-matt-implement-flow`（`PANEL_PROFILE=implement_flow_orchestrator`），通过 `ask_human_decision` 与 `ledger.md`/`notes.md` 双通道捕获人工卡点并投影只读 `ImplementFlowLedgerSnapshot`（见 `docs/adr/0014-stage3-delegates-to-implement-flow-session.md`、`docs/adr/0015-stage2-domain-docs-land-locally-before-worktree-branch.md`）。
-   * **Stage 4 `Accept`（脱敏证据链验收、本地 Git 复核与返工闭环）**：Worker 上报全绿验证证据、签名级变更摘要与文件统计（`AcceptanceBundle`），面板展示可复制的本地 `git log` / `git diff` 命令；用户可批签触发本地合并/打标归档，或通过 `Reject & Rework`（`CARD_OPTION_STAGE4_REJECT_AND_REWORK` → `ReworkStage4`）带审阅意见恢复 `/pi-matt-implement-flow`。
+   * **Stage 2 `Specify`（只读快照探索 + 双盲方案对比 + `/grill-with-docs` 与本地 `.scratch/` 物化）**：Worker 在受 `worktrees_dir` 托管的只读快照 Worktree（并镜像活跃 `.scratch/*/spec.md`）中探索代码并提交初稿 → 外网 `solution-mcp` 隔离初稿独立出方案（并在后续对话澄清轮次中传入脱敏 `clarified_constraints`） → Worker 结合 `grill_ledger` 与证据核查假设、融合优胜设计并产出 `TicketDAGDraft` 与 `DomainDocDraft`（`GLOSSARY.md`、`docs/adr/NNNN-*.md`）；进入 `WaitDecision` 时仅将 `.scratch/<brief_id>/{spec.md,domain-doc-draft.md,issues/*.md}` 物化到 `repo_root/.scratch/`（不提前修改受跟踪的 `GLOSSARY.md` 或 `docs/adr/`），支持无状态只读 `SpecQuery`（失败时返回明确错误文本 `SpecQueryResult.error`）与逐题 `recommended` / `allow_custom_answer` 决策后冻结 `SpecFrozen`。
+   * **Stage 3 `Implement`（隔离集成 Worktree + 会话级 `/pi-matt-implement-flow` 编排）**：冻结后由 `PrepareImplementFlowBranch` 直接在 `<worktrees_dir>/<project_id>/<brief_id>-integration`（可配置 `worktrees_dir`，默认 `~/.panel/worktrees/`）基于 `refs/heads/<target_branch>` 创建隔离 `IntegrationWorktree`，无需在 `repo_root` 执行 `git checkout`，也不再因开发者未提交的工作树改动以 `PreFlightDirtyTree` 阻断；在其内部镜像 `.scratch/<brief_id>/` 并先提交 `GLOSSARY.md` 与 `docs/adr/` 到 `panel/<brief_id>/integration` 后，由 `ImplementFlowScheduler`（`DispatchImplementFlow`）与 `ImplementFlowRunner` 启动会话模式 `/pi-matt-implement-flow`（默认无超时阻塞等待，可通过 `implement_flow_timeout_secs` 配置，支持通过 `ask_human_decision` 暂停，并在存在在途 L1 ask 或被取消时抑制重复的 turn-end 兜底卡；未捕获异常退出则上报 `ImplementFlowFailed`）；断线重连 `reconcile` 会区分活跃与崩溃的 Stage 3 会话，崩溃恢复开出提供 `Cold Resume Stage 3` 与 `Cancel Requirement` 的 `DegradedRecovery` 卡；任意在途需求还可通过 `CancelBrief`（`POST /api/v1/briefs/{brief_id}/cancel` 或卡片删除级联）即时中止会话、清除工作树并转入 `Cancelled`（见 `docs/adr/0014-stage3-delegates-to-implement-flow-session.md`、`docs/adr/0015-stage2-domain-docs-land-locally-before-worktree-branch.md`、`docs/adr/0016-worktrees-root-and-isolated-integration-worktree-lifecycle.md`、`docs/adr/0017-unbounded-implement-flow-sessions-and-reconcile-safety.md`）。
+   * **Stage 4 `Accept`（脱敏证据链验收、分支感知 `LocalMerge` 与返工/归档闭环）**：Worker 在 `IntegrationWorktree` 上运行 `global_acceptance_cmds` 并上报签名级变更摘要与文件统计（`AcceptanceBundle`）；用户批签 `accept_and_merge` 后执行分支感知合并——若 `repo_root` 当前 cleanly 检出于 `target_branch` 则原地 `git merge` 同步工作区、索引与 `HEAD`（若目标检出区脏则以 `AcceptanceFinalizeFailed` 快速拒绝而不覆盖用户工作区），若处于其他分支则采用 detached CAS 更新目标分支；合入完成后自动归档 `.pi/matt-implement/<brief_id>/`、将 `.scratch/<brief_id>/spec.md` 标记为 `Merged`、移除 `stage4-offered` 并清理需求属主工作树且重扫 `target_branch` 基线；亦支持 `Reject & Rework`（`CARD_OPTION_STAGE4_REJECT_AND_REWORK` → `ReworkStage4`）带审阅意见恢复 `/pi-matt-implement-flow`。
 3. **双域物理隔离与三层确定性脱敏**：
    * **外网区（Hub 侧，可公网访问）**：运行 B/S 管控面板（`panel-hub` + `panel-web`）与方案生成 MCP 服务（`solution-mcp`），具备外网与强模型访问能力，**不接触企业私有业务实现源码**。
    * **内网/工作电脑区（Worker 侧，Linux / WSL）**：运行本地执行守护进程（`panel-worker`）与编码 Agent（首发 `pi`），持有本地代码库与构建测试环境，**仅主动出站连接外网 Hub**，不开放入站端口；所有出站数据强制经过三层确定性 `sanitizer`（密钥凭证层、路径与内网指纹层、控制流实现源码块拦截层）。
@@ -122,10 +122,10 @@ flowchart TB
 ### M1：`panel-protocol`（Rust Shared Crate + JSON Schema / TypeScript 类型导出）
 * **定位**：全系统的契约单一事实来源（Single Source of Truth），**零 I/O、零网络、零数据库依赖**。
 * **核心职责**：
-  * 定义四阶段工作流状态枚举（含 Stage 2 子状态 `WorkerExploring` / `McpSolving` / `WorkerComparing` / `WaitDecision` / `SpecFrozen` / `FailedDegraded` 与 Stage 3 工票状态 `Pending` / `Ready` / `Running` / `VerifyingTicket` / `MergingIntegration` / `Succeeded` / `Blocked` / `Failed`）。
-  * 定义项目基线与 Stage 2 双方案契约：`RepoBaselineFacts`、`RequirementBrief`、`SanitizedRepoFacts`、`WorkerProposal`、`McpProposal`、`TicketDAGDraft`、`ComparisonReport`、`OpenQuestion`（含 `recommended` 与 `allow_custom_answer`）、`DomainDocDraft`、`SpecQueryResult`。
-  * 定义 Stage 3/4 执行与验收契约：`ImplementFlowLedgerSnapshot`、`AcceptanceBundle`、`VerifyReport`，以及 `CARD_OPTION_STAGE4_REJECT_AND_REWORK`。
-  * 定义 Worker 上下行指令帧（`HubCommandEnvelope` 含 `RunSpecQuery`、`PrepareImplementFlowBranch`、`DispatchImplementFlow`、`ReworkStage4`、`FinalizeAcceptance`；`WorkerEventEnvelope` 含 `SpecQueryAnswered`、`PreFlightDirtyTree`、`ImplementFlowLedgerUpdated`、`ImplementFlowCompleted`、单调 `seq_id`、`ack_cmd_ids` 与 `ReconcileSnapshot`）。
+  * 定义四阶段工作流状态枚举（含 `WorkflowStage::Cancelled`、Stage 2 子状态 `WorkerExploring` / `McpSolving` / `WorkerComparing` / `WaitDecision` / `SpecFrozen` / `FailedDegraded` 与 Stage 3 工票状态 `Pending` / `Ready` / `Running` / `VerifyingTicket` / `MergingIntegration` / `Succeeded` / `Blocked` / `Failed`）。
+  * 定义项目基线与 Stage 2 双方案契约：`RepoBaselineFacts`、`RequirementBrief`、`SanitizedRepoFacts`、`WorkerProposal`、`McpProposal`、`TicketDAGDraft`、`ComparisonReport`、`OpenQuestion`（含 `recommended` 与 `allow_custom_answer`）、`DomainDocDraft`、`SpecQueryResult`（含 `error` 字段）、`SubmitSolutionArgs`（含 `clarified_constraints`）。
+  * 定义 Stage 3/4 执行与验收契约：`ImplementFlowLedgerSnapshot`、`AcceptanceBundle`、`VerifyReport`，以及 `CARD_OPTION_STAGE4_REJECT_AND_REWORK`、`CARD_OPTION_STAGE3_COLD_RESUME`、`CARD_OPTION_CANCEL_BRIEF`。
+  * 定义 Worker 上下行指令帧（`HubCommandEnvelope` 含 `RunSpecQuery`、`PrepareImplementFlowBranch`（携带 `domain_doc_draft` 与 `base_commit_sha`）、`DispatchCompare`（携带 `grill_ledger` 与 `domain_doc_draft`）、`DispatchImplementFlow`、`ReworkStage4`、`FinalizeAcceptance`、`CancelBrief`；`WorkerEventEnvelope` 含 `SpecQueryAnswered`、`ImplementFlowLedgerUpdated`、`ImplementFlowCompleted`、`ImplementFlowFailed`、已退场的历史兼容事件 `PreFlightDirtyTree`、单调 `seq_id`、`ack_cmd_ids` 与 `ReconcileSnapshot`）。
   * 定义 `AttentionCard` 及其优先级打分输入结构、`solution-mcp` 工具入参/出参结构，并提供 JSON Schema 导出器供 Rust 与 TypeScript 双端编译期/运行期校验。
 * **详细规范**：参见 [m1-panel-protocol.md](file:///home/zd/panel/docs/specs/m1-panel-protocol.md)。
 
@@ -133,10 +133,10 @@ flowchart TB
 * **定位**：全局状态机引擎、认证中心、注意力排序器与 Worker 通信网关。
 * **核心职责**：
   * `auth`：三域凭证管理（Web 用户 Argon2id + Cookie Session；Worker `Node Token`；MCP 调用端配置）。
-  * `workflow_engine`：驱动每个 `RequirementBrief` 各自独立的 `WorkflowStage`（ADR-0011，支持同一项目下多需求并发推进），从 `Discuss` → `Specify`（支持标准双盲对比流、降级单方案流 `FailedDegraded -> Degrade to Single-Proposal` 与 `fast_track` 快车道）→ `Accept` 的 Stage 1/Stage 2 状态迁移与持久化。
+  * `workflow_engine`：驱动每个 `RequirementBrief` 各自独立的 `WorkflowStage`（ADR-0011，支持同一项目下多需求并发推进），从 `Discuss` → `Specify`（支持标准双盲对比流、降级单方案流 `FailedDegraded -> Degrade to Single-Proposal`、`fast_track` 快车道与 `/grill-with-docs` 澄清约束注入 `clarified_constraints` / `grill_ledger`）→ `Implement` → `Accept` / `Cancelled` 的完整迁移与持久化。
   * `attention_ranker`：计算所有待决 `AttentionCard` 的动态优先级分、提供 `TicketGraph` DAG 代数（传递下游阻塞数 $N_{\text{downstream}}$ 与就绪工票计算）并支持同构 Tier 1 事项的 Quick Batch 批量决策。
-  * `web_api`：面向 `panel-web` 提供 REST API（含同源静态托管 `PANEL_HUB_WEB_DIST`、`POST /api/v1/briefs/{brief_id}/spec-query` 与 `POST /api/v1/sessions/{id}/feedback`）与 SSE 实时增量事件流；其 `ImplementFlowScheduler`（取代原 `TicketScheduler` 逐票派发）在 `SpecFrozen` 后下发 `PrepareImplementFlowBranch` 与 `DispatchImplementFlow`，接收 `PreFlightDirtyTree` / `ImplementFlowLedgerUpdated` / `ImplementFlowCompleted`，并处理 Stage 4 签收（`accept_and_merge`、`accept_and_tag` 与 `Stage4Rework` → `ReworkStage4`）。**`Implement` 阶段的派发与台账投影不在 `workflow_engine`**（该模块只负责 Stage 2 决策）。
-  * `worker_gateway`：提供 `25s` HTTPS Long-Polling 指令下发、事件批量接收（按 `(worker_id, seq_id)` 幂等去重）与断线重连 `ReconcileSnapshot` 状态对齐。
+  * `web_api`：面向 `panel-web` 提供 REST API（含同源静态托管 `PANEL_HUB_WEB_DIST`、`POST /api/v1/briefs/{brief_id}/spec-query`、`POST /api/v1/briefs/{brief_id}/cancel`、`DELETE /api/v1/attention-inbox/{card_id}?cancel_brief=true` 与 `POST /api/v1/sessions/{id}/feedback`）与 SSE 实时增量事件流；其 `ImplementFlowScheduler` 在 `SpecFrozen` 后下发 `PrepareImplementFlowBranch`（使用项目配置的 `default_target_branch` 与 `domain_doc_draft`）与 `DispatchImplementFlow`，接收 `ImplementFlowLedgerUpdated` / `ImplementFlowCompleted` / `ImplementFlowFailed` / `HumanDecisionRequested`（仅向活体会话投递 `DecisionReply`，对崩溃重建会话开出含 `stage3_cold_resume` 与 `cancel_brief` 的 `DegradedRecovery` 卡），并处理 Stage 4 签收（`accept_and_merge`、`accept_and_tag` 与 `Stage4Rework` → `ReworkStage4`）。
+  * `worker_gateway`：提供 `25s` HTTPS Long-Polling 指令下发、事件批量接收（按 `(worker_id, seq_id)` 幂等去重）与断线重连 `ReconcileSnapshot` 状态对齐（包含对活跃/失联 `ImplementFlow` 会话的准确判别）。
   * `mcp_client`：调用 `solution-mcp`，**在编译期签名与运行期载荷层面强制隔离 `WorkerProposal`**。
 * **详细规范**：参见 [m2-panel-hub.md](file:///home/zd/panel/docs/specs/m2-panel-hub.md)。
 
@@ -152,11 +152,11 @@ flowchart TB
 ### M4：`panel-worker`（Rust 守护进程，工作电脑 Linux / WSL）
 * **定位**：工作电脑上的本地调度器、Worktree 隔离沙盒、两阶段验证执行器与出站脱敏网关。
 * **核心职责**：
-  * `hub_link`：支持系统 CA / 自定义 CA / `HTTPS_PROXY` 的出站客户端，内置本地 SQLite/WAL 离线事件缓冲队列与 `25s` Long-Polling 循环；支持通过 `~/.panel/worker.toml` 管理多项目（启动时发送 `ProjectSync` 并在 `SIGHUP` 时热重载）与全局并发会话上限（`max_concurrent_sessions`，默认 `4`，见 `docs/adr/0011-multi-project-worker-and-concurrent-briefs.md`）。
-  * `baseline_scanner`：在项目绑定或 `HEAD` 变更时提取脱敏 `RepoBaselineFacts` 供 Stage 1 与 Stage 2 复用。
-  * `explore_compare_runner` & `spec_materializer`：在**独立只读快照 Worktree** 中启动禁用写工具与 `bash` 的 `pi`（`--tools read,grep,find,ls`），配合 L1 提交工具在 Turn 内完成 Schema 校验与脱敏自修，执行 Stage 2.1 探索与 Stage 2.3 证据化对比融合 + `TicketDAGDraft` / `DomainDocDraft` 产出；进入 `WaitDecision` 时将 `GLOSSARY.md`、`docs/adr/NNNN-*.md` 与 `.scratch/<brief_id>/{spec.md,issues/*.md}` 物化到 `repo_root`，并支持无状态只读 `RunSpecQuery` 会话（回传 `SpecQueryAnswered`）。
-  * `worktree_mgr` & `implement_flow_runner`（取代原 Stage 3 Phase A+B `verify_loop`）：执行 `PrepareImplementFlowBranch` 工作区干净检查（若存在无关脏文件则上报 `PreFlightDirtyTree` 暂停，干净或由用户解决后在 `panel/<brief_id>/integration` 提交 `GLOSSARY.md` 与 `docs/adr/`）；随后以 `PANEL_PROFILE=implement_flow_orchestrator` 启动会话模式 `/pi-matt-implement-flow`，通过 `ask_human_decision` 与 `ledger.md`/`notes.md` 双通道捕获人工卡点（Cold Resume 续跑），增量 tail `events.jsonl`/`ledger.md` 上报 `ImplementFlowLedgerUpdated`，并在完成后运行 `global_acceptance_cmds` 上报 `AcceptanceBundle` 及执行 `FinalizeAcceptance` / `ReworkStage4`。
-  * `sanitizer`：三层确定性脱敏引擎（密钥/高熵 Token 擦除、路径与内网地址规范化、`>15 行` 控制流业务实现代码块拦截）。
+  * `hub_link`：支持系统 CA / 自定义 CA / `HTTPS_PROXY` 的出站客户端，内置本地 SQLite/WAL 离线事件缓冲队列与 `25s` Long-Polling 循环；支持通过 `worker.toml` / `PANEL_WORKTREES_DIR` / `PANEL_IMPLEMENT_FLOW_TIMEOUT_SECS` 管理多项目（启动时发送 `ProjectSync` 含 `target_branch`，在 `SIGHUP` 时热重载并在新任务生效）与全局并发会话上限（`max_concurrent_sessions`，默认 `4`，见 `docs/adr/0011-multi-project-worker-and-concurrent-briefs.md`）。
+  * `baseline_scanner`：通过 `scan_branch(repo_root, target_branch)` 扫描配置目标分支 `refs/heads/<target_branch>` 提取脱敏 `RepoBaselineFacts` 供 Stage 1 与 Stage 2 复用，并在 `LocalMerge` 成功后自动触发基线重扫。
+  * `explore_compare_runner` & `spec_materializer`：在 `<worktrees_dir>/<project_id>/` 下创建独立只读快照 Worktree（自动镜像活跃 `.scratch/*/spec.md` 与相对 `<REPO_ROOT>`/`<WORKTREES_DIR>` 路径脱敏），启动禁用写工具与 `bash` 的 `pi`（`--tools read,grep,find,ls`），配合 L1 提交工具在 Turn 内完成 Schema 校验与脱敏自修，执行 Stage 2.1 探索与 Stage 2.3 证据化对比融合（结合 `grill_ledger`）；进入 `WaitDecision` 时仅将 `.scratch/<brief_id>/{spec.md,domain-doc-draft.md,issues/*.md}` 物化到 `repo_root/.scratch/`，并支持无状态只读 `RunSpecQuery` 会话（失败时回传带 `error` 的 `SpecQueryAnswered`）。
+  * `worktree_mgr` & `implement_flow_runner`（详见 `ADR-0016` / `ADR-0017`）：收到 `PrepareImplementFlowBranch` 时直接在 `<worktrees_dir>/<project_id>/<brief_id>-integration` 基于 `refs/heads/<target_branch>` 创建隔离 `IntegrationWorktree`，镜像 `.scratch/<brief_id>/` 并提交 `GLOSSARY.md` 与 `docs/adr/` 到 `panel/<brief_id>/integration`（完全不触碰开发者在 `repo_root` 中未提交的改动）；随后以 `PANEL_PROFILE=implement_flow_orchestrator` 启动无默认超时的 `/pi-matt-implement-flow`，在存在未决 L1 `ask_human_decision` 或被取消时抑制重复 turn-end 兜底提问（非预期失败上报 `ImplementFlowFailed`），增量 tail `events.jsonl`/`ledger.md` 上报 `ImplementFlowLedgerUpdated`；完成后运行 `global_acceptance_cmds` 上报 `AcceptanceBundle`，执行分支感知 `FinalizeAcceptance`（含对脏目标检出的安全拒绝及归档/清理），并响应 `CancelBrief` 中止会话、标记 `.scratch/<brief_id>/spec.md` `Cancelled` 与精准清理 `<brief_id>-*` 及 `events.jsonl` 记录的 `pi-worktree-*` 子工作树。
+  * `sanitizer`：三层确定性脱敏引擎（密钥/高熵 Token 擦除、`repo_root` / `worktrees_dir` / `home_dir` 最长路径优先脱敏及内网地址规范化、`>15 行` 控制流业务实现代码块拦截）。
   * `local_ipc`：监听 `127.0.0.1`（校验 `~/.panel/ipc.token`），接收 L1 插件的结构化产物提交、人工求助、Tier 2 拦截审批与手动终端 `pi` 状态。
 * **详细规范**：参见 [m4-panel-worker.md](file:///home/zd/panel/docs/specs/m4-panel-worker.md)。
 
@@ -218,31 +218,31 @@ sequenceDiagram
         Note over H,W: 直接由 Worker 生成含 TicketDAGDraft 的单方案报告
     end
 
-    W->>W: 将 DomainDocDraft (GLOSSARY.md / docs/adr/) 与 .scratch/<brief_id>/ 物化到 repo_root
-    H->>U: 推入 Attention Inbox 等待拍板 (可选触发 SpecQuery 只读问答)
+    W->>W: 将 .scratch/<brief_id>/{spec.md,domain-doc-draft.md,issues/*.md} 物化到 repo_root/.scratch/ (repo_root 保持干净)
+    H->>U: 推入 Attention Inbox 等待拍板 (可选触发 SpecQuery 只读问答或 CancelBrief)
     U->>H: 审阅融合方案、编辑 TicketDAGDraft、回答 open_questions -> 批准冻结 (SpecFrozen)
 
-    Note over H,A: Stage 3: 预检建支 + 会话级 /pi-matt-implement-flow 编排 (Implement)
-    H-->>W: 下发 PrepareImplementFlowBranch
-    alt 工作区存在无关脏文件
-        W-->>H: 上报 PreFlightDirtyTree -> Attention Inbox 等待用户选择清理策略
-    end
-    W->>W: 切出/创建 panel/<brief_id>/integration 并提交 GLOSSARY.md + docs/adr/
+    Note over H,A: Stage 3: 隔离 IntegrationWorktree + 会话级 /pi-matt-implement-flow 编排 (Implement)
+    H-->>W: 下发 PrepareImplementFlowBranch (携带 domain_doc_draft 与 base_commit_sha)
+    W->>W: 在 <worktrees_dir>/<project_id>/<brief_id>-integration 切出 panel/<brief_id>/integration 并提交 GLOSSARY.md + docs/adr/
     H-->>W: 下发 DispatchImplementFlow
-    W->>A: 启动 pi (PANEL_PROFILE=implement_flow_orchestrator, PANEL_ORCHESTRATOR_PID) 运行 /pi-matt-implement-flow
+    W->>A: 启动 pi (PANEL_PROFILE=implement_flow_orchestrator, 默认无界超时) 运行 /pi-matt-implement-flow
     W-->>H: 增量 tail events.jsonl / ledger.md 上报 ImplementFlowLedgerUpdated
-    opt 人工提问或 Turn 结束发现 ledger.md 暂停
-        A->>W: ask_human_decision 或 notes.md 阻塞 -> 上报 HumanDecisionRequested
-        U->>H: Attention Inbox 回复 -> Worker Cold Resume 恢复 /pi-matt-implement-flow
+    opt 人工提问、Turn 结束暂停或异常失败
+        A->>W: ask_human_decision 或 notes.md 阻塞 -> 上报 HumanDecisionRequested (非预期退出上报 ImplementFlowFailed)
+        U->>H: Attention Inbox 原地回复 -> 活体会话直接续跑，失联恢复触发 Cold Resume
     end
 
-    Note over U,W: Stage 4: 脱敏证据链验收、本地 Git 复核与返工闭环 (Accept)
-    W->>W: ledger 达 state=complete 后在 integration 分支跑 global_acceptance_cmds
+    Note over U,W: Stage 4: 脱敏证据链验收、分支感知 LocalMerge 与归档/清理 (Accept)
+    W->>W: ledger 达 state=complete 后在 IntegrationWorktree 跑 global_acceptance_cmds
     W-->>H: 上报脱敏 AcceptanceBundle (文件统计 + 契约签名 diff + 测试证据)
     alt 用户批签通过
-        U->>H: Sign-off & Merge -> 下发 FinalizeAcceptance (LocalMerge / TagArchive)
+        U->>H: Sign-off & Merge -> 下发 FinalizeAcceptance (Clean LocalMerge / Dirty Reject / Detached CAS)
+        W->>W: 归档 .pi/matt-implement/、标记 .scratch/spec.md Merged、清理工作树并重扫目标分支基线
     else 用户点击 Reject & Rework
         U->>H: 提交 Git 审阅反馈 -> 下发 ReworkStage4 恢复 /pi-matt-implement-flow
+    else 任意时间点取消需求 (CancelBrief)
+        U->>H: CancelBrief -> 终止会话、标记 .scratch/spec.md Cancelled 并清理全部属主工作树
     end
 ```
 

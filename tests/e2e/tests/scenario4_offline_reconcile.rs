@@ -53,6 +53,7 @@ async fn a_severed_link_buffers_events_and_replays_them_exactly_once() {
                 .expect("facts serialise"),
             worker_proposal: serde_json::to_value(worker_proposal()).expect("proposal serialises"),
             poison: None,
+            domain_doc_draft: None,
             hold_until: Some(hold_marker.display().to_string()),
         },
         compare: CompareScript {

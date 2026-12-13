@@ -212,9 +212,21 @@ impl BlindMcpClient {
         brief: &RequirementBrief,
         repo_facts: &SanitizedRepoFacts,
     ) -> Result<McpJobTicket, HubError> {
+        self.submit_blind_solution_with_constraints(brief, repo_facts, &[])
+            .await
+    }
+
+    /// Queue a blind proposal job carrying sanitized `/grill-with-docs` `clarified_constraints`.
+    pub async fn submit_blind_solution_with_constraints(
+        &self,
+        brief: &RequirementBrief,
+        repo_facts: &SanitizedRepoFacts,
+        clarified_constraints: &[String],
+    ) -> Result<McpJobTicket, HubError> {
         let args = SubmitSolutionArgs {
             brief: brief.clone(),
             repo_facts: repo_facts.clone(),
+            clarified_constraints: clarified_constraints.to_vec(),
         };
         let result: SubmitSolutionResult = self.call_tool(SUBMIT_SOLUTION_TOOL, &args).await?;
         Ok(McpJobTicket::new(result.task_id))

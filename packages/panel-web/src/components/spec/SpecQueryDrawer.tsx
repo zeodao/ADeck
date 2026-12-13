@@ -178,9 +178,16 @@ export function SpecQueryDrawer({
                   {entry.query_id}
                 </Badge>
               </div>
-              <p className="text-ink-secondary whitespace-pre-wrap leading-relaxed m-0">
-                {entry.answer}
-              </p>
+              {entry.error !== undefined && entry.error !== null && entry.error !== "" && (
+                <AlertBanner tone="danger" data-testid={`spec-query-error-${entry.query_id}`}>
+                  {entry.error}
+                </AlertBanner>
+              )}
+              {entry.answer !== "" && (
+                <p className="text-ink-secondary whitespace-pre-wrap leading-relaxed m-0">
+                  {entry.answer}
+                </p>
+              )}
               {entry.cited_files && entry.cited_files.length > 0 && (
                 <div className="flex flex-wrap items-center gap-1.5 pt-1">
                   {entry.cited_files.map((filePath) => (

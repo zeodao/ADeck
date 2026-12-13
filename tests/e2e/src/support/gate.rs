@@ -8,7 +8,7 @@
 //! never changes.
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tokio::net::{TcpListener, TcpStream};
@@ -18,6 +18,7 @@ use tokio::task::JoinHandle;
 pub struct TcpGate {
     port: u16,
     cut: Arc<AtomicBool>,
+    refused_while_severed: Arc<AtomicUsize>,
     connections: Arc<Mutex<Vec<JoinHandle<()>>>>,
     accept: JoinHandle<()>,
 }
@@ -30,15 +31,18 @@ impl TcpGate {
             .expect("bind the gate");
         let port = listener.local_addr().expect("gate addr").port();
         let cut = Arc::new(AtomicBool::new(false));
+        let refused_while_severed = Arc::new(AtomicUsize::new(0));
         let connections: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::default();
 
         let accept = {
             let cut = Arc::clone(&cut);
+            let refused_while_severed = Arc::clone(&refused_while_severed);
             let connections = Arc::clone(&connections);
             tokio::spawn(async move {
                 while let Ok((mut client, _)) = listener.accept().await {
                     if cut.load(Ordering::SeqCst) {
                         // A severed path: the connection is closed immediately, no bytes flow.
+                        refused_while_severed.fetch_add(1, Ordering::SeqCst);
                         drop(client);
                         continue;
                     }
@@ -59,6 +63,7 @@ impl TcpGate {
         Self {
             port,
             cut,
+            refused_while_severed,
             connections,
             accept,
         }
@@ -92,6 +97,11 @@ impl TcpGate {
     /// Restore the path on the same port.
     pub fn restore(&self) {
         self.cut.store(false, Ordering::SeqCst);
+    }
+
+    /// Number of connection attempts rejected while severed (monotonic).
+    pub fn refused_while_severed(&self) -> usize {
+        self.refused_while_severed.load(Ordering::SeqCst)
     }
 
     /// Whether the path is currently severed.

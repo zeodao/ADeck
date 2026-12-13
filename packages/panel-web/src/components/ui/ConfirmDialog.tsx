@@ -21,11 +21,15 @@ export interface ConfirmDialogProps {
   description?: ReactNode;
   confirmLabel: string;
   cancelLabel: string;
+  secondaryLabel?: string;
+  secondaryDestructive?: boolean;
+  secondaryTestId?: string;
   destructive?: boolean;
   busy?: boolean;
   lightDismiss?: boolean;
   testId?: string;
   onConfirm: () => void;
+  onSecondary?: () => void;
   onCancel: () => void;
 }
 
@@ -35,11 +39,15 @@ export function ConfirmDialog({
   description,
   confirmLabel,
   cancelLabel,
+  secondaryLabel,
+  secondaryDestructive = true,
+  secondaryTestId,
   destructive = true,
   busy = false,
   lightDismiss = true,
   testId,
   onConfirm,
+  onSecondary,
   onCancel,
 }: ConfirmDialogProps): ReactElement {
   const titleId = useId();
@@ -154,6 +162,16 @@ export function ConfirmDialog({
           >
             {confirmLabel}
           </Button>
+          {secondaryLabel !== undefined && onSecondary !== undefined && (
+            <Button
+              variant={secondaryDestructive ? "danger" : "secondary"}
+              disabled={busy}
+              data-testid={secondaryTestId}
+              onClick={onSecondary}
+            >
+              {secondaryLabel}
+            </Button>
+          )}
         </div>
       </div>
     </dialog>

@@ -1043,4 +1043,76 @@ describe("SpecStudio helpers", () => {
     expect(freezeBody.ticket_dag?.tickets[0]?.title).toBe("Updated Auth Title");
     expect(freezeBody.ticket_dag?.tickets[1]?.title).toBe("Extra Ticket");
   });
+
+  test("Stage 1 baseline refresh button re-reads projects and updates HEAD SHA", async () => {
+    const user = userEvent.setup();
+    const { hub } = await mountStudio({ briefId: null });
+
+    expect(screen.getByText(/HEAD 958c7b4/)).toBeInTheDocument();
+
+    hub.reply("GET", "/api/v1/projects", [
+      projectResponse({
+        baseline_commit_sha: "deadbeef123",
+        baseline_facts: repoBaselineFacts({ head_commit_sha: "deadbeef123" }),
+      }),
+    ]);
+
+    await user.click(screen.getByTestId("refresh-baseline-btn"));
+    expect(await screen.findByText(/HEAD deadbee/)).toBeInTheDocument();
+  });
+
+  test("SpecQueryDrawer renders error banner and clears spinner when spec_query_answered carries an error", async () => {
+    const user = userEvent.setup();
+    const { hub, sources } = await mountStudio({ report: comparisonReport({ open_questions: [] }) });
+    hub.reply("POST", "/api/v1/briefs/brief-1/spec-query", {
+      query_id: "sq-fail-1",
+      brief_id: "brief-1",
+      cmd_id: "cmd-sq-fail-1",
+    });
+
+    await user.click(screen.getByTestId("toggle-spec-query"));
+    const drawer = screen.getByTestId("spec-query-drawer");
+    await user.click(within(drawer).getByRole("button", { name: "Summarize Spec" }));
+    expect(await within(drawer).findByTestId("spec-query-pending")).toBeInTheDocument();
+
+    sources.latest?.emit("spec_query_answered", {
+      type: "spec_query_answered",
+      data: {
+        project_id: "project-1",
+        result: {
+          query_id: "sq-fail-1",
+          brief_id: "brief-1",
+          question: "Summarize the current spec, ticket DAG, and domain doc updates.",
+          answer: "",
+          cited_files: [],
+          answered_at_ms: 1001,
+          error: "read-only pi exited with status 1",
+        },
+      },
+    });
+
+    expect(
+      await within(drawer).findByTestId("spec-query-error-sq-fail-1"),
+    ).toHaveTextContent("read-only pi exited with status 1");
+    expect(within(drawer).queryByTestId("spec-query-pending")).toBeNull();
+  });
+
+  test("Cancel Requirement confirms, posts /cancel, and displays cancelled banner", async () => {
+    const user = userEvent.setup();
+    const { hub } = await mountStudio({ report: comparisonReport({ open_questions: [] }) });
+    hub.reply("POST", "/api/v1/briefs/brief-1/cancel", {
+      brief_id: "brief-1",
+      stage: "cancelled",
+      closed_card_ids: [GATE_CARD],
+    });
+
+    await user.click(screen.getByTestId("cancel-brief-btn"));
+    const dialog = screen.getByTestId("cancel-brief-confirm");
+    await user.click(within(dialog).getByRole("button", { name: "Confirm cancellation" }));
+
+    await waitFor(() =>
+      expect(hub.requestsTo("POST", "/api/v1/briefs/brief-1/cancel")).toHaveLength(1),
+    );
+    expect(await screen.findByTestId("brief-cancelled-banner")).toBeInTheDocument();
+  });
 });

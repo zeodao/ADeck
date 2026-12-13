@@ -21,6 +21,8 @@ export const CARD_OPTION_PREFLIGHT_COMMIT_ALL = "commit_all";
 export const CARD_OPTION_PREFLIGHT_STASH_UNRELATED_AND_COMMIT_DOCS = "stash_unrelated_and_commit_docs";
 export const CARD_OPTION_PREFLIGHT_RETRY_AFTER_MANUAL_CLEANUP = "retry_after_manual_cleanup";
 export const CARD_OPTION_STAGE4_REJECT_AND_REWORK = "stage4_reject_and_rework";
+export const CARD_OPTION_STAGE3_COLD_RESUME = "stage3_cold_resume";
+export const CARD_OPTION_CANCEL_BRIEF = "cancel_brief";
 
 export interface AbortSessionCommand {
   reason: string;
@@ -167,6 +169,12 @@ export interface BaselineScannedEvent {
   facts: RepoBaselineFacts;
 }
 
+export interface CancelBriefCommand {
+  brief_id: string;
+  integration_branch: string;
+  project_id: string;
+}
+
 export interface ComparisonReport {
   adopted_from_mcp: Array<AdoptedIdea>;
   brief_id: string;
@@ -214,6 +222,8 @@ export interface DecisionReplyCommand {
 
 export interface DispatchCompareCommand {
   brief: RequirementBrief;
+  domain_doc_draft?: DomainDocDraft | null;
+  grill_ledger?: Stage2GrillLedger | null;
   head_commit_sha: string;
   mcp_proposal?: ProposalBody | null;
   proposal_round: number;
@@ -307,7 +317,8 @@ export type HubCommand =
   | { type: "decision_reply"; data: DecisionReplyCommand }
   | { type: "abort_session"; data: AbortSessionCommand }
   | { type: "finalize_acceptance"; data: FinalizeAcceptanceCommand }
-  | { type: "inject_feedback"; data: InjectFeedbackCommand };
+  | { type: "inject_feedback"; data: InjectFeedbackCommand }
+  | { type: "cancel_brief"; data: CancelBriefCommand };
 
 export interface HubCommandEnvelope {
   cmd_id: string;
@@ -352,6 +363,13 @@ export interface ImplementFlowCompletedEvent {
   integration_branch: string;
   project_id: string;
   snapshot: ImplementFlowLedgerSnapshot;
+}
+
+export interface ImplementFlowFailedEvent {
+  brief_id: string;
+  error: string;
+  integration_branch: string;
+  project_id: string;
 }
 
 export interface ImplementFlowLedgerSnapshot {
@@ -443,7 +461,9 @@ export interface PreFlightDirtyTreeEvent {
 }
 
 export interface PrepareImplementFlowBranchCommand {
+  base_commit_sha?: string | null;
   brief_id: string;
+  domain_doc_draft?: DomainDocDraft | null;
   execution_plan: TicketDAGDraft;
   integration_branch: string;
   project_id: string;
@@ -613,6 +633,7 @@ export interface SpecQueryResult {
   answered_at_ms: number;
   brief_id: string;
   cited_files?: Array<string>;
+  error?: string | null;
   query_id: string;
   question: string;
 }
@@ -698,6 +719,7 @@ export type Stage2SubState =
 
 export interface SubmitSolutionArgs {
   brief: RequirementBrief;
+  clarified_constraints?: Array<string>;
   repo_facts: SanitizedRepoFacts;
 }
 
@@ -849,6 +871,7 @@ export type WorkerEvent =
   | { type: "spec_query_answered"; data: SpecQueryAnsweredEvent }
   | { type: "implement_flow_ledger_updated"; data: ImplementFlowLedgerUpdatedEvent }
   | { type: "implement_flow_completed"; data: ImplementFlowCompletedEvent }
+  | { type: "implement_flow_failed"; data: ImplementFlowFailedEvent }
   | { type: "human_decision_requested"; data: HumanDecisionRequestedEvent }
   | { type: "acceptance_bundle_ready"; data: AcceptanceBundleReadyEvent }
   | { type: "agent_heartbeat"; data: AgentHeartbeatEvent }
@@ -880,7 +903,8 @@ export type WorkflowStage =
   | "discuss"
   | "specify"
   | "implement"
-  | "accept";
+  | "accept"
+  | "cancelled";
 
 export interface WslMountWarningEvent {
   code: string;

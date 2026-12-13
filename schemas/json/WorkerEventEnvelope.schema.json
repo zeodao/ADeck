@@ -676,6 +676,34 @@
       ],
       "type": "object"
     },
+    "ImplementFlowFailedEvent": {
+      "description": "Session-mode `/pi-matt-implement-flow` crashed or exited with an unexpected failure (`ADR-0017`).",
+      "properties": {
+        "brief_id": {
+          "description": "The requirement whose Stage 3 session failed.",
+          "type": "string"
+        },
+        "error": {
+          "description": "Sanitized failure diagnostic.",
+          "type": "string"
+        },
+        "integration_branch": {
+          "description": "`panel/<brief_id>/integration`.",
+          "type": "string"
+        },
+        "project_id": {
+          "description": "Owning project identifier.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "project_id",
+        "brief_id",
+        "integration_branch",
+        "error"
+      ],
+      "type": "object"
+    },
     "ImplementFlowLedgerSnapshot": {
       "description": "Lightweight read-only projection of `.pi/matt-implement/<brief_id>/ledger.md` and `events.jsonl`.",
       "properties": {
@@ -1287,7 +1315,7 @@
       "description": "Sanitized answer returned by a read-only `SpecQuery` `pi` session.",
       "properties": {
         "answer": {
-          "description": "Sanitized markdown answer/summary from `pi`.",
+          "description": "Sanitized markdown answer/summary from `pi`; empty when `error` is `Some(...)`.",
           "type": "string"
         },
         "answered_at_ms": {
@@ -1306,6 +1334,14 @@
             "type": "string"
           },
           "type": "array"
+        },
+        "error": {
+          "default": null,
+          "description": "Structured error diagnostic when the read-only `SpecQuery` session failed.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "query_id": {
           "description": "Stable query identifier.",
@@ -1984,6 +2020,23 @@
             },
             "type": {
               "const": "implement_flow_completed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Session-mode `/pi-matt-implement-flow` exited or crashed unexpectedly (`ADR-0017`).",
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/ImplementFlowFailedEvent"
+            },
+            "type": {
+              "const": "implement_flow_failed",
               "type": "string"
             }
           },

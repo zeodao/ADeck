@@ -48,6 +48,7 @@ export {
   CARD_OPTION_ACCEPT_AND_MERGE,
   CARD_OPTION_ACCEPT_AND_TAG,
   CARD_OPTION_APPROVE_AND_FREEZE,
+  CARD_OPTION_CANCEL_BRIEF,
   CARD_OPTION_CONTINUE_GRILL,
   CARD_OPTION_DEGRADE_TO_SINGLE_PROPOSAL,
   CARD_OPTION_FINISH_GRILL,
@@ -58,6 +59,7 @@ export {
   CARD_OPTION_REJECT_AND_RE_EXPLORE,
   CARD_OPTION_RETRY_MCP,
   CARD_OPTION_RETRY_STAGE2_SESSION,
+  CARD_OPTION_STAGE3_COLD_RESUME,
   CARD_OPTION_STAGE4_REJECT_AND_REWORK,
   CARD_OPTION_TIER2_APPROVE,
   CARD_OPTION_TIER2_DENY,
@@ -92,6 +94,7 @@ export interface ProjectResponse {
   current_stage: WorkflowStage;
   baseline_commit_sha: string | null;
   baseline_facts: RepoBaselineFacts | null;
+  default_target_branch?: string;
 }
 
 /** One frozen requirement brief, as the Spec Studio and ticket board read it. */
@@ -255,6 +258,13 @@ export interface ResolveReply {
 export interface DeleteCardReply {
   card_id: string;
   deleted: boolean;
+}
+
+/** `POST /api/v1/briefs/{brief_id}/cancel` response body. */
+export interface CancelBriefReply {
+  brief_id: string;
+  stage: WorkflowStage;
+  closed_card_ids: string[];
 }
 
 /** `POST /api/v1/attention-inbox/batch-resolve` request body. */

@@ -206,6 +206,17 @@ impl AgyCliBackend {
         prompt.push_str(&facts);
         prompt.push_str("\n```\n");
 
+        if !input.clarified_constraints.is_empty() {
+            prompt.push_str(
+                "\n## Clarified constraints (from /grill-with-docs Q&A and Commander notes)\n",
+            );
+            for constraint in &input.clarified_constraints {
+                prompt.push_str("- ");
+                prompt.push_str(constraint);
+                prompt.push('\n');
+            }
+        }
+
         if !input.focus_hints.is_empty() {
             prompt.push_str("\n## Focus hints\n");
             for hint in &input.focus_hints {
@@ -943,6 +954,41 @@ mod tests {
             !prompt.contains("keep the SQLite WAL"),
             "a blind round carries no refinement context"
         );
+    }
+
+    #[tokio::test]
+    async fn the_prompt_carries_clarified_constraints_without_worker_proposal() {
+        let _serial = serial().await;
+        let stub = Stub::new(&valid_reply());
+        let backend = stub.backend(Duration::from_secs(30));
+
+        let mut input = sample_input();
+        input.clarified_constraints = vec![
+            "[Round 1] Q: Keep Cancelled terminal? -> A: Yes".to_string(),
+            "Commander note: Use per-project default_target_branch".to_string(),
+        ];
+
+        backend
+            .generate_proposal(&input, None)
+            .await
+            .expect("the stub answers");
+
+        let prompt = stub.prompt(1);
+        assert!(prompt.contains("Clarified constraints"), "{prompt}");
+        assert!(
+            prompt.contains("[Round 1] Q: Keep Cancelled terminal? -> A: Yes"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("Commander note: Use per-project default_target_branch"),
+            "{prompt}"
+        );
+        for forbidden in ["worker_proposal", "WorkerProposal", "synthesized_proposal"] {
+            assert!(
+                !prompt.contains(forbidden),
+                "the blind prompt carries no peer proposal: found `{forbidden}`"
+            );
+        }
     }
 
     #[tokio::test]

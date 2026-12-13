@@ -87,6 +87,10 @@ card_options! {
     CARD_OPTION_PREFLIGHT_RETRY_AFTER_MANUAL_CLEANUP => "retry_after_manual_cleanup",
     /// Stage 4: reject the acceptance bundle and rework on `panel/<brief_id>/integration`.
     CARD_OPTION_STAGE4_REJECT_AND_REWORK => "stage4_reject_and_rework",
+    /// Stage 3 recovery: resume an interrupted `/pi-matt-implement-flow` run from disk state.
+    CARD_OPTION_STAGE3_COLD_RESUME => "stage3_cold_resume",
+    /// Requirement cancellation: abort sessions and clean up worktrees/branches for the brief.
+    CARD_OPTION_CANCEL_BRIEF => "cancel_brief",
 }
 
 #[cfg(test)]
@@ -135,6 +139,8 @@ mod tests {
                     "CARD_OPTION_STAGE4_REJECT_AND_REWORK",
                     "stage4_reject_and_rework"
                 ),
+                ("CARD_OPTION_STAGE3_COLD_RESUME", "stage3_cold_resume"),
+                ("CARD_OPTION_CANCEL_BRIEF", "cancel_brief"),
             ]
         );
     }
@@ -174,7 +180,7 @@ mod tests {
             ids.push(option.option_id);
         }
 
-        assert_eq!(names.len(), 16, "the Hub routes sixteen card options");
+        assert_eq!(names.len(), 18, "the Hub routes eighteen card options");
     }
 
     /// The exported name is the constant's own identifier, so the generated TypeScript cannot drift
@@ -198,6 +204,8 @@ mod tests {
             CARD_OPTION_PREFLIGHT_STASH_UNRELATED_AND_COMMIT_DOCS,
             CARD_OPTION_PREFLIGHT_RETRY_AFTER_MANUAL_CLEANUP,
             CARD_OPTION_STAGE4_REJECT_AND_REWORK,
+            CARD_OPTION_STAGE3_COLD_RESUME,
+            CARD_OPTION_CANCEL_BRIEF,
         ]) {
             assert_eq!(option.option_id, constant, "{}", option.name);
         }
@@ -207,7 +215,7 @@ mod tests {
             "the exported identifier is stringified from the constant itself"
         );
         assert_eq!(
-            CARD_OPTION_CONSTANTS[15].name, "CARD_OPTION_STAGE4_REJECT_AND_REWORK",
+            CARD_OPTION_CONSTANTS[17].name, "CARD_OPTION_CANCEL_BRIEF",
             "the list ends where the declaration ends"
         );
     }

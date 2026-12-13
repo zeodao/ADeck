@@ -18,6 +18,47 @@
       ],
       "type": "object"
     },
+    "AdrDraft": {
+      "description": "One proposed Architecture Decision Record (`docs/adr/NNNN-*.md`) drafted during Stage 2.",
+      "properties": {
+        "consequences": {
+          "default": [],
+          "description": "Expected consequences.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "context": {
+          "description": "Context and problem statement.",
+          "type": "string"
+        },
+        "decision": {
+          "description": "Chosen decision.",
+          "type": "string"
+        },
+        "filename": {
+          "description": "Target filename under `docs/adr/` (e.g. `0016-short-slug.md`).",
+          "type": "string"
+        },
+        "status": {
+          "default": "",
+          "description": "ADR status (e.g. `proposed` or `accepted`).",
+          "type": "string"
+        },
+        "title": {
+          "description": "Human-facing ADR title.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "filename",
+        "title",
+        "context",
+        "decision"
+      ],
+      "type": "object"
+    },
     "AssumptionProvenance": {
       "description": "How a proposal premise was established.",
       "oneOf": [
@@ -121,6 +162,29 @@
         }
       ]
     },
+    "CancelBriefCommand": {
+      "description": "Explicitly cancel an in-flight requirement and tear down its worktrees/branch (`ADR-0016`).",
+      "properties": {
+        "brief_id": {
+          "description": "The requirement being cancelled.",
+          "type": "string"
+        },
+        "integration_branch": {
+          "description": "`panel/<brief_id>/integration`, to delete if unmerged.",
+          "type": "string"
+        },
+        "project_id": {
+          "description": "Owning project identifier.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "project_id",
+        "brief_id",
+        "integration_branch"
+      ],
+      "type": "object"
+    },
     "DecisionReplyCommand": {
       "description": "Hand Commander decisions to the Worker so it can unblock waiting sessions.",
       "properties": {
@@ -143,6 +207,30 @@
         "brief": {
           "$ref": "#/$defs/RequirementBrief",
           "description": "The frozen Stage 1 output driving the comparison."
+        },
+        "domain_doc_draft": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DomainDocDraft"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Stage 2.1 domain doc draft carried forward to Stage 2.3."
+        },
+        "grill_ledger": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Stage2GrillLedger"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Sanitized `/grill-with-docs` Q&A ledger and Commander notes finalized in Stage 2.1b."
         },
         "head_commit_sha": {
           "description": "Commit the read-only snapshot worktree is detached at.",
@@ -261,6 +349,28 @@
       ],
       "type": "object"
     },
+    "DomainDocDraft": {
+      "description": "Stage 2 `/grill-with-docs` domain documentation updates (`GLOSSARY.md` + `docs/adr/`).",
+      "properties": {
+        "adr_drafts": {
+          "default": [],
+          "description": "Proposed Architecture Decision Records under `docs/adr/`.",
+          "items": {
+            "$ref": "#/$defs/AdrDraft"
+          },
+          "type": "array"
+        },
+        "glossary_updates": {
+          "default": [],
+          "description": "Proposed additions or updates to `GLOSSARY.md`.",
+          "items": {
+            "$ref": "#/$defs/GlossaryEntryDraft"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
     "EstimatedScope": {
       "description": "The expected size of a proposed change.",
       "properties": {
@@ -341,6 +451,31 @@
           "type": "string"
         }
       ]
+    },
+    "GlossaryEntryDraft": {
+      "description": "One proposed addition or update to `GLOSSARY.md` produced during Stage 2 `/grill-with-docs`.",
+      "properties": {
+        "definition": {
+          "description": "Concise definition for `GLOSSARY.md`.",
+          "type": "string"
+        },
+        "section": {
+          "description": "Optional section heading in `GLOSSARY.md`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "term": {
+          "description": "Canonical domain term.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "term",
+        "definition"
+      ],
+      "type": "object"
     },
     "HubCommand": {
       "description": "A control-plane directive `panel-hub` hands to a Worker on the 25-second long poll.\n\nWire shape: `{\"type\": \"<snake_case>\", \"data\": {...}}`, so a TypeScript consumer can\ndiscriminate the union exhaustively instead of probing for fields.\n\nThe payloads are carried inline rather than boxed: a directive is built once per long-poll\nanswer and consumed once by the Worker, so a heap hop per variant would buy nothing and would\nforce every downstream `match` arm to dereference.",
@@ -531,6 +666,23 @@
             "data"
           ],
           "type": "object"
+        },
+        {
+          "description": "Requirement cancellation: abort sessions, clean worktrees/branches, and mark `.scratch/`.",
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/CancelBriefCommand"
+            },
+            "type": {
+              "const": "cancel_brief",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -576,9 +728,29 @@
     "PrepareImplementFlowBranchCommand": {
       "description": "Stage 2->3 pre-flight: sync `.scratch/<brief_id>/`, check `git status --porcelain`, and\ncommit brief domain docs onto `panel/<brief_id>/integration` before Stage 3 worktrees open.",
       "properties": {
+        "base_commit_sha": {
+          "default": null,
+          "description": "Optional target-branch commit SHA to base the integration branch on.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "brief_id": {
           "description": "The requirement whose branch is being prepared.",
           "type": "string"
+        },
+        "domain_doc_draft": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DomainDocDraft"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Approved Stage 2 domain doc updates to commit inside the isolated `IntegrationWorktree`."
         },
         "execution_plan": {
           "$ref": "#/$defs/TicketDAGDraft",

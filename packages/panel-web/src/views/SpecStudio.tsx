@@ -15,6 +15,7 @@ import {
   Loader2,
   Lock,
   MessageSquareText,
+  RefreshCw,
   RotateCcw,
   Send,
   Terminal,
@@ -64,7 +65,18 @@ import {
   SpecQueryDrawer,
   TicketDagEditor,
 } from "../components/spec";
-import { AlertBanner, Badge, Button, Card, DisclosureCard, StatusDot } from "../components/ui";
+import {
+  AlertBanner,
+  Badge,
+  Button,
+  CancelBriefButton,
+  CancelBriefDialog,
+  CancelBriefFeedback,
+  Card,
+  DisclosureCard,
+  StatusDot,
+  useCancelBrief,
+} from "../components/ui";
 import { messageOf } from "../lib/format";
 import { usePanelState } from "../lib/use_panel_state";
 
@@ -162,6 +174,7 @@ export function SpecStudio({
           facts={project?.baseline_facts ?? null}
           now={now}
           onFrozen={setFrozen}
+          onRefreshBaseline={() => store.refreshProjectsNow()}
         />
       ) : (
         <StageTwoReview
@@ -187,12 +200,14 @@ function StageOneDraft({
   facts,
   now,
   onFrozen,
+  onRefreshBaseline,
 }: {
   client: PanelClient;
   projectId: string;
   facts: RepoBaselineFacts | null;
   now: () => number;
   onFrozen: (brief: BriefSummary) => void;
+  onRefreshBaseline?: () => Promise<void>;
 }): ReactElement {
   const { t } = useTranslation();
   const [title, setTitle] = useState("");
@@ -201,7 +216,21 @@ function StageOneDraft({
   const [targetModules, setTargetModules] = useState<string[]>([]);
   const [fastTrack, setFastTrack] = useState(false);
   const [freezing, setFreezing] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  async function refreshBaseline(): Promise<void> {
+    if (onRefreshBaseline === undefined) return;
+    setError(null);
+    setRefreshing(true);
+    try {
+      await onRefreshBaseline();
+    } catch (failure) {
+      setError(messageOf(failure));
+    } finally {
+      setRefreshing(false);
+    }
+  }
 
   function toggleModule(path: string): void {
     setTargetModules((picked) =>
@@ -242,11 +271,32 @@ function StageOneDraft({
         <h2 id="stage1-title" className="text-base font-semibold text-ink m-0">
           {t("spec.stage1.title")}
         </h2>
-        {facts !== null && (
-          <Badge tone="neutral" mono>
-            HEAD {facts.head_commit_sha.slice(0, 7)}
-          </Badge>
-        )}
+        <div className="flex flex-wrap items-center gap-2">
+          {facts !== null && (
+            <Badge tone="neutral" mono>
+              HEAD {facts.head_commit_sha.slice(0, 7)}
+            </Badge>
+          )}
+          <Button
+            type="button"
+            variant="secondary"
+            size="sm"
+            data-testid="refresh-baseline-btn"
+            disabled={refreshing || onRefreshBaseline === undefined}
+            onClick={() => void refreshBaseline()}
+          >
+            <RefreshCw
+              className={`size-3.5 ${refreshing ? "motion-safe:animate-spin" : ""}`}
+              strokeWidth={1.75}
+              aria-hidden="true"
+            />
+            <span>
+              {refreshing
+                ? t("spec.stage1.refreshingBaseline")
+                : t("spec.stage1.refreshBaseline")}
+            </span>
+          </Button>
+        </div>
       </div>
 
       {facts === null ? (
@@ -516,6 +566,12 @@ function StageTwoReview({
   const { t } = useTranslation();
   const [pending, setPending] = useState<StageTwoTransition | null>(null);
   const [specQueryOpen, setSpecQueryOpen] = useState(false);
+  const cancelBrief = useCancelBrief(
+    client,
+    brief.brief_id,
+    brief.stage,
+    t("spec.stage2.cancelBriefOutcome", { title: brief.requirement.title }),
+  );
   const hubSubstate = brief.stage2_substate;
   const hubRound = brief.active_round;
 
@@ -523,6 +579,7 @@ function StageTwoReview({
     setPending(null);
   }, [hubSubstate, hubRound]);
 
+  const isCancelled = cancelBrief.isCancelled;
   const substate = pending?.substate ?? hubSubstate;
   const activeRound = pending?.round ?? hubRound;
   const report = round?.comparison_report ?? null;
@@ -554,6 +611,15 @@ function StageTwoReview({
             <MessageSquareText className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
             <span>{t("spec.stage2.specQuery.triggerButton")}</span>
           </Button>
+          {!isCancelled && (
+            <CancelBriefButton
+              cancelling={cancelBrief.cancelling}
+              label={t("spec.stage2.cancelBriefButton")}
+              cancellingLabel={t("spec.stage2.cancellingBrief")}
+              testId="cancel-brief-btn"
+              onClick={cancelBrief.openConfirm}
+            />
+          )}
           <div
             data-testid="stage2-state"
             className={`inline-flex items-center gap-2 rounded-full border px-3 py-1 text-xs font-medium ${
@@ -594,7 +660,15 @@ function StageTwoReview({
         queries={specQueries}
       />
 
-      {substate === "failed_degraded" ? (
+      <CancelBriefFeedback
+        isCancelled={isCancelled}
+        cancelledBanner={t("spec.stage2.cancelledBanner")}
+        cancelledBannerTestId="brief-cancelled-banner"
+        outcome={cancelBrief.outcome}
+        error={cancelBrief.error}
+      />
+
+      {isCancelled ? null : substate === "failed_degraded" ? (
         <DegradedRecovery client={client} round={activeRound} card={recovery} onDecided={setPending} />
       ) : (substate === "worker_exploring" || substate === "worker_comparing") &&
         recovery !== null ? (
@@ -642,6 +716,18 @@ function StageTwoReview({
           </p>
         </Card>
       )}
+
+      <CancelBriefDialog
+        open={cancelBrief.confirmOpen}
+        title={t("spec.stage2.cancelBriefTitle")}
+        description={t("spec.stage2.cancelBriefPrompt", { title: brief.requirement.title })}
+        confirmLabel={t("spec.stage2.cancelBriefConfirm")}
+        cancellingLabel={t("spec.stage2.cancellingBrief")}
+        cancelling={cancelBrief.cancelling}
+        testId="cancel-brief-confirm"
+        onConfirm={() => void cancelBrief.executeCancel()}
+        onCancel={cancelBrief.closeConfirm}
+      />
     </section>
   );
 }

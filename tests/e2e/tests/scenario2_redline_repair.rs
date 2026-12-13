@@ -68,6 +68,7 @@ async fn a_poisoned_stage2_submission_is_refused_and_repaired_in_the_same_turn()
             repo_facts: serde_json::to_value(sanitized_repo_facts(BRIEF_ID, &head))
                 .expect("facts serialise"),
             worker_proposal: serde_json::to_value(worker_proposal()).expect("proposal serialises"),
+            domain_doc_draft: None,
             hold_until: None,
             poison: Some(Poison {
                 secret: LEAKED_SECRET.to_string(),

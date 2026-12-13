@@ -68,6 +68,7 @@ async fn human_ask_wakes_in_place_and_feedback_steers_live_session() {
                 .expect("facts serialise"),
             worker_proposal: serde_json::to_value(worker_proposal()).expect("proposal serialises"),
             poison: None,
+            domain_doc_draft: None,
             hold_until: None,
         },
         compare: CompareScript {

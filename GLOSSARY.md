@@ -27,7 +27,7 @@
 | Term | Canonical Code / Wire Symbol | Definition |
 | :--- | :--- | :--- |
 | **Project** | `Project` | A repository container bound to a `Worker`, holding its identifier, display name, and latest sanitized `RepoBaselineFacts`. A `Project` can concurrently host multiple active `RequirementBrief` lifecycles (each with its own `WorkflowStage` and integration branch) rather than holding a single monotonic stage. |
-| **Workflow Stage** | `WorkflowStage` | The four macro phases of a single **`RequirementBrief`** lifecycle: `Discuss` (Stage 1) → `Specify` (Stage 2) → `Implement` (Stage 3) → `Accept` (Stage 4). Owned per brief (`briefs.stage`), not globally per project (`docs/adr/0011-…`). |
+| **Workflow Stage** | `WorkflowStage` | The four macro phases of a single **`RequirementBrief`** lifecycle: `Discuss` (Stage 1) → `Specify` (Stage 2) → `Implement` (Stage 3) → `Accept` (Stage 4), plus terminal `Cancelled` upon `CancelBrief`. Owned per brief (`briefs.stage`), not globally per project (`docs/adr/0011-…`). |
 | **Stage 1: Discuss** | `WorkflowStage::Discuss` | The initial alignment stage where the user defines a `RequirementBrief` in `panel-web` assisted by pre-synced `RepoBaselineFacts`. |
 | **Stage 2: Specify** | `WorkflowStage::Specify` | The architecture and planning stage governed by `Stage2SubState`: read-only repo exploration, blind external solution generation, evidence-based comparison & synthesis, and executable `TicketDAGDraft` decomposition. |
 | **Stage 2 Sub-State** | `Stage2SubState` | The state machine inside Stage 2: `WorkerExploring` → `McpSolving` (skipped if `fast_track == true`) → `WorkerComparing` → `WaitDecision` → `SpecFrozen` (or `FailedDegraded` on external MCP failure). |

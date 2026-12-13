@@ -196,7 +196,12 @@ fn call_tool(server: &McpServer, grant: &AuthGrant, id: &Value, params: Value) -
                 Ok(permit) => permit,
                 Err(exceeded) => return over_quota(&exceeded),
             };
-            let result = server.jobs.submit(args.brief, args.repo_facts, permit);
+            let result = server.jobs.submit_with_constraints(
+                args.brief,
+                args.repo_facts,
+                args.clarified_constraints,
+                permit,
+            );
             result_response(id, json!(result))
         }
         GET_SOLUTION_STATUS_TOOL => {
@@ -585,6 +590,33 @@ mod tests {
         assert!(
             tools[0]["inputSchema"].is_object(),
             "each tool advertises its JSON Schema"
+        );
+    }
+
+    #[tokio::test]
+    async fn submit_solution_forwards_clarified_constraints_to_backend_without_worker_proposal() {
+        let backend = MockBackend::proposal(sample_proposal());
+        let server = server_with(Arc::clone(&backend), 4);
+        let args = json!({
+            "brief": sample_brief(),
+            "repo_facts": sample_repo_facts(),
+            "clarified_constraints": ["[Round 1] Q: Target branch? -> A: Use develop"],
+        });
+
+        let (status, body) = post(&server, bearer(), tools_call(SUBMIT_SOLUTION_TOOL, args)).await;
+        assert_eq!(status, StatusCode::OK);
+        let task_id = body["result"]["task_id"]
+            .as_str()
+            .expect("task_id returned")
+            .to_string();
+        let done = wait_for_status(&server, &task_id, McpJobStatus::Succeeded).await;
+        assert_eq!(done["result"]["status"], json!(McpJobStatus::Succeeded));
+
+        let inputs = backend.inputs();
+        assert_eq!(inputs.len(), 1);
+        assert_eq!(
+            inputs[0].clarified_constraints,
+            vec!["[Round 1] Q: Target branch? -> A: Use develop"]
         );
     }
 
