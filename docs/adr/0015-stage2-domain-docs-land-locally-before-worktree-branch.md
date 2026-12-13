@@ -1,6 +1,6 @@
 # ADR 0015 — Stage 2 `grill-with-docs` writes domain docs locally and commits them on the requirement branch before worktrees open
 
-- Status: accepted
+- Status: superseded by [ADR 0016](./0016-worktrees-root-and-isolated-integration-worktree-lifecycle.md)
 - Date: 2026-12-08
 - Amends `docs/architecture.md` and `docs/specs/stage2-dual-proposal.md` ("Out of Scope: modifying any repository file or creating branches during Stage 2")
 
