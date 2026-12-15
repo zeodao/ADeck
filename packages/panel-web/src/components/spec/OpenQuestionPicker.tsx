@@ -9,6 +9,7 @@ export interface OpenQuestionPickerProps {
   questions: OpenQuestion[];
   answers: Record<string, string>;
   onAnswer: (questionId: string, answer: string) => void;
+  readOnly?: boolean;
 }
 
 /**
@@ -19,6 +20,7 @@ export function OpenQuestionPicker({
   questions,
   answers,
   onAnswer,
+  readOnly = false,
 }: OpenQuestionPickerProps): ReactElement | null {
   const { t } = useTranslation();
   const [customDrafts, setCustomDrafts] = useState<Record<string, string>>({});
@@ -27,17 +29,34 @@ export function OpenQuestionPicker({
 
   const hasMandatory = questions.some((question) => question.mandatory);
   const hasOptional = questions.some((question) => !question.mandatory);
+  const answeredCount = questions.filter(
+    (q) => (answers[q.question_id] ?? "").trim() !== "",
+  ).length;
+  const mandatoryQuestions = questions.filter((q) => q.mandatory);
+  const mandatoryAnsweredCount = mandatoryQuestions.filter(
+    (q) => (answers[q.question_id] ?? "").trim() !== "",
+  ).length;
 
   return (
-    <Card className="space-y-4">
+    <Card className="space-y-4" data-testid="open-questions-panel">
       <div className="space-y-1">
-        <div className="flex items-center gap-2">
-          <HelpCircle className="size-4 text-info" strokeWidth={1.75} aria-hidden="true" />
-          <h3 className="text-sm font-semibold text-ink m-0">
-            {t("spec.stage2.openQuestions.heading")}
-          </h3>
-          <Badge tone="info" mono>
-            {questions.length}
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <HelpCircle className="size-4 text-info" strokeWidth={1.75} aria-hidden="true" />
+            <h3 className="text-sm font-semibold text-ink m-0">
+              {t("spec.stage2.openQuestions.heading")}
+            </h3>
+            <Badge tone="info" mono>
+              {questions.length}
+            </Badge>
+          </div>
+          <Badge tone="neutral" mono data-testid="open-questions-progress">
+            {t("spec.stage2.openQuestions.progress", {
+              answered: answeredCount,
+              total: questions.length,
+              mandatoryAnswered: mandatoryAnsweredCount,
+              mandatoryTotal: mandatoryQuestions.length,
+            })}
           </Badge>
         </div>
         <p className="text-xs text-ink-secondary m-0">
@@ -50,7 +69,7 @@ export function OpenQuestionPicker({
       </div>
 
       <div className="space-y-3">
-        {questions.map((question) => {
+        {questions.map((question, index) => {
           const currentAnswer = answers[question.question_id];
           const answered = currentAnswer !== undefined && currentAnswer.trim() !== "";
           const isPresetSelected =
@@ -66,7 +85,9 @@ export function OpenQuestionPicker({
           return (
             <fieldset
               key={question.question_id}
-              className={`rounded-[10px] border p-3.5 space-y-2.5 m-0 transition-colors ${
+              data-question-id={question.question_id}
+              disabled={readOnly}
+              className={`rounded-md border p-3.5 space-y-2.5 m-0 transition-colors ${
                 answered
                   ? "border-success-border bg-success-bg/35"
                   : question.mandatory
@@ -75,12 +96,14 @@ export function OpenQuestionPicker({
               }`}
             >
               <legend className="px-1 text-sm font-semibold text-ink flex flex-wrap items-center gap-1.5">
+                <Badge tone="neutral" mono data-testid={`question-number-${index + 1}`}>
+                  Q{index + 1}
+                </Badge>
                 <span>{question.question}</span>
                 {question.mandatory ? (
-                  <span className="mandatory text-xs font-medium text-warning">
-                    {" "}
-                    ({t("common.required")})
-                  </span>
+                  <Badge tone="warning" className="mandatory">
+                    {t("spec.stage2.openQuestions.mandatoryBadge")}
+                  </Badge>
                 ) : (
                   <span className="optional text-xs font-medium text-ink-muted">
                     {" "}
@@ -106,7 +129,7 @@ export function OpenQuestionPicker({
                     <label
                       key={option}
                       data-recommended={isRecommended ? "true" : "false"}
-                      className={`flex items-center justify-between gap-2 rounded-[8px] border px-3 py-2.5 text-sm cursor-pointer transition-colors ${
+                      className={`flex items-center justify-between gap-2 rounded-sm border px-3 py-2.5 text-sm cursor-pointer transition-colors ${
                         checked
                           ? "border-accent bg-accent-soft text-ink font-medium"
                           : isRecommended
@@ -144,7 +167,7 @@ export function OpenQuestionPicker({
 
               {question.allow_custom_answer === true && (
                 <div
-                  className={`rounded-[8px] border p-2.5 space-y-2 transition-colors ${
+                  className={`rounded-sm border p-2.5 space-y-2 transition-colors ${
                     isCustomActive
                       ? "border-accent bg-accent-soft/40"
                       : "border-border-subtle bg-panel"
@@ -195,7 +218,7 @@ export function OpenQuestionPicker({
                       }));
                       onAnswer(question.question_id, nextValue);
                     }}
-                    className="w-full rounded-[8px] border border-border-subtle bg-canvas px-2.5 py-1.5 text-sm text-ink placeholder:text-ink-muted focus-visible:border-accent"
+                    className="w-full rounded-sm border border-border-subtle bg-canvas px-2.5 py-1.5 text-sm text-ink placeholder:text-ink-muted focus-visible:border-accent"
                   />
                 </div>
               )}

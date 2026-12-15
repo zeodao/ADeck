@@ -24,7 +24,7 @@ export function Card({
 }: CardProps): ReactElement {
   return (
     <div
-      className={`rounded-[10px] border p-4 ${container ? "@container" : ""} ${SURFACE_CLASSES[surface]} ${className}`.trim()}
+      className={`rounded-md border p-4 ${container ? "@container" : ""} ${SURFACE_CLASSES[surface]} ${className}`.trim()}
       {...rest}
     >
       {children}

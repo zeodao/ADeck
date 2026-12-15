@@ -84,7 +84,7 @@ export function RealityCheckBar({ report, counts }: RealityCheckBarProps): React
         <li
           key={testId}
           data-testid={testId}
-          className={`flex flex-col justify-between gap-1 rounded-[10px] border p-3 ${toneClass}`}
+          className={`flex flex-col justify-between gap-1 rounded-md border p-3 ${toneClass}`}
         >
           <div className="flex items-center justify-between gap-1.5 text-xs font-medium text-ink-secondary">
             <span>{label}</span>

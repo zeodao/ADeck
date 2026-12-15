@@ -150,6 +150,24 @@ async fn main() -> Result<(), Box<dyn Error>> {
         _ => None,
     };
 
+    let offline_threshold_secs: u64 = std::env::var("PANEL_WORKER_OFFLINE_THRESHOLD_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(panel_hub::web_api::DEFAULT_WORKER_OFFLINE_THRESHOLD_SECS);
+    {
+        let web = state.web.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(15));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                if let Err(err) = web.check_worker_offline(offline_threshold_secs).await {
+                    eprintln!("panel-hub: worker-offline check failed: {err}");
+                }
+            }
+        });
+    }
+
     let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
     println!("panel-hub: listening on http://{}", listener.local_addr()?);
     // Connect info gives the login limiter the real peer address; `shutdown_signal` handles both

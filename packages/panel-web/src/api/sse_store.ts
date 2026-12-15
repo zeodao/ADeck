@@ -64,6 +64,8 @@ export interface PanelState extends PanelData {
   connection: ConnectionState;
   /** When the last full snapshot was read, in Unix milliseconds; `null` before the first one. */
   snapshotAtMs: number | null;
+  /** Monotonic per-brief version bumped whenever round-list-affecting events arrive. */
+  roundListsVersionByBriefId?: Record<string, number>;
 }
 
 /** The part of a browser `EventSource` the store uses, so a test can supply its own. */
@@ -134,7 +136,12 @@ export class SseStore {
     this.backoffBaseMs = options.backoffBaseMs ?? DEFAULT_BACKOFF_BASE_MS;
     this.backoffMaxMs = options.backoffMaxMs ?? DEFAULT_BACKOFF_MAX_MS;
     this.clock = options.now ?? (() => Date.now());
-    this.state = { ...emptyPanelData(), connection: "idle", snapshotAtMs: null };
+    this.state = {
+      ...emptyPanelData(),
+      connection: "idle",
+      snapshotAtMs: null,
+      roundListsVersionByBriefId: {},
+    };
   }
 
   /** The current snapshot. Identity is stable until something actually changes. */
@@ -232,7 +239,12 @@ export class SseStore {
       this.retryTimer = null;
     }
     this.attempts = 0;
-    this.state = { ...emptyPanelData(), connection: "idle", snapshotAtMs: null };
+    this.state = {
+      ...emptyPanelData(),
+      connection: "idle",
+      snapshotAtMs: null,
+      roundListsVersionByBriefId: {},
+    };
     this.notify();
   }
 
@@ -516,6 +528,10 @@ export class SseStore {
         },
         implementFlowLedgersByBriefId: nextLedgers,
         specQueriesByBriefId: nextQueries,
+        roundListsVersionByBriefId: {
+          ...this.state.roundListsVersionByBriefId,
+          [briefId]: (this.state.roundListsVersionByBriefId?.[briefId] ?? 0) + 1,
+        },
       };
       this.notify();
     } catch {
@@ -581,9 +597,12 @@ function sessionToHeartbeat(session: AgentSessionResponse): AgentHeartbeatEvent 
   return {
     session_id: session.session_id,
     managed: session.managed,
+    agent_kind: session.agent_kind ?? null,
     state: session.state,
     active_tool: session.active_tool,
+    tool_started_at_ms: session.tool_started_at_ms ?? null,
     cwd: session.cwd,
+    session_label: session.session_label ?? null,
     reported_at_ms: session.reported_at_ms,
   };
 }

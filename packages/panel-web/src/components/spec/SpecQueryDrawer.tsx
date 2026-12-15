@@ -13,6 +13,7 @@ export interface SpecQueryDrawerProps {
   briefId: string;
   activeRound: number;
   queries: SpecQueryResult[];
+  readOnly?: boolean;
 }
 
 /**
@@ -27,6 +28,7 @@ export function SpecQueryDrawer({
   briefId,
   activeRound,
   queries,
+  readOnly = false,
 }: SpecQueryDrawerProps): ReactElement | null {
   const { t } = useTranslation();
   const [question, setQuestion] = useState("");
@@ -92,6 +94,7 @@ export function SpecQueryDrawer({
         </Button>
       </div>
 
+      {!readOnly && (
       <form
         className="space-y-2.5"
         onSubmit={(event) => {
@@ -113,7 +116,7 @@ export function SpecQueryDrawer({
             disabled={submitting}
             placeholder={t("spec.stage2.specQuery.questionPlaceholder")}
             onChange={(event) => setQuestion(event.target.value)}
-            className="w-full rounded-[8px] border border-border-subtle bg-canvas px-3 py-2 text-sm text-ink placeholder:text-ink-muted focus-visible:border-accent"
+            className="w-full rounded-sm border border-border-subtle bg-canvas px-3 py-2 text-sm text-ink placeholder:text-ink-muted focus-visible:border-accent"
           />
         </div>
 
@@ -144,12 +147,13 @@ export function SpecQueryDrawer({
           </Button>
         </div>
       </form>
+      )}
 
       {isPendingResult && (
         <div
           role="status"
           data-testid="spec-query-pending"
-          className="flex items-center gap-2 rounded-[8px] border border-info-border bg-info-bg/50 px-3 py-2 text-xs text-ink"
+          className="flex items-center gap-2 rounded-sm border border-info-border bg-info-bg/50 px-3 py-2 text-xs text-ink"
         >
           <Loader2
             className="size-3.5 text-info motion-safe:animate-spin shrink-0"
@@ -170,7 +174,7 @@ export function SpecQueryDrawer({
             <li
               key={entry.query_id}
               data-testid={`spec-query-item-${entry.query_id}`}
-              className="rounded-[10px] border border-border-subtle bg-subtle/60 p-3 space-y-2 text-xs"
+              className="rounded-md border border-border-subtle bg-subtle/60 p-3 space-y-2 text-xs"
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <strong className="text-ink font-semibold">{entry.question}</strong>
@@ -193,7 +197,7 @@ export function SpecQueryDrawer({
                   {entry.cited_files.map((filePath) => (
                     <span
                       key={filePath}
-                      className="inline-flex items-center gap-1 rounded border border-border-subtle bg-canvas px-1.5 py-0.5 font-mono-tabular text-[11px] text-ink-secondary"
+                      className="inline-flex items-center gap-1 rounded border border-border-subtle bg-canvas px-1.5 py-0.5 font-mono-tabular text-2xs text-ink-secondary"
                     >
                       <FileCode2 className="size-3 text-accent" strokeWidth={1.75} aria-hidden="true" />
                       <span>{filePath}</span>

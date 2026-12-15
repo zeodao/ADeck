@@ -128,11 +128,11 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use panel_protocol::domain::{
-    AcceptanceBundle, AttentionCard, AttentionKind, AttentionOption, AttentionPriorityFactors,
-    AttentionResolution, AttentionResolutionKind, AttentionStatus, AttentionTier, ComparisonReport,
-    DomainDocDraft, HumanAskIdentity, ImplementFlowLedgerSnapshot, QuestionAnswer,
-    RepoBaselineFacts, RequirementBrief, SpecQueryRequest, SpecQueryResult, TicketDAGDraft,
-    TicketSpec,
+    AcceptanceBundle, AgentRuntimeKind, AttentionCard, AttentionKind, AttentionOption,
+    AttentionPriorityFactors, AttentionResolution, AttentionResolutionKind, AttentionStatus,
+    AttentionTier, ComparisonReport, DomainDocDraft, HumanAskIdentity, ImplementFlowLedgerSnapshot,
+    QuestionAnswer, RepoBaselineFacts, RequirementBrief, SpecQueryRequest, SpecQueryResult,
+    TicketDAGDraft, TicketSpec,
 };
 use panel_protocol::state::{AgentRunState, Stage2SubState, TicketStatus, WorkflowStage};
 use panel_protocol::wire::{
@@ -142,13 +142,17 @@ use panel_protocol::wire::{
     ImplementFlowFailedEvent, ImplementFlowLedgerUpdatedEvent, InjectFeedbackCommand,
     PreFlightDirtyTreeEvent, PrepareImplementFlowBranchCommand, ReworkStage4Command,
     RunSpecQueryCommand, ScanBaselineCommand, SessionEndedEvent, SpecQueryAnsweredEvent,
-    WorkerEvent, WorkerEventEnvelope, WslMountWarningEvent,
+    UnmanagedInteractiveIdleReportedEvent, UnmanagedLongToolDetectedEvent,
+    UnmanagedNotificationRequestedEvent, UnmanagedToolCompletedEvent,
+    UnmanagedUnexpectedStopDetectedEvent, WorkerEvent, WorkerEventEnvelope, WslMountWarningEvent,
 };
 pub use panel_protocol::{
-    CARD_OPTION_ACCEPT_AND_MERGE, CARD_OPTION_ACCEPT_AND_TAG, CARD_OPTION_CANCEL_BRIEF,
+    CARD_OPTION_ACCEPT_AND_MERGE, CARD_OPTION_ACCEPT_AND_TAG, CARD_OPTION_ACK_UNEXPECTED_STOP,
+    CARD_OPTION_ACK_WORKER_OFFLINE, CARD_OPTION_CANCEL_BRIEF, CARD_OPTION_DISMISS_NOTICE,
     CARD_OPTION_PREFLIGHT_COMMIT_ALL, CARD_OPTION_PREFLIGHT_RETRY_AFTER_MANUAL_CLEANUP,
-    CARD_OPTION_PREFLIGHT_STASH_UNRELATED_AND_COMMIT_DOCS, CARD_OPTION_STAGE3_COLD_RESUME,
-    CARD_OPTION_STAGE4_REJECT_AND_REWORK, CARD_OPTION_TIER2_APPROVE, CARD_OPTION_TIER2_DENY,
+    CARD_OPTION_PREFLIGHT_STASH_UNRELATED_AND_COMMIT_DOCS, CARD_OPTION_SNOOZE_LONG_TOOL,
+    CARD_OPTION_STAGE3_COLD_RESUME, CARD_OPTION_STAGE4_REJECT_AND_REWORK,
+    CARD_OPTION_TIER2_APPROVE, CARD_OPTION_TIER2_DENY,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -160,7 +164,7 @@ use crate::attention_ranker::{AttentionInbox, AttentionRanker, QuickBatch, Ticke
 use crate::auth::WebSession;
 use crate::db::{
     AgentSessionRow, AgentSessionUpsert, BriefRow, Db, DbError, EnterAcceptStage, Stage2Freeze,
-    TicketTransition,
+    Stage2RoundRow, TicketTransition,
 };
 use crate::mcp_client::McpJobTicket;
 use crate::worker_gateway::WorkerGateway;
@@ -213,12 +217,13 @@ pub enum HubEvent {
         /// The answer as recorded.
         resolution: AttentionResolution,
     },
-    /// A decision request left the inbox because its round was superseded.
+    /// A decision request left the inbox because its round or session was superseded.
     AttentionCardSuperseded {
         /// The card that was retired.
         card_id: String,
-        /// The requirement it belonged to.
-        brief_id: String,
+        /// The requirement it belonged to (`None` for brief-less unmanaged cards).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        brief_id: Option<String>,
         /// The Stage 2 round it belonged to, when stage-scoped.
         proposal_round: Option<u32>,
         /// When it was retired, in Unix milliseconds.
@@ -451,6 +456,8 @@ pub struct ProjectResponse {
     pub baseline_commit_sha: Option<String>,
     /// The sanitized baseline facts, once a Worker has uploaded them.
     pub baseline_facts: Option<RepoBaselineFacts>,
+    /// True when this is a per-Worker `AnonymousProject` (`anon:<worker_id>`).
+    pub is_anonymous: bool,
 }
 
 impl From<&crate::db::ProjectRow> for ProjectResponse {
@@ -463,6 +470,7 @@ impl From<&crate::db::ProjectRow> for ProjectResponse {
             default_target_branch: row.default_target_branch.clone(),
             baseline_commit_sha: row.baseline_commit_sha.clone(),
             baseline_facts: row.baseline_facts.clone(),
+            is_anonymous: row.is_anonymous,
         }
     }
 }
@@ -499,6 +507,15 @@ pub struct AgentSessionResponse {
     pub cwd: Option<String>,
     /// Last heartbeat timestamp in Unix milliseconds.
     pub reported_at_ms: i64,
+    /// Unmanaged runtime (`pi`, `opencode`, `antigravity`), when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_kind: Option<AgentRuntimeKind>,
+    /// Sanitized human-readable session label, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_label: Option<String>,
+    /// Active tool start timestamp in Unix milliseconds, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_started_at_ms: Option<i64>,
 }
 
 impl From<&AgentSessionRow> for AgentSessionResponse {
@@ -511,6 +528,9 @@ impl From<&AgentSessionRow> for AgentSessionResponse {
             active_tool: row.active_tool.clone(),
             cwd: row.cwd.clone(),
             reported_at_ms: row.reported_at_ms,
+            agent_kind: row.agent_kind,
+            session_label: row.session_label.clone(),
+            tool_started_at_ms: row.tool_started_at_ms,
         }
     }
 }
@@ -627,6 +647,46 @@ pub struct RoundResponse {
     /// Optional `/grill-with-docs` domain doc updates (`GLOSSARY.md` + `docs/adr/`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub domain_doc_draft: Option<DomainDocDraft>,
+}
+
+/// Lifecycle outcome of one Stage 2 proposal round.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoundOutcome {
+    /// The brief's current active round, still in progress.
+    InFlight,
+    /// The active round whose specification was frozen into Stage 3+.
+    Frozen,
+    /// A historical round replaced by a newer round (`round < active_round`).
+    Superseded,
+    /// The active round of a brief that was cancelled before `SpecFrozen`.
+    Cancelled,
+}
+
+/// Summary row for one Stage 2 proposal round (`GET /api/v1/briefs/{brief_id}/rounds`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RoundSummary {
+    /// The 1-based round number.
+    pub round: u32,
+    /// The commit the exploration ran at, if recorded.
+    pub head_commit_sha: Option<String>,
+    /// 1-based `/grill-with-docs` Q&A round within `round`.
+    pub grill_rounds: u32,
+    /// Number of Q&A entries recorded in `grill_ledger.qa_history`.
+    pub qa_count: u32,
+    /// Whether a Stage 2.3 comparison report was persisted for this round.
+    pub has_comparison_report: bool,
+    /// Lifecycle outcome of this round.
+    pub outcome: RoundOutcome,
+    /// `chosen_option_id` from the round's `Stage2SpecGate` resolution, if any.
+    pub decision: Option<String>,
+}
+
+/// `GET /api/v1/briefs/{brief_id}/rounds`: all Stage 2 rounds of a brief in ascending order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RoundListResponse {
+    /// Rounds ordered by `round` ascending.
+    pub rounds: Vec<RoundSummary>,
 }
 
 /// One ticket of the brief's DAG, as the ticket board renders it.
@@ -755,6 +815,21 @@ impl ImplementFlowScheduler {
             WorkerEvent::HumanDecisionRequested(event) => {
                 self.on_human_decision_requested(event).await
             }
+            WorkerEvent::UnmanagedNotificationRequested(event) => {
+                self.on_unmanaged_notification(event).await
+            }
+            WorkerEvent::UnmanagedInteractiveIdleReported(event) => {
+                self.on_unmanaged_interactive_idle(event).await
+            }
+            WorkerEvent::UnmanagedLongToolDetected(event) => {
+                self.on_unmanaged_long_tool(event).await
+            }
+            WorkerEvent::UnmanagedToolCompleted(event) => {
+                self.on_unmanaged_tool_completed(event).await
+            }
+            WorkerEvent::UnmanagedUnexpectedStopDetected(event) => {
+                self.on_unmanaged_unexpected_stop(event).await
+            }
             WorkerEvent::AcceptanceBundleReady(event) => {
                 self.on_acceptance_bundle(&event.bundle).await
             }
@@ -783,23 +858,24 @@ impl ImplementFlowScheduler {
         draft: Option<TicketDAGDraft>,
         resolution: &AttentionResolution,
     ) -> Result<Vec<HubEvent>, HubError> {
+        let brief_id = card_brief_id(card)?;
         let brief = self
             .db
-            .brief(&card.brief_id)
+            .brief(brief_id)
             .await?
-            .ok_or_else(|| HubError::UnknownBrief(card.brief_id.clone()))?;
+            .ok_or_else(|| HubError::UnknownBrief(brief_id.to_string()))?;
         let round = card
             .proposal_round
-            .ok_or_else(|| missing_artifact(&card.brief_id, 0, "proposal_round"))?;
+            .ok_or_else(|| missing_artifact(brief_id, 0, "proposal_round"))?;
         let stage2_round = self
             .db
-            .stage2_round(&card.brief_id, round)
+            .stage2_round(brief_id, round)
             .await?
-            .ok_or_else(|| missing_artifact(&card.brief_id, round, "stage2_rounds row"))?;
+            .ok_or_else(|| missing_artifact(brief_id, round, "stage2_rounds row"))?;
         let report = stage2_round
             .comparison_report
             .clone()
-            .ok_or_else(|| missing_artifact(&card.brief_id, round, "comparison_report"))?;
+            .ok_or_else(|| missing_artifact(brief_id, round, "comparison_report"))?;
 
         let draft = draft.unwrap_or_else(|| report.execution_plan.clone());
         if draft.brief_id != brief.brief_id {
@@ -959,11 +1035,12 @@ impl ImplementFlowScheduler {
         card: &AttentionCard,
         resolution: &AttentionResolution,
     ) -> Result<Vec<HubEvent>, HubError> {
+        let brief_id = card_brief_id(card)?;
         let brief = self
             .db
-            .brief(&card.brief_id)
+            .brief(brief_id)
             .await?
-            .ok_or_else(|| HubError::UnknownBrief(card.brief_id.clone()))?;
+            .ok_or_else(|| HubError::UnknownBrief(brief_id.to_string()))?;
         let worker_id = self.project_worker(&brief.project_id).await?;
         let (execution_plan, domain_doc_draft) =
             if let Some(frozen) = self.db.frozen_spec(&brief.brief_id).await? {
@@ -1177,11 +1254,12 @@ impl ImplementFlowScheduler {
         card: &AttentionCard,
         resolution: &AttentionResolution,
     ) -> Result<Vec<HubEvent>, HubError> {
+        let brief_id = card_brief_id(card)?;
         let brief = self
             .db
-            .brief(&card.brief_id)
+            .brief(brief_id)
             .await?
-            .ok_or_else(|| HubError::UnknownBrief(card.brief_id.clone()))?;
+            .ok_or_else(|| HubError::UnknownBrief(brief_id.to_string()))?;
         if brief.stage != WorkflowStage::Implement {
             return Err(HubError::InvalidRequest(format!(
                 "stage 3 cold resume requires brief `{}` in `implement` stage (found `{}`)",
@@ -1225,25 +1303,65 @@ impl ImplementFlowScheduler {
         }])
     }
 
-    /// A Stage 3 `implement_flow_orchestrator` session (or turn-end pause fallback) asked the
-    /// Commander a structured question.
+    /// Resolve `project_id` for an unmanaged session event, provisioning `AnonymousProject` if needed.
+    async fn resolve_unmanaged_project_id(
+        &self,
+        explicit_project_id: Option<&str>,
+        session_id: &str,
+    ) -> Result<String, HubError> {
+        if let Some(pid) = explicit_project_id.filter(|p| !p.is_empty()) {
+            if let Some(worker_id) = pid.strip_prefix("anon:") {
+                self.db.ensure_anonymous_project(worker_id).await?;
+                return Ok(pid.to_string());
+            }
+            if self.db.project(pid).await?.is_some() {
+                return Ok(pid.to_string());
+            }
+        }
+        if let Some(session) = self.db.agent_session(session_id).await? {
+            return Ok(self.db.ensure_anonymous_project(&session.worker_id).await?);
+        }
+        Ok(self.db.ensure_anonymous_project("worker-local").await?)
+    }
+
+    /// A Stage 3 or unmanaged agent asked the Commander a structured question.
     async fn on_human_decision_requested(
         &self,
         event: &HumanDecisionRequestedEvent,
     ) -> Result<Vec<HubEvent>, HubError> {
         let brief_id = match event.brief_id.as_deref() {
-            Some(id) if !id.is_empty() => id.to_string(),
-            _ => match self
+            Some(id) if !id.is_empty() => Some(id.to_string()),
+            _ if !event.ticket_id.is_empty() => self
                 .db
                 .tickets_by_id(&event.ticket_id)
                 .await?
                 .into_iter()
                 .next()
-            {
-                Some(row) => row.brief_id,
-                None => return Ok(Vec::new()),
-            },
+                .map(|row| row.brief_id),
+            _ => None,
         };
+
+        let Some(brief_id) = brief_id else {
+            let project_id = self
+                .resolve_unmanaged_project_id(event.project_id.as_deref(), &event.session_id)
+                .await?;
+            let options: Vec<AttentionOption> = event
+                .options
+                .iter()
+                .map(|option| AttentionOption {
+                    option_id: option.clone(),
+                    label: option.clone(),
+                    description: format!("Answer `{option}` and let the session continue."),
+                })
+                .collect();
+            if options.is_empty() {
+                return Ok(Vec::new());
+            }
+            let card = unmanaged_human_question_card(&project_id, event, options);
+            self.db.insert_attention_card(&card).await?;
+            return Ok(vec![HubEvent::AttentionCardCreated { card }]);
+        };
+
         let brief = self
             .db
             .brief(&brief_id)
@@ -1288,6 +1406,124 @@ impl ImplementFlowScheduler {
         let card = stage3_question_card(&brief, ticket_title, downstream, event, options);
         self.db.insert_attention_card(&card).await?;
         Ok(vec![HubEvent::AttentionCardCreated { card }])
+    }
+
+    async fn on_unmanaged_notification(
+        &self,
+        event: &UnmanagedNotificationRequestedEvent,
+    ) -> Result<Vec<HubEvent>, HubError> {
+        let project_id = self
+            .resolve_unmanaged_project_id(event.project_id.as_deref(), &event.session_id)
+            .await?;
+        let card = unmanaged_notification_card(&project_id, event);
+        self.db.insert_attention_card(&card).await?;
+        Ok(vec![HubEvent::AttentionCardCreated { card }])
+    }
+
+    async fn on_unmanaged_interactive_idle(
+        &self,
+        event: &UnmanagedInteractiveIdleReportedEvent,
+    ) -> Result<Vec<HubEvent>, HubError> {
+        let project_id = self
+            .resolve_unmanaged_project_id(event.project_id.as_deref(), &event.session_id)
+            .await?;
+        let mut out = Vec::new();
+        let superseded = self
+            .db
+            .supersede_session_cards(
+                &event.session_id,
+                &[AttentionKind::UnmanagedInteractiveIdle],
+                event.reported_at_ms,
+            )
+            .await?;
+        for card_id in superseded {
+            out.push(HubEvent::AttentionCardSuperseded {
+                card_id,
+                brief_id: None,
+                proposal_round: None,
+                superseded_at_ms: event.reported_at_ms,
+            });
+        }
+        let card = unmanaged_interactive_idle_card(&project_id, event);
+        self.db.insert_attention_card(&card).await?;
+        out.push(HubEvent::AttentionCardCreated { card });
+        Ok(out)
+    }
+
+    async fn on_unmanaged_long_tool(
+        &self,
+        event: &UnmanagedLongToolDetectedEvent,
+    ) -> Result<Vec<HubEvent>, HubError> {
+        let already_open = self
+            .db
+            .open_cards_for_session(&event.session_id, &[AttentionKind::UnmanagedLongTool])
+            .await?;
+        if !already_open.is_empty() {
+            return Ok(Vec::new());
+        }
+        let project_id = self
+            .resolve_unmanaged_project_id(event.project_id.as_deref(), &event.session_id)
+            .await?;
+        let card = unmanaged_long_tool_card(&project_id, event);
+        self.db.insert_attention_card(&card).await?;
+        Ok(vec![HubEvent::AttentionCardCreated { card }])
+    }
+
+    async fn on_unmanaged_tool_completed(
+        &self,
+        event: &UnmanagedToolCompletedEvent,
+    ) -> Result<Vec<HubEvent>, HubError> {
+        let superseded = self
+            .db
+            .supersede_session_cards(
+                &event.session_id,
+                &[AttentionKind::UnmanagedLongTool],
+                event.completed_at_ms,
+            )
+            .await?;
+        Ok(superseded
+            .into_iter()
+            .map(|card_id| HubEvent::AttentionCardSuperseded {
+                card_id,
+                brief_id: None,
+                proposal_round: None,
+                superseded_at_ms: event.completed_at_ms,
+            })
+            .collect())
+    }
+
+    async fn on_unmanaged_unexpected_stop(
+        &self,
+        event: &UnmanagedUnexpectedStopDetectedEvent,
+    ) -> Result<Vec<HubEvent>, HubError> {
+        let project_id = self
+            .resolve_unmanaged_project_id(event.project_id.as_deref(), &event.session_id)
+            .await?;
+        let mut out = Vec::new();
+        let superseded = self
+            .db
+            .supersede_session_cards(
+                &event.session_id,
+                &[
+                    AttentionKind::UnmanagedHumanQuestion,
+                    AttentionKind::UnmanagedInteractiveIdle,
+                    AttentionKind::UnmanagedLongTool,
+                ],
+                event.detected_at_ms,
+            )
+            .await?;
+        for card_id in superseded {
+            out.push(HubEvent::AttentionCardSuperseded {
+                card_id,
+                brief_id: None,
+                proposal_round: None,
+                superseded_at_ms: event.detected_at_ms,
+            });
+        }
+        let card = unmanaged_unexpected_stop_card(&project_id, event);
+        self.db.insert_attention_card(&card).await?;
+        out.push(HubEvent::AttentionCardCreated { card });
+        Ok(out)
     }
 
     // -- Stage 4: acceptance & rework ---------------------------------------
@@ -1419,11 +1655,12 @@ impl ImplementFlowScheduler {
         mode: FinalizeAcceptanceMode,
         target_branch: Option<String>,
     ) -> Result<Vec<HubEvent>, HubError> {
+        let brief_id = card_brief_id(card)?;
         let bundle = self
             .db
-            .acceptance_bundle(&card.brief_id)
+            .acceptance_bundle(brief_id)
             .await?
-            .ok_or_else(|| HubError::MissingAcceptanceBundle(card.brief_id.clone()))?;
+            .ok_or_else(|| HubError::MissingAcceptanceBundle(brief_id.to_string()))?;
         let worker_id = self.project_worker(&card.project_id).await?;
 
         let resolved_target_branch = match target_branch {
@@ -1436,7 +1673,7 @@ impl ImplementFlowScheduler {
                 Some(&card.project_id),
                 HubCommand::FinalizeAcceptance(FinalizeAcceptanceCommand {
                     project_id: card.project_id.clone(),
-                    brief_id: card.brief_id.clone(),
+                    brief_id: brief_id.to_string(),
                     integration_branch: bundle.integration_branch.clone(),
                     integration_commit_sha: bundle.head_commit_sha.clone(),
                     target_branch: resolved_target_branch,
@@ -1460,11 +1697,12 @@ impl ImplementFlowScheduler {
         card: &AttentionCard,
         resolution: &AttentionResolution,
     ) -> Result<Vec<HubEvent>, HubError> {
+        let brief_id = card_brief_id(card)?;
         let brief = self
             .db
-            .brief(&card.brief_id)
+            .brief(brief_id)
             .await?
-            .ok_or_else(|| HubError::UnknownBrief(card.brief_id.clone()))?;
+            .ok_or_else(|| HubError::UnknownBrief(brief_id.to_string()))?;
         brief
             .stage
             .can_transition_to(WorkflowStage::Implement)
@@ -1556,14 +1794,15 @@ impl ImplementFlowScheduler {
                 }
                 let worker_id = self.project_worker(&card.project_id).await?;
                 let target_branch = self.project_target_branch(&card.project_id).await?;
+                let brief_id = card_brief_id(card)?;
                 self.gateway
                     .enqueue_command(
                         &worker_id,
                         Some(&card.project_id),
                         HubCommand::DispatchImplementFlow(DispatchImplementFlowCommand {
-                            brief_id: card.brief_id.clone(),
-                            spec_path: format!(".scratch/{}/spec.md", card.brief_id),
-                            integration_branch: integration_branch(&card.brief_id),
+                            brief_id: brief_id.to_string(),
+                            spec_path: format!(".scratch/{brief_id}/spec.md"),
+                            integration_branch: integration_branch(brief_id),
                             target_branch,
                             resume: Some((*resolution).clone()),
                         }),
@@ -1625,6 +1864,12 @@ fn missing_artifact(brief_id: &str, round: u32, missing: &'static str) -> HubErr
     }
 }
 
+fn card_brief_id(card: &AttentionCard) -> Result<&str, HubError> {
+    card.brief_id
+        .as_deref()
+        .ok_or_else(|| HubError::UnknownBrief(String::new()))
+}
+
 /// The wire name of an attention status, for error messages.
 fn status_name(status: AttentionStatus) -> &'static str {
     match status {
@@ -1667,9 +1912,13 @@ fn stage3_question_card(
         answer_to,
         tier2_approval: None,
         project_id: brief.project_id.clone(),
-        brief_id: brief.brief_id.clone(),
+        brief_id: Some(brief.brief_id.clone()),
         proposal_round: None,
         ticket_id: (!event.ticket_id.is_empty()).then(|| event.ticket_id.clone()),
+        session_id: None,
+        agent_kind: None,
+        session_cwd: None,
+        session_label: None,
         kind: AttentionKind::Stage3BlockedQuestion,
         tier,
         status: AttentionStatus::Open,
@@ -1709,9 +1958,13 @@ fn preflight_dirty_tree_card(brief: &BriefRow, event: &PreFlightDirtyTreeEvent) 
         answer_to: None,
         tier2_approval: None,
         project_id: brief.project_id.clone(),
-        brief_id: brief.brief_id.clone(),
+        brief_id: Some(brief.brief_id.clone()),
         proposal_round: Some(brief.active_round),
         ticket_id: None,
+        session_id: None,
+        agent_kind: None,
+        session_cwd: None,
+        session_label: None,
         kind: AttentionKind::PreFlightDirtyTree,
         tier: AttentionTier::TierTwo,
         status: AttentionStatus::Open,
@@ -1760,9 +2013,13 @@ fn stage4_sign_off_card(bundle: &AcceptanceBundle) -> AttentionCard {
         answer_to: None,
         tier2_approval: None,
         project_id: bundle.project_id.clone(),
-        brief_id: bundle.brief_id.clone(),
+        brief_id: Some(bundle.brief_id.clone()),
         proposal_round: None,
         ticket_id: None,
+        session_id: None,
+        agent_kind: None,
+        session_cwd: None,
+        session_label: None,
         kind: AttentionKind::Stage4SignOff,
         // A sign-off is never batched: it lands a branch.
         tier: AttentionTier::TierTwo,
@@ -1825,9 +2082,13 @@ fn stage4_finalize_failed_card(
         answer_to: None,
         tier2_approval: None,
         project_id: brief.project_id.clone(),
-        brief_id: brief.brief_id.clone(),
+        brief_id: Some(brief.brief_id.clone()),
         proposal_round: None,
         ticket_id: None,
+        session_id: None,
+        agent_kind: None,
+        session_cwd: None,
+        session_label: None,
         kind: AttentionKind::Stage4SignOff,
         tier: AttentionTier::TierTwo,
         status: AttentionStatus::Open,
@@ -1885,9 +2146,13 @@ fn stage3_recovery_card(
         answer_to: None,
         tier2_approval: None,
         project_id: brief.project_id.clone(),
-        brief_id: brief.brief_id.clone(),
+        brief_id: Some(brief.brief_id.clone()),
         proposal_round: None,
         ticket_id: None,
+        session_id: None,
+        agent_kind: None,
+        session_cwd: None,
+        session_label: None,
         kind: AttentionKind::DegradedRecovery,
         tier: AttentionTier::TierTwo,
         status: AttentionStatus::Open,
@@ -1924,6 +2189,305 @@ fn stage3_recovery_card(
         priority_score: 0.0,
         batch_group_id: None,
         created_at_ms: now_ms(),
+        resolved_at_ms: None,
+    }
+}
+
+/// Default Worker poll-timeout threshold (seconds) before opening a single `WorkerOffline` card.
+pub const DEFAULT_WORKER_OFFLINE_THRESHOLD_SECS: u64 = 90;
+
+fn unmanaged_human_question_card(
+    project_id: &str,
+    event: &HumanDecisionRequestedEvent,
+    options: Vec<AttentionOption>,
+) -> AttentionCard {
+    let tier = if options.len() >= 2 {
+        AttentionTier::TierOne
+    } else {
+        AttentionTier::TierTwo
+    };
+    let label = event
+        .session_label
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&event.session_id);
+    AttentionCard {
+        card_id: format!("card_{}", random_hex(8)),
+        answer_to: Some(HumanAskIdentity {
+            session_id: event.session_id.clone(),
+            ask_id: (!event.ask_id.is_empty()).then(|| event.ask_id.clone()),
+        }),
+        tier2_approval: None,
+        project_id: project_id.to_string(),
+        brief_id: None,
+        proposal_round: None,
+        ticket_id: None,
+        session_id: Some(event.session_id.clone()),
+        agent_kind: event.agent_kind,
+        session_cwd: event.session_cwd.clone(),
+        session_label: event.session_label.clone(),
+        kind: AttentionKind::UnmanagedHumanQuestion,
+        tier,
+        status: AttentionStatus::Open,
+        title: format!("{label} asks for a decision"),
+        question: if event.recommended_option.is_empty() {
+            format!("{} (context: {})", event.question, event.context)
+        } else {
+            format!(
+                "{} (agent recommends `{}`; context: {})",
+                event.question, event.recommended_option, event.context
+            )
+        },
+        options,
+        priority: AttentionPriorityFactors {
+            downstream_blocked_count: 0,
+            stage_weight: 1.5,
+            quick_win_speed: 0.6,
+            business_priority: 0.0,
+            wait_age_ms: 0,
+        },
+        priority_score: 0.0,
+        batch_group_id: None,
+        created_at_ms: now_ms(),
+        resolved_at_ms: None,
+    }
+}
+
+fn unmanaged_notification_card(
+    project_id: &str,
+    event: &UnmanagedNotificationRequestedEvent,
+) -> AttentionCard {
+    AttentionCard {
+        card_id: format!("card_{}", random_hex(8)),
+        answer_to: None,
+        tier2_approval: None,
+        project_id: project_id.to_string(),
+        brief_id: None,
+        proposal_round: None,
+        ticket_id: None,
+        session_id: Some(event.session_id.clone()),
+        agent_kind: event.agent_kind,
+        session_cwd: event.session_cwd.clone(),
+        session_label: event.session_label.clone(),
+        kind: AttentionKind::UnmanagedNotification,
+        tier: AttentionTier::TierOne,
+        status: AttentionStatus::Open,
+        title: event.title.clone(),
+        question: event.message.clone(),
+        options: vec![AttentionOption {
+            option_id: CARD_OPTION_DISMISS_NOTICE.to_string(),
+            label: "Dismiss".to_string(),
+            description: "Acknowledge and dismiss this notification.".to_string(),
+        }],
+        priority: AttentionPriorityFactors {
+            downstream_blocked_count: 0,
+            stage_weight: 0.1,
+            quick_win_speed: 0.2,
+            business_priority: 0.0,
+            wait_age_ms: 0,
+        },
+        priority_score: 0.0,
+        batch_group_id: None,
+        created_at_ms: event.reported_at_ms,
+        resolved_at_ms: None,
+    }
+}
+
+fn unmanaged_interactive_idle_card(
+    project_id: &str,
+    event: &UnmanagedInteractiveIdleReportedEvent,
+) -> AttentionCard {
+    let label = event
+        .session_label
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&event.session_id);
+    let secs = event.last_turn_duration_ms / 1000;
+    let summary = event
+        .turn_summary
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Turn finished; session is now idle.");
+    AttentionCard {
+        card_id: format!("card_{}", random_hex(8)),
+        answer_to: None,
+        tier2_approval: None,
+        project_id: project_id.to_string(),
+        brief_id: None,
+        proposal_round: None,
+        ticket_id: None,
+        session_id: Some(event.session_id.clone()),
+        agent_kind: event.agent_kind,
+        session_cwd: event.session_cwd.clone(),
+        session_label: event.session_label.clone(),
+        kind: AttentionKind::UnmanagedInteractiveIdle,
+        tier: AttentionTier::TierOne,
+        status: AttentionStatus::Open,
+        title: format!("{label} finished turn ({secs}s) and is idle"),
+        question: summary.to_string(),
+        options: vec![AttentionOption {
+            option_id: CARD_OPTION_DISMISS_NOTICE.to_string(),
+            label: "Dismiss".to_string(),
+            description: "Acknowledge and dismiss this interactive idle notice.".to_string(),
+        }],
+        priority: AttentionPriorityFactors {
+            downstream_blocked_count: 0,
+            stage_weight: 0.1,
+            quick_win_speed: 0.2,
+            business_priority: 0.0,
+            wait_age_ms: 0,
+        },
+        priority_score: 0.0,
+        batch_group_id: None,
+        created_at_ms: event.reported_at_ms,
+        resolved_at_ms: None,
+    }
+}
+
+fn unmanaged_long_tool_card(
+    project_id: &str,
+    event: &UnmanagedLongToolDetectedEvent,
+) -> AttentionCard {
+    let label = event
+        .session_label
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&event.session_id);
+    let mins = event.elapsed_secs / 60;
+    AttentionCard {
+        card_id: format!("card_{}", random_hex(8)),
+        answer_to: Some(HumanAskIdentity {
+            session_id: event.session_id.clone(),
+            ask_id: None,
+        }),
+        tier2_approval: None,
+        project_id: project_id.to_string(),
+        brief_id: None,
+        proposal_round: None,
+        ticket_id: None,
+        session_id: Some(event.session_id.clone()),
+        agent_kind: event.agent_kind,
+        session_cwd: event.session_cwd.clone(),
+        session_label: event.session_label.clone(),
+        kind: AttentionKind::UnmanagedLongTool,
+        tier: AttentionTier::TierOne,
+        status: AttentionStatus::Open,
+        title: format!("{label}: `{}` running for {mins}m", event.tool_name),
+        question: format!(
+            "Tool `{}` has been running for {}s while the local process remains alive.",
+            event.tool_name, event.elapsed_secs
+        ),
+        options: vec![AttentionOption {
+            option_id: CARD_OPTION_SNOOZE_LONG_TOOL.to_string(),
+            label: "Snooze".to_string(),
+            description: "Keep waiting and defer the next reminder by one interval.".to_string(),
+        }],
+        priority: AttentionPriorityFactors {
+            downstream_blocked_count: 0,
+            stage_weight: 0.6,
+            quick_win_speed: 0.4,
+            business_priority: 0.0,
+            wait_age_ms: 0,
+        },
+        priority_score: 0.0,
+        batch_group_id: None,
+        created_at_ms: event.detected_at_ms,
+        resolved_at_ms: None,
+    }
+}
+
+fn unmanaged_unexpected_stop_card(
+    project_id: &str,
+    event: &UnmanagedUnexpectedStopDetectedEvent,
+) -> AttentionCard {
+    let label = event
+        .session_label
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&event.session_id);
+    let question = match event.pending_question.as_deref().filter(|q| !q.is_empty()) {
+        Some(q) => format!(
+            "The local agent process exited unexpectedly without graceful shutdown. Pending question was: {q}"
+        ),
+        None => "The local agent process exited unexpectedly without graceful shutdown.".to_string(),
+    };
+    AttentionCard {
+        card_id: format!("card_{}", random_hex(8)),
+        answer_to: None,
+        tier2_approval: None,
+        project_id: project_id.to_string(),
+        brief_id: None,
+        proposal_round: None,
+        ticket_id: None,
+        session_id: Some(event.session_id.clone()),
+        agent_kind: event.agent_kind,
+        session_cwd: event.session_cwd.clone(),
+        session_label: event.session_label.clone(),
+        kind: AttentionKind::UnmanagedUnexpectedStop,
+        tier: AttentionTier::TierOne,
+        status: AttentionStatus::Open,
+        title: format!("{label} stopped unexpectedly"),
+        question,
+        options: vec![AttentionOption {
+            option_id: CARD_OPTION_ACK_UNEXPECTED_STOP.to_string(),
+            label: "Acknowledge".to_string(),
+            description: "Acknowledge the unexpected stop alert.".to_string(),
+        }],
+        priority: AttentionPriorityFactors {
+            downstream_blocked_count: 0,
+            stage_weight: 1.8,
+            quick_win_speed: 0.5,
+            business_priority: 0.0,
+            wait_age_ms: 0,
+        },
+        priority_score: 0.0,
+        batch_group_id: None,
+        created_at_ms: event.detected_at_ms,
+        resolved_at_ms: None,
+    }
+}
+
+fn worker_offline_card(
+    project_id: &str,
+    worker_id: &str,
+    live_count: usize,
+    detected_at_ms: i64,
+) -> AttentionCard {
+    AttentionCard {
+        card_id: format!("card_{}", random_hex(8)),
+        answer_to: None,
+        tier2_approval: None,
+        project_id: project_id.to_string(),
+        brief_id: None,
+        proposal_round: None,
+        ticket_id: None,
+        session_id: Some(format!("worker_offline:{worker_id}")),
+        agent_kind: None,
+        session_cwd: None,
+        session_label: Some(worker_id.to_string()),
+        kind: AttentionKind::WorkerOffline,
+        tier: AttentionTier::TierOne,
+        status: AttentionStatus::Open,
+        title: format!("Worker `{worker_id}` is offline ({live_count} live session(s))"),
+        question: format!(
+            "Worker `{worker_id}` stopped polling panel-hub while owning {live_count} live session(s). \
+             Check workstation connectivity or panel-worker daemon health."
+        ),
+        options: vec![AttentionOption {
+            option_id: CARD_OPTION_ACK_WORKER_OFFLINE.to_string(),
+            label: "Acknowledge".to_string(),
+            description: "Acknowledge the Worker offline alert.".to_string(),
+        }],
+        priority: AttentionPriorityFactors {
+            downstream_blocked_count: 0,
+            stage_weight: 1.8,
+            quick_win_speed: 0.5,
+            business_priority: 0.0,
+            wait_age_ms: 0,
+        },
+        priority_score: 0.0,
+        batch_group_id: None,
+        created_at_ms: detected_at_ms,
         resolved_at_ms: None,
     }
 }
@@ -2371,8 +2935,38 @@ impl WebRuntime {
                         active_tool: heartbeat.active_tool.as_deref(),
                         cwd: heartbeat.cwd.as_deref(),
                         reported_at_ms: heartbeat.reported_at_ms,
+                        agent_kind: heartbeat.agent_kind,
+                        session_label: heartbeat.session_label.as_deref(),
+                        tool_started_at_ms: heartbeat.tool_started_at_ms,
                     })
                     .await?;
+                if !heartbeat.managed {
+                    let mut kinds_to_supersede = Vec::new();
+                    if heartbeat.state == AgentRunState::Running {
+                        kinds_to_supersede.push(AttentionKind::UnmanagedInteractiveIdle);
+                    }
+                    if heartbeat.active_tool.is_none() {
+                        kinds_to_supersede.push(AttentionKind::UnmanagedLongTool);
+                    }
+                    if !kinds_to_supersede.is_empty() {
+                        let superseded = self
+                            .db
+                            .supersede_session_cards(
+                                &heartbeat.session_id,
+                                &kinds_to_supersede,
+                                heartbeat.reported_at_ms,
+                            )
+                            .await?;
+                        for card_id in superseded {
+                            self.events.publish(HubEvent::AttentionCardSuperseded {
+                                card_id,
+                                brief_id: None,
+                                proposal_round: None,
+                                superseded_at_ms: heartbeat.reported_at_ms,
+                            });
+                        }
+                    }
+                }
                 self.events.publish(HubEvent::AgentTelemetry {
                     heartbeat: heartbeat.clone(),
                 });
@@ -2386,6 +2980,28 @@ impl WebRuntime {
                         envelope.emitted_at_ms,
                     )
                     .await?;
+                if !event.managed {
+                    let superseded = self
+                        .db
+                        .supersede_session_cards(
+                            &event.session_id,
+                            &[
+                                AttentionKind::UnmanagedHumanQuestion,
+                                AttentionKind::UnmanagedInteractiveIdle,
+                                AttentionKind::UnmanagedLongTool,
+                            ],
+                            envelope.emitted_at_ms,
+                        )
+                        .await?;
+                    for card_id in superseded {
+                        self.events.publish(HubEvent::AttentionCardSuperseded {
+                            card_id,
+                            brief_id: None,
+                            proposal_round: None,
+                            superseded_at_ms: envelope.emitted_at_ms,
+                        });
+                    }
+                }
                 self.events.publish(HubEvent::SessionEnded {
                     event: event.clone(),
                 });
@@ -2633,6 +3249,73 @@ impl WebRuntime {
         })
     }
 
+    /// Check for Workers owning live sessions whose poll/upload timestamp exceeded `threshold_secs`.
+    pub async fn check_worker_offline(
+        &self,
+        threshold_secs: u64,
+    ) -> Result<Vec<HubEvent>, HubError> {
+        let now = now_ms();
+        let threshold_ms = i64::try_from(threshold_secs.saturating_mul(1000)).unwrap_or(i64::MAX);
+        let summary = self.db.live_worker_sessions_summary().await?;
+        let mut created = Vec::new();
+        for (worker_id, live_count, max_reported_at_ms) in summary {
+            if live_count == 0 {
+                continue;
+            }
+            let last_seen = self
+                .gateway
+                .worker_last_seen_ms(&worker_id)
+                .unwrap_or(max_reported_at_ms);
+            if now.saturating_sub(last_seen) <= threshold_ms {
+                continue;
+            }
+            let marker = format!("worker_offline:{worker_id}");
+            let open = self
+                .db
+                .open_cards_for_session(&marker, &[AttentionKind::WorkerOffline])
+                .await?;
+            if !open.is_empty() {
+                continue;
+            }
+            let project_id = match self
+                .db
+                .projects()
+                .await?
+                .into_iter()
+                .find(|p| p.worker_id.as_deref() == Some(worker_id.as_str()))
+            {
+                Some(p) => p.project_id,
+                None => self.db.ensure_anonymous_project(&worker_id).await?,
+            };
+            let card = worker_offline_card(&project_id, &worker_id, live_count, now);
+            self.db.insert_attention_card(&card).await?;
+            created.push(HubEvent::AttentionCardCreated { card });
+        }
+        if !created.is_empty() {
+            self.publish(created.clone()).await;
+        }
+        Ok(created)
+    }
+
+    /// Supersede any open `WorkerOffline` card for `worker_id` upon reconnect/poll.
+    pub async fn supersede_worker_offline(&self, worker_id: &str, resolved_at_ms: i64) {
+        let marker = format!("worker_offline:{worker_id}");
+        if let Ok(superseded) = self
+            .db
+            .supersede_session_cards(&marker, &[AttentionKind::WorkerOffline], resolved_at_ms)
+            .await
+        {
+            for card_id in superseded {
+                self.events.publish(HubEvent::AttentionCardSuperseded {
+                    card_id,
+                    brief_id: None,
+                    proposal_round: None,
+                    superseded_at_ms: resolved_at_ms,
+                });
+            }
+        }
+    }
+
     /// Every bound project.
     pub async fn projects(&self) -> Result<Vec<ProjectResponse>, HubError> {
         Ok(self
@@ -2735,28 +3418,63 @@ impl WebRuntime {
         let spec_queries = self.db.spec_queries(brief_id).await?;
         Ok(BriefDetailResponse {
             brief: BriefSummary::from(&row),
-            round: round.map(|round| RoundResponse {
-                round: round.round,
-                head_commit_sha: round.head_commit_sha,
-                has_worker_proposal: round.worker_proposal.is_some(),
-                mcp_task_id: round.mcp_task_id,
-                has_mcp_proposal: round.mcp_proposal.is_some(),
-                domain_doc_draft: round.domain_doc_draft.or_else(|| {
-                    round
-                        .comparison_report
-                        .as_ref()
-                        .and_then(|r| r.domain_doc_draft.clone())
-                }),
-                comparison_report: round.comparison_report,
-                grill_round: round.grill_round,
-                grill_questions: round.grill_questions,
-                grill_ledger: round.grill_ledger,
-            }),
+            round: round.map(round_response_from_row),
             tickets,
             open_cards,
             implement_flow_ledger,
             spec_queries,
         })
+    }
+
+    /// List all Stage 2 proposal rounds for `brief_id` in ascending round order
+    /// (`GET /api/v1/briefs/{brief_id}/rounds`).
+    pub async fn brief_rounds(&self, brief_id: &str) -> Result<RoundListResponse, HubError> {
+        let brief = self
+            .db
+            .brief(brief_id)
+            .await?
+            .ok_or_else(|| HubError::UnknownBrief(brief_id.to_string()))?;
+        let rows = self.db.stage2_rounds_for_brief(brief_id).await?;
+        let decisions = self.db.stage2_round_decisions(brief_id).await?;
+        let rounds = rows
+            .into_iter()
+            .map(|row| {
+                let outcome = round_outcome(&brief, row.round);
+                let qa_count = row
+                    .grill_ledger
+                    .as_ref()
+                    .map(|ledger| u32::try_from(ledger.qa_history.len()).unwrap_or(u32::MAX))
+                    .unwrap_or(0);
+                RoundSummary {
+                    round: row.round,
+                    head_commit_sha: row.head_commit_sha,
+                    grill_rounds: row.grill_round,
+                    qa_count,
+                    has_comparison_report: row.comparison_report.is_some(),
+                    outcome,
+                    decision: decisions.get(&row.round).cloned(),
+                }
+            })
+            .collect();
+        Ok(RoundListResponse { rounds })
+    }
+
+    /// Load one Stage 2 proposal round for `brief_id` (`GET /api/v1/briefs/{brief_id}/rounds/{round}`).
+    pub async fn brief_round(
+        &self,
+        brief_id: &str,
+        round: u32,
+    ) -> Result<Option<RoundResponse>, HubError> {
+        let _brief = self
+            .db
+            .brief(brief_id)
+            .await?
+            .ok_or_else(|| HubError::UnknownBrief(brief_id.to_string()))?;
+        Ok(self
+            .db
+            .stage2_round(brief_id, round)
+            .await?
+            .map(round_response_from_row))
     }
 
     /// Dispatch a fresh read-only `SpecQuery` `pi` session over `.scratch/<brief_id>/`,
@@ -2848,8 +3566,13 @@ impl WebRuntime {
         }
         let resolution = self.resolution_for(&card, request, commander)?;
 
-        let before_brief = self.db.brief(&card.brief_id).await?;
-        let before_cards = self.db.brief_attention_cards(&card.brief_id).await?;
+        let (before_brief, before_cards) = match card.brief_id.as_deref() {
+            Some(brief_id) => (
+                self.db.brief(brief_id).await?,
+                self.db.brief_attention_cards(brief_id).await?,
+            ),
+            None => (None, Vec::new()),
+        };
 
         let option_id = resolution.chosen_option_id.clone().unwrap_or_default();
         let route = resolve_route(&card, &option_id);
@@ -2878,17 +3601,20 @@ impl WebRuntime {
                     .await?
             }
             ResolveRoute::CancelBrief => {
-                let (_, cancel_events) = self.cancel_brief_inner(&card.brief_id).await?;
+                let brief_id = card_brief_id(&card)?;
+                let (_, cancel_events) = self.cancel_brief_inner(brief_id).await?;
                 cancel_events
             }
             ResolveRoute::Stage2 => self.decide_stage2(&card, &resolution).await?,
             ResolveRoute::DecisionReply => self.reply(&card, &resolution).await?,
         };
 
-        events.extend(self.substate_change(before_brief, &card.brief_id).await?);
-        if !is_cancel_brief {
-            let after_cards = self.db.brief_attention_cards(&card.brief_id).await?;
-            events.extend(superseded_frames(&before_cards, &after_cards));
+        if let Some(brief_id) = card.brief_id.as_deref() {
+            events.extend(self.substate_change(before_brief, brief_id).await?);
+            if !is_cancel_brief {
+                let after_cards = self.db.brief_attention_cards(brief_id).await?;
+                events.extend(superseded_frames(&before_cards, &after_cards));
+            }
         }
 
         let dispatched_ticket_ids = events
@@ -3324,7 +4050,10 @@ impl WebRuntime {
         &self,
         cards: &[AttentionCard],
     ) -> Result<BTreeMap<String, TicketGraph>, HubError> {
-        let briefs: BTreeSet<&str> = cards.iter().map(|card| card.brief_id.as_str()).collect();
+        let briefs: BTreeSet<&str> = cards
+            .iter()
+            .filter_map(|card| card.brief_id.as_deref())
+            .collect();
         let mut graphs = BTreeMap::new();
         for brief_id in briefs {
             let tickets = self.db.tickets(brief_id).await?;
@@ -3428,6 +4157,39 @@ pub async fn health_route(State(state): State<AppState>) -> Response {
     }
 }
 
+fn round_outcome(brief: &BriefRow, round: u32) -> RoundOutcome {
+    if round < brief.active_round {
+        RoundOutcome::Superseded
+    } else if brief.stage2_substate == Stage2SubState::SpecFrozen {
+        RoundOutcome::Frozen
+    } else if brief.stage == WorkflowStage::Cancelled {
+        RoundOutcome::Cancelled
+    } else {
+        RoundOutcome::InFlight
+    }
+}
+
+fn round_response_from_row(round: Stage2RoundRow) -> RoundResponse {
+    let domain_doc_draft = round.domain_doc_draft.or_else(|| {
+        round
+            .comparison_report
+            .as_ref()
+            .and_then(|r| r.domain_doc_draft.clone())
+    });
+    RoundResponse {
+        round: round.round,
+        head_commit_sha: round.head_commit_sha,
+        has_worker_proposal: round.worker_proposal.is_some(),
+        mcp_task_id: round.mcp_task_id,
+        has_mcp_proposal: round.mcp_proposal.is_some(),
+        comparison_report: round.comparison_report,
+        grill_round: round.grill_round,
+        grill_questions: round.grill_questions,
+        grill_ledger: round.grill_ledger,
+        domain_doc_draft,
+    }
+}
+
 /// `POST /api/v1/projects`: bind a repository to the Worker that owns it.
 pub async fn create_project_route(
     State(state): State<AppState>,
@@ -3527,6 +4289,20 @@ pub async fn create_brief_route(
             "the brief names a different project than the route",
         ));
     }
+    if let Some(project) = state
+        .db
+        .project(&project_id)
+        .await
+        .map_err(HubError::from)?
+    {
+        if project.is_anonymous {
+            return Err(WebError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "anonymous_project_cannot_host_briefs",
+                "Anonymous Project cannot host RequirementBrief workflows",
+            ));
+        }
+    }
     let reply = state
         .web
         .freeze_brief(&request.brief, &request.head_commit_sha)
@@ -3551,6 +4327,31 @@ pub async fn brief_detail_route(
     _session: WebSession,
 ) -> Result<Json<BriefDetailResponse>, WebError> {
     Ok(Json(state.web.brief_detail(&brief_id).await?))
+}
+
+/// `GET /api/v1/briefs/{brief_id}/rounds`: all Stage 2 proposal rounds of one brief.
+pub async fn brief_rounds_route(
+    State(state): State<AppState>,
+    Path(brief_id): Path<String>,
+    _session: WebSession,
+) -> Result<Json<RoundListResponse>, WebError> {
+    Ok(Json(state.web.brief_rounds(&brief_id).await?))
+}
+
+/// `GET /api/v1/briefs/{brief_id}/rounds/{round}`: one historical or active Stage 2 round.
+pub async fn brief_round_detail_route(
+    State(state): State<AppState>,
+    Path((brief_id, round)): Path<(String, u32)>,
+    _session: WebSession,
+) -> Result<Json<RoundResponse>, WebError> {
+    match state.web.brief_round(&brief_id, round).await? {
+        Some(row) => Ok(Json(row)),
+        None => Err(WebError::new(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            format!("round {round} not found for brief {brief_id}"),
+        )),
+    }
 }
 
 /// `POST /api/v1/briefs/{brief_id}/spec-query`: dispatch a read-only `SpecQuery` `pi` session.
@@ -3616,11 +4417,13 @@ pub async fn delete_card_route(
             .await
             .map_err(HubError::from)?
             .ok_or_else(|| HubError::UnknownCard(card_id.clone()))?;
-        let _ = state.web.cancel_brief(&card.brief_id).await?;
-        return Ok(Json(DeleteCardReply {
-            card_id,
-            deleted: true,
-        }));
+        if let Some(brief_id) = card.brief_id.as_deref() {
+            let _ = state.web.cancel_brief(brief_id).await?;
+            return Ok(Json(DeleteCardReply {
+                card_id,
+                deleted: true,
+            }));
+        }
     }
     Ok(Json(state.web.delete_card(&card_id).await?))
 }
@@ -3938,10 +4741,14 @@ mod tests {
 
     fn question(brief_id: &str, ticket_id: &str, options: &[&str]) -> WorkerEvent {
         WorkerEvent::HumanDecisionRequested(HumanDecisionRequestedEvent {
+            project_id: None,
             brief_id: Some(brief_id.to_string()),
             session_id: format!("sess-{ticket_id}"),
             ask_id: format!("ask-{ticket_id}"),
             ticket_id: ticket_id.to_string(),
+            agent_kind: None,
+            session_cwd: None,
+            session_label: None,
             question: "Should the next ticket reuse the existing glob helper?".to_string(),
             options: options.iter().map(ToString::to_string).collect(),
             recommended_option: options.first().copied().unwrap_or_default().to_string(),
@@ -5034,8 +5841,12 @@ mod tests {
             HumanDecisionRequestedEvent {
                 session_id: String::new(),
                 ask_id: String::new(),
+                project_id: None,
                 brief_id: Some(h.brief.brief_id.clone()),
                 ticket_id: String::new(),
+                agent_kind: None,
+                session_cwd: None,
+                session_label: None,
                 question: "How should we handle the auth edge case?".to_string(),
                 options: vec![],
                 recommended_option: String::new(),
@@ -5259,9 +6070,13 @@ mod tests {
             answer_to: None,
             tier2_approval: None,
             project_id: "project-1".to_string(),
-            brief_id: "brief-1".to_string(),
+            brief_id: Some("brief-1".to_string()),
             proposal_round: Some(round),
             ticket_id: None,
+            session_id: None,
+            agent_kind: None,
+            session_cwd: None,
+            session_label: None,
             kind: AttentionKind::DegradedRecovery,
             tier: AttentionTier::TierOne,
             status: AttentionStatus::Open,
@@ -5376,8 +6191,11 @@ mod tests {
             cwd: None,
             session_id: "sess-t1".to_string(),
             managed: true,
+            agent_kind: None,
             state: AgentRunState::Running,
             active_tool: Some("edit".to_string()),
+            tool_started_at_ms: None,
+            session_label: None,
             reported_at_ms: 1_732_000_500_000,
         })])
         .await;
@@ -6104,6 +6922,7 @@ mod tests {
                     project_id: "proj_worker_declared".to_string(),
                     name: "Worker Repo".to_string(),
                     default_target_branch: "main".to_string(),
+                    is_anonymous: false,
                 }],
             },
         )])
@@ -6501,17 +7320,23 @@ mod tests {
             WorkerEvent::AgentHeartbeat(AgentHeartbeatEvent {
                 session_id: "sess-managed-1".to_string(),
                 managed: true,
+                agent_kind: None,
                 state: AgentRunState::Running,
                 active_tool: Some("edit".to_string()),
+                tool_started_at_ms: None,
                 cwd: Some("<REPO_ROOT>/crates/panel-hub".to_string()),
+                session_label: None,
                 reported_at_ms: now_ms(),
             }),
             WorkerEvent::AgentHeartbeat(AgentHeartbeatEvent {
                 session_id: "sess-unmanaged-1".to_string(),
                 managed: false,
+                agent_kind: None,
                 state: AgentRunState::Running,
                 active_tool: None,
+                tool_started_at_ms: None,
                 cwd: Some("<REPO_ROOT>".to_string()),
+                session_label: None,
                 reported_at_ms: now_ms(),
             }),
         ])
@@ -6646,6 +7471,7 @@ mod tests {
                     project_id: h.project_id.clone(),
                     name: "panel".to_string(),
                     default_target_branch: "develop".to_string(),
+                    is_anonymous: false,
                 }],
             },
         )])
@@ -6698,9 +7524,12 @@ mod tests {
         h.publish(vec![WorkerEvent::AgentHeartbeat(AgentHeartbeatEvent {
             session_id: "sess-T1".to_string(),
             managed: true,
+            agent_kind: None,
             state: AgentRunState::AwaitingHuman,
             active_tool: Some("ask_human_decision".to_string()),
+            tool_started_at_ms: None,
             cwd: Some("<REPO_ROOT>".to_string()),
+            session_label: None,
             reported_at_ms: now_ms(),
         })])
         .await;
@@ -6906,5 +7735,440 @@ mod tests {
         let name = name?;
         let payload = serde_json::from_str(&data).expect("an SSE data field is JSON");
         Some((name, payload))
+    }
+
+    async fn harness_with_state(mcp: BlindMcpClient) -> (Harness, AppState) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db = Db::open(dir.path().join("panel-hub.sqlite3"))
+            .await
+            .expect("open database");
+        db.init().await.expect("init schema");
+        bootstrap_admin_user(&db, USERNAME, PASSWORD)
+            .await
+            .expect("commander account");
+
+        let state = AppState::new(db, AuthConfig::default()).with_stage2_engine(mcp);
+        let app = router(state.clone());
+
+        let mut h = Harness {
+            _dir: dir,
+            app,
+            worker_id: String::new(),
+            node_token: String::new(),
+            project_id: String::new(),
+            brief: sample_brief(false),
+            cookie: String::new(),
+            csrf: String::new(),
+            seq: Cell::new(0),
+            unacked: RefCell::new(Vec::new()),
+        };
+        let (cookie, csrf) = h.login().await;
+        h.cookie = cookie;
+        h.csrf = csrf;
+
+        let (worker_id, node_token) = h.issue_worker_token().await;
+        h.worker_id = worker_id;
+        h.node_token = node_token;
+        h.project_id = h.bind_project("panel").await;
+        h.brief.project_id = h.project_id.clone();
+        (h, state)
+    }
+
+    fn sample_grill_question(id: &str) -> panel_protocol::domain::OpenQuestion {
+        panel_protocol::domain::OpenQuestion {
+            question_id: id.to_string(),
+            question: format!("Question {id}?"),
+            options: vec!["Option A".to_string(), "Option B".to_string()],
+            mandatory: true,
+            answer: None,
+            recommended: Some("Option A".to_string()),
+            allow_custom_answer: true,
+        }
+    }
+
+    async fn wait_for_substate(state: &AppState, brief_id: &str, expected: Stage2SubState) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let row = state
+                .db
+                .brief(brief_id)
+                .await
+                .expect("brief")
+                .expect("exists");
+            if row.stage2_substate == expected {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for {expected:?}, current={:?}",
+                row.stage2_substate
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn rounds_api_requires_auth_and_returns_404_for_missing_brief_or_round() {
+        let h = harness().await;
+        h.freeze(&h.brief).await;
+
+        let (unauth_list, _, _) = h
+            .send(empty_request(
+                "GET",
+                &format!("/api/v1/briefs/{}/rounds", h.brief.brief_id),
+            ))
+            .await;
+        assert_eq!(unauth_list, StatusCode::UNAUTHORIZED);
+
+        let (unauth_one, _, _) = h
+            .send(empty_request(
+                "GET",
+                &format!("/api/v1/briefs/{}/rounds/1", h.brief.brief_id),
+            ))
+            .await;
+        assert_eq!(unauth_one, StatusCode::UNAUTHORIZED);
+
+        let (missing_brief_list, _) = h.get_json("/api/v1/briefs/no-such-brief/rounds").await;
+        assert_eq!(missing_brief_list, StatusCode::NOT_FOUND);
+
+        let (missing_brief_one, _) = h.get_json("/api/v1/briefs/no-such-brief/rounds/1").await;
+        assert_eq!(missing_brief_one, StatusCode::NOT_FOUND);
+
+        let (missing_round, _) = h
+            .get_json(&format!("/api/v1/briefs/{}/rounds/99", h.brief.brief_id))
+            .await;
+        assert_eq!(missing_round, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn rounds_api_tracks_reject_refine_freeze_outcomes_decisions_and_sse_superseded() {
+        use crate::workflow_engine::{
+            CARD_OPTION_FINISH_GRILL, CARD_OPTION_REFINE_MCP_SOLUTION,
+            CARD_OPTION_REJECT_AND_RE_EXPLORE,
+        };
+        use panel_protocol::domain::GlossaryEntryDraft;
+        use panel_protocol::wire::{Stage2CompareCompletedEvent, Stage2ExploreCompletedEvent};
+
+        let server = crate::mcp_client::mock::MockSolutionMcp::start(
+            crate::mcp_client::mock::Script::Succeeds {
+                proposal: Box::new(crate::mcp_client::fixtures::sample_mcp_proposal()),
+                running_polls: 0,
+            },
+        )
+        .await;
+        let (h, state) = harness_with_state(
+            BlindMcpClient::new(server.endpoint(), "mcp_live_test_token")
+                .with_policy(crate::mcp_client::McpCallPolicy::with_short_budgets()),
+        )
+        .await;
+
+        h.freeze(&h.brief).await;
+
+        // Round 1: explore (with 1 grill question) -> finish_grill -> MCP -> compare -> reject_and_re_explore
+        let r1_draft = DomainDocDraft {
+            glossary_updates: vec![GlossaryEntryDraft {
+                term: "RoundOneTerm".to_string(),
+                definition: "Drafted in round 1".to_string(),
+                section: None,
+            }],
+            adr_drafts: vec![],
+        };
+        let _ = h
+            .publish(vec![WorkerEvent::Stage2ExploreCompleted(
+                Stage2ExploreCompletedEvent {
+                    brief_id: h.brief.brief_id.clone(),
+                    proposal_round: 1,
+                    repo_facts: sample_repo_facts(),
+                    worker_proposal: sample_worker_proposal(),
+                    grill_questions: vec![sample_grill_question("q-r1")],
+                    exposed_files: vec!["crates/panel-hub/src/web_api.rs".to_string()],
+                    domain_doc_draft: Some(r1_draft),
+                },
+            )])
+            .await;
+        let grill1_id = h.open_card(&h.brief.brief_id, "stage2_grill").await;
+        let (status, _) = h
+            .post_json(
+                &format!("/api/v1/attention-inbox/{grill1_id}/resolve"),
+                &json!({
+                    "chosen_option_id": CARD_OPTION_FINISH_GRILL,
+                    "open_question_answers": [{ "question_id": "q-r1", "answer": "Option A" }],
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+
+        wait_for_substate(&state, &h.brief.brief_id, Stage2SubState::WorkerComparing).await;
+        let mut r1_report = sample_report(false, 1);
+        r1_report.brief_id = h.brief.brief_id.clone();
+        r1_report.project_id = h.brief.project_id.clone();
+        r1_report.execution_plan.brief_id = h.brief.brief_id.clone();
+        let _ = h
+            .publish(vec![WorkerEvent::Stage2CompareCompleted(
+                Stage2CompareCompletedEvent {
+                    brief_id: h.brief.brief_id.clone(),
+                    proposal_round: 1,
+                    report: r1_report,
+                },
+            )])
+            .await;
+        let gate1_id = h.open_card(&h.brief.brief_id, "stage2_spec_gate").await;
+
+        let sse_response = h
+            .app
+            .clone()
+            .oneshot(with_session(
+                empty_request("GET", "/api/v1/events/stream"),
+                &h.cookie,
+            ))
+            .await
+            .expect("route");
+        let mut stream = sse_response.into_body();
+
+        let (status, reply1) = h
+            .post_json(
+                &format!("/api/v1/attention-inbox/{gate1_id}/resolve"),
+                &json!({ "chosen_option_id": CARD_OPTION_REJECT_AND_RE_EXPLORE, "note": "re-explore" }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{reply1}");
+        assert_eq!(reply1["resolved_card_ids"], json!([]));
+
+        let frames = collect_frames(&mut stream, &["attention_card_superseded"]).await;
+        let superseded_events: Vec<String> = frames
+            .into_iter()
+            .filter(|(name, _)| name == "attention_card_superseded")
+            .filter_map(|(_, payload)| payload["data"]["card_id"].as_str().map(ToString::to_string))
+            .collect();
+        assert_eq!(superseded_events, vec![gate1_id.clone()]);
+        let gate1_card = state
+            .db
+            .attention_card(&gate1_id)
+            .await
+            .expect("card")
+            .expect("exists");
+        assert_eq!(gate1_card.status, AttentionStatus::Superseded);
+
+        // Round 2: explore (with 1 more grill question -> 2 total) -> finish_grill -> MCP -> compare -> refine_mcp_solution
+        let _ = h.poll().await;
+        let _ = h
+            .publish(vec![WorkerEvent::Stage2ExploreCompleted(
+                Stage2ExploreCompletedEvent {
+                    brief_id: h.brief.brief_id.clone(),
+                    proposal_round: 2,
+                    repo_facts: sample_repo_facts(),
+                    worker_proposal: sample_worker_proposal(),
+                    grill_questions: vec![sample_grill_question("q-r2")],
+                    exposed_files: vec![],
+                    domain_doc_draft: None,
+                },
+            )])
+            .await;
+        let grill2_id = h.open_card(&h.brief.brief_id, "stage2_grill").await;
+        let (status, _) = h
+            .post_json(
+                &format!("/api/v1/attention-inbox/{grill2_id}/resolve"),
+                &json!({
+                    "chosen_option_id": CARD_OPTION_FINISH_GRILL,
+                    "open_question_answers": [{ "question_id": "q-r2", "answer": "Option B" }],
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+
+        wait_for_substate(&state, &h.brief.brief_id, Stage2SubState::WorkerComparing).await;
+        let mut r2_report = sample_report(false, 2);
+        r2_report.brief_id = h.brief.brief_id.clone();
+        r2_report.project_id = h.brief.project_id.clone();
+        r2_report.execution_plan.brief_id = h.brief.brief_id.clone();
+        let _ = h
+            .publish(vec![WorkerEvent::Stage2CompareCompleted(
+                Stage2CompareCompletedEvent {
+                    brief_id: h.brief.brief_id.clone(),
+                    proposal_round: 2,
+                    report: r2_report,
+                },
+            )])
+            .await;
+        let gate2_id = h.open_card(&h.brief.brief_id, "stage2_spec_gate").await;
+        let (status, reply2) = h
+            .post_json(
+                &format!("/api/v1/attention-inbox/{gate2_id}/resolve"),
+                &json!({ "chosen_option_id": CARD_OPTION_REFINE_MCP_SOLUTION, "note": "refine mcp" }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{reply2}");
+        let gate2_card = state
+            .db
+            .attention_card(&gate2_id)
+            .await
+            .expect("card")
+            .expect("exists");
+        assert_eq!(gate2_card.status, AttentionStatus::Superseded);
+
+        // Round 3: refine_mcp_solution goes straight to McpSolving -> WorkerComparing -> approve_and_freeze
+        wait_for_substate(&state, &h.brief.brief_id, Stage2SubState::WorkerComparing).await;
+        let mut r3_report = sample_report(false, 3);
+        r3_report.brief_id = h.brief.brief_id.clone();
+        r3_report.project_id = h.brief.project_id.clone();
+        r3_report.execution_plan.brief_id = h.brief.brief_id.clone();
+        let _ = h
+            .publish(vec![WorkerEvent::Stage2CompareCompleted(
+                Stage2CompareCompletedEvent {
+                    brief_id: h.brief.brief_id.clone(),
+                    proposal_round: 3,
+                    report: r3_report,
+                },
+            )])
+            .await;
+        let gate3_id = h.open_card(&h.brief.brief_id, "stage2_spec_gate").await;
+        let (status, reply3) = h
+            .post_json(
+                &format!("/api/v1/attention-inbox/{gate3_id}/resolve"),
+                &json!({
+                    "chosen_option_id": CARD_OPTION_APPROVE_AND_FREEZE,
+                    "open_question_answers": [{ "question_id": "q1", "answer": "yes" }],
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{reply3}");
+
+        // Verify GET /api/v1/briefs/{brief_id}/rounds
+        let (status, rounds_body) = h
+            .get_json(&format!("/api/v1/briefs/{}/rounds", h.brief.brief_id))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{rounds_body}");
+        let rounds = rounds_body["rounds"].as_array().expect("rounds array");
+        assert_eq!(rounds.len(), 3);
+
+        assert_eq!(rounds[0]["round"], json!(1));
+        assert_eq!(rounds[0]["outcome"], json!("superseded"));
+        assert_eq!(rounds[0]["decision"], json!("reject_and_re_explore"));
+        assert_eq!(rounds[0]["qa_count"], json!(1));
+        assert_eq!(rounds[0]["has_comparison_report"], json!(true));
+
+        assert_eq!(rounds[1]["round"], json!(2));
+        assert_eq!(rounds[1]["outcome"], json!("superseded"));
+        assert_eq!(rounds[1]["decision"], json!("refine_mcp_solution"));
+        assert_eq!(rounds[1]["qa_count"], json!(1));
+        assert_eq!(rounds[1]["has_comparison_report"], json!(true));
+
+        assert_eq!(rounds[2]["round"], json!(3));
+        assert_eq!(rounds[2]["outcome"], json!("frozen"));
+        assert_eq!(rounds[2]["decision"], json!("approve_and_freeze"));
+        assert_eq!(rounds[2]["qa_count"], json!(1));
+        assert_eq!(rounds[2]["has_comparison_report"], json!(true));
+
+        // Verify GET /api/v1/briefs/{brief_id}/rounds/{round}
+        let (status, r1_detail) = h
+            .get_json(&format!("/api/v1/briefs/{}/rounds/1", h.brief.brief_id))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{r1_detail}");
+        assert_eq!(r1_detail["round"], json!(1));
+        assert_eq!(
+            r1_detail["domain_doc_draft"]["glossary_updates"][0]["term"],
+            json!("RoundOneTerm")
+        );
+        assert_eq!(
+            r1_detail["grill_ledger"]["qa_history"]
+                .as_array()
+                .expect("qa_history")
+                .len(),
+            1
+        );
+
+        let (status, r3_detail) = h
+            .get_json(&format!("/api/v1/briefs/{}/rounds/3", h.brief.brief_id))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{r3_detail}");
+        assert_eq!(r3_detail["round"], json!(3));
+        assert_eq!(
+            r3_detail["grill_ledger"]["qa_history"]
+                .as_array()
+                .expect("qa_history")
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn rounds_api_handles_in_flight_cancelled_and_deleted_gate_card() {
+        let h = harness().await;
+        h.freeze(&h.brief).await;
+
+        // Active brief in Stage 2: round 1 is in_flight with no decision.
+        let (status, body) = h
+            .get_json(&format!("/api/v1/briefs/{}/rounds", h.brief.brief_id))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["rounds"].as_array().expect("rounds").len(), 1);
+        assert_eq!(body["rounds"][0]["outcome"], json!("in_flight"));
+        assert_eq!(body["rounds"][0]["decision"], Value::Null);
+
+        // Drive to an open Stage2SpecGate card, then delete it via DELETE /attention-inbox/{card_id}.
+        let mut r1_report = sample_report(true, 1);
+        r1_report.brief_id = h.brief.brief_id.clone();
+        r1_report.project_id = h.brief.project_id.clone();
+        r1_report.execution_plan.brief_id = h.brief.brief_id.clone();
+        let _ = h
+            .publish(vec![
+                WorkerEvent::Stage2ExploreCompleted(
+                    panel_protocol::wire::Stage2ExploreCompletedEvent {
+                        brief_id: h.brief.brief_id.clone(),
+                        proposal_round: 1,
+                        repo_facts: sample_repo_facts(),
+                        worker_proposal: sample_worker_proposal(),
+                        grill_questions: vec![],
+                        exposed_files: vec![],
+                        domain_doc_draft: None,
+                    },
+                ),
+                WorkerEvent::Stage2CompareCompleted(
+                    panel_protocol::wire::Stage2CompareCompletedEvent {
+                        brief_id: h.brief.brief_id.clone(),
+                        proposal_round: 1,
+                        report: r1_report,
+                    },
+                ),
+            ])
+            .await;
+        let gate_id = h.open_card(&h.brief.brief_id, "stage2_spec_gate").await;
+
+        let (del_status, _, del_body) = h
+            .send(with_csrf(
+                with_session(
+                    empty_request(
+                        "DELETE",
+                        &format!("/api/v1/attention-inbox/{gate_id}?reason=ignored"),
+                    ),
+                    &h.cookie,
+                ),
+                &h.csrf,
+            ))
+            .await;
+        assert_eq!(del_status, StatusCode::OK, "{del_body}");
+
+        let (status, after_del) = h
+            .get_json(&format!("/api/v1/briefs/{}/rounds", h.brief.brief_id))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{after_del}");
+        assert_eq!(after_del["rounds"][0]["outcome"], json!("in_flight"));
+        assert_eq!(after_del["rounds"][0]["decision"], Value::Null);
+
+        // Cancel the brief in Stage 2: round 1 outcome becomes cancelled.
+        let (cancel_status, cancel_body) = h
+            .post_json(
+                &format!("/api/v1/briefs/{}/cancel", h.brief.brief_id),
+                &json!({}),
+            )
+            .await;
+        assert_eq!(cancel_status, StatusCode::OK, "{cancel_body}");
+
+        let (status, after_cancel) = h
+            .get_json(&format!("/api/v1/briefs/{}/rounds", h.brief.brief_id))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{after_cancel}");
+        assert_eq!(after_cancel["rounds"][0]["outcome"], json!("cancelled"));
+        assert_eq!(after_cancel["rounds"][0]["decision"], Value::Null);
     }
 }

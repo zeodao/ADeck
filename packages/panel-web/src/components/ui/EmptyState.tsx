@@ -18,7 +18,7 @@ export function EmptyState({
 }: EmptyStateProps): ReactElement {
   return (
     <div
-      className={`flex flex-col items-center justify-center rounded-[12px] border border-dashed border-border-strong bg-subtle/60 px-6 py-10 text-center ${className}`.trim()}
+      className={`flex flex-col items-center justify-center rounded-lg border border-dashed border-border-strong bg-subtle/60 px-6 py-10 text-center ${className}`.trim()}
       {...rest}
     >
       {icon !== undefined && (

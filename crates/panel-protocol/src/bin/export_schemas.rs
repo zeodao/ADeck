@@ -28,8 +28,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use panel_protocol::{
-    AcceptanceBundle, ActiveSessionReport, AgentRunState, AttentionCard, AttentionKind,
-    AttentionPriorityFactors, AttentionResolution, AttentionStatus, AttentionTier,
+    AcceptanceBundle, ActiveSessionReport, AgentRunState, AgentRuntimeKind, AttentionCard,
+    AttentionKind, AttentionPriorityFactors, AttentionResolution, AttentionStatus, AttentionTier,
     ComparisonReport, ContractDiffSummary, DomainDocDraft, EventsAccepted, GetSolutionStatusArgs,
     GetSolutionStatusResult, HubCommand, HubCommandEnvelope, ImplementFlowLedgerSnapshot,
     ImplementFlowRunState, IpcValidationErrorResponse, LocalIpcRequest, LocalIpcResponse,
@@ -185,6 +185,7 @@ fn schema_roots() -> Vec<(&'static str, Value)> {
         "Stage2SubState" => Stage2SubState,
         "TicketStatus" => TicketStatus,
         "AgentRunState" => AgentRunState,
+        "AgentRuntimeKind" => AgentRuntimeKind,
     ]
 }
 

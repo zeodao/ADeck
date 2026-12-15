@@ -20,8 +20,8 @@ const VARIANT_CLASSES: Record<ButtonVariant, string> = {
 };
 
 const SIZE_CLASSES: Record<ButtonSize, string> = {
-  sm: "px-2.5 py-1.5 text-xs rounded-[8px] gap-1.5 min-h-[32px]",
-  md: "px-3.5 py-2 text-sm rounded-[8px] gap-2 min-h-[36px]",
+  sm: "px-2.5 py-1.5 text-xs rounded-sm gap-1.5 min-h-[32px]",
+  md: "px-3.5 py-2 text-sm rounded-sm gap-2 min-h-[36px]",
 };
 
 /** Precision Mission Control button primitive with accessible focus and disabled states. */

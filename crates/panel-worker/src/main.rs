@@ -49,6 +49,73 @@ use panel_worker::daemon::{Daemon, DaemonConfig};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
+    let mut args = std::env::args().skip(1);
+    if let Some(cmd) = args.next() {
+        match cmd.as_str() {
+            "install-bridges" => {
+                let home = panel_worker::panel_home_dir()
+                    .and_then(|p| p.parent().map(|h| h.to_path_buf()))
+                    .or_else(|| std::env::var_os("HOME").map(std::path::PathBuf::from))
+                    .ok_or("HOME is not set")?;
+                let root = std::env::current_dir()?;
+                let report = panel_worker::install_bridges(&home, &root)?;
+                println!("Installed unmanaged bridges:");
+                println!("  pi: {}", report.pi_settings_path.display());
+                println!("  opencode: {}", report.opencode_plugin_path.display());
+                println!("  antigravity: {}", report.antigravity_plugin_dir.display());
+                return Ok(());
+            }
+            "bridges-status" => {
+                let home = std::env::var_os("HOME")
+                    .map(std::path::PathBuf::from)
+                    .ok_or("HOME is not set")?;
+                let status = panel_worker::bridges_status(&home);
+                println!("Unmanaged bridge status:");
+                println!(
+                    "  pi: {}",
+                    if status.pi_installed {
+                        "installed"
+                    } else {
+                        "missing"
+                    }
+                );
+                println!(
+                    "  opencode: {}",
+                    if status.opencode_installed {
+                        "installed"
+                    } else {
+                        "missing"
+                    }
+                );
+                println!(
+                    "  antigravity: {}",
+                    if status.antigravity_installed {
+                        "installed"
+                    } else {
+                        "missing"
+                    }
+                );
+                println!(
+                    "  ipc.addr: {}",
+                    status.ipc_addr.as_deref().unwrap_or("missing")
+                );
+                println!(
+                    "  ipc.token: {}",
+                    if status.ipc_token_present {
+                        "present"
+                    } else {
+                        "missing"
+                    }
+                );
+                return Ok(());
+            }
+            other => {
+                eprintln!("panel-worker: unknown subcommand `{other}`");
+                std::process::exit(2);
+            }
+        }
+    }
+
     let config = match DaemonConfig::from_env() {
         Ok(config) => config,
         Err(error) => {

@@ -14,6 +14,11 @@
           "type": "string"
         },
         {
+          "const": "idle",
+          "description": "An interactive session is between turns waiting for the next prompt.",
+          "type": "string"
+        },
+        {
           "const": "awaiting_human",
           "description": "A human decision (`AttentionCard`) is required before the run may continue.",
           "type": "string"

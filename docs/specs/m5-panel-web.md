@@ -18,25 +18,25 @@
 
 ## Solution
 
-构建强类型、SSE 驱动的 TypeScript 前端控制台 `panel-web`，将界面收敛为五大高信噪比核心视图：
-1. **强类型 API & SSE 增量状态层（`api/client.ts` & `api/sse_store.ts`）**：100% 绑定 M1 `panel-protocol` 导出的 `.d.ts` 契约，封装带 CSRF 自动注入的 REST 客户端与自动断线重连的 SSE 状态 Store。
-2. **Attention Inbox 默认首屏（`views/AttentionInbox.tsx`）**：
-   * 严格按 `priority_score` 降序渲染 `Open` 状态卡片；
-   * 直观展示**解锁杠杆徽章**（如 `解锁下游 6 张工票`）、阶段标签、等待时长与推荐选项高亮；
-   * 提供 **Quick Batch 批量审批栏**（支持对同一 `batch_group_id` 的同构 `Tier 1` 卡片一键全批或单条剔除）；
+构建强类型、SSE 驱动的 TypeScript 前端控制台 `panel-web`，采用以 **`RequirementBrief`** 为中心的工作台架构与可深链的 hash 路由（`#/inbox`、`#/inbox?brief={brief_id}`、`#/fleet`、`#/tokens`、`#/p/{project_id}/new`、`#/p/{project_id}/b/{brief_id}/{discuss|specify|implement|accept}`、`…/specify?round={n}`）：
+1. **强类型 API & SSE 增量状态层（`api/client.ts` & `api/sse_store.ts`）**：100% 绑定 M1 `panel-protocol` 导出的 `.d.ts` 契约，封装带 CSRF 自动注入的 REST 客户端与自动断线重连的 SSE 状态 Store，支持只读 `GET /api/v1/briefs/{brief_id}/rounds` 与 `GET /api/v1/briefs/{brief_id}/rounds/{round}` 历史轮次查询。
+2. **导航树与 Attention Inbox 默认首屏（`components/layout/Sidebar.tsx` & `views/AttentionInbox.tsx`）**：
+   * 侧栏上区为全局入口（Inbox、Fleet、Tokens），下区为 Project → Brief 两层导航树（展示 `WorkflowStage` 徽章含终态 `cancelled` 与待决卡片数；移动端收起为底部 4-tab + `<dialog>` 抽屉）；
+   * 严格按 `priority_score` 降序渲染 `Open` 状态卡片，每张卡片附带可点击的 `project / brief` chip（点击过滤至 `#/inbox?brief={brief_id}`，并在 `QuickBatch` 提交时将隐藏卡片显式加入 `exclude_card_ids`）；
+   * 直观展示**解锁杠杆徽章**（如 `解锁下游 6 张工票`）、阶段标签、等待时长与推荐选项高亮，支持长文本 `line-clamp-6` 展开/收起；
    * 收到 `Superseded` 或 `Resolved` SSE 事件时，卡片毫秒级平滑移除。
-3. **Discuss & Spec Studio（`views/SpecStudio.tsx`）**：
-   * **Stage 1 区**：加载项目的 `RepoBaselineFacts`（模块目录拓扑树、技术栈、标准构建测试命令），支持点选目标模块并切换 `Fast-Track` 开关，一键冻结 `RequirementBrief`。
-   * **Stage 2 “结论优先、按需下钻”审阅区**：
-     1. 顶部核查仪表条（当前 `round`、MCP 假设核查 `Verified / Conflict / Infeasible` 计数、采纳点数、待决 `open_questions` 计数）；
-     2. 第一屏主区：展示融合方案 `synthesized_proposal`、高亮 **`Adopted from MCP`** 与 **`Rejected from MCP`（带 `<REPO_ROOT>/...` 源码引用）**、`DomainDocDraftPanel`（预览 `GLOSSARY.md` 与 `docs/adr/` 草案）、`/grill-with-docs` `open_questions` 决策选择器（支持 `recommended` 推荐高亮与 `allow_custom_answer` 自定义回答输入）、全字段 CRUD **`TicketDagEditor`**（支持编辑 `title`、`objective`、`acceptance_criteria`、`depends_on`、`owned_paths`、`verify_cmds` 及增删工票），以及无状态只读 **`SpecQueryDrawer`**（`POST /api/v1/briefs/{brief_id}/spec-query`）；
-     3. 折叠抽屉（`Side-by-Side Raw Proposals`）：按需展开 `WorkerProposal` 与 `McpProposal` 原文（勘误：原稿此处还列了 `worker_proposal_issues`，但 `ComparisonReport` 没有该字段——Worker 对 MCP 方案的意见已经体现在 `mcp_steelman_strengths` / `adopted_from_mcp` / `rejected_from_mcp` 里，见 §Implementation Decisions §1 勘误）；
-     4. 三大拍板动作：`Approve & Freeze Spec`（未答完必选 `open_questions` 时禁用并提示）、`Reject & Re-Explore (Round + 1)`、`Refine MCP Solution (Round + 1)`（以及 `FailedDegraded` 状态下的重试/单方案降级入口）。
-4. **Pipeline DAG Board & Stage 4 Acceptance View（`views/PipelineDagBoard.tsx`）**：
-   * 通过 `ImplementFlowLedgerPanel` 可视化渲染 Stage 3 `/pi-matt-implement-flow` 会话投影的 `ImplementFlowLedgerSnapshot`（工票波次进度、审查状态与活跃托管会话控制）；
-   * 在 Stage 4 通过 `Stage4Review` 展示脱敏 `AcceptanceBundle`（`git diff --stat` 文件统计、`ContractDiffSummary` 契约签名级 diff、全部命令退出码及耗时）、可复制的本地 `git log` / `git diff` 核验命令，并提供 **`Sign-off & Merge`** 与 **`Reject & Rework`**（`CARD_OPTION_STAGE4_REJECT_AND_REWORK` → 触发 `ReworkStage4`）。该 `AcceptanceBundle` 由 `panel-hub` 持久化于 `briefs.acceptance_bundle_json`，控制台通过 `GET /api/v1/briefs/{brief_id}/acceptance-bundle` 读取。
+3. **Brief Workspace 四阶段工作台（`views/BriefWorkspace.tsx`）**：
+   * 公共头部统一承载活跃 brief 的「取消需求」动作（`cancelled` 或已完成签收的 `Accept` 时隐藏），顶部四阶段 tab（`Discuss` / `Specify` / `Implement` / `Accept`）支持已完成阶段只读回看与 `cancelled` 终态原地停留；
+   * **Discuss（`Stage1Form` / `DiscussReadOnlyView`）**：新建 brief 时加载 `RepoBaselineFacts` 并提供刷新基线按钮，已有 brief 只读展示 `RequirementBrief`；
+   * **Specify（`SpecifyTab`、`Stage2Stepper`、`RoundTimeline`、`ReportPanel`、`GrillReviewPanel`）**：
+     1. 顶部 `Stage2Stepper` 实时展示子状态进度与 `SpecQueryDrawer` 入口，下方 `RoundTimeline` 支持只读回看任意历史轮次（`?round=N`）；
+     2. `ReportPanel` 按结论优先顺序排列：待答问题（`Q1…Qn` 编号与进度）→ `RealityCheckBar` → 综合方案摘要 → 默认折叠的 `TicketDagEditor`（有校验错误时自动展开）→ `DomainDocDraftPanel` → 按 `grill_round` 分组的 `GrillLedgerPanel` → MCP 采纳/拒绝证据 → 原始提案 `DisclosureCard` → Sticky 决策栏。
+4. **Implement & Accept（`views/PipelineDagBoard.tsx` & `components/dag/Stage4Review.tsx`）**：
+   * `Implement` tab 通过 `ImplementFlowLedgerPanel` 与 Swimlanes/Canvas DAG 渲染 Stage 3 工票执行、崩溃恢复卡与 `IntegrationMergeLock`；
+   * `Accept` tab 通过 `Stage4Review` 展示脱敏 `AcceptanceBundle`（`git diff --stat`、`ContractDiffSummary`、`VerifyReport`）、可复制的本地 `git log` / `git diff` 核验命令，以及 **`Sign-off & Merge`** / **`Accept & Tag`** / **`Reject & Rework`**（已签收或已取消时进入只读模式，无产物时展示 `EmptyState`）。
 5. **Agent Fleet Monitor & Auth/Token Console（`views/FleetMonitor.tsx` & `views/AuthAndTokens.tsx`）**：
-   * 实时区分展示工作电脑上的**托管会话**（带 `PANEL_SESSION_ID`、绑定工票或 Stage 2 轮次）与**手动终端会话**（开发者在本地终端手动开启的 `pi`），支持对托管会话发送实时干预反馈或一键 `AbortSession`；
+   * 实时区分展示工作电脑上的**托管会话**（带 `PANEL_SESSION_ID`、绑定工票或 Stage 2 轮次）与**非托管终端会话**（`pi` / `OpenCode` / `Antigravity`，展示运行时徽章、`session_label`、脱敏 `<cwd>`、`Idle` 状态与 `>= 1h` 工具耗时告警徽章），支持对托管会话发送实时干预反馈或一键 `AbortSession`（非托管行保持只读禁用）；
+   * `AttentionInbox` 支持可空 `brief_id` 非托管卡片、分类筛选 chip（`All` / `Blocking Decisions` / `Alerts & Notices`，并与 `QuickBatch` `exclude_card_ids` 联动）、溯源徽章与 `#/fleet?session={session_id}` 跳转；`Sidebar` 仅在存在活体会话或待决卡片时于底部展示 `Anonymous Project` 并禁止创建 `RequirementBrief`。
    * 提供管理员登录、Worker `Node Token` 签发/一键吊销与 WSL `/mnt/*` 挂载性能告警横幅。**勘误（已核对实现）**：`worker_warning` 没有对应的 `HubEvent` 变体，因此告警横幅当前**不渲染**——`FleetMonitor` 以 `WslMountWarning` 的字段形状接收 `EnvWarning[]`，外壳传入空数组，绝不伪造一条告警。补齐它需要协议帧、`worktree_mgr` 上报、Hub 转发与前端解析四处同时落地，见 `docs/adr/0008-the-console-reads-persisted-stage-3-4-facts.md` §3；M5-T4 的 AC3 据此如实记为"未达成"，不要再按本行原文去实现该横幅。
 
 ---

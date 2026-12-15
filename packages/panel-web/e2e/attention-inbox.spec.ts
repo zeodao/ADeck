@@ -195,6 +195,7 @@ test.describe("Attention Inbox", () => {
     const briefB = briefSummary({
       brief_id: "brief-b",
       project_id: "proj-b",
+      stage: "implement",
       requirement: requirementBrief({
         brief_id: "brief-b",
         project_id: "proj-b",
@@ -258,11 +259,11 @@ test.describe("Attention Inbox", () => {
       exclude_card_ids: [],
     });
 
-    // Click Inspect on card-opt-1 to jump directly to Pipeline DAG scoped to proj-b / brief-b.
+    // Click Inspect on card-opt-1 to jump directly to Brief Workspace Implement tab scoped to proj-b / brief-b.
     await page.getByTestId("inspect-card-card-opt-1").click();
-    await expect(page.getByTestId("pane-pipeline-dag")).toBeVisible();
-    await expect(page.getByLabel("Project")).toHaveValue("proj-b");
-    await expect(page.getByLabel("Requirement")).toHaveValue("brief-b");
+    await expect(page.getByTestId("pane-brief-workspace")).toBeVisible();
+    await expect(page).toHaveURL(/#\/p\/proj-b\/b\/brief-b\/implement$/);
+    await expect(page.getByTestId("topbar-breadcrumb")).toContainText("Beta");
     await expect(page.getByTestId("ticket-node-T5")).toBeVisible();
   });
 

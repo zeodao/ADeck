@@ -1,40 +1,49 @@
 /**
- * The console shell: session bootstrap, the Precision Mission Control workbench frame,
- * single semantic pane navigation (collapsible desktop sidebar / mobile bottom tabs),
- * the requirement every view is scoped to, and the one place a `401` turns into the login screen.
+ * The console shell: session bootstrap, hash-routed workbench frame,
+ * Project -> Brief navigation tree, and the one place a `401` turns into the login screen.
  *
- * @see docs/specs/m5-panel-web.md §Solution §2 (the Attention Inbox is the landing view)
+ * @see .scratch/brief-workspace/spec.md §3
  * @see docs/specs/panel-web-ui-redesign.md §6.1
  */
 import "./i18n";
 import { AlertCircle, Command, FolderGit2, Loader2 } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactElement } from "react";
 import { useTranslation } from "react-i18next";
 
 import { ApiError, PanelClient } from "./api/client";
 import type { AcceptanceBundle } from "./api/client";
 import type { WorkerWarningEntry } from "./api/events";
-import type { ProjectResponse, SessionResponse } from "./api/hub_rest";
+import type { BriefSummary, ProjectResponse, SessionResponse } from "./api/hub_rest";
 import { SseStore, selectAgentFleet, selectOpenCards } from "./api/sse_store";
 import type { PanelState } from "./api/sse_store";
 import { CommandPalette } from "./components/command";
-import { RequirementPicker, Sidebar, Topbar } from "./components/layout";
-import { Button, Card } from "./components/ui";
+import { Sidebar, type ShellPaneId, Topbar } from "./components/layout";
+import { AlertBanner, Button, Card } from "./components/ui";
 import { messageOf } from "./lib/format";
+import {
+  lastReachedStage,
+  navigate,
+  parseHash,
+  serializeRoute,
+  stageIndex,
+  useRoute,
+  type Route,
+} from "./lib/router";
 import { usePanelState } from "./lib/use_panel_state";
 import {
   AttentionInbox,
+  type InspectTargetStage,
   isStage4OfferCard,
   targetPaneForCard,
+  targetStageForCard,
 } from "./views/AttentionInbox";
 import { AuthAndTokens, ProjectRegistrationPanel } from "./views/AuthAndTokens";
 import type { ClipboardWriter } from "./views/AuthAndTokens";
+import { BriefWorkspace } from "./views/BriefWorkspace";
 import { FleetMonitor, type FleetSessionTarget } from "./views/FleetMonitor";
-import { PipelineDagBoard } from "./views/PipelineDagBoard";
-import { SpecStudio } from "./views/SpecStudio";
 
-export { targetPaneForCard };
+export { targetPaneForCard, targetStageForCard };
 
 /** What the shell needs. */
 export interface AppProps {
@@ -48,9 +57,6 @@ export interface AppProps {
   clipboard?: ClipboardWriter;
 }
 
-/** Sentinel option value in `RequirementPicker` for authoring Brief #2+ on an existing project. */
-export const NEW_BRIEF_SELECTION = "__new_brief__";
-
 const SIDEBAR_COLLAPSED_KEY = "panel-sidebar-collapsed";
 
 function readSidebarCollapsed(): boolean {
@@ -61,79 +67,47 @@ function readSidebarCollapsed(): boolean {
   }
 }
 
-/** Callback for cross-pane navigation from an AttentionCard to its detail pane. */
+/** Callback for cross-view navigation from an AttentionCard to its owning stage. */
 export type InspectCardHandler = (
   projectId: string,
   briefId: string | null,
-  targetPane: PaneId,
+  targetStage: InspectTargetStage,
 ) => void;
 
-/**
- * Everything every view in this console is given, in one typed object.
- *
- * A view takes what it needs out of it, and each `pane` branch below passes the view *its own*
- * interface, so dropping a required prop is a compile error at the branch that renders it.
- */
 export interface ViewProps {
-  /** The REST client every decision goes through. */
   client: PanelClient;
-  /** The signed-in session, or `null` on the login screen. */
   session: SessionResponse | null;
-  /** Called with the new session on login, and with `null` on logout or expiry. */
   onSessionChange: (session: SessionResponse | null) => void;
-  /** The live store itself, for the views that subscribe on their own. */
   store?: SseStore;
-  /** The live snapshot, or `null` before the first one arrives. */
   state: PanelState | null;
-  /** Clock forwarded to the views, injected for a fixed "now" in tests. */
   now?: () => number;
-  /** Clipboard forwarded to the token console. */
   clipboard?: ClipboardWriter;
-  /** The project the requirement views are scoped to; `null` until the Hub reports one. */
   projectId: string | null;
-  /** The brief the requirement views are scoped to; `null` when authoring a new brief or none exists. */
   briefId: string | null;
-  /** The Stage 4 bundle of `briefId`, as the Hub persisted it; `null` when it has none. */
   bundle: AcceptanceBundle | null;
-  /** Jump to a card's owning project, brief, and target pane (`spec-studio` / `pipeline-dag`). */
   onInspectCard: InspectCardHandler;
-  /** Live feedback handler wired to `POST /api/v1/sessions/{session_id}/feedback`. */
   onInjectFeedback: (target: FleetSessionTarget, feedback: string) => Promise<void>;
-  /** Live abort handler wired to `POST /api/v1/sessions/{session_id}/abort`. */
   onAbortSession: (target: FleetSessionTarget) => Promise<void>;
-  /** Worker environment warnings streamed over SSE (`worker_warning`). */
   warnings: readonly WorkerWarningEntry[];
-  /** Merged projects list (live store + newly created/rebound projects). */
   projects: readonly ProjectResponse[];
-  /** Record a newly created or rebound project so the shell updates immediately. */
   onProjectSaved: (project: ProjectResponse, options?: { select?: boolean }) => void;
 }
-
-/** Which pane is on screen. */
-export type PaneId = "inbox" | "spec-studio" | "pipeline-dag" | "fleet" | "tokens";
-
-/** The landing pane: the Attention Inbox (`GLOSSARY.md` §5). */
-const LANDING_PANE: PaneId = "inbox";
 
 /** The console shell. */
 export function App({ client, store, now, clipboard }: AppProps): ReactElement {
   const { t } = useTranslation();
+  const route = useRoute();
   const [session, setSession] = useState<SessionResponse | null>(null);
   const [bootstrapping, setBootstrapping] = useState(true);
   const [bootstrapError, setBootstrapError] = useState<string | null>(null);
-  // Bumped by the retry button to re-run the bootstrap effect.
   const [bootstrapAttempt, setBootstrapAttempt] = useState(0);
-  const [pane, setPane] = useState<PaneId>(LANDING_PANE);
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => readSidebarCollapsed());
   const [paletteOpen, setPaletteOpen] = useState(false);
-  // The Commander's own pick, when they made one; the snapshot's first project/brief otherwise.
-  const [pickedProjectId, setPickedProjectId] = useState<string | null>(null);
-  const [pickedBriefId, setPickedBriefId] = useState<string | null>(null);
-  const [knownBriefIdsBeforeNew, setKnownBriefIdsBeforeNew] = useState<ReadonlySet<string> | null>(
-    null,
-  );
   const [localProjects, setLocalProjects] = useState<Record<string, ProjectResponse>>({});
+  const [localBriefs, setLocalBriefs] = useState<Record<string, BriefSummary>>({});
   const [bundle, setBundle] = useState<AcceptanceBundle | null>(null);
+  const [routeNotice, setRouteNotice] = useState<string | null>(null);
+  const knownBriefsForNewRef = useRef<{ projectId: string; ids: ReadonlySet<string> } | null>(null);
 
   const toggleSidebar = useCallback(() => {
     setSidebarCollapsed((current) => {
@@ -147,7 +121,6 @@ export function App({ client, store, now, clipboard }: AppProps): ReactElement {
     });
   }, []);
 
-  // Expiry is a shell concern: one handler, one transition, whoever hit the `401`.
   useEffect(() => {
     client.onUnauthorized = () => setSession(null);
     return () => {
@@ -155,19 +128,16 @@ export function App({ client, store, now, clipboard }: AppProps): ReactElement {
     };
   }, [client]);
 
-  // Clear local shell selections whenever a session ends so nothing leaks across logout/re-login.
   useEffect(() => {
     if (session !== null) return;
-    setPickedProjectId(null);
-    setPickedBriefId(null);
-    setKnownBriefIdsBeforeNew(null);
     setLocalProjects({});
+    setLocalBriefs({});
     setBundle(null);
     setPaletteOpen(false);
-    setPane(LANDING_PANE);
+    setRouteNotice(null);
+    knownBriefsForNewRef.current = null;
   }, [session]);
 
-  // Global Cmd+K / Ctrl+K command palette shortcut (disabled while unauthenticated).
   useEffect(() => {
     if (session === null) return;
     const onKeyDown = (event: KeyboardEvent): void => {
@@ -180,7 +150,6 @@ export function App({ client, store, now, clipboard }: AppProps): ReactElement {
     return () => window.removeEventListener("keydown", onKeyDown, { capture: true });
   }, [session]);
 
-  // A reloaded tab holds a cookie but no CSRF token: ask the Hub for it once (again on retry).
   useEffect(() => {
     let cancelled = false;
     setBootstrapping(true);
@@ -191,8 +160,6 @@ export function App({ client, store, now, clipboard }: AppProps): ReactElement {
         if (!cancelled) setSession(recovered);
       } catch (failure) {
         if (cancelled) return;
-        // A `401` here is simply "not signed in" — the login form is already what renders. Anything
-        // else (a Hub `5xx`, a transport failure) is an outage the operator must see, not a logout.
         if (failure instanceof ApiError && failure.isUnauthenticated) return;
         setBootstrapError(messageOf(failure));
       } finally {
@@ -204,7 +171,6 @@ export function App({ client, store, now, clipboard }: AppProps): ReactElement {
     };
   }, [client, bootstrapAttempt]);
 
-  // The live stream follows the session, so logging out closes it.
   useEffect(() => {
     if (store === undefined || session === null) return;
     void store.connect();
@@ -215,9 +181,8 @@ export function App({ client, store, now, clipboard }: AppProps): ReactElement {
 
   const state = usePanelState(store);
 
-  // Drop local project overrides once the live store snapshot has caught up with the same binding.
   useEffect(() => {
-    if (state === null) return;
+    if (state === null || state.snapshotAtMs === null) return;
     setLocalProjects((current) => {
       let changed = false;
       const next: Record<string, ProjectResponse> = {};
@@ -233,61 +198,135 @@ export function App({ client, store, now, clipboard }: AppProps): ReactElement {
     });
   }, [state]);
 
-  // The requirement on screen: the Commander's pick when it still exists, the snapshot's first
-  // project and that project's first brief otherwise. Both come from the Hub's own records.
-  const mergedProjectsById: Record<string, ProjectResponse> = { ...(state?.projectsById ?? {}) };
-  for (const [id, local] of Object.entries(localProjects)) {
-    const live = mergedProjectsById[id];
-    mergedProjectsById[id] =
-      live === undefined ? local : { ...live, worker_id: local.worker_id };
-  }
-  const projects = Object.values(mergedProjectsById).sort((a, b) =>
-    a.project_id.localeCompare(b.project_id),
-  );
-  const projectId =
-    projects.find((project) => project.project_id === pickedProjectId)?.project_id ??
-    projects[0]?.project_id ??
-    null;
-  const briefs = (state === null ? [] : Object.values(state.briefsById))
-    .filter((brief) => brief.project_id === projectId)
-    .sort((a, b) => a.brief_id.localeCompare(b.brief_id));
-  const creatingNewBrief = pickedBriefId === NEW_BRIEF_SELECTION;
-  const briefId = creatingNewBrief
-    ? null
-    : (briefs.find((brief) => brief.brief_id === pickedBriefId)?.brief_id ??
-      briefs[0]?.brief_id ??
-      null);
-
-  // When the Commander is in "+ New Brief" mode and a newly frozen brief arrives for this project,
-  // switch the picker straight to it so Stage 2 opens live without staying stuck on "+ New Brief".
   useEffect(() => {
-    if (!creatingNewBrief || knownBriefIdsBeforeNew === null) return;
-    const added = briefs.find((brief) => !knownBriefIdsBeforeNew.has(brief.brief_id));
-    if (added !== undefined) {
-      setPickedBriefId(added.brief_id);
-      setKnownBriefIdsBeforeNew(null);
-    }
-  }, [creatingNewBrief, knownBriefIdsBeforeNew, briefs]);
+    if (state === null) return;
+    setLocalBriefs((current) => {
+      let changed = false;
+      const next: Record<string, BriefSummary> = {};
+      for (const [id, local] of Object.entries(current)) {
+        if (state.briefsById[id] !== undefined) {
+          changed = true;
+          continue;
+        }
+        next[id] = local;
+      }
+      return changed ? next : current;
+    });
+  }, [state]);
 
-  // The Stage 4 bundle is a REST read, not a frame (`panel_hub::web_api::acceptance_bundle_route`):
-  // it is fetched once for the requirement on screen, and only when a sign-off or Stage 4 recovery
-  // card is actually open.
-  const openCards = state === null ? [] : selectOpenCards(state);
+  const mergedProjectsById = useMemo(() => {
+    const map: Record<string, ProjectResponse> = { ...(state?.projectsById ?? {}) };
+    for (const [id, local] of Object.entries(localProjects)) {
+      const live = map[id];
+      map[id] = live === undefined ? local : { ...live, worker_id: local.worker_id };
+    }
+    return map;
+  }, [state, localProjects]);
+
+  const openCards = useMemo(() => (state === null ? [] : selectOpenCards(state)), [state]);
+
+  const projects = useMemo(() => {
+    const list = Object.values(mergedProjectsById).sort((a, b) =>
+      a.project_id.localeCompare(b.project_id),
+    );
+    const regularProjects = list.filter((p) => !p.is_anonymous);
+    const anonProjects = list.filter((p) => {
+      if (!p.is_anonymous) return false;
+      const hasOpenCards = openCards.some((c) => c.project_id === p.project_id);
+      const hasUnmanagedSessions = (state === null ? [] : selectAgentFleet(state)).some(
+        (s) => !s.managed,
+      );
+      return hasOpenCards || hasUnmanagedSessions;
+    });
+    return [...regularProjects, ...anonProjects];
+  }, [mergedProjectsById, openCards, state]);
+
+  const mergedBriefsById = useMemo(() => {
+    return { ...(state?.briefsById ?? {}), ...localBriefs };
+  }, [state, localBriefs]);
+
+  const allBriefs = useMemo(
+    () =>
+      Object.values(mergedBriefsById).sort((a, b) =>
+        a.brief_id.localeCompare(b.brief_id),
+      ),
+    [mergedBriefsById],
+  );
+
   const openCardCount = openCards.length;
   const hasTier2Open = openCards.some((card) => card.tier === "tier_2");
   const activeSessionCount = state === null ? 0 : selectAgentFleet(state).length;
 
+  const openCardsByBriefId = useMemo(() => {
+    const counts: Record<string, number> = {};
+    for (const card of openCards) {
+      if (card.brief_id && card.brief_id.trim() !== "") {
+        counts[card.brief_id] = (counts[card.brief_id] ?? 0) + 1;
+      }
+    }
+    return counts;
+  }, [openCards]);
+
+  const routeProjectId =
+    route.kind === "new-brief" ||
+    route.kind === "brief-redirect" ||
+    route.kind === "brief-workspace"
+      ? route.projectId
+      : null;
+  const routeBriefId =
+    route.kind === "brief-redirect" || route.kind === "brief-workspace" ? route.briefId : null;
+
+  const activeBrief =
+    routeBriefId !== null ? mergedBriefsById[routeBriefId] : undefined;
+
+  // Snapshot known briefs when entering `#/p/{project_id}/new` so a newly frozen brief opens live.
+  useEffect(() => {
+    if (route.kind !== "new-brief") {
+      knownBriefsForNewRef.current = null;
+      return;
+    }
+    if (
+      knownBriefsForNewRef.current === null ||
+      knownBriefsForNewRef.current.projectId !== route.projectId
+    ) {
+      knownBriefsForNewRef.current = {
+        projectId: route.projectId,
+        ids: new Set(
+          allBriefs.filter((b) => b.project_id === route.projectId).map((b) => b.brief_id),
+        ),
+      };
+    } else {
+      const added = allBriefs.find(
+        (b) => b.project_id === route.projectId && !knownBriefsForNewRef.current?.ids.has(b.brief_id),
+      );
+      if (added !== undefined) {
+        knownBriefsForNewRef.current = null;
+        navigate(
+          { kind: "brief-redirect", projectId: route.projectId, briefId: added.brief_id },
+          { replace: true },
+        );
+      }
+    }
+  }, [route, allBriefs]);
+
+  // Fetch AcceptanceBundle when relevant for the active brief.
   const signOffOffered =
-    briefId !== null &&
-    openCards.some((card) => card.brief_id === briefId && isStage4OfferCard(card));
+    routeBriefId !== null &&
+    openCards.some((card) => card.brief_id === routeBriefId && isStage4OfferCard(card));
+  const shouldFetchBundle =
+    routeBriefId !== null &&
+    (signOffOffered ||
+      (route.kind === "brief-workspace" && route.stage === "accept") ||
+      activeBrief?.stage === "accept" ||
+      activeBrief?.stage === "cancelled");
 
   useEffect(() => {
     setBundle(null);
-    if (!signOffOffered || briefId === null) return;
+    if (!shouldFetchBundle || routeBriefId === null) return;
     let cancelled = false;
     void (async () => {
       try {
-        const reply = await client.acceptanceBundle(briefId);
+        const reply = await client.acceptanceBundle(routeBriefId);
         if (!cancelled) setBundle(reply.bundle);
       } catch {
         if (!cancelled) setBundle(null);
@@ -296,7 +335,70 @@ export function App({ client, store, now, clipboard }: AppProps): ReactElement {
     return () => {
       cancelled = true;
     };
-  }, [client, briefId, signOffOffered]);
+  }, [client, routeBriefId, shouldFetchBundle]);
+
+  // Canonicalize empty/unknown hashes and apply §3 redirection rules once state snapshot is ready.
+  useEffect(() => {
+    if (session === null || typeof window === "undefined") return;
+    const parsed = parseHash(window.location.hash);
+    if (parsed.isFallback) {
+      navigate({ kind: "inbox", filterBriefId: null }, { replace: true });
+      return;
+    }
+    if (state === null || state.snapshotAtMs === null) return;
+
+    if (route.kind === "new-brief") {
+      if (mergedProjectsById[route.projectId] === undefined) {
+        setRouteNotice(t("shell.nav.missingRouteNotice"));
+        navigate({ kind: "inbox", filterBriefId: null }, { replace: true });
+      }
+      return;
+    }
+
+    if (route.kind === "brief-redirect" || route.kind === "brief-workspace") {
+      const project = mergedProjectsById[route.projectId];
+      const brief = mergedBriefsById[route.briefId];
+      if (project === undefined || brief === undefined || brief.project_id !== route.projectId) {
+        setRouteNotice(t("shell.nav.missingRouteNotice"));
+        navigate({ kind: "inbox", filterBriefId: null }, { replace: true });
+        return;
+      }
+
+      const ticketCount = Object.keys(state.ticketsByBriefId[brief.brief_id] ?? {}).length;
+      const effectiveStage = lastReachedStage(brief, {
+        hasAcceptanceBundle: bundle !== null && bundle.brief_id === brief.brief_id,
+        cards: openCards,
+        ticketCount,
+      });
+
+      if (route.kind === "brief-redirect") {
+        navigate(
+          {
+            kind: "brief-workspace",
+            projectId: route.projectId,
+            briefId: route.briefId,
+            stage: effectiveStage,
+            round: null,
+          },
+          { replace: true },
+        );
+        return;
+      }
+
+      if (stageIndex(route.stage) > stageIndex(effectiveStage)) {
+        navigate(
+          {
+            kind: "brief-workspace",
+            projectId: route.projectId,
+            briefId: route.briefId,
+            stage: effectiveStage,
+            round: null,
+          },
+          { replace: true },
+        );
+      }
+    }
+  }, [session, state, route, mergedProjectsById, bundle, openCards, t]);
 
   const logout = useCallback(async (): Promise<void> => {
     try {
@@ -309,11 +411,18 @@ export function App({ client, store, now, clipboard }: AppProps): ReactElement {
   }, [client]);
 
   const handleInspectCard = useCallback<InspectCardHandler>(
-    (targetProjectId, targetBriefId, targetPane) => {
-      setPickedProjectId(targetProjectId);
-      setPickedBriefId(targetBriefId);
-      setKnownBriefIdsBeforeNew(null);
-      setPane(targetPane);
+    (targetProjectId, targetBriefId, targetStage) => {
+      if (targetBriefId !== null) {
+        navigate({
+          kind: "brief-workspace",
+          projectId: targetProjectId,
+          briefId: targetBriefId,
+          stage: targetStage,
+          round: null,
+        });
+      } else {
+        navigate({ kind: "new-brief", projectId: targetProjectId });
+      }
     },
     [],
   );
@@ -336,15 +445,20 @@ export function App({ client, store, now, clipboard }: AppProps): ReactElement {
     (project: ProjectResponse, options?: { select?: boolean }): void => {
       setLocalProjects((current) => ({ ...current, [project.project_id]: project }));
       if (options?.select) {
-        setPickedProjectId(project.project_id);
-        setPickedBriefId(null);
-        setKnownBriefIdsBeforeNew(null);
+        navigate({ kind: "new-brief", projectId: project.project_id });
       }
     },
     [],
   );
 
-  const viewProps: ViewProps = {
+  const handleBriefCreated = useCallback((brief: BriefSummary): void => {
+    setLocalBriefs((current) => ({ ...current, [brief.brief_id]: brief }));
+  }, []);
+
+  const viewProps: ViewProps & {
+    activeBrief?: BriefSummary | undefined;
+    onBriefCreated?: (brief: BriefSummary) => void;
+  } = {
     client,
     session,
     onSessionChange: setSession,
@@ -352,8 +466,8 @@ export function App({ client, store, now, clipboard }: AppProps): ReactElement {
     state,
     ...(now === undefined ? {} : { now }),
     ...(clipboard === undefined ? {} : { clipboard }),
-    projectId,
-    briefId,
+    projectId: routeProjectId,
+    briefId: routeBriefId,
     bundle,
     onInspectCard: handleInspectCard,
     onInjectFeedback: handleInjectFeedback,
@@ -361,6 +475,8 @@ export function App({ client, store, now, clipboard }: AppProps): ReactElement {
     warnings: state?.workerWarnings ?? [],
     projects,
     onProjectSaved: handleProjectSaved,
+    activeBrief,
+    onBriefCreated: handleBriefCreated,
   };
 
   if (bootstrapping) {
@@ -420,11 +536,16 @@ export function App({ client, store, now, clipboard }: AppProps): ReactElement {
     );
   }
 
+  const activeProject = routeProjectId !== null ? mergedProjectsById[routeProjectId] : undefined;
+  const activeProjectForNew = routeProjectId ?? projects[0]?.project_id ?? null;
+
   return (
     <div className="min-h-dvh flex flex-col md:flex-row bg-canvas text-ink">
       <Sidebar
-        pane={pane}
-        onSelectPane={setPane}
+        route={route}
+        projects={projects}
+        briefs={allBriefs}
+        openCardsByBriefId={openCardsByBriefId}
         openCardCount={openCardCount}
         hasTier2Open={hasTier2Open}
         activeSessionCount={activeSessionCount}
@@ -443,77 +564,87 @@ export function App({ client, store, now, clipboard }: AppProps): ReactElement {
               data-testid="command-palette-trigger"
               onClick={() => setPaletteOpen(true)}
               title={t("shell.openCommandPalette")}
-              className="inline-flex h-8 items-center gap-1.5 rounded-[8px] border border-border-subtle bg-elevated px-2.5 text-xs text-ink-secondary hover:border-border-strong hover:text-ink cursor-pointer"
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border-subtle bg-elevated px-2.5 text-xs text-ink-secondary hover:border-border-strong hover:text-ink cursor-pointer"
             >
               <Command className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
               <span>{t("shell.commandShortcutHint")}</span>
-              <kbd className="rounded border border-border-subtle bg-panel px-1 py-0.5 font-mono-tabular text-[10px] text-ink-secondary">
+              <kbd className="rounded border border-border-subtle bg-panel px-1 py-0.5 font-mono-tabular text-2xs text-ink-secondary">
                 ⌘K
               </kbd>
             </button>
           }
-          requirementPicker={
-            <RequirementPicker
-              projects={projects.map((project) => ({
-                project_id: project.project_id,
-                name: project.name,
-              }))}
-              briefs={briefs.map((brief) => ({
-                brief_id: brief.brief_id,
-                title: brief.requirement.title,
-              }))}
-              projectId={projectId}
-              briefId={briefId}
-              creatingNewBrief={creatingNewBrief}
-              newBriefValue={NEW_BRIEF_SELECTION}
-              onProjectChange={(nextProjectId) => {
-                // A brief belongs to one project, so the pick is dropped with its project.
-                setPickedProjectId(nextProjectId);
-                setPickedBriefId(null);
-                setKnownBriefIdsBeforeNew(null);
-              }}
-              onBriefChange={(nextBriefId) => {
-                if (nextBriefId === NEW_BRIEF_SELECTION) {
-                  setKnownBriefIdsBeforeNew(new Set(briefs.map((brief) => brief.brief_id)));
-                  setPickedBriefId(NEW_BRIEF_SELECTION);
-                  setPane("spec-studio");
-                  return;
-                }
-                setKnownBriefIdsBeforeNew(null);
-                setPickedBriefId(nextBriefId);
-              }}
+          breadcrumb={
+            <TopbarBreadcrumb
+              route={route}
+              project={activeProject}
+              brief={activeBrief}
+              filteredBrief={
+                route.kind === "inbox" && route.filterBriefId !== null && state !== null
+                  ? state.briefsById[route.filterBriefId]
+                  : undefined
+              }
             />
           }
         />
 
         <main
           className="mx-auto w-full max-w-[1360px] min-w-0 flex-1 px-3 py-4 md:px-6 md:py-6"
-          data-testid={`pane-${pane}`}
+          data-testid={`pane-${route.kind}`}
         >
-          <Pane pane={pane} view={viewProps} />
+          {routeNotice !== null && (
+            <div className="mb-4">
+              <AlertBanner tone="warning" className="items-center">
+                <div className="flex items-center justify-between gap-3">
+                  <span>{routeNotice}</span>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => setRouteNotice(null)}
+                  >
+                    {t("common.close")}
+                  </Button>
+                </div>
+              </AlertBanner>
+            </div>
+          )}
+          <RouteView route={route} view={viewProps} />
         </main>
       </div>
 
       <CommandPalette
         open={paletteOpen}
         onClose={() => setPaletteOpen(false)}
-        onSelectPane={setPane}
+        onSelectPane={(targetPane: ShellPaneId) => {
+          if (targetPane === "inbox") navigate({ kind: "inbox", filterBriefId: null });
+          else if (targetPane === "fleet") navigate({ kind: "fleet" });
+          else navigate({ kind: "tokens" });
+        }}
         projects={projects}
         onSelectProject={(nextProjectId) => {
-          setPickedProjectId(nextProjectId);
-          setPickedBriefId(null);
-          setKnownBriefIdsBeforeNew(null);
+          const firstBrief = allBriefs.find((b) => b.project_id === nextProjectId);
+          if (firstBrief !== undefined) {
+            navigate({
+              kind: "brief-redirect",
+              projectId: nextProjectId,
+              briefId: firstBrief.brief_id,
+            });
+          } else {
+            navigate({ kind: "new-brief", projectId: nextProjectId });
+          }
         }}
-        briefs={briefs}
-        onSelectBrief={(nextBriefId) => {
-          setKnownBriefIdsBeforeNew(null);
-          setPickedBriefId(nextBriefId);
+        briefs={allBriefs}
+        onSelectBrief={(brief) => {
+          navigate({
+            kind: "brief-redirect",
+            projectId: brief.project_id,
+            briefId: brief.brief_id,
+          });
         }}
-        hasActiveProject={projectId !== null}
+        hasActiveProject={activeProjectForNew !== null}
         onNewBrief={() => {
-          setKnownBriefIdsBeforeNew(new Set(briefs.map((brief) => brief.brief_id)));
-          setPickedBriefId(NEW_BRIEF_SELECTION);
-          setPane("spec-studio");
+          if (activeProjectForNew !== null) {
+            navigate({ kind: "new-brief", projectId: activeProjectForNew });
+          }
         }}
         onToggleSidebar={toggleSidebar}
       />
@@ -521,12 +652,121 @@ export function App({ client, store, now, clipboard }: AppProps): ReactElement {
   );
 }
 
-/** The pane on screen, each view given its own props interface. */
-function Pane({ pane, view }: { pane: PaneId; view: ViewProps }): ReactElement {
+function TopbarBreadcrumb({
+  route,
+  project,
+  brief,
+  filteredBrief,
+}: {
+  route: Route;
+  project: ProjectResponse | undefined;
+  brief: BriefSummary | undefined;
+  filteredBrief: BriefSummary | undefined;
+}): ReactElement {
+  const { t } = useTranslation();
+
+  return (
+    <nav
+      aria-label={t("shell.breadcrumb.ariaLabel")}
+      data-testid="topbar-breadcrumb"
+      className="flex min-w-0 items-center gap-1.5 text-xs text-ink-secondary"
+    >
+      {route.kind === "inbox" && (
+        <>
+          <span className="font-medium text-ink truncate">{t("shell.views.inbox")}</span>
+          {route.filterBriefId !== null && (
+            <>
+              <span className="text-border-strong" aria-hidden="true">
+                /
+              </span>
+              <span className="truncate text-accent">
+                {t("shell.breadcrumb.filteredByBrief", {
+                  title: filteredBrief?.requirement.title ?? route.filterBriefId,
+                })}
+              </span>
+            </>
+          )}
+        </>
+      )}
+      {route.kind === "fleet" && (
+        <span className="font-medium text-ink truncate">{t("shell.views.fleet")}</span>
+      )}
+      {route.kind === "tokens" && (
+        <span className="font-medium text-ink truncate">{t("shell.views.tokens")}</span>
+      )}
+      {route.kind === "new-brief" && (
+        <>
+          <span className="truncate font-medium text-ink">
+            {project?.name ?? route.projectId}
+          </span>
+          <span className="text-border-strong" aria-hidden="true">
+            /
+          </span>
+          <span className="truncate text-ink-secondary">{t("shell.breadcrumb.newBrief")}</span>
+        </>
+      )}
+      {(route.kind === "brief-redirect" || route.kind === "brief-workspace") && (
+        <>
+          <span className="truncate text-ink-secondary">{project?.name ?? route.projectId}</span>
+          <span className="text-border-strong" aria-hidden="true">
+            /
+          </span>
+          <a
+            href={serializeRoute({
+              kind: "brief-redirect",
+              projectId: route.projectId,
+              briefId: route.briefId,
+            })}
+            onClick={(event) => {
+              event.preventDefault();
+              navigate({
+                kind: "brief-redirect",
+                projectId: route.projectId,
+                briefId: route.briefId,
+              });
+            }}
+            className="truncate font-medium text-ink hover:text-accent"
+            title={brief?.requirement.title ?? route.briefId}
+          >
+            {brief?.requirement.title ?? route.briefId}
+          </a>
+          {route.kind === "brief-workspace" && (
+            <>
+              <span className="text-border-strong" aria-hidden="true">
+                /
+              </span>
+              <span className="shrink-0 font-medium text-accent">
+                {route.stage === "discuss"
+                  ? t("shell.stages.discuss")
+                  : route.stage === "specify"
+                    ? t("shell.stages.specify")
+                    : route.stage === "implement"
+                      ? t("shell.stages.implement")
+                      : t("shell.stages.accept")}
+              </span>
+            </>
+          )}
+        </>
+      )}
+    </nav>
+  );
+}
+
+/** Route view switcher (Ticket 02 replaces brief-workspace branches with `BriefWorkspace`). */
+function RouteView({
+  route,
+  view,
+}: {
+  route: Route;
+  view: ViewProps & {
+    activeBrief?: BriefSummary | undefined;
+    onBriefCreated?: (brief: BriefSummary) => void;
+  };
+}): ReactElement {
   const { t } = useTranslation();
   const { client, session, state, store, now, clipboard, projectId, briefId, bundle } = view;
 
-  if (pane === "tokens") {
+  if (route.kind === "tokens") {
     return (
       <AuthAndTokens
         client={client}
@@ -547,7 +787,7 @@ function Pane({ pane, view }: { pane: PaneId; view: ViewProps }): ReactElement {
     );
   }
 
-  switch (pane) {
+  switch (route.kind) {
     case "inbox":
       return (
         <AttentionInbox
@@ -557,7 +797,30 @@ function Pane({ pane, view }: { pane: PaneId; view: ViewProps }): ReactElement {
           {...(now === undefined ? {} : { now })}
         />
       );
-    case "spec-studio":
+    case "fleet":
+      return (
+        <FleetMonitor
+          state={state}
+          warnings={view.warnings}
+          onInjectFeedback={view.onInjectFeedback}
+          onAbortSession={view.onAbortSession}
+          highlightSessionId={route.sessionId ?? null}
+          {...(now === undefined ? {} : { now })}
+        />
+      );
+    case "new-brief": {
+      const targetProject = view.projects.find((p) => p.project_id === route.projectId);
+      if (targetProject?.is_anonymous) {
+        return (
+          <AlertBanner
+            tone="warning"
+            liveRole="alert"
+            data-testid="anonymous-project-new-brief-blocked"
+          >
+            {t("fleet.anonymousProjectBlocked")}
+          </AlertBanner>
+        );
+      }
       return store === undefined ? (
         <Card className="py-6 text-sm text-ink-secondary">{t("spec.needStore")}</Card>
       ) : projectId === null ? (
@@ -576,33 +839,39 @@ function Pane({ pane, view }: { pane: PaneId; view: ViewProps }): ReactElement {
           />
         </section>
       ) : (
-        <SpecStudio
-          key={`${projectId}:${briefId ?? NEW_BRIEF_SELECTION}`}
+        <BriefWorkspace
+          key={`${projectId}:new`}
+          client={client}
+          store={store}
+          projectId={projectId}
+          briefId={null}
+          stage="discuss"
+          bundle={bundle}
+          {...(view.onBriefCreated === undefined ? {} : { onBriefCreated: view.onBriefCreated })}
+          {...(now === undefined ? {} : { now })}
+        />
+      );
+    }
+    case "brief-redirect":
+    case "brief-workspace": {
+      const stage = route.kind === "brief-workspace" ? route.stage : "specify";
+      const round = route.kind === "brief-workspace" ? route.round : null;
+      return store === undefined || projectId === null ? (
+        <Card className="py-6 text-sm text-ink-secondary">{t("spec.needStore")}</Card>
+      ) : (
+        <BriefWorkspace
+          key={`${projectId}:${briefId ?? "none"}`}
           client={client}
           store={store}
           projectId={projectId}
           briefId={briefId}
-          {...(now === undefined ? {} : { now })}
-        />
-      );
-    case "pipeline-dag":
-      return (
-        <PipelineDagBoard
-          state={state}
-          client={client}
-          {...(briefId === null ? {} : { briefId })}
+          stage={stage}
+          round={round}
           bundle={bundle}
-        />
-      );
-    case "fleet":
-      return (
-        <FleetMonitor
-          state={state}
-          warnings={view.warnings}
-          onInjectFeedback={view.onInjectFeedback}
-          onAbortSession={view.onAbortSession}
+          briefOverride={view.activeBrief}
           {...(now === undefined ? {} : { now })}
         />
       );
+    }
   }
 }

@@ -15,4 +15,6 @@ export { Card, type CardProps, type CardSurface } from "./Card";
 export { ConfirmDialog, type ConfirmDialogProps } from "./ConfirmDialog";
 export { DisclosureCard, type DisclosureCardProps } from "./DisclosureCard";
 export { EmptyState, type EmptyStateProps } from "./EmptyState";
+export { ExpandableText, type ExpandableTextProps } from "./ExpandableText";
+export { LoadingState, type LoadingStateProps } from "./LoadingState";
 export { StatusDot, type StatusDotProps, type StatusDotTone } from "./StatusDot";

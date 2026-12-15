@@ -4,11 +4,11 @@ Panel 是一个双区隔离的控制平面，用于从单一 Web 控制台跨多
 
 - **外网区（公网 / 云主机）**：
   - `panel-hub`：Rust 控制平面服务端（SQLite WAL 状态存储、Argon2id + Cookie 鉴权、SSE 实时事件流、25s Worker 长轮询网关，以及通过 `PANEL_HUB_WEB_DIST` 提供的同源静态前端托管）。
-  - `panel-web`：TypeScript/React B/S 控制台（Attention Inbox 注意力收件箱、需求讨论与 Spec Studio、Pipeline DAG 与 Stage 4 验收视图、Agent 舰队监控）。
+  - `panel-web`：TypeScript/React B/S 控制台（Attention Inbox 注意力收件箱、以 `RequirementBrief` 为中心的四阶段 `Brief Workspace`、Project → Brief 导航树与 hash 深链、Proposal Round 只读时间线与 Agent 舰队监控）。
   - `solution-mcp`：纯 Rust 实现的 MCP 服务端（`AgyCliBackend`，在隔离的空临时目录中调用 `agy --print`），仅基于脱敏后的项目事实独立生成外部方案。
 - **工作电脑区（Linux / WSL，仅主动出站）**：
-  - `panel-worker`：Rust 守护进程，通过 `~/.panel/worker.toml` 管理多个本地 Git 仓库，运行 `Sanitizer`（三层出站脱敏）、`WorktreeManager`、`PiDriver`（`pi --mode rpc`）、`VerifyLoop`（Phase A + Phase B）以及本地回环 IPC（`127.0.0.1` + `0600` 权限 `~/.panel/ipc.token`）。
-  - `pi-panel-bridge`：TypeScript `pi` 扩展插件，提供结构化的 Stage 2 提交工具、`owned_paths` 越界写入防护、原地阻塞的 Tier 2 `bash` 门控审批以及非托管终端会话的心跳上报。
+  - `panel-worker`：Rust 守护进程，通过 `~/.panel/worker.toml` 管理多个本地 Git 仓库，运行 `Sanitizer`（三层出站脱敏）、`WorktreeManager`、`PiDriver`（`pi --mode rpc`）、`ImplementFlowRunner`、`unmanaged_supervisor`（非托管 `pid` 存活与长耗时工具监督、`AnonymousProject` 路由）以及本地回环 IPC（`127.0.0.1` + `0600` 权限 `~/.panel/ipc.token`），并提供 `panel-worker install-bridges` / `bridges-status` 一键安装插件。
+  - `pi-panel-bridge` & `panel-unmanaged-bridge`：TypeScript 扩展与插件集合，为 `pi`、OpenCode 与 Antigravity（`hooks.json` + Stdio MCP）提供结构化 Stage 2/3 控制面工具、`ask_human_decision` / `notify_human`（全量 L1–L3 脱敏）与非托管终端会话 `Idle` / 工具耗时上报。
 
 ---
 

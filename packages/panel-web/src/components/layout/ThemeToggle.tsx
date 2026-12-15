@@ -29,7 +29,7 @@ export function ThemeToggle({ compact = false }: ThemeToggleProps): ReactElement
         onClick={() => setTheme(next)}
         aria-label={t("theme.switchTo", { theme: t(`theme.${preference}`) })}
         title={t("theme.switchTo", { theme: t(`theme.${preference}`) })}
-        className="inline-flex size-8 p-0 items-center justify-center rounded-[8px] border border-border-subtle bg-elevated text-ink-secondary hover:border-border-strong hover:text-ink cursor-pointer"
+        className="inline-flex size-8 p-0 items-center justify-center rounded-sm border border-border-subtle bg-elevated text-ink-secondary hover:border-border-strong hover:text-ink cursor-pointer"
       >
         <ActiveIcon className="size-4" strokeWidth={1.75} aria-hidden="true" />
       </button>
@@ -40,7 +40,7 @@ export function ThemeToggle({ compact = false }: ThemeToggleProps): ReactElement
     <div
       role="group"
       aria-label={t("theme.label")}
-      className="grid grid-cols-3 gap-1 rounded-[8px] border border-border-subtle bg-canvas p-0.5"
+      className="grid grid-cols-3 gap-1 rounded-sm border border-border-subtle bg-canvas p-0.5"
     >
       {OPTIONS.map(({ value, icon: Icon }) => {
         const active = preference === value;
@@ -52,7 +52,7 @@ export function ThemeToggle({ compact = false }: ThemeToggleProps): ReactElement
             aria-pressed={active}
             onClick={() => setTheme(value)}
             title={label}
-            className={`inline-flex items-center justify-center gap-1 rounded-[6px] px-2 py-1 text-xs font-medium transition-colors cursor-pointer ${
+            className={`inline-flex items-center justify-center gap-1 rounded-xs px-2 py-1 text-xs font-medium transition-colors cursor-pointer ${
               active
                 ? "bg-elevated text-ink shadow-xs border border-border-strong"
                 : "text-ink-muted hover:text-ink border border-transparent"

@@ -22,6 +22,8 @@ export interface TicketDagEditorProps {
   onChange: (next: DagText) => void;
   onAddTicket: () => void;
   onDeleteTicket: (ticketId: string) => void;
+  errorCount?: number;
+  readOnly?: boolean;
 }
 
 const EMPTY_FIELDS: TicketTextFields = {
@@ -44,17 +46,21 @@ export function TicketDagEditor({
   onChange,
   onAddTicket,
   onDeleteTicket,
+  errorCount = 0,
+  readOnly = false,
 }: TicketDagEditorProps): ReactElement {
   const { t } = useTranslation();
+  const depCount = draft.tickets.reduce((sum, ticket) => sum + ticket.depends_on.length, 0);
 
   function edit(ticketId: string, field: keyof TicketTextFields, value: string): void {
+    if (readOnly) return;
     const current = text[ticketId] ?? EMPTY_FIELDS;
     onChange({ ...text, [ticketId]: { ...current, [field]: value } });
   }
 
   return (
     <DisclosureCard
-      defaultOpen
+      defaultOpen={errorCount > 0}
       testId="ticket-dag-disclosure"
       title={
         <span className="inline-flex items-center gap-2">
@@ -63,8 +69,17 @@ export function TicketDagEditor({
         </span>
       }
       meta={
-        <Badge tone="neutral" mono>
-          {draft.tickets.length}
+        <Badge tone={errorCount > 0 ? "danger" : "neutral"} mono data-testid="ticket-dag-summary">
+          {errorCount > 0
+            ? t("spec.stage2.ticketDag.summaryWithErrors", {
+                tickets: draft.tickets.length,
+                deps: depCount,
+                errors: errorCount,
+              })
+            : t("spec.stage2.ticketDag.summary", {
+                tickets: draft.tickets.length,
+                deps: depCount,
+              })}
         </Badge>
       }
       description={t("spec.stage2.ticketDag.hint")}
@@ -91,7 +106,7 @@ export function TicketDagEditor({
             <div
               key={ticket.ticket_id}
               data-testid={`ticket-draft-${ticket.ticket_id}`}
-              className={`@container rounded-[10px] border p-3.5 space-y-3 ${
+              className={`@container rounded-md border p-3.5 space-y-3 ${
                 hasError
                   ? "border-danger-border bg-danger-bg/30"
                   : "border-border-subtle bg-subtle/60"
@@ -104,28 +119,31 @@ export function TicketDagEditor({
                   </Badge>
                   <input
                     type="text"
+                    disabled={readOnly}
                     aria-label={t("spec.stage2.ticketDag.titleAria", {
                       ticketId: ticket.ticket_id,
                     })}
                     value={fields.title}
                     onChange={(event) => edit(ticket.ticket_id, "title", event.target.value)}
                     placeholder={t("spec.stage2.ticketDag.titlePlaceholder")}
-                    className="min-w-[180px] flex-1 rounded-[8px] border border-border-subtle bg-canvas px-2.5 py-1 text-sm font-semibold text-ink focus-visible:border-accent"
+                    className="min-w-[180px] flex-1 rounded-sm border border-border-subtle bg-canvas px-2.5 py-1 text-sm font-semibold text-ink focus-visible:border-accent disabled:opacity-60"
                   />
                 </div>
 
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  aria-label={t("spec.stage2.ticketDag.deleteAria", {
-                    ticketId: ticket.ticket_id,
-                  })}
-                  onClick={() => onDeleteTicket(ticket.ticket_id)}
-                >
-                  <Trash2 className="size-3.5 text-danger" strokeWidth={1.75} aria-hidden="true" />
-                  <span>{t("spec.stage2.ticketDag.deleteButton")}</span>
-                </Button>
+                {!readOnly && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    aria-label={t("spec.stage2.ticketDag.deleteAria", {
+                      ticketId: ticket.ticket_id,
+                    })}
+                    onClick={() => onDeleteTicket(ticket.ticket_id)}
+                  >
+                    <Trash2 className="size-3.5 text-danger" strokeWidth={1.75} aria-hidden="true" />
+                    <span>{t("spec.stage2.ticketDag.deleteButton")}</span>
+                  </Button>
+                )}
               </div>
 
               <div className="grid grid-cols-1 gap-3 @md:grid-cols-2">
@@ -140,7 +158,7 @@ export function TicketDagEditor({
                     })}
                     value={fields.objective}
                     onChange={(event) => edit(ticket.ticket_id, "objective", event.target.value)}
-                    className="w-full rounded-[8px] border border-border-subtle bg-canvas px-2.5 py-1.5 text-xs text-ink focus-visible:border-accent"
+                    className="w-full rounded-sm border border-border-subtle bg-canvas px-2.5 py-1.5 text-xs text-ink focus-visible:border-accent"
                   />
                 </div>
 
@@ -157,7 +175,7 @@ export function TicketDagEditor({
                     onChange={(event) =>
                       edit(ticket.ticket_id, "acceptance_criteria", event.target.value)
                     }
-                    className="w-full rounded-[8px] border border-border-subtle bg-canvas px-2.5 py-1.5 text-xs text-ink focus-visible:border-accent"
+                    className="w-full rounded-sm border border-border-subtle bg-canvas px-2.5 py-1.5 text-xs text-ink focus-visible:border-accent"
                   />
                 </div>
               </div>
@@ -174,7 +192,7 @@ export function TicketDagEditor({
                   value={fields.depends_on}
                   placeholder={t("spec.stage2.ticketDag.dependsPlaceholder")}
                   onChange={(event) => edit(ticket.ticket_id, "depends_on", event.target.value)}
-                  className="font-mono-tabular w-full rounded-[8px] border border-border-subtle bg-canvas px-2.5 py-1.5 text-xs text-ink focus-visible:border-accent"
+                  className="font-mono-tabular w-full rounded-sm border border-border-subtle bg-canvas px-2.5 py-1.5 text-xs text-ink focus-visible:border-accent"
                 />
               </div>
 
@@ -185,7 +203,7 @@ export function TicketDagEditor({
                       {t("spec.stage2.ticketDag.colVerifyCmds")}
                     </span>
                     {emptyVerify && (
-                      <span className="inline-flex items-center gap-1 text-[11px] font-medium text-danger">
+                      <span className="inline-flex items-center gap-1 text-2xs font-medium text-danger">
                         <AlertCircle className="size-3" strokeWidth={1.75} aria-hidden="true" />
                         <span>verify_cmds</span>
                       </span>
@@ -198,7 +216,7 @@ export function TicketDagEditor({
                     })}
                     value={fields.verify_cmds}
                     onChange={(event) => edit(ticket.ticket_id, "verify_cmds", event.target.value)}
-                    className={`font-mono-tabular w-full rounded-[8px] border bg-canvas px-2.5 py-2 text-xs text-ink focus-visible:border-accent ${
+                    className={`font-mono-tabular w-full rounded-sm border bg-canvas px-2.5 py-2 text-xs text-ink focus-visible:border-accent ${
                       emptyVerify ? "border-danger" : "border-border-subtle"
                     }`}
                   />
@@ -210,7 +228,7 @@ export function TicketDagEditor({
                       {t("spec.stage2.ticketDag.colOwnedPaths")}
                     </span>
                     {emptyOwned && (
-                      <span className="inline-flex items-center gap-1 text-[11px] font-medium text-danger">
+                      <span className="inline-flex items-center gap-1 text-2xs font-medium text-danger">
                         <AlertCircle className="size-3" strokeWidth={1.75} aria-hidden="true" />
                         <span>owned_paths</span>
                       </span>
@@ -223,7 +241,7 @@ export function TicketDagEditor({
                     })}
                     value={fields.owned_paths}
                     onChange={(event) => edit(ticket.ticket_id, "owned_paths", event.target.value)}
-                    className={`font-mono-tabular w-full rounded-[8px] border bg-canvas px-2.5 py-2 text-xs text-ink focus-visible:border-accent ${
+                    className={`font-mono-tabular w-full rounded-sm border bg-canvas px-2.5 py-2 text-xs text-ink focus-visible:border-accent ${
                       emptyOwned ? "border-danger" : "border-border-subtle"
                     }`}
                   />
@@ -233,18 +251,20 @@ export function TicketDagEditor({
           );
         })}
 
-        <div className="flex justify-end pt-1">
-          <Button
-            type="button"
-            variant="secondary"
-            size="sm"
-            data-testid="add-ticket-button"
-            onClick={onAddTicket}
-          >
-            <Plus className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
-            <span>{t("spec.stage2.ticketDag.addButton")}</span>
-          </Button>
-        </div>
+        {!readOnly && (
+          <div className="flex justify-end pt-1">
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              data-testid="add-ticket-button"
+              onClick={onAddTicket}
+            >
+              <Plus className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+              <span>{t("spec.stage2.ticketDag.addButton")}</span>
+            </Button>
+          </div>
+        )}
       </div>
     </DisclosureCard>
   );

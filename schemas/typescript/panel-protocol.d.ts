@@ -23,6 +23,10 @@ export const CARD_OPTION_PREFLIGHT_RETRY_AFTER_MANUAL_CLEANUP = "retry_after_man
 export const CARD_OPTION_STAGE4_REJECT_AND_REWORK = "stage4_reject_and_rework";
 export const CARD_OPTION_STAGE3_COLD_RESUME = "stage3_cold_resume";
 export const CARD_OPTION_CANCEL_BRIEF = "cancel_brief";
+export const CARD_OPTION_DISMISS_NOTICE = "dismiss_notice";
+export const CARD_OPTION_SNOOZE_LONG_TOOL = "snooze_long_tool";
+export const CARD_OPTION_ACK_UNEXPECTED_STOP = "ack_unexpected_stop";
+export const CARD_OPTION_ACK_WORKER_OFFLINE = "ack_worker_offline";
 
 export interface AbortSessionCommand {
   reason: string;
@@ -78,29 +82,39 @@ export interface AdrDraft {
 
 export interface AgentHeartbeatEvent {
   active_tool?: string | null;
+  agent_kind?: AgentRuntimeKind | null;
   cwd?: string | null;
   managed: boolean;
   reported_at_ms: number;
   session_id: string;
+  session_label?: string | null;
   state: AgentRunState;
+  tool_started_at_ms?: number | null;
 }
 
 export type AgentRunState =
   | "starting"
   | "running"
+  | "idle"
   | "awaiting_human"
   | "completed"
   | "failed"
   | "aborted";
+
+export type AgentRuntimeKind =
+  | "pi"
+  | "opencode"
+  | "antigravity";
 
 export type AssumptionProvenance =
   | "verified_in_repo"
   | "inferred";
 
 export interface AttentionCard {
+  agent_kind?: AgentRuntimeKind | null;
   answer_to?: HumanAskIdentity | null;
   batch_group_id?: string | null;
-  brief_id: string;
+  brief_id?: string | null;
   card_id: string;
   created_at_ms: number;
   kind: AttentionKind;
@@ -111,6 +125,9 @@ export interface AttentionCard {
   proposal_round?: number | null;
   question: string;
   resolved_at_ms?: number | null;
+  session_cwd?: string | null;
+  session_id?: string | null;
+  session_label?: string | null;
   status: AttentionStatus;
   ticket_id?: string | null;
   tier: AttentionTier;
@@ -124,7 +141,13 @@ export type AttentionKind =
   | "pre_flight_dirty_tree"
   | "stage3_blocked_question"
   | "stage4_sign_off"
-  | "degraded_recovery";
+  | "degraded_recovery"
+  | "unmanaged_human_question"
+  | "unmanaged_notification"
+  | "unmanaged_interactive_idle"
+  | "unmanaged_long_tool"
+  | "unmanaged_unexpected_stop"
+  | "worker_offline";
 
 export interface AttentionOption {
   description: string;
@@ -338,22 +361,30 @@ export interface HumanAskIdentity {
 }
 
 export interface HumanAskRequest {
+  agent_kind?: AgentRuntimeKind | null;
+  client_ask_id?: string | null;
   context: string;
+  cwd?: string | null;
   options: Array<string>;
   question: string;
   recommended_option: string;
   session_id: string;
+  session_label?: string | null;
   ticket_id?: string | null;
 }
 
 export interface HumanDecisionRequestedEvent {
+  agent_kind?: AgentRuntimeKind | null;
   ask_id?: string;
   brief_id?: string | null;
   context: string;
   options: Array<string>;
+  project_id?: string | null;
   question: string;
   recommended_option: string;
+  session_cwd?: string | null;
   session_id: string;
+  session_label?: string | null;
   ticket_id: string;
 }
 
@@ -419,7 +450,8 @@ export type LocalIpcRequest =
   | { type: "stage2_submit_compare"; data: Stage2CompareSubmitRequest }
   | { type: "tier2_gate_check"; data: Tier2GateCheckRequest }
   | { type: "human_ask"; data: HumanAskRequest }
-  | { type: "unmanaged_heartbeat"; data: UnmanagedHeartbeatRequest };
+  | { type: "unmanaged_heartbeat"; data: UnmanagedHeartbeatRequest }
+  | { type: "unmanaged_notify"; data: UnmanagedNotifyRequest };
 
 export type LocalIpcResponse =
   | { type: "stage2_explore_accepted"; data: Stage2ExploreAccepted }
@@ -427,6 +459,7 @@ export type LocalIpcResponse =
   | { type: "tier2_gate_resolved"; data: Tier2GateDecision }
   | { type: "human_answered"; data: HumanAskAnswer }
   | { type: "heartbeat_acknowledged"; data: HeartbeatAcknowledged }
+  | { type: "notify_accepted"; data: UnmanagedNotifyAccepted }
   | { type: "violations"; data: IpcValidationErrorResponse };
 
 export type McpJobStatus =
@@ -818,11 +851,87 @@ export interface Tier2GateDecision {
 
 export interface UnmanagedHeartbeatRequest {
   active_tool?: string | null;
+  agent_kind?: AgentRuntimeKind | null;
   cwd?: string | null;
+  last_turn_duration_ms?: number | null;
+  pid?: number | null;
   reported_at_ms: number;
   seq_id: number;
   session_id: string;
+  session_label?: string | null;
   state: AgentRunState;
+  tool_call_id?: string | null;
+  tool_started_at_ms?: number | null;
+  turn_summary?: string | null;
+}
+
+export interface UnmanagedInteractiveIdleReportedEvent {
+  agent_kind?: AgentRuntimeKind | null;
+  last_turn_duration_ms: number;
+  project_id?: string | null;
+  reported_at_ms: number;
+  session_cwd?: string | null;
+  session_id: string;
+  session_label?: string | null;
+  turn_summary?: string | null;
+}
+
+export interface UnmanagedLongToolDetectedEvent {
+  agent_kind?: AgentRuntimeKind | null;
+  detected_at_ms: number;
+  elapsed_secs: number;
+  project_id?: string | null;
+  session_cwd?: string | null;
+  session_id: string;
+  session_label?: string | null;
+  tool_call_id?: string | null;
+  tool_name: string;
+  tool_started_at_ms: number;
+}
+
+export interface UnmanagedNotificationRequestedEvent {
+  agent_kind?: AgentRuntimeKind | null;
+  message: string;
+  notification_id: string;
+  project_id?: string | null;
+  reported_at_ms: number;
+  session_cwd?: string | null;
+  session_id: string;
+  session_label?: string | null;
+  title: string;
+}
+
+export interface UnmanagedNotifyAccepted {
+  notification_id: string;
+  session_id: string;
+}
+
+export interface UnmanagedNotifyRequest {
+  agent_kind?: AgentRuntimeKind | null;
+  cwd?: string | null;
+  message: string;
+  reported_at_ms?: number | null;
+  session_id: string;
+  session_label?: string | null;
+  title: string;
+}
+
+export interface UnmanagedToolCompletedEvent {
+  completed_at_ms: number;
+  session_id: string;
+  tool_call_id?: string | null;
+  tool_name?: string | null;
+}
+
+export interface UnmanagedUnexpectedStopDetectedEvent {
+  agent_kind?: AgentRuntimeKind | null;
+  detected_at_ms: number;
+  pending_ask_id?: string | null;
+  pending_question?: string | null;
+  project_id?: string | null;
+  session_cwd?: string | null;
+  session_id: string;
+  session_label?: string | null;
 }
 
 export interface VerifyCmdResult {
@@ -873,6 +982,11 @@ export type WorkerEvent =
   | { type: "implement_flow_completed"; data: ImplementFlowCompletedEvent }
   | { type: "implement_flow_failed"; data: ImplementFlowFailedEvent }
   | { type: "human_decision_requested"; data: HumanDecisionRequestedEvent }
+  | { type: "unmanaged_notification_requested"; data: UnmanagedNotificationRequestedEvent }
+  | { type: "unmanaged_interactive_idle_reported"; data: UnmanagedInteractiveIdleReportedEvent }
+  | { type: "unmanaged_long_tool_detected"; data: UnmanagedLongToolDetectedEvent }
+  | { type: "unmanaged_tool_completed"; data: UnmanagedToolCompletedEvent }
+  | { type: "unmanaged_unexpected_stop_detected"; data: UnmanagedUnexpectedStopDetectedEvent }
   | { type: "acceptance_bundle_ready"; data: AcceptanceBundleReadyEvent }
   | { type: "agent_heartbeat"; data: AgentHeartbeatEvent }
   | { type: "session_ended"; data: SessionEndedEvent }
@@ -895,6 +1009,7 @@ export interface WorkerEventEnvelope {
 
 export interface WorkerProjectDescriptor {
   default_target_branch: string;
+  is_anonymous?: boolean;
   name: string;
   project_id: string;
 }

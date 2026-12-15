@@ -143,9 +143,11 @@ impl AgentRunState {
   * `Specify → Implement` (the spec and ticket DAG are `SpecFrozen`).
   * `Implement → Accept` (every ticket reached `Succeeded` and the integration branch is green).
   * `Accept` is terminal; no stage may be skipped, replayed, or walked backwards, and there are no self-transitions (replay idempotency belongs to `(worker_id, seq_id)` dedup, not to the stage machine).
-* **`AgentRunState` Allowed Transitions** (decision D1):
-  * `Starting → Running`, `Starting → Failed`, `Starting → Aborted` (spawn succeeded, spawn failed, spawn cancelled).
+* **`AgentRunState` Allowed Transitions** (decision D1 + `ADR-0018`):
+  * `Starting → Running`, `Starting → Idle`, `Starting → Failed`, `Starting → Aborted` (spawn succeeded, interactive session started idle, spawn failed, spawn cancelled).
+  * `Running ↔ Idle` (interactive turn completed into `Idle` and resumed on next turn).
   * `Running → AwaitingHuman` (a blocking `AttentionCard` is open), `Running → Completed`, `Running → Failed`, `Running → Aborted`.
+  * `Idle → AwaitingHuman`, `Idle → Completed`, `Idle → Failed`, `Idle → Aborted`.
   * `AwaitingHuman → Running` (the human resolved the card), `AwaitingHuman → Failed`, `AwaitingHuman → Aborted`.
   * `Completed`, `Failed`, and `Aborted` are terminal; no state replays itself, so `Aborted → Running` reconnect recovery is a `ReconcileSnapshot` decision, not a run transition.
 * **Forbidden in every matrix**: any pair not enumerated above returns `Err(ProtocolError::InvalidStateTransition)`.

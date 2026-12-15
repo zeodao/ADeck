@@ -75,6 +75,7 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub mod baseline_scanner;
+pub mod bridge_installer;
 pub mod daemon;
 pub mod drivers;
 pub mod explore_compare_runner;
@@ -83,9 +84,13 @@ pub mod implement_flow_runner;
 pub mod local_ipc;
 pub mod sanitizer;
 pub mod spec_materializer;
+pub mod unmanaged_supervisor;
 pub mod worktree_mgr;
 
 pub use baseline_scanner::{BaselineScanError, BaselineScanner};
+pub use bridge_installer::{
+    bridges_status, install_bridges, BridgeInstallReport, BridgeStatusReport,
+};
 pub use daemon::{
     Daemon, DaemonConfig, DaemonError, LiveSessionGuard, LiveSessionHandle, ProjectConfig,
     SessionRegistry, WorkerConfigFile, DEFAULT_MAX_CONCURRENT_SESSIONS,
@@ -115,6 +120,11 @@ pub use spec_materializer::{
     apply_domain_doc_draft, mark_scratch_spec_status, materialize_spec,
     materialize_stage2_artifacts, sync_ticket_dag, AppliedDomainDocs, MaterializeError,
     MaterializedStage2, SpecQueryError, SpecQueryRunner, DEFAULT_SPEC_QUERY_TIMEOUT,
+};
+pub use unmanaged_supervisor::{
+    resolve_unmanaged_target, PendingUnmanagedAsk, ResolvedUnmanagedTarget,
+    UnmanagedHeartbeatUpdate, UnmanagedSessionLedger, UnmanagedSessionRecord,
+    DEFAULT_IDLE_NOTIFY_MIN_TURN_SECS, DEFAULT_LONG_TOOL_THRESHOLD_SECS, EXTERNAL_PLACEHOLDER,
 };
 pub use worktree_mgr::{
     detect_wsl_mnt_path, is_wsl_mnt_path, ReadOnlyWorktreeGuard, TicketWorktreeGuard,

@@ -69,10 +69,10 @@ export interface ProjectRegistrationPanelProps {
 }
 
 const INPUT_CLASS =
-  "w-full h-9 rounded-[8px] border border-border-subtle bg-canvas px-3 text-sm text-ink placeholder:text-ink-muted focus-visible:border-accent focus-visible:outline-2 focus-visible:outline-accent";
+  "w-full h-9 rounded-sm border border-border-subtle bg-canvas px-3 text-sm text-ink placeholder:text-ink-muted focus-visible:border-accent focus-visible:outline-2 focus-visible:outline-accent";
 
 const SELECT_CLASS =
-  "w-full h-9 rounded-[8px] border border-border-subtle bg-canvas px-2.5 text-sm text-ink focus-visible:border-accent focus-visible:outline-2 focus-visible:outline-accent";
+  "w-full h-9 rounded-sm border border-border-subtle bg-canvas px-2.5 text-sm text-ink focus-visible:border-accent focus-visible:outline-2 focus-visible:outline-accent";
 
 /**
  * Reusable project registration form (`POST /api/v1/projects`).
@@ -282,11 +282,11 @@ function LoginPanel({
       </div>
 
       <section
-        className="relative w-full max-w-md rounded-[12px] border border-border-strong bg-panel p-6 sm:p-7 shadow-[var(--shadow-elevated)] space-y-5"
+        className="relative w-full max-w-md rounded-lg border border-border-strong bg-panel p-6 sm:p-7 shadow-[var(--shadow-elevated)] space-y-5"
         aria-labelledby="login-title"
       >
         <div className="space-y-2 text-center">
-          <div className="mx-auto flex size-11 items-center justify-center rounded-[10px] border border-accent-border bg-accent-soft text-accent">
+          <div className="mx-auto flex size-11 items-center justify-center rounded-md border border-accent-border bg-accent-soft text-accent">
             <Radar className="size-5" strokeWidth={1.75} aria-hidden="true" />
           </div>
           <h1 id="login-title" className="text-xl font-semibold tracking-tight text-ink m-0">
@@ -529,7 +529,7 @@ function TokenConsole({
           <div
             role="status"
             aria-live="polite"
-            className="rounded-[10px] border border-success-border border-l-4 border-l-success bg-success-bg p-4 space-y-3"
+            className="rounded-md border border-success-border border-l-4 border-l-success bg-success-bg p-4 space-y-3"
           >
             <div className="flex items-start gap-2.5 text-sm text-ink">
               <ShieldAlert
@@ -542,7 +542,7 @@ function TokenConsole({
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2">
-              <code className="font-mono-tabular min-w-[200px] flex-1 break-all rounded-[8px] border border-border-strong bg-canvas px-3 py-2 text-xs text-ink select-all">
+              <code className="font-mono-tabular min-w-[200px] flex-1 break-all rounded-sm border border-border-strong bg-canvas px-3 py-2 text-xs text-ink select-all">
                 {issued.node_token}
               </code>
               <Button variant="secondary" size="sm" onClick={() => void copy()}>
@@ -694,7 +694,7 @@ function TokenConsole({
         {displayedProjects.length === 0 ? (
           <p className="text-sm text-ink-muted m-0">{t("auth.projects.empty")}</p>
         ) : (
-          <div className="overflow-x-auto rounded-[10px] border border-border-subtle">
+          <div className="overflow-x-auto rounded-md border border-border-subtle">
             <table
               className="w-full border-collapse text-left text-sm"
               data-testid="projects-table"
@@ -764,7 +764,7 @@ function TokenConsole({
                               [project.project_id]: event.target.value,
                             }))
                           }
-                          className="h-8 min-w-[180px] rounded-[8px] border border-border-subtle bg-canvas px-2 text-xs text-ink focus-visible:border-accent"
+                          className="h-8 min-w-[180px] rounded-sm border border-border-subtle bg-canvas px-2 text-xs text-ink focus-visible:border-accent"
                         >
                           {currentWorkerId === "" && (
                             <option value="">{t("auth.projects.unassigned")}</option>

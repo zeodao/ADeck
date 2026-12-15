@@ -31,6 +31,7 @@ import {
   type StatusDotTone,
 } from "../components/ui";
 import { formatHeartbeatAge, messageOf } from "../lib/format";
+import { agentRunStateLabel, agentRuntimeLabel } from "../lib/enum_labels";
 import { useAgeTick } from "../lib/use_age_tick";
 
 /** A local environment warning reported by the Work PC daemon (`WslMountWarningEvent`). */
@@ -64,10 +65,13 @@ export interface FleetMonitorProps {
   onAbortSession?: (target: FleetSessionTarget) => void | Promise<void>;
   /** Extra environment warnings merged with `state.workerWarnings`. */
   warnings?: readonly EnvWarning[];
+  /** Session ID to highlight when navigated from an inbox card (`#/fleet?session=...`). */
+  highlightSessionId?: string | null;
 }
 
 function heartbeatDotVisual(state: string): { tone: StatusDotTone; pulse: boolean } {
   if (state === "running") return { tone: "success", pulse: true };
+  if (state === "idle") return { tone: "info", pulse: false };
   if (state === "awaiting_human") return { tone: "warning", pulse: true };
   if (state === "failed" || state === "aborted") return { tone: "danger", pulse: false };
   return { tone: "neutral", pulse: false };
@@ -81,6 +85,7 @@ export function FleetMonitor({
   onInjectFeedback,
   onAbortSession,
   warnings = [],
+  highlightSessionId = null,
 }: FleetMonitorProps): ReactElement {
   const { t } = useTranslation();
   useAgeTick();
@@ -114,9 +119,9 @@ export function FleetMonitor({
       <header className="space-y-1">
         <div className="flex items-center gap-2">
           <Activity className="size-5 text-accent" strokeWidth={1.75} aria-hidden="true" />
-          <h2 id="fleet-title" className="text-xl font-semibold tracking-tight text-ink m-0">
+          <h1 id="fleet-title" className="text-xl font-semibold tracking-tight text-ink m-0">
             {t("fleet.title")}
-          </h2>
+          </h1>
           {fleet.length > 0 && (
             <Badge tone="accent" mono>
               {fleet.length}
@@ -244,17 +249,38 @@ export function FleetMonitor({
                 <tbody className="divide-y divide-border-subtle">
                   {unmanaged.map((session) => {
                     const dot = heartbeatDotVisual(session.state);
+                    const highlighted = highlightSessionId === session.session_id;
+                    const toolElapsedMs =
+                      session.active_tool && session.tool_started_at_ms
+                        ? Math.max(0, nowMs - session.tool_started_at_ms)
+                        : null;
+                    const isLongTool = toolElapsedMs !== null && toolElapsedMs >= 3_600_000;
+                    const toolElapsedText =
+                      toolElapsedMs !== null
+                        ? `${Math.floor(toolElapsedMs / 60_000)}m`
+                        : null;
                     return (
                       <tr
                         key={session.session_id}
                         data-testid={`session-${session.session_id}`}
-                        className="hover:bg-subtle/60"
+                        data-highlighted={highlighted ? "true" : "false"}
+                        className={`hover:bg-subtle/60 ${highlighted ? "bg-accent-soft/40 ring-2 ring-inset ring-accent/50" : ""}`}
                       >
                         <td className="px-4 py-3">
                           <div className="flex flex-wrap items-center gap-2">
                             <code className="font-mono-tabular rounded border border-border-subtle bg-subtle px-1.5 py-0.5 text-xs text-ink">
                               {session.session_id}
                             </code>
+                            {session.agent_kind && (
+                              <Badge tone="accent" data-testid={`session-runtime-${session.session_id}`}>
+                                {agentRuntimeLabel(session.agent_kind, t)}
+                              </Badge>
+                            )}
+                            {session.session_label && (
+                              <Badge tone="neutral" data-testid={`session-label-${session.session_id}`}>
+                                {session.session_label}
+                              </Badge>
+                            )}
                             <Badge tone="neutral" data-testid="session-tag">
                               <Terminal className="size-3" strokeWidth={1.75} aria-hidden="true" />
                               <span>{unmanagedSessionTag(session.cwd)}</span>
@@ -264,11 +290,24 @@ export function FleetMonitor({
                         <td className="px-4 py-3">
                           <span className="inline-flex items-center gap-1.5 text-xs text-ink">
                             <StatusDot tone={dot.tone} pulse={dot.pulse} />
-                            <span className="font-mono-tabular">{session.state}</span>
+                            <span className="font-mono-tabular">{agentRunStateLabel(session.state, t)}</span>
                           </span>
                         </td>
                         <td className="font-mono-tabular px-4 py-3 text-xs text-ink-secondary">
-                          {session.active_tool ?? "—"}
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span>{session.active_tool ?? "—"}</span>
+                            {toolElapsedText !== null && (
+                              <Badge
+                                tone={isLongTool ? "warning" : "neutral"}
+                                mono
+                                data-testid={`session-tool-elapsed-${session.session_id}`}
+                              >
+                                {isLongTool
+                                  ? t("fleet.longToolElapsed", { elapsed: toolElapsedText })
+                                  : toolElapsedText}
+                              </Badge>
+                            )}
+                          </div>
                         </td>
                         <td
                           className="font-mono-tabular px-4 py-3 text-xs text-ink-secondary whitespace-nowrap"
@@ -470,7 +509,7 @@ function ManagedSessionRow({
         )}
 
         {composing && (
-          <div className="rounded-[8px] border border-border-subtle bg-subtle/80 p-3 text-left space-y-2">
+          <div className="rounded-sm border border-border-subtle bg-subtle/80 p-3 text-left space-y-2">
             <label
               htmlFor={`feedback-${session.session_id}`}
               className="block text-xs font-medium text-ink-secondary"
@@ -483,7 +522,7 @@ function ManagedSessionRow({
               value={feedback}
               disabled={sendingFeedback}
               onChange={(event) => setFeedback(event.target.value)}
-              className="w-full rounded-[8px] border border-border-subtle bg-canvas px-2.5 py-1.5 text-xs text-ink focus-visible:border-accent"
+              className="w-full rounded-sm border border-border-subtle bg-canvas px-2.5 py-1.5 text-xs text-ink focus-visible:border-accent"
             />
             <div className="flex items-center justify-end gap-2">
               <Button

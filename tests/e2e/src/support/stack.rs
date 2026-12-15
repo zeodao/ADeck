@@ -225,6 +225,8 @@ impl Stack {
             worker_config_path: None,
             worktrees_dir: Some(self.repo.temp_dir().join("worktrees")),
             implement_flow_timeout: None,
+            idle_notify_min_turn_secs: None,
+            long_tool_threshold_secs: None,
         }
     }
 

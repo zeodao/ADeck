@@ -159,7 +159,7 @@ export function ImplementFlowLedgerPanel({
           </div>
           <pre
             data-testid="implement-flow-notes"
-            className="font-mono-tabular max-h-40 overflow-auto rounded-[8px] border border-border-subtle bg-subtle/60 p-2.5 text-xs text-ink m-0 whitespace-pre-wrap"
+            className="font-mono-tabular max-h-40 overflow-auto rounded-sm border border-border-subtle bg-subtle/60 p-2.5 text-xs text-ink m-0 whitespace-pre-wrap"
           >
             {ledger.notes_excerpt}
           </pre>
@@ -167,7 +167,7 @@ export function ImplementFlowLedgerPanel({
       )}
 
       {ledger?.tickets && ledger.tickets.length > 0 && (
-        <div className="overflow-x-auto rounded-[10px] border border-border-subtle">
+        <div className="overflow-x-auto rounded-md border border-border-subtle">
           <table
             className="w-full border-collapse text-left text-xs"
             data-testid="implement-flow-tickets"
@@ -251,7 +251,7 @@ export function ImplementFlowLedgerPanel({
                 aria-label={t("dag.implementFlow.sessionSelectAria")}
                 value={activeSessionId}
                 onChange={(event) => setSelectedSessionId(event.target.value)}
-                className="font-mono-tabular rounded-[8px] border border-border-subtle bg-canvas px-2.5 py-1 text-xs text-ink"
+                className="font-mono-tabular rounded-sm border border-border-subtle bg-canvas px-2.5 py-1 text-xs text-ink"
               >
                 {sessions.map((session) => (
                   <option key={session.session_id} value={session.session_id}>
@@ -274,7 +274,7 @@ export function ImplementFlowLedgerPanel({
               value={feedback}
               disabled={sendingFeedback || aborting}
               onChange={(event) => setFeedback(event.target.value)}
-              className="flex-1 rounded-[8px] border border-border-subtle bg-canvas px-3 py-1.5 text-sm text-ink placeholder:text-ink-muted focus-visible:border-accent"
+              className="flex-1 rounded-sm border border-border-subtle bg-canvas px-3 py-1.5 text-sm text-ink placeholder:text-ink-muted focus-visible:border-accent"
             />
             <div className="flex flex-wrap items-center gap-2">
               <Button

@@ -103,7 +103,11 @@ test("an unmanaged terminal with no PANEL_* endpoint discovers the Worker under 
       cwd: worktree,
       heartbeatIntervalMs: 1000,
     });
-    assert.deepEqual(host.toolNames(), [], "an unmanaged terminal declares no profile, so it gets no tools");
+    assert.deepEqual(
+      host.toolNames(),
+      ["ask_human_decision", "notify_human"],
+      "unmanaged terminal registers ask_human_decision and notify_human",
+    );
 
     await host.emit("session_start", { type: "session_start", reason: "startup" });
     await host.emit("session_shutdown", { type: "session_shutdown" });
@@ -214,13 +218,17 @@ test("spawned pi-subagents child processes register no orchestrator tools and em
   }
 });
 
-test("an unmanaged terminal gets no control-plane tools and no boundary hook", async () => {
+test("an unmanaged terminal registers ask_human_decision + notify_human and no boundary hook, unless PANEL_UNMANAGED=0", async () => {
   const host = new FakeExtensionHost();
   piPanelBridge(asHost(host), { env: env({}), cwd: worktree });
 
-  assert.deepEqual(host.toolNames(), []);
+  assert.deepEqual(host.toolNames(), ["ask_human_decision", "notify_human"]);
   assert.equal(host.hasHook("tool_call"), false);
   assert.equal(host.hasHook("session_start"), true, "the heartbeat probe still listens");
+
+  const optedOutHost = new FakeExtensionHost();
+  piPanelBridge(asHost(optedOutHost), { env: env({ PANEL_UNMANAGED: "0" }), cwd: worktree });
+  assert.deepEqual(optedOutHost.toolNames(), []);
 });
 
 test("managed: a full session emits 0 heartbeats, unmanaged: it emits the session's life", async () => {

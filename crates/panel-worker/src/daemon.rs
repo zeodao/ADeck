@@ -176,6 +176,7 @@ impl ProjectConfig {
             } else {
                 self.target_branch.clone()
             },
+            is_anonymous: false,
         }
     }
 
@@ -244,6 +245,12 @@ pub struct WorkerConfigFile {
     /// `PANEL_IMPLEMENT_FLOW_TIMEOUT_SECS`).
     #[serde(default)]
     pub implement_flow_timeout_secs: Option<u64>,
+    /// Minimum turn duration in seconds before `Running -> Idle` emits an inbox notice (default `30`, `0` = all turns).
+    #[serde(default)]
+    pub idle_notify_min_turn_secs: Option<u64>,
+    /// Single-tool elapsed duration in seconds before emitting `UnmanagedLongToolDetected` (default `3600`).
+    #[serde(default)]
+    pub long_tool_threshold_secs: Option<u64>,
     /// Bound projects served by this single Worker process.
     #[serde(default)]
     pub projects: Vec<ProjectConfig>,
@@ -286,6 +293,10 @@ pub struct DaemonConfig {
     pub worktrees_dir: Option<PathBuf>,
     /// Optional Stage 3 orchestrator turn timeout (`None` = unbounded `>24h`).
     pub implement_flow_timeout: Option<Duration>,
+    /// Minimum turn duration (secs) before `Running -> Idle` emits an inbox notice.
+    pub idle_notify_min_turn_secs: Option<u64>,
+    /// Single-tool elapsed duration (secs) before emitting `UnmanagedLongToolDetected`.
+    pub long_tool_threshold_secs: Option<u64>,
 }
 
 /// Why the daemon could not be configured or started.
@@ -549,6 +560,12 @@ impl DaemonConfig {
             worker_config_path,
             worktrees_dir: Some(worktrees_dir),
             implement_flow_timeout,
+            idle_notify_min_turn_secs: file_cfg
+                .as_ref()
+                .and_then(|cfg| cfg.idle_notify_min_turn_secs),
+            long_tool_threshold_secs: file_cfg
+                .as_ref()
+                .and_then(|cfg| cfg.long_tool_threshold_secs),
         })
     }
 
@@ -630,7 +647,18 @@ impl DaemonConfig {
             .with_bind_addr(std::net::SocketAddr::from((
                 std::net::Ipv4Addr::LOCALHOST,
                 self.ipc_port,
-            ))),
+            )))
+            .with_unmanaged_supervision(
+                self.worker_id.clone(),
+                self.home_dir(),
+                self.effective_projects(),
+                Some(self.worktrees_dir()),
+                self.idle_notify_min_turn_secs
+                    .unwrap_or(crate::DEFAULT_IDLE_NOTIFY_MIN_TURN_SECS),
+                self.long_tool_threshold_secs
+                    .unwrap_or(crate::DEFAULT_LONG_TOOL_THRESHOLD_SECS),
+                Some(self.panel_dir.join("unmanaged-sessions.json")),
+            ),
         )
     }
 
@@ -1503,9 +1531,12 @@ impl SessionCleanupGuard {
             .enqueue(WorkerEvent::AgentHeartbeat(AgentHeartbeatEvent {
                 session_id: self.session_id.clone(),
                 managed: true,
+                agent_kind: None,
                 state: AgentRunState::Running,
                 active_tool: None,
+                tool_started_at_ms: None,
                 cwd: None,
+                session_label: None,
                 reported_at_ms: now_unix_millis(),
             }));
     }
@@ -2597,8 +2628,32 @@ impl Daemon {
         }
     }
 
+    /// Poll OS `pid` liveness & long-tool thresholds for unmanaged sessions and sync `ReconcileSnapshot`.
+    fn tick_unmanaged_supervision(&self) {
+        for event in self.ipc.poll_unmanaged_supervision() {
+            let _ = self.link.enqueue(event);
+        }
+        let mut sessions: Vec<ActiveSessionReport> = self
+            .link
+            .active_sessions()
+            .into_iter()
+            .filter(|s| s.scope != panel_protocol::SessionScope::Unmanaged)
+            .collect();
+        sessions.extend(self.ipc.active_unmanaged_sessions());
+        self.link.set_active_sessions(sessions);
+    }
+
     /// Deliver one Commander resolution from `HubCommand::DecisionReply`.
     fn handle_decision_reply(&self, resolution: AttentionResolution) {
+        if resolution.chosen_option_id.as_deref()
+            == Some(panel_protocol::CARD_OPTION_SNOOZE_LONG_TOOL)
+        {
+            if let Some(identity) = &resolution.answer_to {
+                if self.ipc.snooze_unmanaged_long_tool(&identity.session_id) {
+                    return;
+                }
+            }
+        }
         if self.ipc.resolve_human_ask(resolution.clone()) {
             return;
         }
@@ -2639,11 +2694,19 @@ impl Daemon {
         self.emit_project_sync();
         self.report_all_baselines().await;
 
+        // Seed active unmanaged sessions from disk before starting `link.run` so initial
+        // `ReconcileSnapshot` includes surviving interactive sessions.
+        for unmanaged in self.ipc.active_unmanaged_sessions() {
+            self.link.track_session(unmanaged);
+        }
+
         // Subscribe to `ReconcileDirective` BEFORE starting `link.run` so the initial startup
         // reconcile directive is never missed.
         let mut reconcile_rx = self.link.subscribe_reconcile();
         let (commands_tx, mut commands_rx) = mpsc::channel(COMMAND_CHANNEL_CAPACITY);
         let link = Arc::clone(&self.link);
+        let mut supervision_tick = tokio::time::interval(Duration::from_secs(2));
+        supervision_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         let consumer = async {
             #[cfg(unix)]
@@ -2661,6 +2724,9 @@ impl Daemon {
                         maybe_envelope = commands_rx.recv() => match maybe_envelope {
                             Some(envelope) => self.dispatch(envelope).await,
                             None => break,
+                        },
+                        _ = supervision_tick.tick() => {
+                            self.tick_unmanaged_supervision();
                         },
                         _ = async {
                             match sighup.as_mut() {
@@ -2686,6 +2752,9 @@ impl Daemon {
                         maybe_envelope = commands_rx.recv() => match maybe_envelope {
                             Some(envelope) => self.dispatch(envelope).await,
                             None => break,
+                        },
+                        _ = supervision_tick.tick() => {
+                            self.tick_unmanaged_supervision();
                         },
                     }
                 }
@@ -3315,6 +3384,8 @@ mod tests {
             worker_config_path: None,
             worktrees_dir: None,
             implement_flow_timeout: None,
+            idle_notify_min_turn_secs: None,
+            long_tool_threshold_secs: None,
         }
     }
 
@@ -4411,10 +4482,17 @@ mod tests {
             panel_protocol::LocalIpcRequest::UnmanagedHeartbeat(
                 panel_protocol::UnmanagedHeartbeatRequest {
                     session_id: "shutdown-probe-session".to_string(),
+                    agent_kind: None,
+                    pid: None,
                     seq_id,
                     state: AgentRunState::Running,
                     active_tool: None,
+                    tool_call_id: None,
+                    tool_started_at_ms: None,
+                    last_turn_duration_ms: None,
+                    turn_summary: None,
                     cwd: None,
+                    session_label: None,
                     reported_at_ms: 1_732_000_000_000,
                 },
             )
@@ -4980,6 +5058,10 @@ repo_root = "{}"
         let ipc_tok = daemon.ipc().token().to_string();
         let ask_req = panel_protocol::LocalIpcRequest::HumanAsk(panel_protocol::HumanAskRequest {
             session_id: sid.clone(),
+            client_ask_id: None,
+            agent_kind: None,
+            cwd: None,
+            session_label: None,
             ticket_id: Some("T1".to_string()),
             question: "Proceed?".to_string(),
             options: vec!["Yes".to_string()],

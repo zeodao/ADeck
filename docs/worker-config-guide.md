@@ -32,6 +32,8 @@
 | `bridge_extension_path` | `bridge_extension` | 否 | 自动探测 `packages/pi-panel-bridge/src/index.ts` | `PANEL_BRIDGE_EXTENSION` | 可选。L1 桥接扩展入口文件绝对路径（如 `/opt/panel/packages/pi-panel-bridge/src/index.ts`）。 |
 | `worktrees_dir` | `worktree_dir` | 否 | `~/.panel/worktrees` | `PANEL_WORKTREES_DIR` | 可选。集中存放 Stage 2 只读快照与 Stage 3 隔离 worktree（`<worktrees_dir>/<project_id>/...`），支持 `~/`。WSL 下严禁指向 `/mnt/<drive>`；耐久状态（`stage4-offered`、`worker-state.db`、`ipc.token`）仍留在 `~/.panel/`。`SIGHUP` 热重载仅对新启动会话生效。 |
 | `implement_flow_timeout_secs` | — | 否 | 未设置 / `0`（无限制） | `PANEL_IMPLEMENT_FLOW_TIMEOUT_SECS` | 可选。Stage 3 `/pi-matt-implement-flow` 单次执行超时秒数；未设置或 `0` 表示无超时限制（支持 `>24h` 长时间编排与人工阻塞等待）。 |
+| `idle_notify_min_turn_secs` | — | 否 | `30` | — | 可选。非托管会话（`pi` / OpenCode / Antigravity）从 `Running -> Idle` 触发交互空闲通知的最小回合时长（秒）；设为 `0` 表示每回合都发送通知。 |
+| `long_tool_threshold_secs` | — | 否 | `3600` | — | 可选。非托管会话单次工具持续执行超过该秒数（默认 1 小时）时发出 `UnmanagedLongTool` 告警的阈值。 |
 
 > 注意：若同名环境变量存在且非空，环境变量优先级高于配置文件中的顶层字段。
 

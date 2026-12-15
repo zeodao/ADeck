@@ -78,6 +78,7 @@ test.describe("Auth, shell navigation, and Worker Tokens", () => {
     const briefB1 = briefSummary({
       brief_id: "brief-b1",
       project_id: "proj-b",
+      stage: "implement",
       requirement: requirementBrief({ brief_id: "brief-b1", project_id: "proj-b", title: "Beta Search" }),
     });
 
@@ -89,31 +90,23 @@ test.describe("Auth, shell navigation, and Worker Tokens", () => {
     await page.goto("/");
     await expect(page.getByTestId("connection")).toHaveText("live");
 
-    // RequirementPicker defaults to first project and its first brief.
-    const projectSelect = page.getByLabel("Project");
-    const briefSelect = page.getByLabel("Requirement");
-    await expect(projectSelect).toHaveValue("proj-a");
-    await expect(briefSelect).toHaveValue("brief-a1");
+    // Navigate via the Project -> Brief tree in the sidebar.
+    await page.getByTestId("brief-tree-item-brief-a1").click();
+    await expect(page.getByTestId("pane-brief-workspace")).toBeVisible();
+    await expect(page).toHaveURL(/#\/p\/proj-a\/b\/brief-a1\/specify$/);
 
-    // Switch brief within project A, then switch to project B (resets brief pick).
-    await briefSelect.selectOption("brief-a2");
-    await expect(briefSelect).toHaveValue("brief-a2");
+    await page.getByTestId("brief-tree-item-brief-a2").click();
+    await expect(page).toHaveURL(/#\/p\/proj-a\/b\/brief-a2\/specify$/);
 
-    await projectSelect.selectOption("proj-b");
-    await expect(briefSelect).toHaveValue("brief-b1");
-
-    // Visit every pane in the navigation bar.
-    await page.getByRole("button", { name: "Spec Studio" }).click();
-    await expect(page.getByTestId("pane-spec-studio")).toBeVisible();
-
-    await page.getByRole("button", { name: "Pipeline DAG" }).click();
-    await expect(page.getByTestId("pane-pipeline-dag")).toBeVisible();
-    await expect(page.getByTestId("pane-pipeline-dag")).toContainText("Beta Search");
+    await page.getByTestId("brief-tree-item-brief-b1").click();
+    await expect(page.getByTestId("pane-brief-workspace")).toBeVisible();
+    await expect(page).toHaveURL(/#\/p\/proj-b\/b\/brief-b1\/implement$/);
+    await expect(page.getByTestId("pane-brief-workspace")).toContainText("Beta Search");
 
     await page.getByRole("button", { name: "Fleet Monitor" }).click();
     await expect(page.getByTestId("pane-fleet")).toBeVisible();
 
-    await page.getByRole("button", { name: "Worker Tokens" }).click();
+    await page.getByRole("button", { name: "Worker Tokens", exact: true }).click();
     await expect(page.getByTestId("pane-tokens")).toBeVisible();
 
     await page.getByRole("button", { name: "Attention Inbox" }).click();
@@ -137,7 +130,7 @@ test.describe("Auth, shell navigation, and Worker Tokens", () => {
     });
 
     await page.goto("/");
-    await page.getByRole("button", { name: "Worker Tokens" }).click();
+    await page.getByRole("button", { name: "Worker Tokens", exact: true }).click();
 
     await expect(page.getByRole("cell", { name: "work-wsl-01" })).toBeVisible();
 
@@ -188,7 +181,7 @@ test.describe("Auth, shell navigation, and Worker Tokens", () => {
 
     // Expire session server-side, then open Worker Tokens which triggers GET /api/v1/admin/worker-tokens.
     hub.session = null;
-    await page.getByRole("button", { name: "Worker Tokens" }).click();
+    await page.getByRole("button", { name: "Worker Tokens", exact: true }).click();
 
     await expect(page.getByRole("heading", { name: "Administrator login" })).toBeVisible();
   });
@@ -219,15 +212,17 @@ test.describe("Auth, shell navigation, and Worker Tokens", () => {
     });
 
     await page.goto("/");
-    await page.getByRole("button", { name: "Spec Studio" }).click();
-    await expect(page.getByTestId("no-project")).toBeVisible();
+    await expect(page.getByTestId("sidebar-empty-projects")).toBeVisible();
+    await page.getByTestId("sidebar-empty-projects").getByRole("button", { name: /open worker tokens/i }).click();
+    await expect(page.getByTestId("pane-tokens")).toBeVisible();
 
     await page.getByLabel("Project name").fill("Panel E2E");
     await page.getByLabel("Assigned worker").selectOption("worker-1");
     await page.getByRole("button", { name: "Register project" }).click();
 
-    // Immediately switches RequirementPicker and Spec Studio onto the new project.
-    await expect(page.getByLabel("Project")).toHaveValue("proj-101");
+    // Click `+ New Brief` on the newly registered project in the sidebar tree.
+    await page.getByTestId("new-brief-link-proj-101").click();
+    await expect(page).toHaveURL(/#\/p\/proj-101\/new$/);
     await expect(page.getByRole("heading", { name: "Stage 1 · Requirement brief" })).toBeVisible();
 
     const createReqs = hub.recorded("POST", "/api/v1/projects");
@@ -236,7 +231,7 @@ test.describe("Auth, shell navigation, and Worker Tokens", () => {
     expect(createReqs[0]?.body).toEqual({ name: "Panel E2E", worker_id: "worker-1" });
 
     // Rebind the project to worker-2 from Worker Tokens -> Projects & Worker bindings.
-    await page.getByRole("button", { name: "Worker Tokens" }).click();
+    await page.getByRole("button", { name: "Worker Tokens", exact: true }).click();
     const projectRow = page.getByTestId("project-row-proj-101");
     await expect(projectRow).toBeVisible();
     await projectRow.getByLabel("Worker for Panel E2E").selectOption("worker-2");
@@ -328,7 +323,7 @@ test.describe("Auth, shell navigation, and Worker Tokens", () => {
     });
     await page.goto("/");
     await expect(page.getByTestId("connection")).toHaveText("live");
-    await page.getByRole("button", { name: "Worker Tokens" }).click();
+    await page.getByRole("button", { name: "Worker Tokens", exact: true }).click();
     await page.getByLabel("Worker name").fill("work-linux-02");
     await page.getByRole("button", { name: "Issue Node Token" }).click();
     await expect(page.getByRole("status")).toContainText("pnt_live_secret_");

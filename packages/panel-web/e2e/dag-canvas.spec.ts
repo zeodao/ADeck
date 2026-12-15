@@ -23,6 +23,7 @@ test.describe("Phase 2: Interactive Zoom/Pan DAG Canvas", () => {
     const brief = briefSummary({
       brief_id: "brief-1",
       project_id: "proj-1",
+      stage: "accept",
       stage2_substate: "spec_frozen",
       requirement: requirementBrief({
         brief_id: "brief-1",
@@ -79,7 +80,8 @@ test.describe("Phase 2: Interactive Zoom/Pan DAG Canvas", () => {
 
     await page.goto("/");
     await expect(page.getByTestId("connection")).toHaveText("live");
-    await page.getByRole("button", { name: "Pipeline DAG" }).click();
+    await page.getByTestId("brief-tree-item-brief-1").click();
+    await page.getByTestId("stage-tab-implement").click();
 
     // Defaults to Swimlanes.
     await expect(page.getByTestId("dag-layer-0")).toBeVisible();
@@ -90,7 +92,6 @@ test.describe("Phase 2: Interactive Zoom/Pan DAG Canvas", () => {
     await expect(canvas).toBeVisible();
     await expect(page.getByTestId("ticket-node-T1")).toBeVisible();
     await expect(page.getByTestId("ticket-node-T4")).toBeVisible();
-    await expect(page.getByTestId("stage4")).toBeVisible();
 
     // Capture Dark desktop Canvas snapshot.
     await page.getByRole("button", { name: "Fit to View" }).click();
@@ -125,11 +126,14 @@ test.describe("Phase 2: Interactive Zoom/Pan DAG Canvas", () => {
     await expect(page.getByTestId("ticket-lock-T2")).toBeVisible();
     await expect(zoomReadout).toHaveText(zoomedText ?? "");
 
-    // Light theme legibility check + reload persistence of Canvas mode.
+    // Light theme legibility check + reload persistence of Canvas mode + deep link.
     await page.getByTestId("workbench-sidebar").getByRole("button", { name: "Light" }).click();
     await expect(page.locator('meta[name="color-scheme"]')).toHaveAttribute("content", "light");
     await page.reload();
-    await page.getByRole("button", { name: "Pipeline DAG" }).click();
     await expect(page.getByTestId("dag-canvas")).toBeVisible();
+
+    // Accept tab shows Stage 4 sign-off.
+    await page.getByTestId("stage-tab-accept").click();
+    await expect(page.getByTestId("stage4")).toBeVisible();
   });
 });

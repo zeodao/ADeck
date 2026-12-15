@@ -20,6 +20,7 @@
 import type {
   AcceptanceBundle,
   AgentRunState,
+  AgentRuntimeKind,
   AttentionCard,
   AttentionKind,
   ComparisonReport,
@@ -47,10 +48,13 @@ import type {
 export {
   CARD_OPTION_ACCEPT_AND_MERGE,
   CARD_OPTION_ACCEPT_AND_TAG,
+  CARD_OPTION_ACK_UNEXPECTED_STOP,
+  CARD_OPTION_ACK_WORKER_OFFLINE,
   CARD_OPTION_APPROVE_AND_FREEZE,
   CARD_OPTION_CANCEL_BRIEF,
   CARD_OPTION_CONTINUE_GRILL,
   CARD_OPTION_DEGRADE_TO_SINGLE_PROPOSAL,
+  CARD_OPTION_DISMISS_NOTICE,
   CARD_OPTION_FINISH_GRILL,
   CARD_OPTION_PREFLIGHT_COMMIT_ALL,
   CARD_OPTION_PREFLIGHT_RETRY_AFTER_MANUAL_CLEANUP,
@@ -59,6 +63,7 @@ export {
   CARD_OPTION_REJECT_AND_RE_EXPLORE,
   CARD_OPTION_RETRY_MCP,
   CARD_OPTION_RETRY_STAGE2_SESSION,
+  CARD_OPTION_SNOOZE_LONG_TOOL,
   CARD_OPTION_STAGE3_COLD_RESUME,
   CARD_OPTION_STAGE4_REJECT_AND_REWORK,
   CARD_OPTION_TIER2_APPROVE,
@@ -95,6 +100,7 @@ export interface ProjectResponse {
   baseline_commit_sha: string | null;
   baseline_facts: RepoBaselineFacts | null;
   default_target_branch?: string;
+  is_anonymous?: boolean;
 }
 
 /** One frozen requirement brief, as the Spec Studio and ticket board read it. */
@@ -128,6 +134,25 @@ export interface RoundResponse {
   grill_questions?: OpenQuestion[];
   grill_ledger?: Stage2GrillLedger | null;
   domain_doc_draft?: DomainDocDraft | null;
+}
+
+/** Lifecycle outcome of one Stage 2 proposal round. */
+export type RoundOutcome = "in_flight" | "frozen" | "superseded" | "cancelled";
+
+/** Summary row for one Stage 2 proposal round (`GET /api/v1/briefs/{brief_id}/rounds`). */
+export interface RoundSummary {
+  round: number;
+  head_commit_sha: string | null;
+  grill_rounds: number;
+  qa_count: number;
+  has_comparison_report: boolean;
+  outcome: RoundOutcome;
+  decision: string | null;
+}
+
+/** `GET /api/v1/briefs/{brief_id}/rounds`: all Stage 2 rounds of a brief in ascending order. */
+export interface RoundListResponse {
+  rounds: RoundSummary[];
 }
 
 /** One ticket of a brief's DAG, as the ticket board renders it. */
@@ -199,6 +224,9 @@ export interface AgentSessionResponse {
   active_tool: string | null;
   cwd: string | null;
   reported_at_ms: number;
+  agent_kind?: AgentRuntimeKind | null;
+  session_label?: string | null;
+  tool_started_at_ms?: number | null;
 }
 
 /** `GET /api/v1/sessions` reply: live fleet snapshot. */

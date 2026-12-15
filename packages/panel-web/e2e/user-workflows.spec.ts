@@ -57,7 +57,7 @@ test.describe("Preset User Workflows (End-to-End Realistic Journeys)", () => {
     await expect(page.getByTestId("pane-inbox")).toBeVisible();
 
     // 2. Navigate to Worker Tokens, issue token, copy it, confirm stored, and register project.
-    await page.getByRole("button", { name: "Worker Tokens" }).click();
+    await page.getByRole("button", { name: "Worker Tokens", exact: true }).click();
     await page.getByLabel("Worker name").fill("work-dev-01");
     await page.getByRole("button", { name: "Issue Node Token" }).click();
 
@@ -93,8 +93,8 @@ test.describe("Preset User Workflows (End-to-End Realistic Journeys)", () => {
     await hub.dropStream();
     await expect(page.getByTestId("connection")).toHaveText("live", { timeout: 5_000 });
 
-    // 3. Author & freeze Brief in Spec Studio Stage 1.
-    await page.getByRole("button", { name: "Spec Studio" }).click();
+    // 3. Author & freeze Brief in Brief Workspace Stage 1.
+    await page.getByTestId("new-brief-link-proj-101").click();
     await expect(page.getByRole("heading", { name: "Stage 1 · Requirement brief" })).toBeVisible();
     await page.getByLabel(/packages\/panel-web/).check();
     await page.getByLabel("Title").fill("Mission Control Onboarding");
@@ -102,7 +102,11 @@ test.describe("Preset User Workflows (End-to-End Realistic Journeys)", () => {
     await page.getByLabel("Constraints (one per line)").fill("No raw source leaks\nZero overflow");
     await page.getByRole("button", { name: "Freeze brief & start Stage 2" }).click();
 
-    await expect(page.getByTestId("stage2-state")).toHaveText("Round 1 · Worker exploring");
+    await expect(page.getByTestId("stage2-round-badge")).toHaveText("Round 1");
+    await expect(page.getByTestId("stage2-step-worker_exploring")).toHaveAttribute(
+      "data-step-state",
+      "running",
+    );
     const createdBrief = hub.briefs[0];
     expect(createdBrief).toBeDefined();
     const briefId = createdBrief!.brief_id;
@@ -157,17 +161,24 @@ test.describe("Preset User Workflows (End-to-End Realistic Journeys)", () => {
     });
     await hub.emit("attention_card_created", { card: gateCard });
 
-    await expect(page.getByTestId("stage2-state")).toHaveText(
-      "Round 1 · Waiting for your decision",
+    await expect(page.getByTestId("stage2-round-badge")).toHaveText("Round 1");
+    await expect(page.getByTestId("stage2-step-wait_decision")).toHaveAttribute(
+      "data-step-state",
+      "waiting_human",
     );
-    await page.getByRole("button", { name: "Show raw proposals" }).click();
+    const rawSummary = page.getByTestId("raw-proposals-disclosure").locator("summary");
+    await rawSummary.click();
     await expect(page.locator("#raw-proposals")).toBeVisible();
-    await page.getByRole("button", { name: "Hide raw proposals" }).click();
+    await rawSummary.click();
 
     await page.getByLabel("Swimlanes").check();
+    await page.getByTestId("ticket-dag-disclosure").locator("summary").click();
     await page.getByLabel("T1 verify_cmds").fill("pnpm --filter panel-web typecheck\npnpm --filter panel-web build");
     await page.getByRole("button", { name: "Approve & Freeze Spec" }).click();
-    await expect(page.getByTestId("stage2-state")).toHaveText("Round 1 · Spec frozen");
+    await expect(page.getByTestId("stage2-step-spec_frozen")).toHaveAttribute(
+      "data-step-state",
+      "done",
+    );
 
     // 5. Stage 3 & Stage 4: DAG executes and completes -> Sign-off & Merge.
     const t1 = ticketResponse({
@@ -193,6 +204,7 @@ test.describe("Preset User Workflows (End-to-End Realistic Journeys)", () => {
         { option_id: "accept_and_tag", label: "Accept & Tag", description: "Archive as tag" },
       ],
     });
+    createdBrief!.stage = "accept";
     hub.tickets[briefId] = [t1, t2];
     hub.cards = [signOffCard];
     hub.acceptanceBundles[briefId] = acceptanceBundle({ brief_id: briefId, project_id: "proj-101" });
@@ -200,9 +212,10 @@ test.describe("Preset User Workflows (End-to-End Realistic Journeys)", () => {
     await hub.dropStream();
     await expect(page.getByTestId("connection")).toHaveText("live", { timeout: 5_000 });
 
-    await page.getByRole("button", { name: "Pipeline DAG" }).click();
+    await page.getByTestId("stage-tab-implement").click();
     await expect(page.getByTestId("ticket-node-T1")).toBeVisible();
     await expect(page.getByTestId("ticket-node-T2")).toBeVisible();
+    await page.getByTestId("stage-tab-accept").click();
     await expect(page.getByTestId("stage4")).toBeVisible();
     await expect(page.getByTestId("bundle-files")).toContainText("packages/panel-web/src/App.tsx");
 
@@ -299,7 +312,7 @@ test.describe("Preset User Workflows (End-to-End Realistic Journeys)", () => {
     await page.keyboard.press("Enter");
     await expect(page.locator("html")).toHaveAttribute("lang", "zh-CN");
     await expect(page.getByRole("heading", { name: "决策收件箱" })).toBeVisible();
-    await expect(page.getByRole("button", { name: "Pipeline DAG" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Agent 舰队监控" })).toBeVisible();
 
     // Switch back to EN + Dark via Cmd+K
     await page.keyboard.press("Control+k");
@@ -331,15 +344,19 @@ test.describe("Preset User Workflows (End-to-End Realistic Journeys)", () => {
     await page.goto("/");
     await expect(page.getByTestId("connection")).toHaveText("live");
 
-    // Trigger "+ New Brief" via Topbar button.
-    await page.getByRole("button", { name: "New Brief" }).click();
-    await expect(page.getByTestId("pane-spec-studio")).toBeVisible();
+    // Trigger "+ New Brief" via Sidebar tree link.
+    await page.getByTestId("new-brief-link-proj-1").click();
+    await expect(page.getByTestId("pane-new-brief")).toBeVisible();
     await expect(page.getByRole("heading", { name: "Stage 1 · Requirement brief" })).toBeVisible();
 
     await page.getByLabel("Title").fill("Second Brief");
     await page.getByLabel("Goal").fill("Test round 2 refinement");
     await page.getByRole("button", { name: "Freeze brief & start Stage 2" }).click();
-    await expect(page.getByTestId("stage2-state")).toHaveText("Round 1 · Worker exploring");
+    await expect(page.getByTestId("stage2-round-badge")).toHaveText("Round 1");
+    await expect(page.getByTestId("stage2-step-worker_exploring")).toHaveAttribute(
+      "data-step-state",
+      "running",
+    );
 
     const brief2 = hub.briefs.find((b) => b.brief_id !== "brief-1")!;
     const r1Report = comparisonReport({ brief_id: brief2.brief_id, open_questions: [] });
@@ -366,14 +383,20 @@ test.describe("Preset User Workflows (End-to-End Realistic Journeys)", () => {
     });
     await hub.emit("attention_card_created", { card: r1Gate });
 
-    await expect(page.getByTestId("stage2-state")).toHaveText(
-      "Round 1 · Waiting for your decision",
+    await expect(page.getByTestId("stage2-round-badge")).toHaveText("Round 1");
+    await expect(page.getByTestId("stage2-step-wait_decision")).toHaveAttribute(
+      "data-step-state",
+      "waiting_human",
     );
 
     // Send round back with Refine MCP Solution
     await page.getByLabel("Feedback for the next round").fill("Add stronger input validation");
     await page.getByRole("button", { name: "Refine MCP Solution (Round + 1)" }).click();
-    await expect(page.getByTestId("stage2-state")).toHaveText("Round 2 · MCP solving");
+    await expect(page.getByTestId("stage2-round-badge")).toHaveText("Round 2");
+    await expect(page.getByTestId("stage2-step-mcp_solving")).toHaveAttribute(
+      "data-step-state",
+      "running",
+    );
 
     const refineReq = hub.recorded("POST", "/api/v1/attention-inbox/card-r1-gate/resolve")[0]
       ?.body as ResolveCardRequest;
@@ -520,17 +543,13 @@ test.describe("Preset User Workflows (End-to-End Realistic Journeys)", () => {
     await expect(page.getByTestId("pane-inbox")).toBeVisible();
     await assertNoOverflow("Attention Inbox");
 
-    // 2. Spec Studio (Stage 2 + Sticky Decision Bar)
-    await nav.getByRole("button", { name: "需求与规格工坊" }).click();
-    await expect(page.getByTestId("pane-spec-studio")).toBeVisible();
+    // 2. Mobile Briefs drawer -> Brief Workspace (Specify)
+    await page.getByTestId("mobile-briefs-trigger").click();
+    await expect(page.getByTestId("mobile-briefs-drawer")).toBeVisible();
+    await page.getByTestId("mobile-briefs-drawer").getByTestId("brief-tree-item-brief-1").click();
+    await expect(page.getByTestId("pane-brief-workspace")).toBeVisible();
     await expect(page.getByTestId("sticky-decision-bar")).toBeVisible();
-    await assertNoOverflow("Spec Studio");
-
-    // 3. Pipeline DAG (Swimlanes + Stage 4)
-    await nav.getByRole("button", { name: "Pipeline DAG" }).click();
-    await expect(page.getByTestId("pane-pipeline-dag")).toBeVisible();
-    await expect(page.getByTestId("stage4")).toBeVisible();
-    await assertNoOverflow("Pipeline DAG");
+    await assertNoOverflow("Brief Workspace Specify");
 
     // 4. Fleet Monitor
     await nav.getByRole("button", { name: "Agent 舰队监控" }).click();

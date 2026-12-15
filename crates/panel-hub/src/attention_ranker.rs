@@ -287,7 +287,10 @@ impl AttentionRanker {
 /// `DegradedRecovery`) blocks no ticket and keeps the count the stage that opened it computed, so a
 /// sign-off never advertises unlock leverage it does not have.
 fn downstream_blocked(card: &AttentionCard, graphs: &BTreeMap<String, TicketGraph>) -> u32 {
-    let Some(graph) = graphs.get(&card.brief_id).filter(|graph| !graph.is_empty()) else {
+    let Some(brief_id) = card.brief_id.as_deref() else {
+        return card.priority.downstream_blocked_count;
+    };
+    let Some(graph) = graphs.get(brief_id).filter(|graph| !graph.is_empty()) else {
         return card.priority.downstream_blocked_count;
     };
     match card.ticket_id.as_deref() {
@@ -304,7 +307,14 @@ fn quick_batches(cards: &[AttentionCard], batchable: BatchFilter) -> Vec<QuickBa
     let mut groups: BTreeMap<String, QuickBatch> = BTreeMap::new();
 
     for card in cards {
-        if card.tier != AttentionTier::TierOne || card.options.len() < 2 || !batchable(card) {
+        let min_options = match card.kind {
+            AttentionKind::UnmanagedNotification | AttentionKind::UnmanagedInteractiveIdle => 1,
+            _ => 2,
+        };
+        if card.tier != AttentionTier::TierOne
+            || card.options.len() < min_options
+            || !batchable(card)
+        {
             continue;
         }
         let group_id = batch_group_id(card);
@@ -479,9 +489,13 @@ mod tests {
             answer_to: None,
             tier2_approval: None,
             project_id: "project-1".to_string(),
-            brief_id: brief_id.to_string(),
+            brief_id: Some(brief_id.to_string()),
             proposal_round: None,
             ticket_id: None,
+            session_id: None,
+            agent_kind: None,
+            session_cwd: None,
+            session_label: None,
             kind: AttentionKind::Stage3BlockedQuestion,
             tier: AttentionTier::TierOne,
             status: AttentionStatus::Open,

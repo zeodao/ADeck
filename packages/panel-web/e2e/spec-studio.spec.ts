@@ -34,7 +34,7 @@ test.describe("Discuss & Spec Studio", () => {
     const hub = await MockHub.install(page, { projects: [project], briefs: [] });
 
     await page.goto("/");
-    await page.getByRole("button", { name: "Spec Studio" }).click();
+    await page.getByTestId("new-brief-link-proj-1").click();
 
     await expect(page.getByRole("heading", { name: "Stage 1 · Requirement brief" })).toBeVisible();
     await expect(page.getByLabel("Tech stack")).toContainText("rust");
@@ -55,7 +55,11 @@ test.describe("Discuss & Spec Studio", () => {
 
     // Transitions directly to Stage 2 waiting state.
     await expect(page.getByRole("heading", { name: "Stage 2 · Proposal review" })).toBeVisible();
-    await expect(page.getByTestId("stage2-state")).toHaveText("Round 1 · Worker exploring");
+    await expect(page.getByTestId("stage2-round-badge")).toHaveText("Round 1");
+    await expect(page.getByTestId("stage2-step-worker_exploring")).toHaveAttribute(
+      "data-step-state",
+      "running",
+    );
 
     const createReqs = hub.recorded("POST", "/api/v1/projects/proj-1/briefs");
     expect(createReqs).toHaveLength(1);
@@ -100,22 +104,27 @@ test.describe("Discuss & Spec Studio", () => {
     });
 
     await page.goto("/");
-    await page.getByRole("button", { name: "Spec Studio" }).click();
+    await page.getByTestId("brief-tree-item-brief-1").click();
 
-    await expect(page.getByTestId("stage2-state")).toHaveText("Round 1 · Waiting for your decision");
+    await expect(page.getByTestId("stage2-round-badge")).toHaveText("Round 1");
+    await expect(page.getByTestId("stage2-step-wait_decision")).toHaveAttribute(
+      "data-step-state",
+      "waiting_human",
+    );
     await expect(page.getByTestId("stat-verified")).toContainText("1");
     await expect(page.getByTestId("stat-conflict")).toContainText("1");
     await expect(page.getByTestId("stat-infeasible")).toContainText("1");
     await expect(page.getByTestId("stat-adopted")).toContainText("1");
     await expect(page.getByTestId("stat-open-questions")).toContainText("2");
 
-    // Raw proposals are hidden behind a collapsible drawer by default.
+    // Raw proposals are hidden behind a collapsible DisclosureCard by default.
+    const rawSummary = page.getByTestId("raw-proposals-disclosure").locator("summary");
     await expect(page.locator("#raw-proposals")).toBeHidden();
-    await page.getByRole("button", { name: "Show raw proposals" }).click();
+    await rawSummary.click();
     await expect(page.locator("#raw-proposals")).toBeVisible();
     await expect(page.locator("#raw-proposals")).toContainText("Worker: one screen with tabs");
     await expect(page.locator("#raw-proposals")).toContainText("MCP: split review from authoring");
-    await page.getByRole("button", { name: "Hide raw proposals" }).click();
+    await rawSummary.click();
     await expect(page.locator("#raw-proposals")).toBeHidden();
 
     // Approve & Freeze Spec is gated until all open questions are answered.
@@ -124,10 +133,11 @@ test.describe("Discuss & Spec Studio", () => {
     await expect(page.getByTestId("approve-gate")).toContainText("Answer 2 open questions");
 
     await page.getByLabel("own proposal").check();
-    await page.getByLabel("drawer").check();
+    await page.getByRole("radio", { name: "drawer" }).check();
     await expect(approveBtn).toBeEnabled();
 
-    // Clearing a ticket's verify_cmds blocks approval with an inline validation message.
+    // Expand TicketDAGDraft and clear a ticket's verify_cmds -> blocks approval.
+    await page.getByTestId("ticket-dag-disclosure").locator("summary").click();
     const t1Verify = page.getByLabel("T1 verify_cmds");
     await t1Verify.fill("");
     await expect(approveBtn).toBeDisabled();
@@ -138,7 +148,10 @@ test.describe("Discuss & Spec Studio", () => {
     await expect(approveBtn).toBeEnabled();
     await approveBtn.click();
 
-    await expect(page.getByTestId("stage2-state")).toHaveText("Round 1 · Spec frozen");
+    await expect(page.getByTestId("stage2-step-spec_frozen")).toHaveAttribute(
+      "data-step-state",
+      "done",
+    );
     await expect(page.getByText("The spec is frozen; the ticket DAG is dispatching.")).toBeVisible();
 
     const resolveReqs = hub.recorded("POST", "/api/v1/attention-inbox/card-gate-1/resolve");
@@ -179,7 +192,7 @@ test.describe("Discuss & Spec Studio", () => {
     });
 
     await page.goto("/");
-    await page.getByRole("button", { name: "Spec Studio" }).click();
+    await page.getByTestId("brief-tree-item-brief-1").click();
 
     const rejectBtn = page.getByRole("button", { name: "Reject & Re-Explore (Round + 1)" });
     await expect(rejectBtn).toBeDisabled();
@@ -188,7 +201,11 @@ test.describe("Discuss & Spec Studio", () => {
     await expect(rejectBtn).toBeEnabled();
     await rejectBtn.click();
 
-    await expect(page.getByTestId("stage2-state")).toHaveText("Round 2 · Worker exploring");
+    await expect(page.getByTestId("stage2-round-badge")).toHaveText("Round 2");
+    await expect(page.getByTestId("stage2-step-worker_exploring")).toHaveAttribute(
+      "data-step-state",
+      "running",
+    );
 
     const resolveReqs = hub.recorded("POST", "/api/v1/attention-inbox/card-gate-2/resolve");
     expect(resolveReqs).toHaveLength(1);
@@ -223,13 +240,16 @@ test.describe("Discuss & Spec Studio", () => {
     });
 
     await page.goto("/");
-    await page.getByRole("button", { name: "Spec Studio" }).click();
+    await page.getByTestId("brief-tree-item-brief-1").click();
 
     await expect(page.getByRole("heading", { name: "Degraded recovery" })).toBeVisible();
     await expect(page.getByText("solution-mcp timed out after 180s")).toBeVisible();
 
     await page.getByRole("button", { name: "Degrade to Single Proposal" }).click();
-    await expect(page.getByTestId("stage2-state")).toHaveText("Round 1 · Comparing proposals");
+    await expect(page.getByTestId("stage2-step-worker_comparing")).toHaveAttribute(
+      "data-step-state",
+      "running",
+    );
 
     const resolveReqs = hub.recorded("POST", "/api/v1/attention-inbox/card-rec-1/resolve");
     expect(resolveReqs).toHaveLength(1);
@@ -270,7 +290,7 @@ test.describe("Discuss & Spec Studio", () => {
     });
 
     await page.goto("/");
-    await page.getByRole("button", { name: "Spec Studio" }).click();
+    await page.getByTestId("brief-tree-item-brief-1").click();
 
     await expect(page.getByTestId("stage2-session-recovery")).toBeVisible();
     await expect(page.getByTestId("stage2-session-recovery")).toContainText(
@@ -329,7 +349,7 @@ test.describe("Discuss & Spec Studio", () => {
     });
 
     await page.goto("/");
-    await page.getByRole("button", { name: "Spec Studio" }).click();
+    await page.getByTestId("brief-tree-item-brief-1").click();
 
     const approveBtn = page.getByRole("button", { name: "Approve & Freeze Spec" });
     await expect(approveBtn).toBeDisabled();
@@ -367,7 +387,7 @@ test.describe("Discuss & Spec Studio", () => {
     });
     await MockHub.install(page, { projects: [project], briefs: [] });
     await page.goto("/");
-    await page.getByRole("button", { name: "Spec Studio" }).click();
+    await page.getByTestId("new-brief-link-proj-1").click();
     await expect(page.getByRole("heading", { name: "Stage 1 · Requirement brief" })).toBeVisible();
     await expect(page).toHaveScreenshot("spec-stage1-dark-desktop.png");
 
@@ -394,8 +414,12 @@ test.describe("Discuss & Spec Studio", () => {
       cards: [gateCard],
     });
     await page.goto("/");
-    await page.getByRole("button", { name: "Spec Studio" }).click();
-    await expect(page.getByTestId("stage2-state")).toHaveText("Round 1 · Waiting for your decision");
+    await page.getByTestId("brief-tree-item-brief-1").click();
+    await expect(page.getByTestId("stage2-round-badge")).toHaveText("Round 1");
+    await expect(page.getByTestId("stage2-step-wait_decision")).toHaveAttribute(
+      "data-step-state",
+      "waiting_human",
+    );
     await expect(page).toHaveScreenshot("spec-stage2-dark-desktop.png");
 
     await page.getByTestId("workbench-sidebar").getByRole("button", { name: "Light" }).click();

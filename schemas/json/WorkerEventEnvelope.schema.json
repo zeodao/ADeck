@@ -173,8 +173,19 @@
             "null"
           ]
         },
+        "agent_kind": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AgentRuntimeKind"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Runtime of the unmanaged session (`pi`, `opencode`, `antigravity`)."
+        },
         "cwd": {
-          "description": "The `<REPO_ROOT>`-normalized directory the session runs in, when the Worker knows it.\n\nThis is what lets the Fleet Monitor spell `Unmanaged · Terminal <cwd>` (`docs/adr/0008`\n§5). Absent for a managed session, whose worktree is already implied by its ticket, and for\na Worker built before the field existed.",
+          "description": "The `<REPO_ROOT>`- or `<HOME>`-normalized directory the session runs in, when the Worker knows it.\n\nThis is what lets the Fleet Monitor spell `Unmanaged · Terminal <cwd>` (`docs/adr/0008`\n§5). Absent for a managed session, whose worktree is already implied by its ticket, and for\na Worker built before the field existed.",
           "type": [
             "string",
             "null"
@@ -193,9 +204,24 @@
           "description": "The session reporting.",
           "type": "string"
         },
+        "session_label": {
+          "description": "Sanitized human-readable session label.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "state": {
           "$ref": "#/$defs/AgentRunState",
           "description": "The session's run state."
+        },
+        "tool_started_at_ms": {
+          "description": "Start timestamp (Unix ms) of the active tool invocation.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
         }
       },
       "required": [
@@ -220,6 +246,11 @@
           "type": "string"
         },
         {
+          "const": "idle",
+          "description": "An interactive session is between turns waiting for the next prompt.",
+          "type": "string"
+        },
+        {
           "const": "awaiting_human",
           "description": "A human decision (`AttentionCard`) is required before the run may continue.",
           "type": "string"
@@ -237,6 +268,26 @@
         {
           "const": "aborted",
           "description": "The run was aborted (orphan reconcile, superseded round, or explicit abort).",
+          "type": "string"
+        }
+      ]
+    },
+    "AgentRuntimeKind": {
+      "description": "Supported coding-agent runtimes for `UnmanagedAgentSession` bridges (`ADR-0018`).",
+      "oneOf": [
+        {
+          "const": "pi",
+          "description": "`pi` coding agent runtime.",
+          "type": "string"
+        },
+        {
+          "const": "opencode",
+          "description": "OpenCode coding agent runtime.",
+          "type": "string"
+        },
+        {
+          "const": "antigravity",
+          "description": "Antigravity (`agy`) coding agent runtime.",
           "type": "string"
         }
       ]
@@ -591,8 +642,19 @@
       "type": "object"
     },
     "HumanDecisionRequestedEvent": {
-      "description": "A Stage 3 agent asks a structured question that only the Commander can answer.",
+      "description": "A Stage 3 or unmanaged agent asks a structured question that only the Commander can answer.",
       "properties": {
+        "agent_kind": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AgentRuntimeKind"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Runtime of the asking unmanaged session (`pi`, `opencode`, `antigravity`)."
+        },
         "ask_id": {
           "default": "",
           "description": "The Worker's local ask id for that session's `/ipc/v1/human/ask`, echoed back in the\n`AttentionResolution` so the answer reaches the ask that is waiting.\n\n`#[serde(default)]` for the deploy order: a Worker built before this field existed omits it,\nand one missing correlation key must not make the whole `WorkerEventBatch` undeserialisable\n(its WAL queue would retry a poison batch forever). An absent id deserialises as `\"\"`, which\nthe Hub reads as \"no ask id\" — the same session-only identity a `Tier2ApprovalGate` carries\n(`docs/adr/0006-decisions-are-delivered-by-the-ask-identity.md`).",
@@ -616,6 +678,13 @@
           },
           "type": "array"
         },
+        "project_id": {
+          "description": "Owning project identifier (`project_id` or `anon:<worker_id>`), when resolved by Worker.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "question": {
           "description": "The question.",
           "type": "string"
@@ -624,12 +693,26 @@
           "description": "The answer the agent recommends.",
           "type": "string"
         },
+        "session_cwd": {
+          "description": "Sanitized working directory of the asking unmanaged session.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "session_id": {
           "description": "The session asking.",
           "type": "string"
         },
+        "session_label": {
+          "description": "Sanitized human-readable session label.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "ticket_id": {
-          "description": "The ticket the session is implementing.",
+          "description": "The ticket the session is implementing (empty string for unmanaged asks).",
           "type": "string"
         }
       },
@@ -1749,6 +1832,311 @@
       ],
       "type": "object"
     },
+    "UnmanagedInteractiveIdleReportedEvent": {
+      "description": "An unmanaged agent finished a turn >= `idle_notify_min_turn_secs` and entered `Idle`.",
+      "properties": {
+        "agent_kind": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AgentRuntimeKind"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Runtime of the unmanaged session."
+        },
+        "last_turn_duration_ms": {
+          "description": "Duration of the completed turn in milliseconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "project_id": {
+          "description": "Resolved project identifier (`project_id` or `anon:<worker_id>`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reported_at_ms": {
+          "description": "Observation timestamp in Unix milliseconds.",
+          "format": "int64",
+          "type": "integer"
+        },
+        "session_cwd": {
+          "description": "Sanitized working directory.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "session_id": {
+          "description": "The unmanaged session that entered `Idle`.",
+          "type": "string"
+        },
+        "session_label": {
+          "description": "Sanitized human-readable session label.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "turn_summary": {
+          "description": "Sanitized turn summary, when available.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "session_id",
+        "last_turn_duration_ms",
+        "reported_at_ms"
+      ],
+      "type": "object"
+    },
+    "UnmanagedLongToolDetectedEvent": {
+      "description": "An unmanaged agent has a single tool running past `long_tool_threshold_secs` while its PID is alive.",
+      "properties": {
+        "agent_kind": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AgentRuntimeKind"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Runtime of the unmanaged session."
+        },
+        "detected_at_ms": {
+          "description": "Detection timestamp in Unix milliseconds.",
+          "format": "int64",
+          "type": "integer"
+        },
+        "elapsed_secs": {
+          "description": "Elapsed tool duration in seconds at detection time.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "project_id": {
+          "description": "Resolved project identifier (`project_id` or `anon:<worker_id>`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "session_cwd": {
+          "description": "Sanitized working directory.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "session_id": {
+          "description": "The unmanaged session executing the long tool.",
+          "type": "string"
+        },
+        "session_label": {
+          "description": "Sanitized human-readable session label.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tool_call_id": {
+          "description": "Optional tool call identifier.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tool_name": {
+          "description": "Name of the active tool.",
+          "type": "string"
+        },
+        "tool_started_at_ms": {
+          "description": "Start timestamp of the tool invocation in Unix milliseconds.",
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "session_id",
+        "tool_name",
+        "tool_started_at_ms",
+        "elapsed_secs",
+        "detected_at_ms"
+      ],
+      "type": "object"
+    },
+    "UnmanagedNotificationRequestedEvent": {
+      "description": "An unmanaged agent emitted a non-blocking notification (`notify_human`).",
+      "properties": {
+        "agent_kind": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AgentRuntimeKind"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Runtime of the unmanaged session."
+        },
+        "message": {
+          "description": "Notification body.",
+          "type": "string"
+        },
+        "notification_id": {
+          "description": "Stable notification identifier generated by the Worker.",
+          "type": "string"
+        },
+        "project_id": {
+          "description": "Resolved project identifier (`project_id` or `anon:<worker_id>`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reported_at_ms": {
+          "description": "Observation timestamp in Unix milliseconds.",
+          "format": "int64",
+          "type": "integer"
+        },
+        "session_cwd": {
+          "description": "Sanitized working directory.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "session_id": {
+          "description": "The unmanaged session notifying.",
+          "type": "string"
+        },
+        "session_label": {
+          "description": "Sanitized human-readable session label.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "title": {
+          "description": "Short notification title.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "notification_id",
+        "session_id",
+        "title",
+        "message",
+        "reported_at_ms"
+      ],
+      "type": "object"
+    },
+    "UnmanagedToolCompletedEvent": {
+      "description": "An active tool on an unmanaged agent finished (or was replaced).",
+      "properties": {
+        "completed_at_ms": {
+          "description": "Completion timestamp in Unix milliseconds.",
+          "format": "int64",
+          "type": "integer"
+        },
+        "session_id": {
+          "description": "The unmanaged session whose tool completed.",
+          "type": "string"
+        },
+        "tool_call_id": {
+          "description": "Optional tool call identifier.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tool_name": {
+          "description": "Optional tool name.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "session_id",
+        "completed_at_ms"
+      ],
+      "type": "object"
+    },
+    "UnmanagedUnexpectedStopDetectedEvent": {
+      "description": "An unmanaged agent process vanished without graceful shutdown.",
+      "properties": {
+        "agent_kind": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AgentRuntimeKind"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Runtime of the unmanaged session."
+        },
+        "detected_at_ms": {
+          "description": "Detection timestamp in Unix milliseconds.",
+          "format": "int64",
+          "type": "integer"
+        },
+        "pending_ask_id": {
+          "description": "Open ask id that was superseded by the crash, if any.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "pending_question": {
+          "description": "Question text of the superseded open ask, if any.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "project_id": {
+          "description": "Resolved project identifier (`project_id` or `anon:<worker_id>`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "session_cwd": {
+          "description": "Sanitized working directory.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "session_id": {
+          "description": "The unmanaged session whose process vanished.",
+          "type": "string"
+        },
+        "session_label": {
+          "description": "Sanitized human-readable session label.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "session_id",
+        "detected_at_ms"
+      ],
+      "type": "object"
+    },
     "VerifyCmdResult": {
       "description": "The outcome of one verification command.",
       "properties": {
@@ -2047,13 +2435,98 @@
           "type": "object"
         },
         {
-          "description": "A Stage 3 agent asks the Commander a structured question.",
+          "description": "A Stage 3 or unmanaged agent asks the Commander a structured question.",
           "properties": {
             "data": {
               "$ref": "#/$defs/HumanDecisionRequestedEvent"
             },
             "type": {
               "const": "human_decision_requested",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "An unmanaged agent emitted a non-blocking notification (`notify_human`).",
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/UnmanagedNotificationRequestedEvent"
+            },
+            "type": {
+              "const": "unmanaged_notification_requested",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "An unmanaged agent finished a long turn and entered interactive `Idle`.",
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/UnmanagedInteractiveIdleReportedEvent"
+            },
+            "type": {
+              "const": "unmanaged_interactive_idle_reported",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "An unmanaged agent has a single tool running past `long_tool_threshold_secs`.",
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/UnmanagedLongToolDetectedEvent"
+            },
+            "type": {
+              "const": "unmanaged_long_tool_detected",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "An active tool on an unmanaged agent finished (or was replaced).",
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/UnmanagedToolCompletedEvent"
+            },
+            "type": {
+              "const": "unmanaged_tool_completed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "An unmanaged agent process vanished without graceful shutdown.",
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/UnmanagedUnexpectedStopDetectedEvent"
+            },
+            "type": {
+              "const": "unmanaged_unexpected_stop_detected",
               "type": "string"
             }
           },
@@ -2173,6 +2646,11 @@
         "default_target_branch": {
           "description": "The local branch Stage 4 lands on unless the Commander says otherwise.",
           "type": "string"
+        },
+        "is_anonymous": {
+          "default": false,
+          "description": "True when this descriptor represents a Worker's `AnonymousProject` (`anon:<worker_id>`).",
+          "type": "boolean"
         },
         "name": {
           "description": "Human-facing project name, as the Commander configured it.",

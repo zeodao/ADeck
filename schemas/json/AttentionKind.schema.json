@@ -31,6 +31,36 @@
       "const": "degraded_recovery",
       "description": "Recover from a degraded external `solution-mcp`.",
       "type": "string"
+    },
+    {
+      "const": "unmanaged_human_question",
+      "description": "An unmanaged agent asked a blocking structured question (`ask_human_decision`).",
+      "type": "string"
+    },
+    {
+      "const": "unmanaged_notification",
+      "description": "An unmanaged agent emitted a non-blocking notification (`notify_human`).",
+      "type": "string"
+    },
+    {
+      "const": "unmanaged_interactive_idle",
+      "description": "An unmanaged agent finished a long turn and entered interactive `Idle`.",
+      "type": "string"
+    },
+    {
+      "const": "unmanaged_long_tool",
+      "description": "An unmanaged agent has a single tool running past `long_tool_threshold_secs`.",
+      "type": "string"
+    },
+    {
+      "const": "unmanaged_unexpected_stop",
+      "description": "An unmanaged agent process vanished without graceful shutdown.",
+      "type": "string"
+    },
+    {
+      "const": "worker_offline",
+      "description": "A `panel-worker` with live sessions stopped polling `panel-hub`.",
+      "type": "string"
     }
   ],
   "title": "AttentionKind"

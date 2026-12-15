@@ -15,6 +15,7 @@
 // must never be reused.
 
 import { randomUUID } from "node:crypto";
+import { basename } from "node:path";
 
 import type { BridgeConfig } from "./config.ts";
 import { isManagedSession } from "./config.ts";
@@ -34,14 +35,28 @@ export const UNMANAGED_HEARTBEAT_ENDPOINT = "/ipc/v1/unmanaged/heartbeat";
 export const DEFAULT_FINAL_FLUSH_TIMEOUT_MS = 2_000;
 
 /** `panel-protocol::AgentRunState`. */
-export type AgentRunState = "starting" | "running" | "awaiting_human" | "completed" | "failed" | "aborted";
+export type AgentRunState =
+  | "starting"
+  | "running"
+  | "idle"
+  | "awaiting_human"
+  | "completed"
+  | "failed"
+  | "aborted";
 
 /** What one heartbeat reports; the `UnmanagedHeartbeatRequest` payload of `panel-protocol`. */
 export interface UnmanagedHeartbeat {
   readonly session_id: string;
+  readonly agent_kind: "pi";
+  readonly pid: number;
   readonly cwd: string;
+  readonly session_label: string;
   readonly state: AgentRunState;
   readonly active_tool: string | null;
+  readonly tool_call_id?: string | null;
+  readonly tool_started_at_ms?: number | null;
+  readonly last_turn_duration_ms?: number | null;
+  readonly turn_summary?: string | null;
   readonly seq_id: number;
   readonly reported_at_ms: number;
 }
@@ -68,6 +83,8 @@ export class UnmanagedHeartbeatProbe {
 
   private readonly client: IpcTransport | undefined;
   private readonly cwd: string;
+  private readonly pid: number;
+  private readonly sessionLabel: string;
   private readonly intervalMs: number;
   private readonly now: () => number;
   private readonly finalFlushTimeoutMs: number;
@@ -75,15 +92,25 @@ export class UnmanagedHeartbeatProbe {
   private seqId = 0;
   private state: AgentRunState = "starting";
   private activeTool: string | null = null;
+  private toolCallId: string | null = null;
+  private toolStartedAtMs: number | null = null;
+  private lastTurnDurationMs: number | null = null;
+  private turnSummary: string | null = null;
   private timer: NodeJS.Timeout | undefined;
   private stopped = false;
 
   constructor(options: UnmanagedHeartbeatProbeOptions) {
     const { config } = options;
-    this.enabled = !isManagedSession(config) && !config.isSubagentChild && options.client !== undefined;
+    this.enabled =
+      !isManagedSession(config) &&
+      !config.isSubagentChild &&
+      config.unmanagedEnabled &&
+      options.client !== undefined;
     this.sessionId = `unmanaged-${randomUUID()}`;
     this.client = options.client;
     this.cwd = config.cwd;
+    this.pid = config.pid;
+    this.sessionLabel = basename(config.cwd) || "pi-session";
     this.intervalMs = options.intervalMs ?? config.heartbeatIntervalMs;
     this.now = options.now ?? Date.now;
     this.finalFlushTimeoutMs = options.finalFlushTimeoutMs ?? DEFAULT_FINAL_FLUSH_TIMEOUT_MS;
@@ -104,13 +131,34 @@ export class UnmanagedHeartbeatProbe {
 
   /** The agent started working. */
   reportRunning(): void {
+    this.lastTurnDurationMs = null;
+    this.turnSummary = null;
     this.post("running");
   }
 
+  /** The agent finished a turn and entered interactive `idle`. */
+  reportIdle(turnDurationMs?: number, turnSummary?: string): void {
+    this.activeTool = null;
+    this.toolCallId = null;
+    this.toolStartedAtMs = null;
+    this.lastTurnDurationMs = turnDurationMs ?? null;
+    this.turnSummary = turnSummary ?? null;
+    this.post("idle");
+  }
+
   /** The tool now executing, or `undefined` when the tool finished. */
-  reportActiveTool(toolName: string | undefined): void {
-    this.activeTool = toolName ?? null;
-    this.post(toolName === undefined ? this.state : "running");
+  reportActiveTool(toolName: string | undefined, toolCallId?: string): void {
+    if (toolName === undefined) {
+      this.activeTool = null;
+      this.toolCallId = null;
+      this.toolStartedAtMs = null;
+      this.post(this.state);
+    } else {
+      this.activeTool = toolName;
+      this.toolCallId = toolCallId ?? null;
+      this.toolStartedAtMs = this.now();
+      this.post("running");
+    }
   }
 
   /** `ask_human_decision` is blocking on the Commander. */
@@ -151,9 +199,16 @@ export class UnmanagedHeartbeatProbe {
     this.seqId += 1;
     return {
       session_id: this.sessionId,
+      agent_kind: "pi",
+      pid: this.pid,
       cwd: this.cwd,
+      session_label: this.sessionLabel,
       state,
       active_tool: this.activeTool,
+      ...(this.toolCallId === null ? {} : { tool_call_id: this.toolCallId }),
+      ...(this.toolStartedAtMs === null ? {} : { tool_started_at_ms: this.toolStartedAtMs }),
+      ...(this.lastTurnDurationMs === null ? {} : { last_turn_duration_ms: this.lastTurnDurationMs }),
+      ...(this.turnSummary === null ? {} : { turn_summary: this.turnSummary }),
       seq_id: this.seqId,
       reported_at_ms: this.now(),
     };

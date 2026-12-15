@@ -24,7 +24,7 @@ import {
   type ResolveCardRequest,
 } from "../../api/hub_rest";
 import { messageOf } from "../../lib/format";
-import { AlertBanner, Badge, Button, Card } from "../ui";
+import { AlertBanner, Badge, Button, Card, EmptyState } from "../ui";
 
 export interface Stage4ReviewProps {
   card: AttentionCard | undefined;
@@ -62,23 +62,35 @@ export function Stage4Review({
   const [note, setNote] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  if (card === undefined) return null;
-  const signOffCard = card;
+  if (card === undefined && bundle === null) {
+    return (
+      <EmptyState
+        icon={<ShieldCheck className="size-5" strokeWidth={1.75} aria-hidden="true" />}
+        title={t("workspace.accept.emptyTitle")}
+        description={t("workspace.accept.emptyBody")}
+        data-testid="stage4-empty"
+      />
+    );
+  }
 
-  const mergeOption = signOffCard.options.find(
+  const signOffCard = card;
+  const readOnly = signOffCard === undefined;
+
+  const mergeOption = signOffCard?.options.find(
     (option) => option.option_id === CARD_OPTION_ACCEPT_AND_MERGE,
   );
-  const tagOption = signOffCard.options.find(
+  const tagOption = signOffCard?.options.find(
     (option) => option.option_id === CARD_OPTION_ACCEPT_AND_TAG,
   );
-  const reworkOption = signOffCard.options.find(
+  const reworkOption = signOffCard?.options.find(
     (option) => option.option_id === CARD_OPTION_STAGE4_REJECT_AND_REWORK,
   );
   const busy = signingOffOption !== null;
   const trimmedBranch = targetBranch.trim();
   const effectiveTargetBranch = trimmedBranch || "main";
   const integrationBranch =
-    bundle?.integration_branch ?? `panel/${signOffCard.brief_id}/integration`;
+    bundle?.integration_branch ??
+    (signOffCard !== undefined ? `panel/${signOffCard.brief_id}/integration` : "integration");
   const gitLogCommand = `git log --oneline ${effectiveTargetBranch}..${integrationBranch}`;
   const gitDiffCommand = `git diff ${effectiveTargetBranch}..${integrationBranch}`;
 
@@ -97,7 +109,7 @@ export function Stage4Review({
   }
 
   async function finalizeWith(option: AttentionOption, feedbackNote?: string): Promise<void> {
-    if (client === undefined) return;
+    if (client === undefined || signOffCard === undefined) return;
     setSigningOffOption(option.option_id);
     setNote(null);
     setError(null);
@@ -138,9 +150,9 @@ export function Stage4Review({
       {bundle === null ? (
         <div
           data-testid="bundle-pending"
-          className="rounded-[10px] border border-border-subtle bg-subtle/60 p-4 space-y-1.5"
+          className="rounded-md border border-border-subtle bg-subtle/60 p-4 space-y-1.5"
         >
-          <p className="text-sm text-ink m-0">{card.question}</p>
+          <p className="text-sm text-ink m-0">{signOffCard?.question ?? ""}</p>
           <p className="text-xs text-ink-secondary m-0">{t("dag.stage4.pendingNote")}</p>
         </div>
       ) : (
@@ -148,7 +160,7 @@ export function Stage4Review({
       )}
 
       <div
-        className="rounded-[10px] border border-border-subtle bg-subtle/60 p-3.5 space-y-2.5"
+        className="rounded-md border border-border-subtle bg-subtle/60 p-3.5 space-y-2.5"
         data-testid="stage4-git-commands"
       >
         <div className="flex items-center gap-2 text-xs font-semibold text-ink-secondary">
@@ -162,10 +174,10 @@ export function Stage4Review({
           ].map((item) => (
             <div
               key={item.key}
-              className="flex items-center justify-between gap-2 rounded-[8px] border border-border-subtle bg-canvas px-2.5 py-1.5"
+              className="flex items-center justify-between gap-2 rounded-sm border border-border-subtle bg-canvas px-2.5 py-1.5"
             >
               <div className="min-w-0 flex-1 space-y-0.5">
-                <span className="block text-[11px] font-medium text-ink-muted">{item.label}</span>
+                <span className="block text-2xs font-medium text-ink-muted">{item.label}</span>
                 <code className="font-mono-tabular block truncate text-xs text-ink">
                   {item.cmd}
                 </code>
@@ -190,7 +202,12 @@ export function Stage4Review({
         </div>
       </div>
 
-      <div className="rounded-[10px] border border-border-strong bg-elevated/70 p-4 space-y-4">
+      {readOnly ? (
+        <AlertBanner tone="info" liveRole="status" data-testid="stage4-readonly-notice">
+          {t("workspace.accept.readOnlyNotice")}
+        </AlertBanner>
+      ) : (
+      <div className="rounded-md border border-border-strong bg-elevated/70 p-4 space-y-4">
         <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
           <div className="space-y-1 sm:max-w-xs flex-1">
             <label
@@ -209,7 +226,7 @@ export function Stage4Review({
                 setBranchTouched(true);
                 setTargetBranch(event.target.value);
               }}
-              className="font-mono-tabular h-9 w-full rounded-[8px] border border-border-subtle bg-canvas px-3 text-sm text-ink focus-visible:border-accent"
+              className="font-mono-tabular h-9 w-full rounded-sm border border-border-subtle bg-canvas px-3 text-sm text-ink focus-visible:border-accent"
             />
           </div>
 
@@ -261,7 +278,7 @@ export function Stage4Review({
                 disabled={busy}
                 placeholder={t("dag.stage4.reworkFeedbackPlaceholder")}
                 onChange={(event) => setReworkFeedback(event.target.value)}
-                className="flex-1 rounded-[8px] border border-border-subtle bg-canvas px-3 py-2 text-sm text-ink placeholder:text-ink-muted focus-visible:border-accent resize-y"
+                className="flex-1 rounded-sm border border-border-subtle bg-canvas px-3 py-2 text-sm text-ink placeholder:text-ink-muted focus-visible:border-accent resize-y"
               />
               <Button
                 type="button"
@@ -281,6 +298,7 @@ export function Stage4Review({
           </div>
         )}
       </div>
+      )}
 
       {client !== undefined && mergeOption === undefined && tagOption === undefined && (
         <p className="text-xs text-ink-muted m-0" data-testid="sign-off-unavailable">
@@ -316,7 +334,7 @@ function BundleReview({ bundle }: { bundle: AcceptanceBundle }): ReactElement {
 
   return (
     <div className="space-y-5">
-      <div className="flex flex-wrap items-center gap-2 rounded-[8px] border border-border-subtle bg-subtle/60 px-3 py-2 text-xs text-ink-secondary">
+      <div className="flex flex-wrap items-center gap-2 rounded-sm border border-border-subtle bg-subtle/60 px-3 py-2 text-xs text-ink-secondary">
         <GitBranch className="size-3.5 text-accent" strokeWidth={1.75} aria-hidden="true" />
         <code className="font-mono-tabular text-ink">{bundle.integration_branch}</code>
         <GitCommitHorizontal
@@ -340,7 +358,7 @@ function BundleReview({ bundle }: { bundle: AcceptanceBundle }): ReactElement {
           <FileDiff className="size-4 text-accent" strokeWidth={1.75} aria-hidden="true" />
           <h4 className="text-sm font-semibold text-ink m-0">{t("dag.stage4.filesChanged")}</h4>
         </div>
-        <div className="overflow-x-auto rounded-[10px] border border-border-subtle">
+        <div className="overflow-x-auto rounded-md border border-border-subtle">
           <table
             className="w-full border-collapse text-left text-xs"
             data-testid="bundle-files"
@@ -408,7 +426,7 @@ function BundleReview({ bundle }: { bundle: AcceptanceBundle }): ReactElement {
         {bundle.contract_diffs.length === 0 ? (
           <p className="text-xs text-ink-muted m-0">{t("dag.stage4.contractsEmpty")}</p>
         ) : (
-          <div className="overflow-x-auto rounded-[10px] border border-border-subtle">
+          <div className="overflow-x-auto rounded-md border border-border-subtle">
             <table
               className="w-full border-collapse text-left text-xs"
               data-testid="bundle-contracts"
@@ -447,7 +465,7 @@ function BundleReview({ bundle }: { bundle: AcceptanceBundle }): ReactElement {
                         <Badge tone={changeTone}>{diff.change}</Badge>
                       </td>
                       <td className="px-3 py-2">
-                        <code className="font-mono-tabular block rounded border border-border-subtle bg-subtle px-2 py-1 text-[11px] text-ink">
+                        <code className="font-mono-tabular block rounded border border-border-subtle bg-subtle px-2 py-1 text-2xs text-ink">
                           {diff.before_signature ?? "—"} → {diff.after_signature ?? "—"}
                         </code>
                       </td>
@@ -492,7 +510,7 @@ function VerifyReportTable({ report }: { report: VerifyReport }): ReactElement {
         : t("dag.stage4.globalAcceptance");
 
   return (
-    <div className="overflow-x-auto rounded-[10px] border border-border-subtle">
+    <div className="overflow-x-auto rounded-md border border-border-subtle">
       <table
         className="verify-report w-full border-collapse text-left text-xs"
         data-testid={`verify-report-${key}-${report.phase}`}
@@ -555,7 +573,7 @@ function VerifyReportTable({ report }: { report: VerifyReport }): ReactElement {
                     <summary className="cursor-pointer font-medium text-accent hover:underline">
                       {t("dag.stage4.viewLogTail")}
                     </summary>
-                    <pre className="font-mono-tabular mt-2 max-h-52 overflow-auto rounded-[8px] border border-border-strong bg-canvas p-2.5 text-[11px] text-ink">
+                    <pre className="font-mono-tabular mt-2 max-h-52 overflow-auto rounded-sm border border-border-strong bg-canvas p-2.5 text-2xs text-ink">
                       {result.log_tail}
                     </pre>
                   </details>

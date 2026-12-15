@@ -729,8 +729,12 @@ impl ImplementFlowRunner {
             let mut question_event = HumanDecisionRequestedEvent {
                 session_id: session_id.clone(),
                 ask_id: String::new(),
+                project_id: Some(project_id.to_string()),
                 brief_id: Some(brief_id.to_string()),
                 ticket_id: String::new(),
+                agent_kind: None,
+                session_cwd: None,
+                session_label: None,
                 question: format!(
                     "/pi-matt-implement-flow paused on `{integration_branch}` before completion. How should the orchestrator proceed?"
                 ),
@@ -2847,6 +2851,10 @@ mod tests {
         let ipc_tok = ipc.token().to_string();
         let ask_req = panel_protocol::LocalIpcRequest::HumanAsk(panel_protocol::HumanAskRequest {
             session_id: implement_flow_session_id("brief-ask"),
+            client_ask_id: None,
+            agent_kind: None,
+            cwd: None,
+            session_label: None,
             ticket_id: Some("01".to_string()),
             question: "Pick API".to_string(),
             options: vec!["A".to_string(), "B".to_string()],

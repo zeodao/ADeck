@@ -5,6 +5,7 @@ export {
   AdoptedRejectedColumns,
   ProposalView,
   RawProposalsPanel,
+  SynthesizedSummaryPanel,
 } from "./ProposalComparison";
 export { RealityCheckBar, type RealityCheckBarProps } from "./RealityCheckBar";
 export { SpecQueryDrawer, type SpecQueryDrawerProps } from "./SpecQueryDrawer";

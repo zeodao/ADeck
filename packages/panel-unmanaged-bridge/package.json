@@ -1,0 +1,19 @@
+{
+  "name": "panel-unmanaged-bridge",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Zero-config UnmanagedAgentBridge adapters for OpenCode and Antigravity (hooks + Stdio MCP)",
+  "type": "module",
+  "exports": {
+    "./transport": "./src/transport.ts",
+    "./opencode": "./src/opencode.ts"
+  },
+  "scripts": {
+    "test": "node --test \"test/**/*.test.ts\"",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "typescript": "^7.0.2"
+  }
+}

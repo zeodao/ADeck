@@ -68,7 +68,8 @@
   * Runs the lifecycle state machine: `Connecting (POST /reconcile)` → `Active (concurrent 25s GET /poll loop + batched POST /events flush loop)` → `BackoffRetry (exponential backoff with jitter on disconnect)`.
 * **`local_ipc`**:
   * Binds `127.0.0.1:0` (or configured loopback port), writes `0600` token to `~/.panel/ipc.token`.
-  * Exposes `/ipc/v1/stage2/submit-explore`, `/ipc/v1/stage2/submit-compare`, `/ipc/v1/tier2/gate-check`, `/ipc/v1/human/ask`, and `/ipc/v1/unmanaged/heartbeat`.
+  * Exposes `/ipc/v1/stage2/submit-explore`, `/ipc/v1/stage2/submit-compare`, `/ipc/v1/tier2/gate-check`, `/ipc/v1/human/ask`, `/ipc/v1/unmanaged/heartbeat`, and `/ipc/v1/unmanaged/notify`.
+  * `unmanaged_supervisor` resolves unmanaged `cwd` against bound `[[projects]]` (including manual Git worktrees via `.git` `commondir`) or `AnonymousProject` (`anon:<worker_id>` with `<HOME>` / `<EXTERNAL>` scrubbing), persists active sessions (`~/.panel/unmanaged-sessions.json`, `0600`), and supervises OS `pid` liveness, `idle_notify_min_turn_secs` (default `30s`), and `long_tool_threshold_secs` (default `3600s`).
   * On Stage 2 submissions, runs both `panel_protocol` validators (`TicketDAGDraft::validate` / `ComparisonReport::validate`) and `Sanitizer::scrub_and_validate`. Returns `422 Unprocessable Entity` with unified `Vec<ViolationEntry>` on any failure, or `200 OK` and signals the waiting `explore_compare_runner` channel on success.
 * **`worktree_mgr`**:
   * Checks canonical `repo_root` and `worktrees_dir` paths against `/mnt/[a-z]/` on Linux/WSL (`proc/version` containing `microsoft`/`WSL`).

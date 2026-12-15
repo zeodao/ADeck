@@ -55,7 +55,8 @@ test.describe("Phase 2: Global Cmd+K Command Palette & Inbox Keyboard Flow", () 
     await expect(dialog).toBeVisible();
     await page.getByTestId("command-palette-input").fill("Beta");
     await page.getByRole("option", { name: /Beta\s+proj-b/i }).click();
-    await expect(page.getByLabel("Project")).toHaveValue("proj-b");
+    await expect(page).toHaveURL(/#\/p\/proj-b\//);
+    await expect(page.getByTestId("topbar-breadcrumb")).toContainText("Beta");
 
     // Re-open with Control+k and navigate to Fleet Monitor.
     await page.keyboard.press("Control+k");

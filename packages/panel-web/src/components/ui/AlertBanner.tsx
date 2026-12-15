@@ -38,7 +38,7 @@ export function AlertBanner({
     <div
       role={resolvedRole}
       aria-live={resolvedRole === "status" ? "polite" : undefined}
-      className={`flex items-start gap-3 rounded-[10px] border p-3.5 text-sm ${TONE_CLASSES[tone]} ${className}`.trim()}
+      className={`flex items-start gap-3 rounded-md border p-3.5 text-sm ${TONE_CLASSES[tone]} ${className}`.trim()}
       {...rest}
     >
       <Icon className="mt-0.5 size-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />

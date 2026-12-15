@@ -25,6 +25,7 @@ test.describe("Pipeline DAG Board & Stage 4 Acceptance", () => {
     const brief = briefSummary({
       brief_id: "brief-1",
       project_id: "proj-1",
+      stage: "accept",
       stage2_substate: "spec_frozen",
     });
     const t1 = ticketResponse({
@@ -70,7 +71,8 @@ test.describe("Pipeline DAG Board & Stage 4 Acceptance", () => {
     });
 
     await page.goto("/");
-    await page.getByRole("button", { name: "Pipeline DAG" }).click();
+    await page.getByTestId("brief-tree-item-brief-1").click();
+    await page.getByTestId("stage-tab-implement").click();
 
     // Verify 3 dependency layers and retry count.
     await expect(page.getByTestId("dag-layer-0")).toContainText("Core protocol");
@@ -102,6 +104,8 @@ test.describe("Pipeline DAG Board & Stage 4 Acceptance", () => {
     await expect(page.getByTestId("merge-lock")).toContainText("held by T3");
 
     // Stage 4 acceptance bundle is fetched over REST and rendered with expandable log_tail.
+    // Stage 4 sign-off lives in Accept tab.
+    await page.getByTestId("stage-tab-accept").click();
     const stage4 = page.getByTestId("stage4");
     await expect(stage4).toBeVisible();
     await expect(page.getByTestId("bundle-files")).toContainText("packages/panel-web/src/App.tsx");
@@ -135,6 +139,7 @@ test.describe("Pipeline DAG Board & Stage 4 Acceptance", () => {
     const brief = briefSummary({
       brief_id: "brief-1",
       project_id: "proj-1",
+      stage: "accept",
       stage2_substate: "spec_frozen",
     });
     const signOffCard = attentionCard({
@@ -157,8 +162,10 @@ test.describe("Pipeline DAG Board & Stage 4 Acceptance", () => {
     });
 
     await page.goto("/");
-    await page.getByRole("button", { name: "Pipeline DAG" }).click();
+    await page.getByTestId("brief-tree-item-brief-1").click();
 
+    // Stage 4 sign-off lives in Accept tab.
+    await page.getByTestId("stage-tab-accept").click();
     const stage4 = page.getByTestId("stage4");
     await stage4.getByLabel("Target branch").fill("release/1.0");
     await stage4.getByRole("button", { name: "Accept & Tag" }).click();
@@ -291,6 +298,7 @@ test.describe("Agent Fleet Monitor", () => {
     const brief = briefSummary({
       brief_id: "brief-1",
       project_id: "proj-1",
+      stage: "accept",
       stage2_substate: "spec_frozen",
       requirement: requirementBrief({
         brief_id: "brief-1",
@@ -369,7 +377,8 @@ test.describe("Agent Fleet Monitor", () => {
     });
 
     await page.goto("/");
-    await page.getByRole("button", { name: "Pipeline DAG" }).click();
+    await page.getByTestId("brief-tree-item-brief-1").click();
+    await page.getByTestId("stage-tab-implement").click();
     await expect(page.getByTestId("dag-edges")).toBeVisible();
 
     // Hover T2 and verify transitive chain + SVG edge highlight.

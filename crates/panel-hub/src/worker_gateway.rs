@@ -199,6 +199,7 @@ impl WakeRegistry {
 pub struct WorkerGateway {
     db: Db,
     wakes: WakeRegistry,
+    worker_last_seen_ms: Mutex<HashMap<String, i64>>,
 }
 
 impl WorkerGateway {
@@ -207,7 +208,25 @@ impl WorkerGateway {
         Self {
             db,
             wakes: WakeRegistry::default(),
+            worker_last_seen_ms: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Record the latest poll/upload/reconcile timestamp for `worker_id`.
+    pub fn record_worker_seen(&self, worker_id: &str, seen_at_ms: i64) {
+        self.worker_last_seen_ms
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(worker_id.to_string(), seen_at_ms);
+    }
+
+    /// Return the latest recorded poll/upload/reconcile timestamp for `worker_id`, if any.
+    pub fn worker_last_seen_ms(&self, worker_id: &str) -> Option<i64> {
+        self.worker_last_seen_ms
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(worker_id)
+            .copied()
     }
 
     /// Persist `command` for `worker_id` and wake any suspended poll.
@@ -602,6 +621,12 @@ pub async fn poll_commands(
     node: WorkerNode,
     Query(query): Query<PollQuery>,
 ) -> Response {
+    let seen_at = now_ms();
+    state.gateway.record_worker_seen(&node.worker_id, seen_at);
+    state
+        .web
+        .supersede_worker_offline(&node.worker_id, seen_at)
+        .await;
     let timeout = Duration::from_secs(clamp_timeout_secs(query.timeout_s));
     match state.gateway.poll_until(&node.worker_id, timeout).await {
         Ok(Some(envelopes)) => (StatusCode::OK, Json(envelopes)).into_response(),
@@ -628,12 +653,20 @@ pub async fn submit_events(
         return worker_mismatch(&node, &envelope.worker_id)
             .expect("a mismatched envelope always yields a rejection");
     }
+    let seen_at = now_ms();
+    state.gateway.record_worker_seen(&node.worker_id, seen_at);
     match state.gateway.ingest(&batch).await {
         Ok(accepted) => {
             // The batch is durable at this point. Applying it is a *second* step that the ledger
             // makes recoverable, so a runtime error here is retried by the next replay instead of
             // being turned into a response status the Worker would answer by re-sending a batch the
             // Hub must then ignore as duplicate.
+            let seen_at = now_ms();
+            state.gateway.record_worker_seen(&node.worker_id, seen_at);
+            state
+                .web
+                .supersede_worker_offline(&node.worker_id, seen_at)
+                .await;
             apply_pending_events(&state).await;
             (StatusCode::OK, Json(accepted)).into_response()
         }
@@ -677,6 +710,12 @@ pub async fn reconcile(
     // anything still sitting in the applied-event ledger is applied *before* the directive is
     // computed, so `replayed_seq_ids` answers with what the Hub still owes rather than with what it
     // owed a moment ago.
+    let seen_at = now_ms();
+    state.gateway.record_worker_seen(&node.worker_id, seen_at);
+    state
+        .web
+        .supersede_worker_offline(&node.worker_id, seen_at)
+        .await;
     apply_pending_events(&state).await;
     match state
         .gateway
@@ -959,8 +998,11 @@ mod tests {
                         cwd: None,
                         session_id: "sess-agent".to_string(),
                         managed: true,
+                        agent_kind: None,
                         state: AgentRunState::Running,
                         active_tool: Some("edit".to_string()),
+                        tool_started_at_ms: None,
+                        session_label: None,
                         reported_at_ms: 1_732_000_000_000 + *seq_id as i64,
                     }),
                 })

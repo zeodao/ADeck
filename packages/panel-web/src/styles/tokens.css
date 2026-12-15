@@ -152,6 +152,7 @@
   --blocked: var(--status-warning);
   --blocked-bg: var(--warning-bg);
   --blocked-border: var(--warning-border);
+  --radius-xs: 6px;
   --radius-sm: 8px;
   --radius-md: 10px;
   --radius-lg: 12px;
@@ -208,6 +209,12 @@
   --color-merge: var(--status-merge);
   --color-merge-bg: var(--merge-bg);
   --color-merge-border: var(--merge-border);
+  --radius-xs: var(--radius-xs);
+  --radius-sm: var(--radius-sm);
+  --radius-md: var(--radius-md);
+  --radius-lg: var(--radius-lg);
+  --text-2xs: 0.6875rem;
+  --text-2xs--line-height: 1rem;
   --font-sans: var(--font-sans);
   --font-mono: var(--font-mono);
 }

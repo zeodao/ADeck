@@ -134,7 +134,7 @@ function renderBoard(
       () => store.getState(),
       () => store.getState(),
     );
-    return <PipelineDagBoard state={state} {...props} />;
+    return <PipelineDagBoard state={state} briefId="brief-1" {...props} />;
   }
   return render(<LiveBoard />);
 }

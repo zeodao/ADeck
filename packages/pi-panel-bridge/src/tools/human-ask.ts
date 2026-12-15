@@ -13,6 +13,7 @@
 // * a `422` is the Worker refusing the ask itself (no options, a recommendation outside the offered
 //   options, a sanitizer leak). Same in-turn repair contract as the Stage 2 submissions.
 
+import { randomUUID } from "node:crypto";
 import { type Static, Type } from "typebox";
 
 import { HUMAN_ASK_TIMEOUT_MS, type IpcTransport, type ViolationEntry } from "../ipc-client.ts";
@@ -48,9 +49,17 @@ export interface HumanAskDetails {
 /** What the ask tool needs. */
 export interface HumanAskOptions {
   readonly client: IpcTransport;
-  /** `PANEL_SESSION_ID`; the ask is addressed back to this session. */
+  /** `PANEL_SESSION_ID` or unmanaged session id; the ask is addressed back to this session. */
   readonly sessionId: string;
   readonly ticketId?: string;
+  /** Runtime of the asking unmanaged session (`"pi"`). */
+  readonly agentKind?: "pi" | "opencode" | "antigravity";
+  /** Working directory of the asking unmanaged session. */
+  readonly cwd?: string;
+  /** Human-readable session label. */
+  readonly sessionLabel?: string;
+  /** When true, generates an idempotent `client_ask_id` and retries on transient transport drop. */
+  readonly unmanagedReconnect?: boolean;
   /** Called while the ask waits, so an unmanaged probe can report `awaiting_human`. */
   readonly onAwaitingHuman?: () => void;
   /** Called once the Worker answers, so the probe can report the session is running again. */
@@ -109,19 +118,34 @@ export function createHumanAskTool(
       }
 
       options.onAwaitingHuman?.();
-      const outcome = await options.client.post(
+      const clientAskId = options.unmanagedReconnect ? `ask-${randomUUID()}` : undefined;
+      const payload = {
+        session_id: options.sessionId,
+        ...(clientAskId === undefined ? {} : { client_ask_id: clientAskId }),
+        ...(options.agentKind === undefined ? {} : { agent_kind: options.agentKind }),
+        ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
+        ...(options.sessionLabel === undefined ? {} : { session_label: options.sessionLabel }),
+        ticket_id: options.ticketId ?? null,
+        question: params.question,
+        options: params.options,
+        recommended_option: params.recommended_option,
+        context: params.context,
+      };
+      let outcome = await options.client.post(
         HUMAN_ASK_ENDPOINT,
         "human_ask",
-        {
-          session_id: options.sessionId,
-          ticket_id: options.ticketId ?? null,
-          question: params.question,
-          options: params.options,
-          recommended_option: params.recommended_option,
-          context: params.context,
-        },
+        payload,
         { timeoutMs: options.timeoutMs ?? HUMAN_ASK_TIMEOUT_MS },
       );
+      if (outcome.kind === "transport_error" && clientAskId !== undefined) {
+        await new Promise((resolve) => setTimeout(resolve, 1_000));
+        outcome = await options.client.post(
+          HUMAN_ASK_ENDPOINT,
+          "human_ask",
+          payload,
+          { timeoutMs: options.timeoutMs ?? HUMAN_ASK_TIMEOUT_MS },
+        );
+      }
       options.onAnswered?.();
 
       switch (outcome.kind) {

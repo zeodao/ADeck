@@ -57,6 +57,8 @@ import type {
   ResolveCardRequest,
   ResolveReply,
   RevokedWorkerToken,
+  RoundListResponse,
+  RoundResponse,
   SessionActionReply,
   SessionListResponse,
   SessionResponse,
@@ -315,6 +317,22 @@ export class PanelClient {
     return this.request<BriefDetailResponse>(
       "GET",
       `/api/v1/briefs/${encodeURIComponent(briefId)}`,
+    );
+  }
+
+  /** `GET /api/v1/briefs/{brief_id}/rounds`: all Stage 2 proposal rounds in ascending order. */
+  listRounds(briefId: string): Promise<RoundListResponse> {
+    return this.request<RoundListResponse>(
+      "GET",
+      `/api/v1/briefs/${encodeURIComponent(briefId)}/rounds`,
+    );
+  }
+
+  /** `GET /api/v1/briefs/{brief_id}/rounds/{round}`: one historical or active Stage 2 round. */
+  getRound(briefId: string, round: number): Promise<RoundResponse> {
+    return this.request<RoundResponse>(
+      "GET",
+      `/api/v1/briefs/${encodeURIComponent(briefId)}/rounds/${encodeURIComponent(String(round))}`,
     );
   }
 

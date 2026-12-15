@@ -14,6 +14,38 @@ use serde::{Deserialize, Serialize};
 /// The schema version every Stage 2 wire artifact must carry.
 pub const STAGE2_SCHEMA_VERSION: &str = "stage2.v2";
 
+/// Display name of the per-Worker `AnonymousProject` container (`ADR-0018`).
+pub const ANONYMOUS_PROJECT_NAME: &str = "Anonymous Project";
+
+/// Deterministic `project_id` for a Worker's `AnonymousProject` (`anon:<worker_id>`).
+pub fn anonymous_project_id(worker_id: &str) -> String {
+    format!("anon:{worker_id}")
+}
+
+/// Supported coding-agent runtimes for `UnmanagedAgentSession` bridges (`ADR-0018`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentRuntimeKind {
+    /// `pi` coding agent runtime.
+    Pi,
+    /// OpenCode coding agent runtime.
+    #[serde(rename = "opencode")]
+    OpenCode,
+    /// Antigravity (`agy`) coding agent runtime.
+    Antigravity,
+}
+
+impl AgentRuntimeKind {
+    /// Wire representation matching serde (`"pi"`, `"opencode"`, `"antigravity"`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            AgentRuntimeKind::Pi => "pi",
+            AgentRuntimeKind::OpenCode => "opencode",
+            AgentRuntimeKind::Antigravity => "antigravity",
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Stage 1 (`Discuss`)
 // ---------------------------------------------------------------------------
@@ -664,6 +696,18 @@ pub enum AttentionKind {
     Stage4SignOff,
     /// Recover from a degraded external `solution-mcp`.
     DegradedRecovery,
+    /// An unmanaged agent asked a blocking structured question (`ask_human_decision`).
+    UnmanagedHumanQuestion,
+    /// An unmanaged agent emitted a non-blocking notification (`notify_human`).
+    UnmanagedNotification,
+    /// An unmanaged agent finished a long turn and entered interactive `Idle`.
+    UnmanagedInteractiveIdle,
+    /// An unmanaged agent has a single tool running past `long_tool_threshold_secs`.
+    UnmanagedLongTool,
+    /// An unmanaged agent process vanished without graceful shutdown.
+    UnmanagedUnexpectedStop,
+    /// A `panel-worker` with live sessions stopped polling `panel-hub`.
+    WorkerOffline,
 }
 
 /// The urgency tier of an [`AttentionCard`].
@@ -770,12 +814,25 @@ pub struct AttentionCard {
     pub card_id: String,
     /// Owning project identifier.
     pub project_id: String,
-    /// The requirement this card belongs to.
-    pub brief_id: String,
+    /// The requirement this card belongs to (`None` for brief-less unmanaged cards).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brief_id: Option<String>,
     /// The Stage 2 round this card belongs to, when stage-scoped.
     pub proposal_round: Option<u32>,
     /// The Stage 3 ticket this card belongs to, when ticket-scoped.
     pub ticket_id: Option<String>,
+    /// Unmanaged (or session-scoped) session identifier when no `RequirementBrief` owns this card.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    /// Runtime of the originating unmanaged session (`pi`, `opencode`, `antigravity`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_kind: Option<AgentRuntimeKind>,
+    /// Sanitized working directory (`<REPO_ROOT>/...`, `<HOME>/...`, or `<EXTERNAL>/...`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_cwd: Option<String>,
+    /// Sanitized human-readable session label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_label: Option<String>,
     /// The waiting agent ask this card answers, when an agent is blocked on it.
     ///
     /// `None` for a card no session is waiting on (a Stage 2 gate, a Stage 4 sign-off), and for
@@ -1031,9 +1088,13 @@ mod tests {
             answer_to: None,
             tier2_approval: None,
             project_id: "project-7".to_string(),
-            brief_id: "brief-42".to_string(),
+            brief_id: Some("brief-42".to_string()),
             proposal_round: Some(2),
             ticket_id: None,
+            session_id: None,
+            agent_kind: None,
+            session_cwd: None,
+            session_label: None,
             kind: AttentionKind::Stage2SpecGate,
             tier: AttentionTier::TierOne,
             status: AttentionStatus::Open,

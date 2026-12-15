@@ -8,21 +8,7 @@
  * - Degrades gracefully in `jsdom` where `HTMLDialogElement.prototype.showModal` is unimplemented.
  */
 import { Command } from "cmdk";
-import {
-  Activity,
-  FileCode2,
-  FolderGit2,
-  GitBranch,
-  Inbox,
-  KeyRound,
-  Languages,
-  Monitor,
-  Moon,
-  PanelLeft,
-  Plus,
-  Search,
-  Sun,
-} from "lucide-react";
+import { Activity, FolderGit2, Inbox, KeyRound, Languages, Monitor, Moon, PanelLeft, Plus, Search, Sun, FileCode2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import type { ReactElement } from "react";
 import { useTranslation } from "react-i18next";
@@ -39,17 +25,17 @@ export interface CommandPaletteProps {
   projects: readonly ProjectResponse[];
   onSelectProject: (projectId: string) => void;
   briefs: readonly BriefSummary[];
-  onSelectBrief: (briefId: string) => void;
+  onSelectBrief: (brief: BriefSummary) => void;
   hasActiveProject: boolean;
   onNewBrief: () => void;
   onToggleSidebar: () => void;
 }
 
 const ITEM_CLASS =
-  "flex items-center gap-2.5 rounded-[8px] px-3 py-2 text-sm text-ink-secondary cursor-pointer select-none aria-selected:bg-accent-soft aria-selected:text-ink data-[selected=true]:bg-accent-soft data-[selected=true]:text-ink";
+  "flex items-center gap-2.5 rounded-sm px-3 py-2 text-sm text-ink-secondary cursor-pointer select-none aria-selected:bg-accent-soft aria-selected:text-ink data-[selected=true]:bg-accent-soft data-[selected=true]:text-ink";
 
 const GROUP_HEADING_CLASS =
-  "[&_[cmdk-group-heading]]:px-2 [&_[cmdk-group-heading]]:py-1.5 [&_[cmdk-group-heading]]:text-[11px] [&_[cmdk-group-heading]]:font-semibold [&_[cmdk-group-heading]]:uppercase [&_[cmdk-group-heading]]:tracking-wider [&_[cmdk-group-heading]]:text-ink-muted";
+  "[&_[cmdk-group-heading]]:px-2 [&_[cmdk-group-heading]]:py-1.5 [&_[cmdk-group-heading]]:text-2xs [&_[cmdk-group-heading]]:font-semibold [&_[cmdk-group-heading]]:uppercase [&_[cmdk-group-heading]]:tracking-wider [&_[cmdk-group-heading]]:text-ink-muted";
 
 export function CommandPalette({
   open,
@@ -162,7 +148,7 @@ export function CommandPalette({
             data-testid="command-palette-input"
             className="w-full border-none bg-transparent p-0 text-sm text-ink placeholder:text-ink-muted focus:outline-none focus-visible:outline-none focus-visible:shadow-none"
           />
-          <kbd className="rounded border border-border-subtle bg-elevated px-1.5 py-0.5 font-mono-tabular text-[10px] text-ink-muted">
+          <kbd className="rounded border border-border-subtle bg-elevated px-1.5 py-0.5 font-mono-tabular text-2xs text-ink-muted">
             ESC
           </kbd>
         </div>
@@ -180,22 +166,6 @@ export function CommandPalette({
             >
               <Inbox className="size-4 text-accent" strokeWidth={1.75} aria-hidden="true" />
               <span>{t("shell.views.inbox")}</span>
-            </Command.Item>
-            <Command.Item
-              value={`view spec studio Spec Studio ${t("shell.views.specStudio")}`}
-              onSelect={() => runAndClose(() => onSelectPane("spec-studio"))}
-              className={ITEM_CLASS}
-            >
-              <FileCode2 className="size-4 text-accent" strokeWidth={1.75} aria-hidden="true" />
-              <span>{t("shell.views.specStudio")}</span>
-            </Command.Item>
-            <Command.Item
-              value={`view pipeline dag Pipeline DAG ${t("shell.views.pipelineDag")}`}
-              onSelect={() => runAndClose(() => onSelectPane("pipeline-dag"))}
-              className={ITEM_CLASS}
-            >
-              <GitBranch className="size-4 text-accent" strokeWidth={1.75} aria-hidden="true" />
-              <span>{t("shell.views.pipelineDag")}</span>
             </Command.Item>
             <Command.Item
               value={`view fleet monitor Fleet Monitor ${t("shell.views.fleet")}`}
@@ -230,7 +200,7 @@ export function CommandPalette({
                     aria-hidden="true"
                   />
                   <span className="flex-1 truncate">{project.name}</span>
-                  <code className="font-mono-tabular text-[11px] text-ink-muted">
+                  <code className="font-mono-tabular text-2xs text-ink-muted">
                     {project.project_id}
                   </code>
                 </Command.Item>
@@ -244,7 +214,7 @@ export function CommandPalette({
                 <Command.Item
                   key={brief.brief_id}
                   value={`brief ${brief.requirement.title} ${brief.brief_id}`}
-                  onSelect={() => runAndClose(() => onSelectBrief(brief.brief_id))}
+                  onSelect={() => runAndClose(() => onSelectBrief(brief))}
                   className={ITEM_CLASS}
                 >
                   <FileCode2
@@ -253,7 +223,7 @@ export function CommandPalette({
                     aria-hidden="true"
                   />
                   <span className="flex-1 truncate">{brief.requirement.title}</span>
-                  <code className="font-mono-tabular text-[11px] text-ink-muted">
+                  <code className="font-mono-tabular text-2xs text-ink-muted">
                     {brief.brief_id}
                   </code>
                 </Command.Item>

@@ -140,7 +140,7 @@ export function DagSwimlanes({
   return (
     <div
       ref={containerRef}
-      className="relative overflow-x-auto rounded-[12px] border border-border-subtle bg-subtle/40 p-4"
+      className="relative overflow-x-auto rounded-lg border border-border-subtle bg-subtle/40 p-4"
     >
       {/* Adaptive SVG Bézier dependency-edge overlay */}
       <svg
@@ -243,7 +243,7 @@ export function DagSwimlanes({
                     data-testid={`ticket-node-${ticket.ticket_id}`}
                     data-ticket-id={ticket.ticket_id}
                     data-chain={chainRole}
-                    className={`@container rounded-[10px] border bg-panel p-3.5 shadow-[var(--shadow-card)] space-y-2.5 transition-opacity duration-150 outline-none focus-visible:ring-2 focus-visible:ring-accent ${
+                    className={`@container rounded-md border bg-panel p-3.5 shadow-[var(--shadow-card)] space-y-2.5 transition-opacity duration-150 outline-none focus-visible:ring-2 focus-visible:ring-accent ${
                       holdsMergeLock
                         ? "border-merge border-t-[3px] border-t-merge ring-1 ring-merge/40"
                         : visual.cardBorder
@@ -255,7 +255,7 @@ export function DagSwimlanes({
                       <strong className="text-sm font-semibold text-ink leading-snug">
                         {ticket.spec.title}
                       </strong>
-                      <code className="font-mono-tabular shrink-0 rounded border border-border-subtle bg-subtle px-1.5 py-0.5 text-[11px] font-semibold text-ink-secondary">
+                      <code className="font-mono-tabular shrink-0 rounded border border-border-subtle bg-subtle px-1.5 py-0.5 text-2xs font-semibold text-ink-secondary">
                         {ticket.ticket_id}
                       </code>
                     </div>
@@ -295,7 +295,7 @@ export function DagSwimlanes({
                     )}
 
                     {ticket.depends_on.length > 0 && (
-                      <p className="font-mono-tabular text-[11px] text-ink-muted m-0">
+                      <p className="font-mono-tabular text-2xs text-ink-muted m-0">
                         {t("dag.afterDepends", { deps: ticket.depends_on.join(", ") })}
                       </p>
                     )}

@@ -45,6 +45,7 @@ use std::io::Write;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -56,12 +57,13 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
 use panel_protocol::{
-    AgentHeartbeatEvent, AttentionResolution, AttentionResolutionKind, DomainDocDraft,
+    ActiveSessionReport, AttentionResolution, AttentionResolutionKind, DomainDocDraft,
     HeartbeatAcknowledged, HumanAskAnswer, HumanAskIdentity, HumanAskRequest,
     HumanDecisionRequestedEvent, IpcValidationErrorResponse, LocalIpcProtocol, LocalIpcRequest,
     LocalIpcResponse, SanitizedRepoFacts, Stage2CompareAccepted, Stage2CompareSubmitRequest,
     Stage2ExploreAccepted, Stage2ExploreSubmitRequest, Tier2Decision, Tier2GateDecision,
-    UnmanagedHeartbeatRequest, ViolationEntry, ViolationSource, WorkerEvent, WorkerEventEnvelope,
+    UnmanagedHeartbeatRequest, UnmanagedNotificationRequestedEvent, UnmanagedNotifyAccepted,
+    UnmanagedNotifyRequest, ViolationEntry, ViolationSource, WorkerEvent, WorkerEventEnvelope,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use tokio::net::TcpListener;
@@ -69,9 +71,15 @@ use tokio::sync::{broadcast, oneshot};
 
 pub use panel_protocol::IPC_TOKEN_HEADER;
 
+use crate::daemon::ProjectConfig;
 use crate::hub_link::{HubLinkError, OutboundEventSink};
 use crate::sanitizer::{Sanitizer, SanitizerError};
 use crate::spec_materializer::validate_adr_filename;
+use crate::unmanaged_supervisor::{
+    resolve_unmanaged_target, PendingUnmanagedAsk, ResolvedUnmanagedTarget,
+    UnmanagedHeartbeatUpdate, UnmanagedSessionLedger, DEFAULT_IDLE_NOTIFY_MIN_TURN_SECS,
+    DEFAULT_LONG_TOOL_THRESHOLD_SECS, EXTERNAL_PLACEHOLDER,
+};
 use crate::{now_unix_millis, panel_home_dir};
 
 /// The file name of the IPC token inside `~/.panel`.
@@ -314,6 +322,7 @@ struct DecisionInbox {
 struct DecisionPending {
     next_ask_id: u64,
     waiters: std::collections::BTreeMap<String, Waiter>,
+    client_asks: HashMap<(String, String), String>,
 }
 
 #[derive(Debug)]
@@ -332,12 +341,50 @@ impl Default for DecisionInbox {
 }
 
 impl DecisionInbox {
-    fn register(&self, session_id: &str) -> (String, oneshot::Receiver<AttentionResolution>) {
+    /// Registers a new ask or re-attaches a fresh waiter onto an existing `ask_id` when
+    /// `client_ask_id` matches an open waiter or a persisted `restored_ask_id` across restarts.
+    /// Returns `(ask_id, receiver, is_new)`.
+    fn register_or_reattach(
+        &self,
+        session_id: &str,
+        client_ask_id: Option<&str>,
+        restored_ask_id: Option<&str>,
+    ) -> (String, oneshot::Receiver<AttentionResolution>, bool) {
         let (sender, receiver) = oneshot::channel();
-        let ask_id = {
+        let (ask_id, is_new) = {
             let mut pending = self.lock();
+            if let Some(cid) = client_ask_id {
+                let key = (session_id.to_string(), cid.to_string());
+                if let Some(existing_ask_id) = pending.client_asks.get(&key).cloned() {
+                    pending.waiters.insert(
+                        existing_ask_id.clone(),
+                        Waiter {
+                            session_id: session_id.to_string(),
+                            sender,
+                        },
+                    );
+                    return (existing_ask_id, receiver, false);
+                }
+                if let Some(restored_id) = restored_ask_id {
+                    pending.client_asks.insert(key, restored_id.to_string());
+                    pending.waiters.insert(
+                        restored_id.to_string(),
+                        Waiter {
+                            session_id: session_id.to_string(),
+                            sender,
+                        },
+                    );
+                    return (restored_id.to_string(), receiver, false);
+                }
+            }
+
             pending.next_ask_id += 1;
             let ask_id = format!("ask-{:06}", pending.next_ask_id);
+            if let Some(cid) = client_ask_id {
+                pending
+                    .client_asks
+                    .insert((session_id.to_string(), cid.to_string()), ask_id.clone());
+            }
             pending.waiters.insert(
                 ask_id.clone(),
                 Waiter {
@@ -345,10 +392,12 @@ impl DecisionInbox {
                     sender,
                 },
             );
-            ask_id
+            (ask_id, true)
         };
-        let _ = self.ask_events.send(ask_id.clone());
-        (ask_id, receiver)
+        if is_new {
+            let _ = self.ask_events.send(ask_id.clone());
+        }
+        (ask_id, receiver, is_new)
     }
 
     fn resolve(
@@ -373,6 +422,9 @@ impl DecisionInbox {
                     .find(|(_, waiter)| waiter.session_id == identity.session_id)
                     .map(|(ask_id, _)| ask_id.clone()),
             };
+            if let Some(ref resolved_id) = ask_id {
+                pending.client_asks.retain(|_, v| v != resolved_id);
+            }
             ask_id.and_then(|ask_id| pending.waiters.remove(&ask_id))
         };
         match waiter {
@@ -382,7 +434,9 @@ impl DecisionInbox {
     }
 
     fn forget(&self, ask_id: &str) {
-        self.lock().waiters.remove(ask_id);
+        let mut pending = self.lock();
+        pending.waiters.remove(ask_id);
+        pending.client_asks.retain(|_, v| v != ask_id);
     }
 
     fn waiting_asks(&self) -> usize {
@@ -408,6 +462,7 @@ impl DecisionInbox {
         for ask_id in matching {
             pending.waiters.remove(&ask_id);
         }
+        pending.client_asks.retain(|(sid, _), _| sid != session_id);
         count
     }
 
@@ -525,6 +580,20 @@ pub struct LocalIpcConfig {
     /// Optional timeout for `/ipc/v1/human/ask`. `None` (default) holds the ask open indefinitely
     /// until answered or explicitly cancelled (`ADR-0017`).
     pub human_ask_timeout: Option<Duration>,
+    /// Worker identifier used to derive `anon:<worker_id>`.
+    pub worker_id: String,
+    /// Real OS `$HOME` for `<HOME>`/`<EXTERNAL>` unmanaged cwd scrubbing.
+    pub home_dir: PathBuf,
+    /// Bound projects for worktree-aware unmanaged routing.
+    pub projects: Vec<ProjectConfig>,
+    /// Optional global `worktrees_dir`.
+    pub worktrees_dir: Option<PathBuf>,
+    /// Minimum turn duration (seconds) before `Running -> Idle` emits an inbox notice.
+    pub idle_notify_min_turn_secs: u64,
+    /// Single-tool elapsed duration (seconds) before emitting `UnmanagedLongToolDetected`.
+    pub long_tool_threshold_secs: u64,
+    /// Optional durable ledger path (`~/.panel/unmanaged-sessions.json`).
+    pub unmanaged_ledger_path: Option<PathBuf>,
 }
 
 impl LocalIpcConfig {
@@ -535,17 +604,31 @@ impl LocalIpcConfig {
         home_dir: impl Into<PathBuf>,
     ) -> Self {
         let token_path = token_path.into();
+        let home_dir = home_dir.into();
         // `ipc.addr` sits beside `ipc.token`, so an unmanaged `pi` finds both from `~/.panel`.
         let addr_path = token_path
             .parent()
             .map(|parent| parent.join(IPC_ADDR_FILE))
             .unwrap_or_else(|| PathBuf::from(IPC_ADDR_FILE));
+        let unmanaged_ledger_path = token_path
+            .parent()
+            .map(|parent| parent.join("unmanaged-sessions.json"));
         Self {
             bind_addr: SocketAddr::from((LOOPBACK_ADDR, 0)),
             token_path,
             addr_path,
-            sanitizer: Sanitizer::new(crate::sanitizer::SanitizerConfig::new(repo_root, home_dir)),
+            sanitizer: Sanitizer::new(crate::sanitizer::SanitizerConfig::new(
+                repo_root,
+                home_dir.clone(),
+            )),
             human_ask_timeout: None,
+            worker_id: "worker-local".to_string(),
+            home_dir,
+            projects: Vec::new(),
+            worktrees_dir: None,
+            idle_notify_min_turn_secs: DEFAULT_IDLE_NOTIFY_MIN_TURN_SECS,
+            long_tool_threshold_secs: DEFAULT_LONG_TOOL_THRESHOLD_SECS,
+            unmanaged_ledger_path,
         }
     }
 
@@ -597,6 +680,28 @@ impl LocalIpcConfig {
         self.addr_path = addr_path.into();
         self
     }
+
+    /// Configures unmanaged session routing, thresholds, and durable ledger path.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_unmanaged_supervision(
+        mut self,
+        worker_id: impl Into<String>,
+        home_dir: impl Into<PathBuf>,
+        projects: Vec<ProjectConfig>,
+        worktrees_dir: Option<PathBuf>,
+        idle_notify_min_turn_secs: u64,
+        long_tool_threshold_secs: u64,
+        unmanaged_ledger_path: Option<PathBuf>,
+    ) -> Self {
+        self.worker_id = worker_id.into();
+        self.home_dir = home_dir.into();
+        self.projects = projects;
+        self.worktrees_dir = worktrees_dir;
+        self.idle_notify_min_turn_secs = idle_notify_min_turn_secs;
+        self.long_tool_threshold_secs = long_tool_threshold_secs;
+        self.unmanaged_ledger_path = unmanaged_ledger_path;
+        self
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -615,6 +720,14 @@ struct IpcState {
     session_briefs: Arc<Mutex<HashMap<String, String>>>,
     session_sanitizers: Arc<Mutex<HashMap<String, Sanitizer>>>,
     human_ask_timeout: Option<Duration>,
+    worker_id: String,
+    home_dir: PathBuf,
+    projects: Arc<Mutex<Vec<ProjectConfig>>>,
+    worktrees_dir: Option<PathBuf>,
+    idle_notify_min_turn_secs: u64,
+    long_tool_threshold_secs: u64,
+    unmanaged_ledger: Arc<Mutex<UnmanagedSessionLedger>>,
+    next_notification_id: Arc<AtomicU64>,
 }
 
 impl IpcState {
@@ -625,6 +738,28 @@ impl IpcState {
             .get(session_id)
             .cloned()
             .unwrap_or_else(|| self.sanitizer.clone())
+    }
+
+    fn is_managed_session(&self, session_id: &str) -> bool {
+        self.session_briefs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains_key(session_id)
+    }
+
+    fn resolve_unmanaged(&self, cwd: Option<&str>) -> ResolvedUnmanagedTarget {
+        let projects = self
+            .projects
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        resolve_unmanaged_target(
+            cwd,
+            &projects,
+            &self.worker_id,
+            &self.home_dir,
+            self.worktrees_dir.as_deref(),
+        )
     }
 }
 
@@ -638,6 +773,8 @@ pub struct RunningLocalIpc {
     heartbeats: Arc<Mutex<HeartbeatLedger>>,
     session_briefs: Arc<Mutex<HashMap<String, String>>>,
     session_sanitizers: Arc<Mutex<HashMap<String, Sanitizer>>>,
+    unmanaged_ledger: Arc<Mutex<UnmanagedSessionLedger>>,
+    long_tool_threshold_secs: u64,
     accepted: broadcast::Sender<AcceptedStage2Artifact>,
     shutdown: Option<oneshot::Sender<()>>,
     join: tokio::task::JoinHandle<()>,
@@ -746,6 +883,37 @@ impl RunningLocalIpc {
         self.decisions.waiting_asks()
     }
 
+    /// Probes OS `pid` liveness and `long_tool_threshold_secs` across active unmanaged sessions.
+    pub fn poll_unmanaged_supervision(&self) -> Vec<WorkerEvent> {
+        let supervision = {
+            let mut ledger = self
+                .unmanaged_ledger
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            ledger.poll_supervision(now_unix_millis())
+        };
+        for sid in supervision.cancel_asks_for_sessions {
+            self.decisions.cancel_session_asks(&sid);
+        }
+        supervision.events
+    }
+
+    /// Snapshot of active unmanaged sessions for `ReconcileSnapshot`.
+    pub fn active_unmanaged_sessions(&self) -> Vec<ActiveSessionReport> {
+        self.unmanaged_ledger
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .active_session_reports()
+    }
+
+    /// Snoozes an active unmanaged long-tool reminder by another `long_tool_threshold_secs`.
+    pub fn snooze_unmanaged_long_tool(&self, session_id: &str) -> bool {
+        self.unmanaged_ledger
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .snooze_long_tool(session_id, now_unix_millis(), self.long_tool_threshold_secs)
+    }
+
     /// How many unmanaged sessions the heartbeat ledger currently tracks.
     ///
     /// The ledger is bounded by [`MAX_TRACKED_HEARTBEAT_SESSIONS`]; this accessor is how the
@@ -820,6 +988,9 @@ impl LocalIpcServer {
         let heartbeats = Arc::new(Mutex::new(HeartbeatLedger::default()));
         let session_briefs = Arc::new(Mutex::new(HashMap::new()));
         let session_sanitizers = Arc::new(Mutex::new(HashMap::new()));
+        let unmanaged_ledger = Arc::new(Mutex::new(UnmanagedSessionLedger::load(
+            config.unmanaged_ledger_path.clone(),
+        )));
         let state = IpcState {
             token: Arc::new(token.clone()),
             sanitizer: config.sanitizer,
@@ -830,6 +1001,14 @@ impl LocalIpcServer {
             session_briefs: Arc::clone(&session_briefs),
             session_sanitizers: Arc::clone(&session_sanitizers),
             human_ask_timeout: config.human_ask_timeout,
+            worker_id: config.worker_id,
+            home_dir: config.home_dir,
+            projects: Arc::new(Mutex::new(config.projects)),
+            worktrees_dir: config.worktrees_dir,
+            idle_notify_min_turn_secs: config.idle_notify_min_turn_secs,
+            long_tool_threshold_secs: config.long_tool_threshold_secs,
+            unmanaged_ledger: Arc::clone(&unmanaged_ledger),
+            next_notification_id: Arc::new(AtomicU64::new(0)),
         };
 
         let router = ipc_router(state);
@@ -851,6 +1030,8 @@ impl LocalIpcServer {
             heartbeats,
             session_briefs,
             session_sanitizers,
+            unmanaged_ledger,
+            long_tool_threshold_secs: config.long_tool_threshold_secs,
             accepted: accepted_tx,
             shutdown: Some(shutdown_tx),
             join,
@@ -972,6 +1153,7 @@ async fn handle_ipc(
         }
         LocalIpcRequest::HumanAsk(request) => handle_human_ask(state, request).await,
         LocalIpcRequest::UnmanagedHeartbeat(request) => handle_heartbeat(state, request).await,
+        LocalIpcRequest::UnmanagedNotify(request) => handle_unmanaged_notify(state, request).await,
     }
 }
 
@@ -1539,36 +1721,106 @@ async fn handle_human_ask(state: IpcState, request: HumanAskRequest) -> Response
         ));
     }
 
-    let sanitizer = state.sanitizer_for_session(&request.session_id);
+    let is_managed = state.is_managed_session(&request.session_id);
+    let (sanitizer, resolved_project_id, resolved_cwd) = if is_managed {
+        (state.sanitizer_for_session(&request.session_id), None, None)
+    } else {
+        let existing_rec = state
+            .unmanaged_ledger
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&request.session_id)
+            .cloned();
+        let target = state.resolve_unmanaged(request.cwd.as_deref());
+        let project_id = if request.cwd.is_some() {
+            target.project_id
+        } else {
+            existing_rec
+                .as_ref()
+                .map(|r| r.project_id.clone())
+                .unwrap_or(target.project_id)
+        };
+        let session_cwd = target
+            .session_cwd
+            .or_else(|| existing_rec.as_ref().and_then(|r| r.session_cwd.clone()));
+        (target.sanitizer, Some(project_id), session_cwd)
+    };
     let mut scrubbed = request.clone();
     violations.extend(scrub_artifact(&sanitizer, "", &mut scrubbed));
     if !violations.is_empty() {
         return validation_response(Some(request.session_id), violations);
     }
 
-    let (ask_id, receiver) = state.decisions.register(&scrubbed.session_id);
+    let restored_ask_id = if !is_managed {
+        scrubbed.client_ask_id.as_deref().and_then(|cid| {
+            state
+                .unmanaged_ledger
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(&scrubbed.session_id)
+                .and_then(|rec| rec.pending_ask.as_ref())
+                .filter(|ask| ask.client_ask_id.as_deref() == Some(cid))
+                .map(|ask| ask.ask_id.clone())
+        })
+    } else {
+        None
+    };
+
+    let (ask_id, receiver, is_new_ask) = state.decisions.register_or_reattach(
+        &scrubbed.session_id,
+        scrubbed.client_ask_id.as_deref(),
+        restored_ask_id.as_deref(),
+    );
     let brief_id = state
         .session_briefs
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .get(&scrubbed.session_id)
         .cloned();
-    let event = WorkerEvent::HumanDecisionRequested(HumanDecisionRequestedEvent {
-        brief_id,
-        session_id: scrubbed.session_id.clone(),
-        ask_id: ask_id.clone(),
-        ticket_id: scrubbed
-            .ticket_id
-            .clone()
-            .unwrap_or_else(|| UNBOUND_TICKET.to_string()),
-        question: scrubbed.question.clone(),
-        options: scrubbed.options.clone(),
-        recommended_option: scrubbed.recommended_option.clone(),
-        context: scrubbed.context.clone(),
-    });
-    if let Err(response) = enqueue_sanitized(&state, event) {
-        state.decisions.forget(&ask_id);
-        return *response;
+    if is_new_ask {
+        let session_cwd = resolved_cwd.or_else(|| forwarded_cwd(scrubbed.cwd.as_deref()));
+        let event = WorkerEvent::HumanDecisionRequested(HumanDecisionRequestedEvent {
+            project_id: resolved_project_id.clone(),
+            brief_id,
+            session_id: scrubbed.session_id.clone(),
+            ask_id: ask_id.clone(),
+            ticket_id: scrubbed
+                .ticket_id
+                .clone()
+                .unwrap_or_else(|| UNBOUND_TICKET.to_string()),
+            agent_kind: scrubbed.agent_kind,
+            session_cwd: session_cwd.clone(),
+            session_label: scrubbed.session_label.clone(),
+            question: scrubbed.question.clone(),
+            options: scrubbed.options.clone(),
+            recommended_option: scrubbed.recommended_option.clone(),
+            context: scrubbed.context.clone(),
+        });
+        if let Err(response) = enqueue_sanitized(&state, event) {
+            state.decisions.forget(&ask_id);
+            return *response;
+        }
+        if !is_managed {
+            state
+                .unmanaged_ledger
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .set_pending_ask(
+                    &scrubbed.session_id,
+                    resolved_project_id
+                        .as_deref()
+                        .unwrap_or("anon:worker-local"),
+                    scrubbed.agent_kind,
+                    session_cwd,
+                    scrubbed.session_label.clone(),
+                    PendingUnmanagedAsk {
+                        ask_id: ask_id.clone(),
+                        client_ask_id: scrubbed.client_ask_id.clone(),
+                        question: scrubbed.question.clone(),
+                    },
+                    now_unix_millis(),
+                );
+        }
     }
 
     let resolution = match state.human_ask_timeout {
@@ -1591,6 +1843,13 @@ async fn handle_human_ask(state: IpcState, request: HumanAskRequest) -> Response
             }
         },
     };
+    if !is_managed {
+        state
+            .unmanaged_ledger
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear_pending_ask(&scrubbed.session_id, Some(&ask_id));
+    }
 
     ipc_response(LocalIpcResponse::HumanAnswered(HumanAskAnswer {
         resolution,
@@ -1610,7 +1869,8 @@ fn forwarded_cwd(cwd: Option<&str>) -> Option<String> {
     let cwd = cwd?;
     let normalized = cwd.starts_with(crate::sanitizer::REPO_ROOT_PLACEHOLDER)
         || cwd.starts_with(crate::sanitizer::WORKTREES_DIR_PLACEHOLDER)
-        || cwd.starts_with(crate::sanitizer::HOME_PLACEHOLDER);
+        || cwd.starts_with(crate::sanitizer::HOME_PLACEHOLDER)
+        || cwd.starts_with(EXTERNAL_PLACEHOLDER);
     normalized.then(|| cwd.to_string())
 }
 
@@ -1698,9 +1958,9 @@ async fn handle_heartbeat(state: IpcState, request: UnmanagedHeartbeatRequest) -
         ));
     }
 
-    let sanitizer = state.sanitizer_for_session(&request.session_id);
+    let target = state.resolve_unmanaged(request.cwd.as_deref());
     let mut scrubbed = request.clone();
-    violations.extend(scrub_artifact(&sanitizer, "", &mut scrubbed));
+    violations.extend(scrub_artifact(&target.sanitizer, "", &mut scrubbed));
     if !violations.is_empty() {
         return validation_response(Some(request.session_id), violations);
     }
@@ -1731,18 +1991,38 @@ async fn handle_heartbeat(state: IpcState, request: UnmanagedHeartbeatRequest) -
         );
     }
 
-    let event = WorkerEvent::AgentHeartbeat(AgentHeartbeatEvent {
-        // `AgentHeartbeatEvent.cwd` is what the Fleet Monitor shows (`docs/adr/0008` §5), so it is
-        // forwarded — but only once the sanitizer has actually rewritten it. See `forwarded_cwd`.
-        cwd: forwarded_cwd(scrubbed.cwd.as_deref()),
-        session_id: scrubbed.session_id.clone(),
-        managed: false,
-        state: scrubbed.state,
-        active_tool: scrubbed.active_tool.clone(),
-        reported_at_ms: scrubbed.reported_at_ms,
-    });
-    if let Err(response) = enqueue_sanitized(&state, event) {
-        return *response;
+    let session_cwd = target
+        .session_cwd
+        .or_else(|| forwarded_cwd(scrubbed.cwd.as_deref()));
+    let events = {
+        let mut ledger = state
+            .unmanaged_ledger
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        ledger.record_heartbeat(
+            UnmanagedHeartbeatUpdate {
+                session_id: scrubbed.session_id.clone(),
+                project_id: target.project_id,
+                agent_kind: scrubbed.agent_kind,
+                pid: scrubbed.pid,
+                session_cwd,
+                session_label: scrubbed.session_label.clone(),
+                state: scrubbed.state,
+                active_tool: scrubbed.active_tool.clone(),
+                tool_call_id: scrubbed.tool_call_id.clone(),
+                tool_started_at_ms: scrubbed.tool_started_at_ms,
+                last_turn_duration_ms: scrubbed.last_turn_duration_ms,
+                turn_summary: scrubbed.turn_summary.clone(),
+                reported_at_ms: scrubbed.reported_at_ms,
+            },
+            state.idle_notify_min_turn_secs,
+            state.long_tool_threshold_secs,
+        )
+    };
+    for event in events {
+        if let Err(response) = enqueue_sanitized(&state, event) {
+            return *response;
+        }
     }
 
     ipc_response(LocalIpcResponse::HeartbeatAcknowledged(
@@ -1751,6 +2031,88 @@ async fn handle_heartbeat(state: IpcState, request: UnmanagedHeartbeatRequest) -
             acknowledged_seq_id: scrubbed.seq_id,
         },
     ))
+}
+
+// ---------------------------------------------------------------------------
+// Unmanaged non-blocking notify
+// ---------------------------------------------------------------------------
+
+async fn handle_unmanaged_notify(state: IpcState, request: UnmanagedNotifyRequest) -> Response {
+    let mut violations = require_text(&[
+        RequiredText::new(
+            "session_id",
+            &request.session_id,
+            "notify.empty_session_id",
+            "the notification carries no session id",
+            "include the session id for the unmanaged session",
+        ),
+        RequiredText::new(
+            "title",
+            &request.title,
+            "notify.empty_title",
+            "the notification carries no title",
+            "provide a short title for the Attention Inbox card",
+        ),
+        RequiredText::new(
+            "message",
+            &request.message,
+            "notify.empty_message",
+            "the notification carries no message",
+            "provide a concise notification message",
+        ),
+    ]);
+
+    let existing_rec = state
+        .unmanaged_ledger
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&request.session_id)
+        .cloned();
+    let target = state.resolve_unmanaged(request.cwd.as_deref());
+    let project_id = if request.cwd.is_some() {
+        target.project_id
+    } else {
+        existing_rec
+            .as_ref()
+            .map(|r| r.project_id.clone())
+            .unwrap_or(target.project_id)
+    };
+    let session_cwd = target
+        .session_cwd
+        .or_else(|| existing_rec.as_ref().and_then(|r| r.session_cwd.clone()));
+
+    let mut scrubbed = request.clone();
+    violations.extend(scrub_artifact(&target.sanitizer, "", &mut scrubbed));
+    if !violations.is_empty() {
+        return validation_response(Some(request.session_id), violations);
+    }
+
+    let seq = state.next_notification_id.fetch_add(1, Ordering::Relaxed) + 1;
+    let notification_id = format!("notif-{}-{seq:06}", scrubbed.session_id);
+    let reported_at_ms = scrubbed.reported_at_ms.unwrap_or_else(now_unix_millis);
+    let event = WorkerEvent::UnmanagedNotificationRequested(UnmanagedNotificationRequestedEvent {
+        notification_id: notification_id.clone(),
+        session_id: scrubbed.session_id.clone(),
+        project_id: Some(project_id),
+        agent_kind: scrubbed
+            .agent_kind
+            .or_else(|| existing_rec.as_ref().and_then(|r| r.agent_kind)),
+        session_cwd,
+        session_label: scrubbed
+            .session_label
+            .or_else(|| existing_rec.as_ref().and_then(|r| r.session_label.clone())),
+        title: scrubbed.title,
+        message: scrubbed.message,
+        reported_at_ms,
+    });
+    if let Err(response) = enqueue_sanitized(&state, event) {
+        return *response;
+    }
+
+    ipc_response(LocalIpcResponse::NotifyAccepted(UnmanagedNotifyAccepted {
+        session_id: scrubbed.session_id,
+        notification_id,
+    }))
 }
 
 #[cfg(test)]
@@ -1879,6 +2241,10 @@ mod tests {
     fn human_ask(question: &str, context: &str) -> LocalIpcRequest {
         LocalIpcRequest::HumanAsk(HumanAskRequest {
             session_id: SESSION_ID.to_string(),
+            client_ask_id: None,
+            agent_kind: None,
+            cwd: None,
+            session_label: None,
             ticket_id: Some("T1".to_string()),
             question: question.to_string(),
             options: vec!["reuse".to_string(), "extract".to_string()],
@@ -1894,9 +2260,16 @@ mod tests {
     fn heartbeat_with_cwd(seq_id: u64, cwd: Option<&str>) -> LocalIpcRequest {
         LocalIpcRequest::UnmanagedHeartbeat(UnmanagedHeartbeatRequest {
             session_id: "sess-terminal".to_string(),
+            agent_kind: None,
+            pid: None,
             cwd: cwd.map(ToString::to_string),
+            session_label: None,
             state: AgentRunState::Running,
             active_tool: Some("edit".to_string()),
+            tool_call_id: None,
+            tool_started_at_ms: None,
+            last_turn_duration_ms: None,
+            turn_summary: None,
             seq_id,
             reported_at_ms: 1_732_000_000_000,
         })
@@ -1963,11 +2336,17 @@ mod tests {
             std::fs::create_dir_all(&home_dir).expect("home dir");
 
             let token_path = dir.path().join("panel").join(IPC_TOKEN_FILE);
-            let config = tune(LocalIpcConfig::new(
-                token_path,
-                repo_root.clone(),
-                home_dir.clone(),
-            ));
+            let config = tune(
+                LocalIpcConfig::new(token_path, &repo_root, &home_dir).with_unmanaged_supervision(
+                    "worker-7",
+                    &home_dir,
+                    vec![ProjectConfig::new("proj-test", "Test", &repo_root)],
+                    None,
+                    DEFAULT_IDLE_NOTIFY_MIN_TURN_SECS,
+                    DEFAULT_LONG_TOOL_THRESHOLD_SECS,
+                    Some(dir.path().join("panel").join("unmanaged-sessions.json")),
+                ),
+            );
             let sink = Arc::new(RecordingSink::default());
             let server = LocalIpcServer::start(config, sink.clone())
                 .await
@@ -2711,6 +3090,10 @@ mod tests {
         let ipc = TestIpc::start().await;
         let request = LocalIpcRequest::HumanAsk(HumanAskRequest {
             session_id: SESSION_ID.to_string(),
+            client_ask_id: None,
+            agent_kind: None,
+            cwd: None,
+            session_label: None,
             ticket_id: None,
             question: "Which way?".to_string(),
             options: vec!["reuse".to_string()],
@@ -2913,9 +3296,9 @@ mod tests {
             vec![
                 Some("<REPO_ROOT>/services/api".to_string()),
                 Some("<HOME>/notes".to_string()),
-                None,
+                Some("<EXTERNAL>/proj".to_string()),
             ],
-            "only a normalized directory reaches the Hub"
+            "bound repo -> <REPO_ROOT>, home -> <HOME>, external -> <EXTERNAL>"
         );
     }
 
@@ -3237,6 +3620,10 @@ mod tests {
         let token = ipc.server.token().to_string();
         let req = LocalIpcRequest::HumanAsk(HumanAskRequest {
             session_id: "sess-unbounded".to_string(),
+            client_ask_id: None,
+            agent_kind: None,
+            cwd: None,
+            session_label: None,
             ticket_id: None,
             question: "Proceed?".to_string(),
             options: vec!["yes".to_string(), "no".to_string()],

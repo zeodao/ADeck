@@ -32,10 +32,11 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, S
 use sqlx::{Row, SqlitePool};
 
 use panel_protocol::domain::{
-    AcceptanceBundle, AttentionCard, AttentionResolution, AttentionStatus, ComparisonReport,
-    DomainDocDraft, ImplementFlowLedgerSnapshot, OpenQuestion, ProposalBody, RepoBaselineFacts,
-    RequirementBrief, SanitizedRepoFacts, SpecQueryResult, Stage2GrillLedger, TicketDAGDraft,
-    TicketSpec, VerifyReport,
+    anonymous_project_id, AcceptanceBundle, AgentRuntimeKind, AttentionCard, AttentionKind,
+    AttentionResolution, AttentionStatus, ComparisonReport, DomainDocDraft,
+    ImplementFlowLedgerSnapshot, OpenQuestion, ProposalBody, RepoBaselineFacts, RequirementBrief,
+    SanitizedRepoFacts, SpecQueryResult, Stage2GrillLedger, TicketDAGDraft, TicketSpec,
+    VerifyReport, ANONYMOUS_PROJECT_NAME,
 };
 use panel_protocol::state::{AgentRunState, Stage2SubState, TicketStatus, WorkflowStage};
 use panel_protocol::wire::{WorkerEvent, WorkerEventEnvelope};
@@ -127,7 +128,7 @@ pub const CORE_TABLES: [&str; 11] = [
 /// additive schema change is listed here as `(table, column, ddl)` and [`Db::init`] applies the ones
 /// the file is still missing. A fresh file already has the column from [`SCHEMA_SQL`] and the entry
 /// becomes a no-op, which is what makes the migration idempotent.
-const MIGRATIONS: [(&str, &str, &str); 11] = [
+const MIGRATIONS: [(&str, &str, &str); 16] = [
     (
         "projects",
         "default_target_branch",
@@ -184,6 +185,31 @@ const MIGRATIONS: [(&str, &str, &str); 11] = [
         "spec_queries",
         "error",
         "ALTER TABLE spec_queries ADD COLUMN error TEXT",
+    ),
+    (
+        "projects",
+        "is_anonymous",
+        "ALTER TABLE projects ADD COLUMN is_anonymous INTEGER NOT NULL DEFAULT 0",
+    ),
+    (
+        "agent_sessions",
+        "agent_kind",
+        "ALTER TABLE agent_sessions ADD COLUMN agent_kind TEXT",
+    ),
+    (
+        "agent_sessions",
+        "session_label",
+        "ALTER TABLE agent_sessions ADD COLUMN session_label TEXT",
+    ),
+    (
+        "agent_sessions",
+        "tool_started_at_ms",
+        "ALTER TABLE agent_sessions ADD COLUMN tool_started_at_ms INTEGER",
+    ),
+    (
+        "attention_cards",
+        "session_id",
+        "ALTER TABLE attention_cards ADD COLUMN session_id TEXT",
     ),
 ];
 
@@ -266,7 +292,8 @@ CREATE TABLE IF NOT EXISTS projects (
     current_stage         TEXT NOT NULL,
     default_target_branch TEXT NOT NULL DEFAULT 'main',
     baseline_facts_json   TEXT,
-    baseline_commit_sha   TEXT
+    baseline_commit_sha   TEXT,
+    is_anonymous          INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS briefs (
@@ -365,14 +392,17 @@ CREATE INDEX IF NOT EXISTS idx_worker_event_log_heartbeats
 -- missed the `session_ended` frame (`docs/adr/0008` §4). A row is live while `ended_at_ms` is NULL;
 -- `AgentHeartbeat` upserts it and `SessionEnded` stamps the end.
 CREATE TABLE IF NOT EXISTS agent_sessions (
-    session_id     TEXT PRIMARY KEY,
-    worker_id      TEXT NOT NULL REFERENCES workers(worker_id) ON DELETE CASCADE,
-    managed        INTEGER NOT NULL,
-    state          TEXT NOT NULL,
-    active_tool    TEXT,
-    cwd            TEXT,
-    reported_at_ms INTEGER NOT NULL,
-    ended_at_ms    INTEGER
+    session_id         TEXT PRIMARY KEY,
+    worker_id          TEXT NOT NULL REFERENCES workers(worker_id) ON DELETE CASCADE,
+    managed            INTEGER NOT NULL,
+    state              TEXT NOT NULL,
+    active_tool        TEXT,
+    cwd                TEXT,
+    reported_at_ms     INTEGER NOT NULL,
+    ended_at_ms        INTEGER,
+    agent_kind         TEXT,
+    session_label      TEXT,
+    tool_started_at_ms INTEGER
 );
 
 CREATE INDEX IF NOT EXISTS idx_agent_sessions_live
@@ -384,6 +414,7 @@ CREATE TABLE IF NOT EXISTS attention_cards (
     brief_id                 TEXT,
     round                    INTEGER,
     ticket_id                TEXT,
+    session_id               TEXT,
     kind                     TEXT NOT NULL,
     tier                     TEXT NOT NULL,
     downstream_blocked_count INTEGER NOT NULL,
@@ -518,6 +549,8 @@ pub struct ProjectRow {
     pub baseline_facts: Option<RepoBaselineFacts>,
     /// The commit those facts were scanned at.
     pub baseline_commit_sha: Option<String>,
+    /// True when this is a per-Worker `AnonymousProject` (`anon:<worker_id>`).
+    pub is_anonymous: bool,
 }
 
 /// One live-or-ended agent session (`agent_sessions`), as the Fleet Monitor reads it.
@@ -543,6 +576,12 @@ pub struct AgentSessionRow {
     pub reported_at_ms: i64,
     /// When the session ended, in Unix milliseconds; `None` while it is live.
     pub ended_at_ms: Option<i64>,
+    /// Unmanaged runtime (`pi`, `opencode`, `antigravity`), when known.
+    pub agent_kind: Option<AgentRuntimeKind>,
+    /// Sanitized human-readable session label, when known.
+    pub session_label: Option<String>,
+    /// Active tool start timestamp in Unix milliseconds, when known.
+    pub tool_started_at_ms: Option<i64>,
 }
 
 /// One heartbeat to record; [`Db::upsert_agent_session`] takes this shape.
@@ -562,6 +601,12 @@ pub struct AgentSessionUpsert<'a> {
     pub cwd: Option<&'a str>,
     /// Observation timestamp in Unix milliseconds.
     pub reported_at_ms: i64,
+    /// Unmanaged runtime (`pi`, `opencode`, `antigravity`), when known.
+    pub agent_kind: Option<AgentRuntimeKind>,
+    /// Sanitized human-readable session label, when known.
+    pub session_label: Option<&'a str>,
+    /// Active tool start timestamp in Unix milliseconds, when known.
+    pub tool_started_at_ms: Option<i64>,
 }
 
 /// One frozen `RequirementBrief` plus where its Stage 2 round stands.
@@ -793,6 +838,8 @@ pub struct Stage2RoundAdvance<'a> {
     pub head_commit_sha: &'a str,
     /// Stage 2.1 artifacts the new round inherits, for a refinement that keeps the Worker's side.
     pub carried: Option<CarriedStage2Explore<'a>>,
+    /// Optional resolution of the gate card that triggered this round advance.
+    pub resolution: Option<&'a AttentionResolution>,
     /// Timestamp stamped on the cards the advance supersedes.
     pub resolved_at_ms: i64,
 }
@@ -1551,17 +1598,25 @@ impl Db {
     ///   re-delivered heartbeat a no-op, because a "live" row for a session that already ended is
     ///   exactly the phantom `docs/adr/0008` §4 is about.
     pub async fn upsert_agent_session(&self, session: AgentSessionUpsert<'_>) -> Result<()> {
+        let agent_kind_wire = session
+            .agent_kind
+            .map(|k| wire(&k, "agent_sessions.agent_kind"))
+            .transpose()?;
         sqlx::query(
             "INSERT INTO agent_sessions \
-             (session_id, worker_id, managed, state, active_tool, cwd, reported_at_ms, ended_at_ms) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, NULL) \
+             (session_id, worker_id, managed, state, active_tool, cwd, reported_at_ms, ended_at_ms, \
+              agent_kind, session_label, tool_started_at_ms) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?) \
              ON CONFLICT (session_id) DO UPDATE SET \
                  worker_id = excluded.worker_id, \
                  managed = excluded.managed, \
                  state = excluded.state, \
                  active_tool = excluded.active_tool, \
                  cwd = COALESCE(excluded.cwd, agent_sessions.cwd), \
-                 reported_at_ms = excluded.reported_at_ms \
+                 reported_at_ms = excluded.reported_at_ms, \
+                 agent_kind = COALESCE(excluded.agent_kind, agent_sessions.agent_kind), \
+                 session_label = COALESCE(excluded.session_label, agent_sessions.session_label), \
+                 tool_started_at_ms = excluded.tool_started_at_ms \
              WHERE agent_sessions.ended_at_ms IS NULL",
         )
         .bind(session.session_id)
@@ -1571,6 +1626,9 @@ impl Db {
         .bind(session.active_tool)
         .bind(session.cwd)
         .bind(session.reported_at_ms)
+        .bind(agent_kind_wire)
+        .bind(session.session_label)
+        .bind(session.tool_started_at_ms)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -1610,7 +1668,7 @@ impl Db {
             Some(worker_id) => {
                 sqlx::query(
                     "SELECT session_id, worker_id, managed, state, active_tool, cwd, \
-                            reported_at_ms, ended_at_ms \
+                            reported_at_ms, ended_at_ms, agent_kind, session_label, tool_started_at_ms \
                      FROM agent_sessions WHERE ended_at_ms IS NULL AND worker_id = ? \
                      ORDER BY reported_at_ms DESC, session_id ASC",
                 )
@@ -1621,7 +1679,7 @@ impl Db {
             None => {
                 sqlx::query(
                     "SELECT session_id, worker_id, managed, state, active_tool, cwd, \
-                            reported_at_ms, ended_at_ms \
+                            reported_at_ms, ended_at_ms, agent_kind, session_label, tool_started_at_ms \
                      FROM agent_sessions WHERE ended_at_ms IS NULL \
                      ORDER BY reported_at_ms DESC, session_id ASC",
                 )
@@ -1636,7 +1694,7 @@ impl Db {
     pub async fn agent_session(&self, session_id: &str) -> Result<Option<AgentSessionRow>> {
         let row = sqlx::query(
             "SELECT session_id, worker_id, managed, state, active_tool, cwd, \
-                    reported_at_ms, ended_at_ms \
+                    reported_at_ms, ended_at_ms, agent_kind, session_label, tool_started_at_ms \
              FROM agent_sessions WHERE session_id = ?",
         )
         .bind(session_id)
@@ -1766,11 +1824,48 @@ impl Db {
         Ok(project_id)
     }
 
+    /// Group live (`ended_at_ms IS NULL`) sessions by `worker_id` for Worker-offline checks.
+    pub async fn live_worker_sessions_summary(&self) -> Result<Vec<(String, usize, i64)>> {
+        let rows = sqlx::query(
+            "SELECT worker_id, COUNT(*) AS cnt, MAX(reported_at_ms) AS max_ts \
+             FROM agent_sessions WHERE ended_at_ms IS NULL GROUP BY worker_id",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                (
+                    r.get::<String, _>("worker_id"),
+                    usize::try_from(r.get::<i64, _>("cnt")).unwrap_or(0),
+                    r.get::<i64, _>("max_ts"),
+                )
+            })
+            .collect())
+    }
+
+    /// Ensure a Worker's `AnonymousProject` (`anon:<worker_id>`) exists in `projects`.
+    pub async fn ensure_anonymous_project(&self, worker_id: &str) -> Result<String> {
+        let project_id = anonymous_project_id(worker_id);
+        sqlx::query(
+            "INSERT INTO projects (project_id, name, worker_id, current_stage, default_target_branch, is_anonymous) \
+             VALUES (?, ?, ?, ?, 'main', 1) \
+             ON CONFLICT (project_id) DO UPDATE SET is_anonymous = 1",
+        )
+        .bind(&project_id)
+        .bind(ANONYMOUS_PROJECT_NAME)
+        .bind(worker_id)
+        .bind(wire(&WorkflowStage::Discuss, "projects.current_stage")?)
+        .execute(&self.pool)
+        .await?;
+        Ok(project_id)
+    }
+
     /// Load one project with its Stage 1 baseline cache.
     pub async fn project(&self, project_id: &str) -> Result<Option<ProjectRow>> {
         let row = sqlx::query(
             "SELECT project_id, name, worker_id, current_stage, default_target_branch, \
-                    baseline_facts_json, baseline_commit_sha \
+                    baseline_facts_json, baseline_commit_sha, is_anonymous \
              FROM projects WHERE project_id = ?",
         )
         .bind(project_id)
@@ -1783,7 +1878,7 @@ impl Db {
     pub async fn projects(&self) -> Result<Vec<ProjectRow>> {
         let rows = sqlx::query(
             "SELECT project_id, name, worker_id, current_stage, default_target_branch, \
-                    baseline_facts_json, baseline_commit_sha \
+                    baseline_facts_json, baseline_commit_sha, is_anonymous \
              FROM projects ORDER BY rowid ASC",
         )
         .fetch_all(&self.pool)
@@ -2451,6 +2546,18 @@ impl Db {
             None => None,
         };
 
+        let resolution_pair = advance
+            .resolution
+            .map(|resolution| {
+                serde_json::to_string(resolution)
+                    .map(|json| (&resolution.card_id, json))
+                    .map_err(|source| DbError::Json {
+                        column: "attention_cards.resolution_json",
+                        source,
+                    })
+            })
+            .transpose()?;
+
         let mut tx = self.pool.begin().await?;
         let advanced = sqlx::query(
             "UPDATE briefs SET stage2_substate = ?, active_round = ? \
@@ -2494,6 +2601,17 @@ impl Db {
             .bind(i64::from(advance.next_round))
             .execute(&mut *tx)
             .await?;
+        }
+
+        if let Some((card_id, resolution_json)) = resolution_pair {
+            // Persist the triggering gate card's resolution before superseding all open cards of
+            // `from_round`, so round history can read `chosen_option_id` while the card's
+            // status remains `Superseded`.
+            sqlx::query("UPDATE attention_cards SET resolution_json = ? WHERE card_id = ?")
+                .bind(resolution_json)
+                .bind(card_id)
+                .execute(&mut *tx)
+                .await?;
         }
 
         supersede_attention_cards_tx(
@@ -2620,6 +2738,52 @@ impl Db {
         row.as_ref().map(round_from_row).transpose()
     }
 
+    /// Load every Stage 2 round for one `brief_id`, ordered by `round` ascending.
+    pub async fn stage2_rounds_for_brief(&self, brief_id: &str) -> Result<Vec<Stage2RoundRow>> {
+        let rows = sqlx::query(
+            "SELECT brief_id, round, head_commit_sha, repo_facts_json, worker_proposal_json, \
+                    mcp_task_id, mcp_proposal_json, comparison_report_json, \
+                    grill_round, grill_questions_json, grill_ledger_json, domain_doc_draft_json \
+             FROM stage2_rounds WHERE brief_id = ? ORDER BY round ASC",
+        )
+        .bind(brief_id)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(round_from_row).collect()
+    }
+
+    /// Return `round -> chosen_option_id` for every `Stage2SpecGate` card of `brief_id` whose
+    /// resolution was persisted. Rounds with no gate card, no resolution, or a deleted card are
+    /// omitted.
+    pub async fn stage2_round_decisions(
+        &self,
+        brief_id: &str,
+    ) -> Result<std::collections::HashMap<u32, String>> {
+        let rows = sqlx::query(
+            "SELECT round, resolution_json FROM attention_cards \
+             WHERE brief_id = ? AND kind = ? AND round IS NOT NULL AND resolution_json IS NOT NULL \
+             ORDER BY created_at_ms ASC, rowid ASC",
+        )
+        .bind(brief_id)
+        .bind(wire(
+            &panel_protocol::domain::AttentionKind::Stage2SpecGate,
+            "attention_cards.kind",
+        )?)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut decisions = std::collections::HashMap::with_capacity(rows.len());
+        for row in rows {
+            let round = row.get::<i64, _>("round").max(0) as u32;
+            let raw: String = row.get("resolution_json");
+            let resolution: AttentionResolution =
+                json_column("attention_cards.resolution_json", &raw)?;
+            if let Some(option_id) = resolution.chosen_option_id {
+                decisions.insert(round, option_id);
+            }
+        }
+        Ok(decisions)
+    }
+
     /// Insert an `Open` attention card.
     ///
     /// `payload_json` carries the whole M1 [`AttentionCard`], so the Web API can render the
@@ -2695,6 +2859,88 @@ impl Db {
             supersede_attention_cards_tx(&mut tx, brief_id, round, resolved_at_ms).await?;
         tx.commit().await?;
         Ok(superseded)
+    }
+
+    /// Supersede all `Open` cards for `session_id` matching any of `kinds`, returning their `card_id`s.
+    pub async fn supersede_session_cards(
+        &self,
+        session_id: &str,
+        kinds: &[AttentionKind],
+        resolved_at_ms: i64,
+    ) -> Result<Vec<String>> {
+        if kinds.is_empty() {
+            return Ok(Vec::new());
+        }
+        let open_wire = wire(&AttentionStatus::Open, "attention_cards.status")?;
+        let superseded_wire = wire(&AttentionStatus::Superseded, "attention_cards.status")?;
+        let kind_wires: Vec<String> = kinds
+            .iter()
+            .map(|k| wire(k, "attention_cards.kind"))
+            .collect::<Result<Vec<_>>>()?;
+
+        let mut tx = self.pool.begin().await?;
+        let rows = sqlx::query(
+            "SELECT card_id, kind FROM attention_cards WHERE session_id = ? AND status = ?",
+        )
+        .bind(session_id)
+        .bind(&open_wire)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        let matching_ids: Vec<String> = rows
+            .into_iter()
+            .filter_map(|row| {
+                let kind: String = row.get("kind");
+                if kind_wires.iter().any(|k| k == &kind) {
+                    Some(row.get::<String, _>("card_id"))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        for card_id in &matching_ids {
+            sqlx::query(
+                "UPDATE attention_cards SET status = ?, resolved_at_ms = ? WHERE card_id = ? AND status = ?",
+            )
+            .bind(&superseded_wire)
+            .bind(resolved_at_ms)
+            .bind(card_id)
+            .bind(&open_wire)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(matching_ids)
+    }
+
+    /// Return `Open` cards for `session_id` matching any of `kinds`.
+    pub async fn open_cards_for_session(
+        &self,
+        session_id: &str,
+        kinds: &[AttentionKind],
+    ) -> Result<Vec<AttentionCard>> {
+        let open_wire = wire(&AttentionStatus::Open, "attention_cards.status")?;
+        let kind_wires: Vec<String> = kinds
+            .iter()
+            .map(|k| wire(k, "attention_cards.kind"))
+            .collect::<Result<Vec<_>>>()?;
+        let rows = sqlx::query(
+            "SELECT payload_json, status, resolved_at_ms, kind FROM attention_cards \
+             WHERE session_id = ? AND status = ? ORDER BY created_at_ms ASC, card_id ASC",
+        )
+        .bind(session_id)
+        .bind(&open_wire)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::new();
+        for row in rows {
+            let kind: String = row.get("kind");
+            if kind_wires.is_empty() || kind_wires.iter().any(|k| k == &kind) {
+                out.push(card_from_row(&row)?);
+            }
+        }
+        Ok(out)
     }
 
     /// Delete an attention card by `card_id`; returns whether a row was removed.
@@ -3134,16 +3380,17 @@ async fn insert_attention_card_tx(
     })?;
     sqlx::query(
         "INSERT INTO attention_cards \
-         (card_id, project_id, brief_id, round, ticket_id, kind, tier, \
+         (card_id, project_id, brief_id, round, ticket_id, session_id, kind, tier, \
           downstream_blocked_count, priority_score, batch_group_id, payload_json, \
           resolution_json, status, created_at_ms, resolved_at_ms) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, NULL)",
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, NULL)",
     )
     .bind(&card.card_id)
     .bind(&card.project_id)
     .bind(&card.brief_id)
     .bind(card.proposal_round.map(i64::from))
     .bind(&card.ticket_id)
+    .bind(&card.session_id)
     .bind(wire(&card.kind, "attention_cards.kind")?)
     .bind(wire(&card.tier, "attention_cards.tier")?)
     .bind(i64::from(card.priority.downstream_blocked_count))
@@ -3293,6 +3540,11 @@ fn optional_json_column<T: serde::de::DeserializeOwned>(
 }
 
 fn agent_session_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<AgentSessionRow> {
+    let agent_kind_raw: Option<String> = row.try_get("agent_kind").ok().flatten();
+    let agent_kind = agent_kind_raw
+        .as_deref()
+        .map(|s| from_wire("agent_sessions.agent_kind", s))
+        .transpose()?;
     Ok(AgentSessionRow {
         session_id: row.get("session_id"),
         worker_id: row.get("worker_id"),
@@ -3302,6 +3554,9 @@ fn agent_session_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<AgentSessionR
         cwd: row.get("cwd"),
         reported_at_ms: row.get("reported_at_ms"),
         ended_at_ms: row.get("ended_at_ms"),
+        agent_kind,
+        session_label: row.try_get("session_label").ok().flatten(),
+        tool_started_at_ms: row.try_get("tool_started_at_ms").ok().flatten(),
     })
 }
 
@@ -3320,6 +3575,7 @@ fn project_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<ProjectRow> {
             row.get("baseline_facts_json"),
         )?,
         baseline_commit_sha: row.get("baseline_commit_sha"),
+        is_anonymous: row.try_get::<i64, _>("is_anonymous").unwrap_or(0) != 0,
     })
 }
 
@@ -3558,9 +3814,12 @@ mod tests {
             event: WorkerEvent::AgentHeartbeat(AgentHeartbeatEvent {
                 session_id: "sess-agent".to_string(),
                 managed: true,
+                agent_kind: None,
                 state: AgentRunState::Running,
                 active_tool: Some("edit".to_string()),
+                tool_started_at_ms: None,
                 cwd: None,
+                session_label: None,
                 reported_at_ms: emitted_at_ms,
             }),
         }
@@ -3662,9 +3921,13 @@ mod tests {
             answer_to: None,
             tier2_approval: None,
             project_id: "project-1".to_string(),
-            brief_id: brief_id.to_string(),
+            brief_id: Some(brief_id.to_string()),
             proposal_round: Some(round),
             ticket_id: None,
+            session_id: None,
+            agent_kind: None,
+            session_cwd: None,
+            session_label: None,
             kind: panel_protocol::domain::AttentionKind::Stage2SpecGate,
             tier: panel_protocol::domain::AttentionTier::TierTwo,
             status: AttentionStatus::Open,
@@ -3947,6 +4210,7 @@ mod tests {
                 next_round: 2,
                 head_commit_sha: "c41031e",
                 carried: None,
+                resolution: None,
                 resolved_at_ms: 99,
             })
             .await
@@ -4088,6 +4352,9 @@ mod tests {
             active_tool: Some("edit"),
             cwd: None,
             reported_at_ms: 10,
+            agent_kind: None,
+            session_label: None,
+            tool_started_at_ms: None,
         })
         .await
         .expect("first heartbeat");
@@ -4099,6 +4366,9 @@ mod tests {
             active_tool: None,
             cwd: Some("<REPO_ROOT>/crates/panel-hub"),
             reported_at_ms: 20,
+            agent_kind: None,
+            session_label: None,
+            tool_started_at_ms: None,
         })
         .await
         .expect("second heartbeat moves the row");
@@ -4143,6 +4413,9 @@ mod tests {
             active_tool: None,
             cwd: None,
             reported_at_ms: 40,
+            agent_kind: None,
+            session_label: None,
+            tool_started_at_ms: None,
         })
         .await
         .expect("a late heartbeat is absorbed");
@@ -4169,6 +4442,9 @@ mod tests {
             active_tool: None,
             cwd: Some("<REPO_ROOT>"),
             reported_at_ms: 50,
+            agent_kind: None,
+            session_label: None,
+            tool_started_at_ms: None,
         })
         .await
         .expect("an unmanaged terminal session");

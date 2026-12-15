@@ -1,5 +1,25 @@
 {
   "$defs": {
+    "AgentRuntimeKind": {
+      "description": "Supported coding-agent runtimes for `UnmanagedAgentSession` bridges (`ADR-0018`).",
+      "oneOf": [
+        {
+          "const": "pi",
+          "description": "`pi` coding agent runtime.",
+          "type": "string"
+        },
+        {
+          "const": "opencode",
+          "description": "OpenCode coding agent runtime.",
+          "type": "string"
+        },
+        {
+          "const": "antigravity",
+          "description": "Antigravity (`agy`) coding agent runtime.",
+          "type": "string"
+        }
+      ]
+    },
     "AttentionKind": {
       "description": "What kind of human decision an [`AttentionCard`] requests.",
       "oneOf": [
@@ -31,6 +51,36 @@
         {
           "const": "degraded_recovery",
           "description": "Recover from a degraded external `solution-mcp`.",
+          "type": "string"
+        },
+        {
+          "const": "unmanaged_human_question",
+          "description": "An unmanaged agent asked a blocking structured question (`ask_human_decision`).",
+          "type": "string"
+        },
+        {
+          "const": "unmanaged_notification",
+          "description": "An unmanaged agent emitted a non-blocking notification (`notify_human`).",
+          "type": "string"
+        },
+        {
+          "const": "unmanaged_interactive_idle",
+          "description": "An unmanaged agent finished a long turn and entered interactive `Idle`.",
+          "type": "string"
+        },
+        {
+          "const": "unmanaged_long_tool",
+          "description": "An unmanaged agent has a single tool running past `long_tool_threshold_secs`.",
+          "type": "string"
+        },
+        {
+          "const": "unmanaged_unexpected_stop",
+          "description": "An unmanaged agent process vanished without graceful shutdown.",
+          "type": "string"
+        },
+        {
+          "const": "worker_offline",
+          "description": "A `panel-worker` with live sessions stopped polling `panel-hub`.",
           "type": "string"
         }
       ]
@@ -188,6 +238,17 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "description": "A structured human decision request shown in the Attention Inbox.",
   "properties": {
+    "agent_kind": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/AgentRuntimeKind"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Runtime of the originating unmanaged session (`pi`, `opencode`, `antigravity`)."
+    },
     "answer_to": {
       "anyOf": [
         {
@@ -208,8 +269,11 @@
       ]
     },
     "brief_id": {
-      "description": "The requirement this card belongs to.",
-      "type": "string"
+      "description": "The requirement this card belongs to (`None` for brief-less unmanaged cards).",
+      "type": [
+        "string",
+        "null"
+      ]
     },
     "card_id": {
       "description": "Card identifier.",
@@ -265,6 +329,27 @@
         "null"
       ]
     },
+    "session_cwd": {
+      "description": "Sanitized working directory (`<REPO_ROOT>/...`, `<HOME>/...`, or `<EXTERNAL>/...`).",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "session_id": {
+      "description": "Unmanaged (or session-scoped) session identifier when no `RequirementBrief` owns this card.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "session_label": {
+      "description": "Sanitized human-readable session label.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "status": {
       "$ref": "#/$defs/AttentionStatus",
       "description": "The card's lifecycle state."
@@ -300,7 +385,6 @@
   "required": [
     "card_id",
     "project_id",
-    "brief_id",
     "kind",
     "tier",
     "status",

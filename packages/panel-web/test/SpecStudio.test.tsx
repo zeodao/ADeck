@@ -29,7 +29,6 @@ import {
   CARD_OPTION_RETRY_STAGE2_SESSION as STUDIO_RETRY_STAGE2_SESSION,
   SpecStudio,
   realityCheckCounts,
-  stage2SubstateLabel,
   validateTicketDag,
 } from "../src/views/SpecStudio";
 import {
@@ -238,8 +237,10 @@ describe("SpecStudio", () => {
       );
 
       // Freezing starts Stage 2: the view switches to the round the new brief is exploring.
-      expect(await screen.findByTestId("stage2-state")).toHaveTextContent(
-        "Round 1 · Worker exploring",
+      expect(await screen.findByTestId("stage2-round-badge")).toHaveTextContent("Round 1");
+      expect(screen.getByTestId("stage2-step-worker_exploring")).toHaveAttribute(
+        "data-step-state",
+        "running",
       );
     });
 
@@ -284,8 +285,10 @@ describe("SpecStudio", () => {
     test("renders the reality-check bar, the synthesized proposal and the evidence-backed rejections", async () => {
       await mountStudio();
 
-      expect(screen.getByTestId("stage2-state")).toHaveTextContent(
-        "Round 1 · Waiting for your decision",
+      expect(screen.getByTestId("stage2-round-badge")).toHaveTextContent("Round 1");
+      expect(screen.getByTestId("stage2-step-wait_decision")).toHaveAttribute(
+        "data-step-state",
+        "waiting_human",
       );
       expect(screen.getByTestId("stat-verified")).toHaveTextContent("Verified 1");
       expect(screen.getByTestId("stat-conflict")).toHaveTextContent("Conflict 1");
@@ -293,9 +296,11 @@ describe("SpecStudio", () => {
       expect(screen.getByTestId("stat-adopted")).toHaveTextContent("Adopted from MCP 1");
       expect(screen.getByTestId("stat-open-questions")).toHaveTextContent("Open questions 2");
 
-      // The synthesized proposal is the first thing read.
+      // The synthesized proposal summary is visible.
       expect(
-        screen.getByText(/the console needs a conclusion-first Stage 2 review screen/),
+        within(screen.getByTestId("synthesized-summary-panel")).getAllByText(
+          /the console needs a conclusion-first Stage 2 review screen/,
+        )[0],
       ).toBeTruthy();
       expect(screen.getByText("render the reality checks as one stat bar")).toBeTruthy();
       expect(screen.getByText(/cheapest first read/)).toBeTruthy();
@@ -323,26 +328,25 @@ describe("SpecStudio", () => {
       );
     });
 
-    test("keeps both raw proposals in a drawer that is closed until asked for", async () => {
+    test("keeps both raw proposals in a disclosure that is closed until asked for", async () => {
       const user = userEvent.setup();
       await mountStudio();
 
-      // The raw Worker and MCP texts are not what the Commander reads first, or at all by default.
-      expect(screen.queryByText(/Worker: one screen with tabs/)).toBeNull();
-      expect(screen.queryByText(/MCP: split review from authoring/)).toBeNull();
+      const disclosure = screen.getByTestId("raw-proposals-disclosure") as HTMLDetailsElement;
+      expect(disclosure.open).toBe(false);
 
-      const toggle = screen.getByRole("button", { name: /show raw proposals/i });
-      expect(toggle).toHaveAttribute("aria-expanded", "false");
-
-      await user.click(toggle);
+      const summary = disclosure.querySelector("summary");
+      expect(summary).toBeTruthy();
+      if (summary) await user.click(summary);
+      expect(disclosure.open).toBe(true);
 
       const drawer = screen.getByRole("region", { name: /raw proposals/i });
       expect(within(drawer).getByText(/Worker: one screen with tabs/)).toBeTruthy();
       expect(within(drawer).getByText(/MCP: split review from authoring/)).toBeTruthy();
       expect(within(drawer).getByText(/names the round boundary explicitly/)).toBeTruthy();
 
-      await user.click(screen.getByRole("button", { name: /hide raw proposals/i }));
-      expect(screen.queryByText(/Worker: one screen with tabs/)).toBeNull();
+      if (summary) await user.click(summary);
+      expect(disclosure.open).toBe(false);
     });
   });
 
@@ -412,9 +416,13 @@ describe("SpecStudio", () => {
       expect(request?.headers[CSRF_HEADER.toLowerCase()]).toBe(CSRF_TOKEN);
 
       // The Hub accepted the freeze: the screen says so without waiting for a reload.
-      await waitFor(() =>
-        expect(screen.getByTestId("stage2-state")).toHaveTextContent("Round 1 · Spec frozen"),
-      );
+      await waitFor(() => {
+        expect(screen.getByTestId("stage2-round-badge")).toHaveTextContent("Round 1");
+        expect(screen.getByTestId("stage2-step-spec_frozen")).toHaveAttribute(
+          "data-step-state",
+          "done",
+        );
+      });
     });
 
     test("a DAG edit that leaves a ticket unverifiable blocks the freeze", async () => {
@@ -529,11 +537,13 @@ describe("SpecStudio", () => {
       expect(body.chosen_option_id).toBe("reject_and_re_explore");
       expect(body.note).toBe("drop the drawer, keep the bar");
 
-      await waitFor(() =>
-        expect(screen.getByTestId("stage2-state")).toHaveTextContent(
-          "Round 2 · Worker exploring",
-        ),
-      );
+      await waitFor(() => {
+        expect(screen.getByTestId("stage2-round-badge")).toHaveTextContent("Round 2");
+        expect(screen.getByTestId("stage2-step-worker_exploring")).toHaveAttribute(
+          "data-step-state",
+          "running",
+        );
+      });
       // Round 1's report is gone: the Commander is not reading a superseded proposal.
       expect(screen.queryByTestId("stat-verified")).toBeNull();
     });
@@ -553,9 +563,13 @@ describe("SpecStudio", () => {
       expect(body.chosen_option_id).toBe("refine_mcp_solution");
       expect(body.note).toBe("cite the line, not the idea");
 
-      await waitFor(() =>
-        expect(screen.getByTestId("stage2-state")).toHaveTextContent("Round 2 · MCP solving"),
-      );
+      await waitFor(() => {
+        expect(screen.getByTestId("stage2-round-badge")).toHaveTextContent("Round 2");
+        expect(screen.getByTestId("stage2-step-mcp_solving")).toHaveAttribute(
+          "data-step-state",
+          "running",
+        );
+      });
     });
 
     test("the screen follows the Hub's own sub-state frames", async () => {
@@ -565,7 +579,11 @@ describe("SpecStudio", () => {
         cards: [],
       });
 
-      expect(screen.getByTestId("stage2-state")).toHaveTextContent("Round 1 · Worker exploring");
+      expect(screen.getByTestId("stage2-round-badge")).toHaveTextContent("Round 1");
+      expect(screen.getByTestId("stage2-step-worker_exploring")).toHaveAttribute(
+        "data-step-state",
+        "running",
+      );
 
       sources.latest?.emit("stage2_substate_changed", {
         type: "stage2_substate_changed",
@@ -578,9 +596,13 @@ describe("SpecStudio", () => {
         },
       });
 
-      await waitFor(() =>
-        expect(screen.getByTestId("stage2-state")).toHaveTextContent("Round 2 · MCP solving"),
-      );
+      await waitFor(() => {
+        expect(screen.getByTestId("stage2-round-badge")).toHaveTextContent("Round 2");
+        expect(screen.getByTestId("stage2-step-mcp_solving")).toHaveAttribute(
+          "data-step-state",
+          "running",
+        );
+      });
     });
   });
 
@@ -593,9 +615,8 @@ describe("SpecStudio", () => {
         cards: [recoveryCard()],
       });
 
-      expect(screen.getByTestId("stage2-state")).toHaveTextContent(
-        "Round 1 · Degraded — external MCP unavailable",
-      );
+      expect(screen.getByTestId("stage2-round-badge")).toHaveTextContent("Round 1");
+      expect(screen.getByTestId("stage2-degraded-badge")).toBeInTheDocument();
       const banner = screen.getByRole("alert");
       expect(within(banner).getByText(/Retry it, or degrade to a single-proposal DAG/)).toBeTruthy();
 
@@ -608,9 +629,13 @@ describe("SpecStudio", () => {
         ?.body as ResolveCardRequest;
       expect(body.chosen_option_id).toBe("retry_mcp");
 
-      await waitFor(() =>
-        expect(screen.getByTestId("stage2-state")).toHaveTextContent("Round 1 · MCP solving"),
-      );
+      await waitFor(() => {
+        expect(screen.getByTestId("stage2-round-badge")).toHaveTextContent("Round 1");
+        expect(screen.getByTestId("stage2-step-mcp_solving")).toHaveAttribute(
+          "data-step-state",
+          "running",
+        );
+      });
     });
 
     test("Degrade to Single Proposal re-compares the Worker's proposal alone", async () => {
@@ -632,11 +657,13 @@ describe("SpecStudio", () => {
         ?.body as ResolveCardRequest;
       expect(body.chosen_option_id).toBe("degrade_to_single_proposal");
 
-      await waitFor(() =>
-        expect(screen.getByTestId("stage2-state")).toHaveTextContent(
-          "Round 1 · Comparing proposals",
-        ),
-      );
+      await waitFor(() => {
+        expect(screen.getByTestId("stage2-round-badge")).toHaveTextContent("Round 1");
+        expect(screen.getByTestId("stage2-step-worker_comparing")).toHaveAttribute(
+          "data-step-state",
+          "running",
+        );
+      });
     });
 
     test("renders Retry Stage 2 Session recovery banner during worker_exploring when a Worker session fails", async () => {
@@ -795,15 +822,6 @@ describe("SpecStudio helpers", () => {
     expect(screen.queryByRole("button", { name: /refine mcp solution/i })).toBeNull();
   });
 
-  test("stage2SubstateLabel names every sub-state the Hub can publish", () => {
-    expect(stage2SubstateLabel("worker_exploring")).toBe("Worker exploring");
-    expect(stage2SubstateLabel("mcp_solving")).toBe("MCP solving");
-    expect(stage2SubstateLabel("worker_comparing")).toBe("Comparing proposals");
-    expect(stage2SubstateLabel("wait_decision")).toBe("Waiting for your decision");
-    expect(stage2SubstateLabel("spec_frozen")).toBe("Spec frozen");
-    expect(stage2SubstateLabel("failed_degraded")).toBe("Degraded — external MCP unavailable");
-  });
-
   test("Stage 2 renders the Sticky Decision Bar and supports zh-CN localization", async () => {
     const { setLocale } = await import("../src/i18n");
     try {
@@ -815,39 +833,37 @@ describe("SpecStudio helpers", () => {
         setLocale("zh-CN");
       });
       expect(screen.getByRole("button", { name: "批准并冻结规格" })).toBeInTheDocument();
-      expect(screen.getByRole("button", { name: "展开原始提案" })).toBeInTheDocument();
+      expect(screen.getByTestId("raw-proposals-disclosure")).toBeInTheDocument();
     } finally {
       setLocale("en");
     }
   });
 
-  test("Stage 2 puts decision items first, collapses MCP comparison next, and places full content last", async () => {
+  test("Stage 2 follows D-BW7 order and collapses TicketDAG, MCP comparison, and raw proposals by default", async () => {
     await mountStudio({ substate: "wait_decision", activeRound: 1 });
 
     const ticketDag = screen.getByTestId("ticket-dag-disclosure") as HTMLDetailsElement;
     const mcpDisclosure = screen.getByTestId("mcp-comparison-disclosure") as HTMLDetailsElement;
-    const synthDisclosure = screen.getByTestId(
-      "synthesized-proposal-disclosure",
-    ) as HTMLDetailsElement;
-    const rawButton = screen.getByRole("button", { name: "Show raw proposals" });
+    const synthSummary = screen.getByTestId("synthesized-summary-panel");
+    const rawDisclosure = screen.getByTestId("raw-proposals-disclosure") as HTMLDetailsElement;
     const questionsHeading = screen.getByRole("heading", { name: "Open questions" });
 
-    expect(ticketDag.open).toBe(true);
+    expect(ticketDag.open).toBe(false);
     expect(mcpDisclosure.open).toBe(false);
-    expect(synthDisclosure.open).toBe(false);
+    expect(rawDisclosure.open).toBe(false);
 
-    // DOM order: open questions -> ticket DAG -> MCP comparison -> synthesized proposal -> raw proposals
+    // D-BW7 DOM order: open questions -> synthesized summary -> ticket DAG -> MCP comparison -> raw proposals
     expect(
-      questionsHeading.compareDocumentPosition(ticketDag) & Node.DOCUMENT_POSITION_FOLLOWING,
+      questionsHeading.compareDocumentPosition(synthSummary) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(
+      synthSummary.compareDocumentPosition(ticketDag) & Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy();
     expect(
       ticketDag.compareDocumentPosition(mcpDisclosure) & Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy();
     expect(
-      mcpDisclosure.compareDocumentPosition(synthDisclosure) & Node.DOCUMENT_POSITION_FOLLOWING,
-    ).toBeTruthy();
-    expect(
-      synthDisclosure.compareDocumentPosition(rawButton) & Node.DOCUMENT_POSITION_FOLLOWING,
+      mcpDisclosure.compareDocumentPosition(rawDisclosure) & Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy();
   });
 
@@ -1019,7 +1035,11 @@ describe("SpecStudio helpers", () => {
       "Spec defines 2 tickets and 1 ADR.",
     );
     // Active round remains wait_decision (not invalidated).
-    expect(screen.getByTestId("stage2-state")).toHaveTextContent("Round 1 · Waiting for your decision");
+    expect(screen.getByTestId("stage2-round-badge")).toHaveTextContent("Round 1");
+    expect(screen.getByTestId("stage2-step-wait_decision")).toHaveAttribute(
+      "data-step-state",
+      "waiting_human",
+    );
 
     // Full TicketDagEditor CRUD: edit title, add ticket, delete ticket, then freeze.
     await user.clear(screen.getByLabelText("T1 title"));

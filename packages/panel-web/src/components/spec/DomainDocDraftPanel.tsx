@@ -3,7 +3,7 @@ import type { ReactElement } from "react";
 import { useTranslation } from "react-i18next";
 
 import type { DomainDocDraft } from "../../api/client";
-import { Badge, DisclosureCard } from "../ui";
+import { Badge, DisclosureCard, ExpandableText } from "../ui";
 
 export interface DomainDocDraftPanelProps {
   draft: DomainDocDraft | null | undefined;
@@ -63,7 +63,7 @@ export function DomainDocDraftPanel({
               {glossaryUpdates.map((entry, idx) => (
                 <li
                   key={`${entry.term}-${idx}`}
-                  className="rounded-[8px] border border-border-subtle bg-subtle/60 p-2.5 space-y-1 text-xs"
+                  className="rounded-sm border border-border-subtle bg-subtle/60 p-2.5 space-y-1 text-xs"
                 >
                   <div className="flex flex-wrap items-center gap-2">
                     <strong className="font-semibold text-ink">{entry.term}</strong>
@@ -87,7 +87,7 @@ export function DomainDocDraftPanel({
               {adrDrafts.map((adr, idx) => (
                 <li
                   key={`${adr.filename}-${idx}`}
-                  className="rounded-[8px] border border-border-subtle bg-subtle/60 p-3 space-y-2 text-xs"
+                  className="rounded-sm border border-border-subtle bg-subtle/60 p-3 space-y-2 text-xs"
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="inline-flex items-center gap-1.5 font-semibold text-ink">
@@ -99,7 +99,7 @@ export function DomainDocDraftPanel({
                       <span>{adr.title}</span>
                     </span>
                     <div className="flex items-center gap-1.5">
-                      <code className="font-mono-tabular rounded border border-border-subtle bg-canvas px-1.5 py-0.5 text-[11px] text-ink-secondary">
+                      <code className="font-mono-tabular rounded border border-border-subtle bg-canvas px-1.5 py-0.5 text-2xs text-ink-secondary">
                         {adr.filename}
                       </code>
                       {adr.status != null && adr.status.trim() !== "" && (
@@ -107,19 +107,25 @@ export function DomainDocDraftPanel({
                       )}
                     </div>
                   </div>
-                  <div className="space-y-1 text-ink-secondary">
-                    <p className="m-0">
+                  <div className="space-y-1.5 text-ink-secondary">
+                    <div className="space-y-0.5">
                       <strong className="text-ink">
                         {t("spec.stage2.domainDocs.adrContext")}:
-                      </strong>{" "}
-                      {adr.context}
-                    </p>
-                    <p className="m-0">
+                      </strong>
+                      <ExpandableText
+                        text={adr.context}
+                        className="text-xs text-ink-secondary leading-relaxed whitespace-pre-wrap m-0"
+                      />
+                    </div>
+                    <div className="space-y-0.5">
                       <strong className="text-ink">
                         {t("spec.stage2.domainDocs.adrDecision")}:
-                      </strong>{" "}
-                      {adr.decision}
-                    </p>
+                      </strong>
+                      <ExpandableText
+                        text={adr.decision}
+                        className="text-xs text-ink-secondary leading-relaxed whitespace-pre-wrap m-0"
+                      />
+                    </div>
                     {adr.consequences && adr.consequences.length > 0 && (
                       <div>
                         <strong className="text-ink">

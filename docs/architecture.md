@@ -43,7 +43,7 @@
    * **内网/工作电脑区（Worker 侧，Linux / WSL）**：运行本地执行守护进程（`panel-worker`）与编码 Agent（首发 `pi`），持有本地代码库与构建测试环境，**仅主动出站连接外网 Hub**，不开放入站端口；所有出站数据强制经过三层确定性 `sanitizer`（密钥凭证层、路径与内网指纹层、控制流实现源码块拦截层）。
 4. **L1/L2 职责分明的实时状态感知**：
    * **L2（`PiDriver` via `pi --mode rpc`）**：托管会话的**唯一生命周期与状态流权威通道**（进程管控、`stdin/stdout` JSONL 事件流）。JSONL 事件流本身**不携带 `seq_id`**：单调递增的 `seq_id` 属于 `panel-protocol` 的 `WorkerEventEnvelope`，由 `hub_link` 在事件持久化进本地 WAL 队列时分配，是 Hub 侧 `(worker_id, seq_id)` 幂等去重的唯一序列（见 `docs/adr/0002-event-sequence-lives-at-the-upload-boundary.md`）。
-   * **L1（`pi-panel-bridge` Extension）**：在托管会话中负责**注入控制面结构化工具**（如 Stage 2 产物提交工具、人工求助工具 `ask_human_decision`），并通过 `PANEL_ORCHESTRATOR_PID` / `PI_SUBAGENT_CHILD` 识别并隔离 `pi-subagents` 子进程（不重复推送普通生命周期事件，避免子进程继承编排器工具或劫持生命周期）；在非托管手动终端会话中负责完整状态与心跳上报。
+   * **L1（`pi-panel-bridge` & `panel-unmanaged-bridge`）**：在托管会话中负责**注入控制面结构化工具**（如 Stage 2 产物提交工具、人工求助工具 `ask_human_decision`），并通过 `PANEL_ORCHESTRATOR_PID` / `PI_SUBAGENT_CHILD` 识别并隔离 `pi-subagents` 子进程；在非托管手动终端会话（`pi`、OpenCode、Antigravity `hooks.json` + Stdio MCP，可通过 `panel-worker install-bridges` 一键全局安装、`PANEL_UNMANAGED=0` 退出）中提供 `ask_human_decision` / `notify_human`（经全量 L1–L3 `Sanitizer` 门控）、`AgentRunState::Idle` 轮次空闲上报与 `pid` 存活监督，未绑定仓库的目录自动归入每节点唯一的 `AnonymousProject`（`anon:<worker_id>`，`ADR-0018`）。
 5. **企业代理友好的标准通信**：
    * 工作电脑采用 `HTTPS POST + HTTPS Long-Polling`（服务端轮询超时固定为 **`25s`**，低于企业代理 30~60s 空闲断连阈值）。（注：`WSS` 可选加速通道为 **Future Work**，当前已交付版本使用 `HTTPS POST + 25s Long-Poll` + `SSE`。）
    * TLS 客户端默认加载系统根证书库（`rustls-native-certs`）并支持配置 `custom_ca_cert_path` / `PANEL_HUB_CA_CERT` 与 `HTTPS_PROXY`，兼容企业 TLS 解密网关。
@@ -135,7 +135,7 @@ flowchart TB
   * `auth`：三域凭证管理（Web 用户 Argon2id + Cookie Session；Worker `Node Token`；MCP 调用端配置）。
   * `workflow_engine`：驱动每个 `RequirementBrief` 各自独立的 `WorkflowStage`（ADR-0011，支持同一项目下多需求并发推进），从 `Discuss` → `Specify`（支持标准双盲对比流、降级单方案流 `FailedDegraded -> Degrade to Single-Proposal`、`fast_track` 快车道与 `/grill-with-docs` 澄清约束注入 `clarified_constraints` / `grill_ledger`）→ `Implement` → `Accept` / `Cancelled` 的完整迁移与持久化。
   * `attention_ranker`：计算所有待决 `AttentionCard` 的动态优先级分、提供 `TicketGraph` DAG 代数（传递下游阻塞数 $N_{\text{downstream}}$ 与就绪工票计算）并支持同构 Tier 1 事项的 Quick Batch 批量决策。
-  * `web_api`：面向 `panel-web` 提供 REST API（含同源静态托管 `PANEL_HUB_WEB_DIST`、`POST /api/v1/briefs/{brief_id}/spec-query`、`POST /api/v1/briefs/{brief_id}/cancel`、`DELETE /api/v1/attention-inbox/{card_id}?cancel_brief=true` 与 `POST /api/v1/sessions/{id}/feedback`）与 SSE 实时增量事件流；其 `ImplementFlowScheduler` 在 `SpecFrozen` 后下发 `PrepareImplementFlowBranch`（使用项目配置的 `default_target_branch` 与 `domain_doc_draft`）与 `DispatchImplementFlow`，接收 `ImplementFlowLedgerUpdated` / `ImplementFlowCompleted` / `ImplementFlowFailed` / `HumanDecisionRequested`（仅向活体会话投递 `DecisionReply`，对崩溃重建会话开出含 `stage3_cold_resume` 与 `cancel_brief` 的 `DegradedRecovery` 卡），并处理 Stage 4 签收（`accept_and_merge`、`accept_and_tag` 与 `Stage4Rework` → `ReworkStage4`）。
+  * `web_api`：面向 `panel-web` 提供 REST API（含同源静态托管 `PANEL_HUB_WEB_DIST`、`GET /api/v1/briefs/{brief_id}/rounds`、`GET /api/v1/briefs/{brief_id}/rounds/{round}`、`POST /api/v1/briefs/{brief_id}/spec-query`、`POST /api/v1/briefs/{brief_id}/cancel`、`DELETE /api/v1/attention-inbox/{card_id}?cancel_brief=true` 与 `POST /api/v1/sessions/{id}/feedback`）与 SSE 实时增量事件流；其 `ImplementFlowScheduler` 在 `SpecFrozen` 后下发 `PrepareImplementFlowBranch`（使用项目配置的 `default_target_branch` 与 `domain_doc_draft`）与 `DispatchImplementFlow`，接收 `ImplementFlowLedgerUpdated` / `ImplementFlowCompleted` / `ImplementFlowFailed` / `HumanDecisionRequested`（仅向活体会话投递 `DecisionReply`，对崩溃重建会话开出含 `stage3_cold_resume` 与 `cancel_brief` 的 `DegradedRecovery` 卡），并处理 Stage 4 签收（`accept_and_merge`、`accept_and_tag` 与 `Stage4Rework` → `ReworkStage4`）。
   * `worker_gateway`：提供 `25s` HTTPS Long-Polling 指令下发、事件批量接收（按 `(worker_id, seq_id)` 幂等去重）与断线重连 `ReconcileSnapshot` 状态对齐（包含对活跃/失联 `ImplementFlow` 会话的准确判别）。
   * `mcp_client`：调用 `solution-mcp`，**在编译期签名与运行期载荷层面强制隔离 `WorkerProposal`**。
 * **详细规范**：参见 [m2-panel-hub.md](file:///home/zd/panel/docs/specs/m2-panel-hub.md)。
@@ -163,10 +163,9 @@ flowchart TB
 ### M5：`panel-web`（TypeScript B/S 控制台，外网侧）
 * **定位**：面向人类的低认知负荷决策面板与全局态势感知台。
 * **核心职责**：
-  * **Attention Inbox（默认首屏）**：按优先级分排序的待决卡片流、倒计时/阻塞影响提示、Quick Batch 批量审批与一键内联回复。
-  * **Discuss & Spec Studio**：Stage 1 基于 `RepoBaselineFacts` 的需求拟定；Stage 2 “结论优先”双方案对比视图（顶部核查统计、主区融合方案、`DomainDocDraftPanel` 领域文档预览、`TicketDagEditor` 全字段 CRUD 工票编辑、`open_questions` 含 `recommended` 推荐高亮与 `allow_custom_answer` 自定义输入、按需展开的双方案原文对比抽屉，以及无状态只读 `SpecQueryDrawer` 计划问答）。
-  * **Pipeline & Ticket DAG Board**：通过 `ImplementFlowLedgerPanel` 可视化展示 Stage 3 `/pi-matt-implement-flow` 会话投影的 `ImplementFlowLedgerSnapshot`（工票波次进度、审查状态与活跃托管会话控制）。
-  * **Stage 4 Acceptance View & Fleet Monitor**：`Stage4Review` 展示 `AcceptanceBundle`、可复制的本地 `git log` / `git diff` 核验命令以及 `Sign-off & Merge` / `Reject & Rework`（`CARD_OPTION_STAGE4_REJECT_AND_REWORK`）操作；`FleetMonitor` 展示所有托管/手动 Agent 实例的实时状态与干预入口。
+  * **Attention Inbox（默认首屏 `#/inbox`）**：按优先级分排序的待决卡片流、Project / Brief 归属 chip 与 `#/inbox?brief={brief_id}` 过滤（含隐藏卡片安全隔离）、Quick Batch 批量审批与一键内联回复。
+  * **Brief Workspace（`#/p/{project_id}/b/{brief_id}/{discuss|specify|implement|accept}`）**：以 `RequirementBrief` 为中心的四阶段工作台，配合侧栏 Project → Brief 两层导航树与公共「取消需求」头部（支持 `cancelled` 只读终态）。`Discuss` 承担 Stage 1 基线拟定或只读回看；`Specify` 提供 `Stage2Stepper`、`RoundTimeline`（只读查看 `?round={n}` 历史轮次）、结论优先重排的 `ReportPanel` 与按轮分组的 `GrillLedgerPanel`；`Implement` 展示 Stage 3 DAG 泳道/画布与 `ImplementFlowLedgerPanel`；`Accept` 展示 `Stage4Review` 验收包与签收/返工操作。
+  * **Fleet Monitor（`#/fleet`）& Worker Tokens（`#/tokens`）**：实时展示托管/手动 Agent 实例与干预入口，以及 Worker Node Token 与项目绑定管理。
 * **详细规范**：参见 [m5-panel-web.md](file:///home/zd/panel/docs/specs/m5-panel-web.md)。
 
 ### M6：`agent-plugins`（双层 Agent 接入层：L2 `PiDriver` + L1 `pi-panel-bridge`）

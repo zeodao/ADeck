@@ -32,7 +32,7 @@ use schemars::{schema_for, JsonSchema, Schema};
 use serde::{Deserialize, Serialize};
 
 use crate::domain::{
-    AcceptanceBundle, AttentionResolution, ComparisonReport, DomainDocDraft,
+    AcceptanceBundle, AgentRuntimeKind, AttentionResolution, ComparisonReport, DomainDocDraft,
     ImplementFlowLedgerSnapshot, OpenQuestion, ProposalBody, RepoBaselineFacts, RequirementBrief,
     SanitizedRepoFacts, SpecQueryRequest, SpecQueryResult, Stage2GrillLedger, TicketDAGDraft,
     VerifyReport,
@@ -348,8 +348,18 @@ pub enum WorkerEvent {
     ImplementFlowCompleted(ImplementFlowCompletedEvent),
     /// Session-mode `/pi-matt-implement-flow` exited or crashed unexpectedly (`ADR-0017`).
     ImplementFlowFailed(ImplementFlowFailedEvent),
-    /// A Stage 3 agent asks the Commander a structured question.
+    /// A Stage 3 or unmanaged agent asks the Commander a structured question.
     HumanDecisionRequested(HumanDecisionRequestedEvent),
+    /// An unmanaged agent emitted a non-blocking notification (`notify_human`).
+    UnmanagedNotificationRequested(UnmanagedNotificationRequestedEvent),
+    /// An unmanaged agent finished a long turn and entered interactive `Idle`.
+    UnmanagedInteractiveIdleReported(UnmanagedInteractiveIdleReportedEvent),
+    /// An unmanaged agent has a single tool running past `long_tool_threshold_secs`.
+    UnmanagedLongToolDetected(UnmanagedLongToolDetectedEvent),
+    /// An active tool on an unmanaged agent finished (or was replaced).
+    UnmanagedToolCompleted(UnmanagedToolCompletedEvent),
+    /// An unmanaged agent process vanished without graceful shutdown.
+    UnmanagedUnexpectedStopDetected(UnmanagedUnexpectedStopDetectedEvent),
     /// Stage 4 evidence is ready for sign-off.
     AcceptanceBundleReady(AcceptanceBundleReadyEvent),
     /// An agent session heartbeat, managed or unmanaged.
@@ -382,6 +392,13 @@ impl WorkerEvent {
             WorkerEvent::ImplementFlowCompleted(_) => "implement_flow_completed",
             WorkerEvent::ImplementFlowFailed(_) => "implement_flow_failed",
             WorkerEvent::HumanDecisionRequested(_) => "human_decision_requested",
+            WorkerEvent::UnmanagedNotificationRequested(_) => "unmanaged_notification_requested",
+            WorkerEvent::UnmanagedInteractiveIdleReported(_) => {
+                "unmanaged_interactive_idle_reported"
+            }
+            WorkerEvent::UnmanagedLongToolDetected(_) => "unmanaged_long_tool_detected",
+            WorkerEvent::UnmanagedToolCompleted(_) => "unmanaged_tool_completed",
+            WorkerEvent::UnmanagedUnexpectedStopDetected(_) => "unmanaged_unexpected_stop_detected",
             WorkerEvent::AcceptanceBundleReady(_) => "acceptance_bundle_ready",
             WorkerEvent::AgentHeartbeat(_) => "agent_heartbeat",
             WorkerEvent::SessionEnded(_) => "session_ended",
@@ -619,7 +636,7 @@ pub struct ImplementFlowFailedEvent {
     pub error: String,
 }
 
-/// A Stage 3 agent asks a structured question that only the Commander can answer.
+/// A Stage 3 or unmanaged agent asks a structured question that only the Commander can answer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct HumanDecisionRequestedEvent {
     /// The session asking.
@@ -634,12 +651,24 @@ pub struct HumanDecisionRequestedEvent {
     /// (`docs/adr/0006-decisions-are-delivered-by-the-ask-identity.md`).
     #[serde(default)]
     pub ask_id: String,
+    /// Owning project identifier (`project_id` or `anon:<worker_id>`), when resolved by Worker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
     /// The requirement that owns this ticket, so the answer is addressed to the right brief
     /// (`docs/adr/0011-…`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub brief_id: Option<String>,
-    /// The ticket the session is implementing.
+    /// The ticket the session is implementing (empty string for unmanaged asks).
     pub ticket_id: String,
+    /// Runtime of the asking unmanaged session (`pi`, `opencode`, `antigravity`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_kind: Option<AgentRuntimeKind>,
+    /// Sanitized working directory of the asking unmanaged session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_cwd: Option<String>,
+    /// Sanitized human-readable session label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_label: Option<String>,
     /// The question.
     pub question: String,
     /// The answers offered.
@@ -648,6 +677,131 @@ pub struct HumanDecisionRequestedEvent {
     pub recommended_option: String,
     /// Repository context the Commander needs to decide.
     pub context: String,
+}
+
+/// An unmanaged agent emitted a non-blocking notification (`notify_human`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct UnmanagedNotificationRequestedEvent {
+    /// Stable notification identifier generated by the Worker.
+    pub notification_id: String,
+    /// The unmanaged session notifying.
+    pub session_id: String,
+    /// Resolved project identifier (`project_id` or `anon:<worker_id>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    /// Runtime of the unmanaged session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_kind: Option<AgentRuntimeKind>,
+    /// Sanitized working directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_cwd: Option<String>,
+    /// Sanitized human-readable session label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_label: Option<String>,
+    /// Short notification title.
+    pub title: String,
+    /// Notification body.
+    pub message: String,
+    /// Observation timestamp in Unix milliseconds.
+    pub reported_at_ms: i64,
+}
+
+/// An unmanaged agent finished a turn >= `idle_notify_min_turn_secs` and entered `Idle`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct UnmanagedInteractiveIdleReportedEvent {
+    /// The unmanaged session that entered `Idle`.
+    pub session_id: String,
+    /// Resolved project identifier (`project_id` or `anon:<worker_id>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    /// Runtime of the unmanaged session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_kind: Option<AgentRuntimeKind>,
+    /// Sanitized working directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_cwd: Option<String>,
+    /// Sanitized human-readable session label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_label: Option<String>,
+    /// Duration of the completed turn in milliseconds.
+    pub last_turn_duration_ms: u64,
+    /// Sanitized turn summary, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_summary: Option<String>,
+    /// Observation timestamp in Unix milliseconds.
+    pub reported_at_ms: i64,
+}
+
+/// An unmanaged agent has a single tool running past `long_tool_threshold_secs` while its PID is alive.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct UnmanagedLongToolDetectedEvent {
+    /// The unmanaged session executing the long tool.
+    pub session_id: String,
+    /// Resolved project identifier (`project_id` or `anon:<worker_id>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    /// Runtime of the unmanaged session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_kind: Option<AgentRuntimeKind>,
+    /// Sanitized working directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_cwd: Option<String>,
+    /// Sanitized human-readable session label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_label: Option<String>,
+    /// Name of the active tool.
+    pub tool_name: String,
+    /// Optional tool call identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    /// Start timestamp of the tool invocation in Unix milliseconds.
+    pub tool_started_at_ms: i64,
+    /// Elapsed tool duration in seconds at detection time.
+    pub elapsed_secs: u64,
+    /// Detection timestamp in Unix milliseconds.
+    pub detected_at_ms: i64,
+}
+
+/// An active tool on an unmanaged agent finished (or was replaced).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct UnmanagedToolCompletedEvent {
+    /// The unmanaged session whose tool completed.
+    pub session_id: String,
+    /// Optional tool call identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    /// Optional tool name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_name: Option<String>,
+    /// Completion timestamp in Unix milliseconds.
+    pub completed_at_ms: i64,
+}
+
+/// An unmanaged agent process vanished without graceful shutdown.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct UnmanagedUnexpectedStopDetectedEvent {
+    /// The unmanaged session whose process vanished.
+    pub session_id: String,
+    /// Resolved project identifier (`project_id` or `anon:<worker_id>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    /// Runtime of the unmanaged session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_kind: Option<AgentRuntimeKind>,
+    /// Sanitized working directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_cwd: Option<String>,
+    /// Sanitized human-readable session label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_label: Option<String>,
+    /// Open ask id that was superseded by the crash, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_ask_id: Option<String>,
+    /// Question text of the superseded open ask, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_question: Option<String>,
+    /// Detection timestamp in Unix milliseconds.
+    pub detected_at_ms: i64,
 }
 
 /// Stage 4 evidence is ready; a `Stage4SignOff` card is created from it.
@@ -664,17 +818,26 @@ pub struct AgentHeartbeatEvent {
     pub session_id: String,
     /// True when the session was spawned by `panel-worker`, false for a manual terminal run.
     pub managed: bool,
+    /// Runtime of the unmanaged session (`pi`, `opencode`, `antigravity`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_kind: Option<AgentRuntimeKind>,
     /// The session's run state.
     pub state: AgentRunState,
     /// The tool the agent is currently executing, when it is inside one.
     pub active_tool: Option<String>,
-    /// The `<REPO_ROOT>`-normalized directory the session runs in, when the Worker knows it.
+    /// Start timestamp (Unix ms) of the active tool invocation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_started_at_ms: Option<i64>,
+    /// The `<REPO_ROOT>`- or `<HOME>`-normalized directory the session runs in, when the Worker knows it.
     ///
     /// This is what lets the Fleet Monitor spell `Unmanaged · Terminal <cwd>` (`docs/adr/0008`
     /// §5). Absent for a managed session, whose worktree is already implied by its ticket, and for
     /// a Worker built before the field existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
+    /// Sanitized human-readable session label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_label: Option<String>,
     /// Observation timestamp in Unix milliseconds.
     pub reported_at_ms: i64,
 }
@@ -704,6 +867,9 @@ pub struct WorkerProjectDescriptor {
     pub name: String,
     /// The local branch Stage 4 lands on unless the Commander says otherwise.
     pub default_target_branch: String,
+    /// True when this descriptor represents a Worker's `AnonymousProject` (`anon:<worker_id>`).
+    #[serde(default)]
+    pub is_anonymous: bool,
 }
 
 /// The projects a Worker runs, reported on startup and whenever its configuration changes.
@@ -1494,8 +1660,12 @@ mod tests {
                 WorkerEvent::HumanDecisionRequested(HumanDecisionRequestedEvent {
                     session_id: "sess-9".to_string(),
                     ask_id: "ask-000001".to_string(),
+                    project_id: None,
                     brief_id: Some("brief-42".to_string()),
                     ticket_id: "T1".to_string(),
+                    agent_kind: None,
+                    session_cwd: None,
+                    session_label: None,
                     question: "Should T2 reuse the existing glob helper?".to_string(),
                     options: vec!["reuse".to_string(), "extract".to_string()],
                     recommended_option: "reuse".to_string(),
@@ -1513,9 +1683,12 @@ mod tests {
                 WorkerEvent::AgentHeartbeat(AgentHeartbeatEvent {
                     session_id: "sess-9".to_string(),
                     managed: true,
+                    agent_kind: None,
                     state: AgentRunState::Running,
                     active_tool: Some("edit".to_string()),
+                    tool_started_at_ms: None,
                     cwd: Some("<REPO_ROOT>".to_string()),
+                    session_label: None,
                     reported_at_ms: 1_732_000_000_000,
                 }),
             ),
@@ -1534,6 +1707,7 @@ mod tests {
                         project_id: "project-7".to_string(),
                         name: "ADeck".to_string(),
                         default_target_branch: "main".to_string(),
+                        is_anonymous: false,
                     }],
                 }),
             ),
@@ -1812,11 +1986,13 @@ mod tests {
                         project_id: "project-7".to_string(),
                         name: "ADeck".to_string(),
                         default_target_branch: "main".to_string(),
+                        is_anonymous: false,
                     },
                     WorkerProjectDescriptor {
                         project_id: "project-8".to_string(),
                         name: "panel".to_string(),
                         default_target_branch: "trunk".to_string(),
+                        is_anonymous: false,
                     },
                 ],
             }),
@@ -1840,14 +2016,15 @@ mod tests {
             keys.sort();
             assert_eq!(
                 keys,
-                vec!["default_target_branch", "name", "project_id"],
-                "a descriptor carries identity and a branch, never a local path: {project}"
+                vec!["default_target_branch", "is_anonymous", "name", "project_id"],
+                "a descriptor carries identity, anonymity flag, and a branch, never a local path: {project}"
             );
             assert!(
                 descriptor.values().all(|value| {
-                    value
-                        .as_str()
-                        .is_some_and(|text| !text.contains('/') && !text.contains('\\'))
+                    value.is_boolean()
+                        || value
+                            .as_str()
+                            .is_some_and(|text| !text.contains('/') && !text.contains('\\'))
                 }),
                 "a descriptor value is never a filesystem path: {project}"
             );
@@ -1969,9 +2146,12 @@ mod tests {
         let known = WorkerEvent::AgentHeartbeat(AgentHeartbeatEvent {
             session_id: "sess-term".to_string(),
             managed: false,
+            agent_kind: Some(AgentRuntimeKind::Pi),
             state: AgentRunState::Running,
             active_tool: None,
+            tool_started_at_ms: None,
             cwd: Some("<REPO_ROOT>".to_string()),
+            session_label: None,
             reported_at_ms: 1_732_000_000_000,
         });
         let json = serde_json::to_value(&known).expect("serialise the event");
@@ -1980,9 +2160,12 @@ mod tests {
         let unknown = WorkerEvent::AgentHeartbeat(AgentHeartbeatEvent {
             session_id: "sess-9".to_string(),
             managed: true,
+            agent_kind: None,
             state: AgentRunState::Running,
             active_tool: Some("edit".to_string()),
+            tool_started_at_ms: None,
             cwd: None,
+            session_label: None,
             reported_at_ms: 1_732_000_000_000,
         });
         let json = serde_json::to_value(&unknown).expect("serialise the event");
@@ -2345,9 +2528,12 @@ mod tests {
                 WorkerEvent::AgentHeartbeat(AgentHeartbeatEvent {
                     session_id: "sess-9".to_string(),
                     managed: true,
+                    agent_kind: None,
                     state: AgentRunState::Running,
                     active_tool: None,
+                    tool_started_at_ms: None,
                     cwd: None,
+                    session_label: None,
                     reported_at_ms: 1_732_000_000_000,
                 }),
             )],

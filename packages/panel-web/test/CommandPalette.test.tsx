@@ -77,6 +77,7 @@ describe("Global Cmd+K Command Palette", () => {
     cleanup();
     vi.unstubAllGlobals();
     localStorage.clear();
+    window.location.hash = "";
     setLocale("en");
     setThemePreference("dark");
   });
@@ -123,11 +124,12 @@ describe("Global Cmd+K Command Palette", () => {
     const dialog = screen.getByTestId("command-palette-dialog");
     expect(dialog.hasAttribute("open")).toBe(true);
 
-    // Filter to Pipeline DAG and execute
+    // Filter to Alpha Spec brief and execute
     const input = screen.getByTestId("command-palette-input");
-    await user.type(input, "Pipeline DAG");
+    await user.type(input, "Alpha Spec");
     await user.keyboard("{Enter}");
-    expect(await screen.findByTestId("pane-pipeline-dag")).toBeTruthy();
+    expect(await screen.findByTestId("pane-brief-workspace")).toBeTruthy();
+    expect(window.location.hash).toContain("#/p/proj-a/b/brief-a/");
     expect(dialog.hasAttribute("open")).toBe(false);
 
     // Open via topbar button and switch theme to Light

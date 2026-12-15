@@ -3,7 +3,7 @@
  * two — "`401 Unauthorized` responses redirect cleanly to the login screen" — plus the session
  * bootstrap and logout that make the login screen reachable in the first place.
  */
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, test } from "vitest";
 
@@ -109,7 +109,8 @@ describe("App", () => {
     renderApp(hub);
 
     // The console lands on the Attention Inbox (m5 US1), so the token list is one click away.
-    await user.click(await screen.findByRole("button", { name: /worker tokens/i }));
+    const nav = await screen.findByRole("navigation", { name: /views/i });
+    await user.click(within(nav).getByRole("button", { name: /worker tokens/i }));
 
     expect(await screen.findByText("work-wsl-01")).toBeTruthy();
     await waitFor(() => expect(screen.getByTestId("connection")).toHaveTextContent("live"));

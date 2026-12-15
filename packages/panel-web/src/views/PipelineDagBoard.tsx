@@ -34,6 +34,7 @@ import {
   StatusDot,
   useCancelBrief,
 } from "../components/ui";
+import { workflowStageLabel } from "../lib/enum_labels";
 import { messageOf } from "../lib/format";
 
 /**
@@ -53,6 +54,10 @@ export interface PipelineDagBoardProps {
   client?: PanelClient;
   /** The sanitized `AcceptanceBundle` to review, as read from the Hub. */
   bundle?: AcceptanceBundle | null;
+  /** When hosted inside `BriefWorkspace` Implement tab, Stage 4 lives in Accept tab. */
+  hideStage4?: boolean;
+  /** When hosted inside `BriefWorkspace`, the workspace header owns CancelBrief. */
+  hideCancelBrief?: boolean;
 }
 
 export type DagViewMode = "swimlanes" | "canvas";
@@ -75,6 +80,8 @@ export function PipelineDagBoard({
   briefId,
   client,
   bundle = null,
+  hideStage4 = false,
+  hideCancelBrief = false,
 }: PipelineDagBoardProps): ReactElement {
   const { t } = useTranslation();
   const [viewMode, setViewMode] = useState<DagViewMode>(() => readDagViewMode());
@@ -91,10 +98,7 @@ export function PipelineDagBoard({
       // Ignore storage write errors.
     }
   }
-  const briefs = Object.values(state.briefsById).sort((a, b) =>
-    a.brief_id.localeCompare(b.brief_id),
-  );
-  const activeBriefId = briefId ?? briefs[0]?.brief_id;
+  const activeBriefId = briefId;
   const brief = activeBriefId === undefined ? undefined : state.briefsById[activeBriefId];
   const cancelBrief = useCancelBrief(
     client,
@@ -135,7 +139,7 @@ export function PipelineDagBoard({
                 <span className="inline-flex items-center gap-1.5 text-sm text-ink-secondary">
                   <span>· {project.name}</span>
                   <Badge tone="info" data-testid="project-stage">
-                    {project.current_stage}
+                    {workflowStageLabel(project.current_stage, t)}
                   </Badge>
                 </span>
               )}
@@ -150,13 +154,13 @@ export function PipelineDagBoard({
               role="group"
               aria-label={t("dag.viewMode.label")}
               data-testid="dag-view-toggle"
-              className="inline-flex items-center gap-1 rounded-[8px] border border-border-subtle bg-canvas p-0.5"
+              className="inline-flex items-center gap-1 rounded-sm border border-border-subtle bg-canvas p-0.5"
             >
               <button
                 type="button"
                 aria-pressed={viewMode === "swimlanes"}
                 onClick={() => switchViewMode("swimlanes")}
-                className={`inline-flex items-center gap-1.5 rounded-[6px] px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer ${
+                className={`inline-flex items-center gap-1.5 rounded-xs px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer ${
                   viewMode === "swimlanes"
                     ? "bg-elevated text-ink border border-border-strong shadow-xs"
                     : "text-ink-muted hover:text-ink border border-transparent"
@@ -169,7 +173,7 @@ export function PipelineDagBoard({
                 type="button"
                 aria-pressed={viewMode === "canvas"}
                 onClick={() => switchViewMode("canvas")}
-                className={`inline-flex items-center gap-1.5 rounded-[6px] px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer ${
+                className={`inline-flex items-center gap-1.5 rounded-xs px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer ${
                   viewMode === "canvas"
                     ? "bg-elevated text-ink border border-border-strong shadow-xs"
                     : "text-ink-muted hover:text-ink border border-transparent"
@@ -209,7 +213,8 @@ export function PipelineDagBoard({
             )}
             </div>
 
-            {brief !== undefined &&
+            {!hideCancelBrief &&
+              brief !== undefined &&
               client !== undefined &&
               !cancelBrief.isCancelled && (
                 <CancelBriefButton
@@ -339,13 +344,15 @@ export function PipelineDagBoard({
 
       <ImplementFlowLedgerPanel ledger={ledger} sessions={managedSessions} client={client} />
 
-      <Stage4Review
-        key={activeBriefId}
-        card={signOffCardFor(state, activeBriefId)}
-        bundle={bundle}
-        client={client}
-        defaultTargetBranch={project?.default_target_branch}
-      />
+      {!hideStage4 && (
+        <Stage4Review
+          key={activeBriefId}
+          card={signOffCardFor(state, activeBriefId)}
+          bundle={bundle}
+          client={client}
+          defaultTargetBranch={project?.default_target_branch}
+        />
+      )}
 
       <CancelBriefDialog
         open={cancelBrief.confirmOpen}

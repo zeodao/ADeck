@@ -94,7 +94,7 @@ const FRAMES = {
   /** A decision request left the inbox because its round was superseded. */
   attention_card_superseded: frame<{
     card_id: string;
-    brief_id: string;
+    brief_id?: string | null;
     proposal_round: number | null;
     superseded_at_ms: number;
   }>((data) => {
@@ -400,7 +400,9 @@ export function briefIdsToRefresh(event: HubEvent, data: PanelData): string[] {
     case "brief_created":
       return [event.data.brief.brief_id];
     case "attention_card_created":
-      return event.data.card.kind === "stage2_spec_gate" ? [event.data.card.brief_id] : [];
+      return event.data.card.kind === "stage2_spec_gate" && event.data.card.brief_id
+        ? [event.data.card.brief_id]
+        : [];
     case "project_stage_changed":
       if (event.data.to !== "implement") return [];
       if (event.data.brief_id !== undefined) return [event.data.brief_id];

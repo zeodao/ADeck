@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Supported coding-agent runtimes for `UnmanagedAgentSession` bridges (`ADR-0018`).",
+  "oneOf": [
+    {
+      "const": "pi",
+      "description": "`pi` coding agent runtime.",
+      "type": "string"
+    },
+    {
+      "const": "opencode",
+      "description": "OpenCode coding agent runtime.",
+      "type": "string"
+    },
+    {
+      "const": "antigravity",
+      "description": "Antigravity (`agy`) coding agent runtime.",
+      "type": "string"
+    }
+  ],
+  "title": "AgentRuntimeKind"
+}

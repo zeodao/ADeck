@@ -15,12 +15,15 @@
 // starts and stops from lifecycle events — `pi`'s docs are explicit that the factory must not open
 // timers or sockets because some invocations load extensions without starting a session.
 
+import { basename } from "node:path";
+
 import type { BridgeConfig } from "./config.ts";
-import { loadBridgeConfig } from "./config.ts";
+import { isManagedSession, loadBridgeConfig } from "./config.ts";
 import { PanelIpcClient, missingIpcTransport, type IpcTransport } from "./ipc-client.ts";
 import type { BridgeHost } from "./pi-api.ts";
 import { createGitRoQueryTool } from "./tools/git-ro-query.ts";
 import { createHumanAskTool } from "./tools/human-ask.ts";
+import { createNotifyHumanTool } from "./tools/notify-human.ts";
 import { createSubmitCompareTool, createSubmitExploreTool } from "./tools/stage2-submit.ts";
 import { UnmanagedHeartbeatProbe } from "./unmanaged-heartbeat.ts";
 
@@ -61,7 +64,7 @@ export default function piPanelBridge(host: BridgeHost, options: BridgeExtension
   });
 
   registerProfileTools(host, config, client, probe);
-  registerLifecycle(host, probe);
+  registerLifecycle(host, probe, options.now ?? Date.now);
 }
 
 /** Registers the tools the session's role profile is allowed to have. */
@@ -93,21 +96,55 @@ function registerProfileTools(
       );
       break;
     default:
-      // An unmanaged developer session gets no control-plane tools: there is no run to submit to.
+      if (!isManagedSession(config) && config.unmanagedEnabled) {
+        const sessionLabel = basename(config.cwd) || "pi-session";
+        host.registerTool(
+          createHumanAskTool({
+            client,
+            sessionId: probe.sessionId,
+            agentKind: "pi",
+            cwd: config.cwd,
+            sessionLabel,
+            unmanagedReconnect: true,
+            onAwaitingHuman: () => probe.reportAwaitingHuman(),
+            onAnswered: () => probe.reportAnswered(),
+          }),
+        );
+        host.registerTool(
+          createNotifyHumanTool({
+            client,
+            sessionId: probe.sessionId,
+            agentKind: "pi",
+            cwd: config.cwd,
+            sessionLabel,
+          }),
+        );
+      }
       break;
   }
 }
 
 /** Wires the unmanaged probe to the lifecycle events. Inert in a managed session. */
-function registerLifecycle(host: BridgeHost, probe: UnmanagedHeartbeatProbe): void {
+function registerLifecycle(
+  host: BridgeHost,
+  probe: UnmanagedHeartbeatProbe,
+  now: () => number,
+): void {
+  let turnStartedAtMs: number | undefined;
   host.on("session_start", () => {
     probe.start();
   });
   host.on("agent_start", () => {
+    turnStartedAtMs = now();
     probe.reportRunning();
   });
+  host.on("agent_end", () => {
+    const durationMs = turnStartedAtMs === undefined ? undefined : Math.max(0, now() - turnStartedAtMs);
+    turnStartedAtMs = undefined;
+    probe.reportIdle(durationMs);
+  });
   host.on("tool_execution_start", (event) => {
-    probe.reportActiveTool(event.toolName);
+    probe.reportActiveTool(event.toolName, event.toolCallId);
   });
   host.on("tool_execution_end", () => {
     probe.reportActiveTool(undefined);

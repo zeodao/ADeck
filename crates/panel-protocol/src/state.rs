@@ -247,6 +247,8 @@ wire_state_enum! {
         Starting => "starting",
         /// The agent is actively working on its turn.
         Running => "running",
+        /// An interactive session is between turns waiting for the next prompt.
+        Idle => "idle",
         /// A human decision (`AttentionCard`) is required before the run may continue.
         AwaitingHuman => "awaiting_human",
         /// The run finished successfully.
@@ -264,12 +266,19 @@ impl AgentRunState {
         let allowed = matches!(
             (self, next),
             (AgentRunState::Starting, AgentRunState::Running)
+                | (AgentRunState::Starting, AgentRunState::Idle)
                 | (AgentRunState::Starting, AgentRunState::Failed)
                 | (AgentRunState::Starting, AgentRunState::Aborted)
+                | (AgentRunState::Running, AgentRunState::Idle)
                 | (AgentRunState::Running, AgentRunState::AwaitingHuman)
                 | (AgentRunState::Running, AgentRunState::Completed)
                 | (AgentRunState::Running, AgentRunState::Failed)
                 | (AgentRunState::Running, AgentRunState::Aborted)
+                | (AgentRunState::Idle, AgentRunState::Running)
+                | (AgentRunState::Idle, AgentRunState::AwaitingHuman)
+                | (AgentRunState::Idle, AgentRunState::Completed)
+                | (AgentRunState::Idle, AgentRunState::Failed)
+                | (AgentRunState::Idle, AgentRunState::Aborted)
                 | (AgentRunState::AwaitingHuman, AgentRunState::Running)
                 | (AgentRunState::AwaitingHuman, AgentRunState::Failed)
                 | (AgentRunState::AwaitingHuman, AgentRunState::Aborted)
@@ -403,12 +412,19 @@ mod tests {
     /// Decision D1: the agent run lifecycle, with `Completed` / `Failed` / `Aborted` terminal.
     const AGENT_RUN_LEGAL: &[(AgentRunState, AgentRunState)] = &[
         (AgentRunState::Starting, AgentRunState::Running),
+        (AgentRunState::Starting, AgentRunState::Idle),
         (AgentRunState::Starting, AgentRunState::Failed),
         (AgentRunState::Starting, AgentRunState::Aborted),
+        (AgentRunState::Running, AgentRunState::Idle),
         (AgentRunState::Running, AgentRunState::AwaitingHuman),
         (AgentRunState::Running, AgentRunState::Completed),
         (AgentRunState::Running, AgentRunState::Failed),
         (AgentRunState::Running, AgentRunState::Aborted),
+        (AgentRunState::Idle, AgentRunState::Running),
+        (AgentRunState::Idle, AgentRunState::AwaitingHuman),
+        (AgentRunState::Idle, AgentRunState::Completed),
+        (AgentRunState::Idle, AgentRunState::Failed),
+        (AgentRunState::Idle, AgentRunState::Aborted),
         (AgentRunState::AwaitingHuman, AgentRunState::Running),
         (AgentRunState::AwaitingHuman, AgentRunState::Failed),
         (AgentRunState::AwaitingHuman, AgentRunState::Aborted),
@@ -674,6 +690,9 @@ mod tests {
         rejected(Starting.can_transition_to(Completed));
         rejected(Starting.can_transition_to(AwaitingHuman));
         rejected(AwaitingHuman.can_transition_to(Completed));
+        rejected(AwaitingHuman.can_transition_to(Idle));
+        rejected(Idle.can_transition_to(Idle));
+        rejected(Idle.can_transition_to(Starting));
     }
 
     #[test]

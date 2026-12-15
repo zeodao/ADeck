@@ -11,7 +11,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::dag::DagValidationError;
-use crate::domain::{AttentionResolution, ComparisonReport, ProposalBody, SanitizedRepoFacts};
+use crate::domain::{
+    AgentRuntimeKind, AttentionResolution, ComparisonReport, ProposalBody, SanitizedRepoFacts,
+};
 use crate::state::AgentRunState;
 use crate::validation::ReportValidationError;
 
@@ -40,6 +42,8 @@ impl LocalIpcProtocol {
     pub const HUMAN_ASK: &'static str = "/ipc/v1/human/ask";
     /// `POST`: an unmanaged terminal session heartbeat.
     pub const UNMANAGED_HEARTBEAT: &'static str = "/ipc/v1/unmanaged/heartbeat";
+    /// `POST`: a non-blocking notification from an unmanaged agent session.
+    pub const UNMANAGED_NOTIFY: &'static str = "/ipc/v1/unmanaged/notify";
 
     /// Every endpoint, in declaration order.
     pub const ENDPOINTS: &'static [&'static str] = &[
@@ -48,6 +52,7 @@ impl LocalIpcProtocol {
         Self::TIER2_GATE_CHECK,
         Self::HUMAN_ASK,
         Self::UNMANAGED_HEARTBEAT,
+        Self::UNMANAGED_NOTIFY,
     ];
 
     /// The status of an accepted submission or a resolved gate check.
@@ -64,6 +69,7 @@ impl LocalIpcProtocol {
             "tier2_gate_check" => Some(Self::TIER2_GATE_CHECK),
             "human_ask" => Some(Self::HUMAN_ASK),
             "unmanaged_heartbeat" => Some(Self::UNMANAGED_HEARTBEAT),
+            "unmanaged_notify" => Some(Self::UNMANAGED_NOTIFY),
             _ => None,
         }
     }
@@ -76,6 +82,7 @@ impl LocalIpcProtocol {
             Self::TIER2_GATE_CHECK => Some("tier2_gate_check"),
             Self::HUMAN_ASK => Some("human_ask"),
             Self::UNMANAGED_HEARTBEAT => Some("unmanaged_heartbeat"),
+            Self::UNMANAGED_NOTIFY => Some("unmanaged_notify"),
             _ => None,
         }
     }
@@ -105,6 +112,8 @@ pub enum LocalIpcRequest {
     HumanAsk(HumanAskRequest),
     /// Report an unmanaged terminal session's life.
     UnmanagedHeartbeat(UnmanagedHeartbeatRequest),
+    /// Send a non-blocking notification from an unmanaged session.
+    UnmanagedNotify(UnmanagedNotifyRequest),
 }
 
 impl LocalIpcRequest {
@@ -116,6 +125,7 @@ impl LocalIpcRequest {
             LocalIpcRequest::Tier2GateCheck(_) => "tier2_gate_check",
             LocalIpcRequest::HumanAsk(_) => "human_ask",
             LocalIpcRequest::UnmanagedHeartbeat(_) => "unmanaged_heartbeat",
+            LocalIpcRequest::UnmanagedNotify(_) => "unmanaged_notify",
         }
     }
 
@@ -133,6 +143,7 @@ impl LocalIpcRequest {
             LocalIpcRequest::Tier2GateCheck(request) => &request.session_id,
             LocalIpcRequest::HumanAsk(request) => &request.session_id,
             LocalIpcRequest::UnmanagedHeartbeat(request) => &request.session_id,
+            LocalIpcRequest::UnmanagedNotify(request) => &request.session_id,
         }
     }
 }
@@ -203,11 +214,24 @@ pub struct Tier2GateCheckRequest {
     pub owned_paths: Vec<String>,
 }
 
-/// A Stage 3 agent's structured question for the Commander.
+/// A Stage 3 or unmanaged agent's structured question for the Commander.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct HumanAskRequest {
-    /// The managed session asking.
+    /// The managed or unmanaged session asking.
     pub session_id: String,
+    /// Client-generated idempotent ask identifier so unmanaged bridges can re-attach across
+    /// `panel-worker` restarts without duplicating the open card.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_ask_id: Option<String>,
+    /// Runtime of the asking unmanaged session (`pi`, `opencode`, `antigravity`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_kind: Option<AgentRuntimeKind>,
+    /// Working directory of the asking unmanaged session (raw or pre-normalized).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// Human-readable session label for the asking unmanaged session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_label: Option<String>,
     /// The ticket the session is implementing, when it is ticket-scoped.
     pub ticket_id: Option<String>,
     /// The question.
@@ -220,11 +244,17 @@ pub struct HumanAskRequest {
     pub context: String,
 }
 
-/// One heartbeat from a `pi` session the developer started in their own terminal.
+/// One heartbeat from an unmanaged session the developer started in their own terminal.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct UnmanagedHeartbeatRequest {
     /// The unmanaged session reporting.
     pub session_id: String,
+    /// Runtime of the unmanaged session (`pi`, `opencode`, `antigravity`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_kind: Option<AgentRuntimeKind>,
+    /// Local OS process ID for workstation liveness supervision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
     /// The `<REPO_ROOT>`-normalized working directory it runs in, when the bridge knows it.
     ///
     /// `None` means *unknown*, not *invalid*: a bridge that cannot resolve its directory still
@@ -236,14 +266,52 @@ pub struct UnmanagedHeartbeatRequest {
     /// value onward to the Fleet Monitor (`docs/adr/0008` §5).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
+    /// Human-readable session label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_label: Option<String>,
     /// The session's run state.
     pub state: AgentRunState,
     /// The tool it is currently executing, when it is inside one.
     pub active_tool: Option<String>,
+    /// Identifier of the active tool invocation, when inside one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    /// Start timestamp (Unix ms) of the active tool invocation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_started_at_ms: Option<i64>,
+    /// Duration (ms) of the turn that just completed when transitioning into `Idle`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_turn_duration_ms: Option<u64>,
+    /// Short summary of the completed turn for interactive-idle notices.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_summary: Option<String>,
     /// Monotonic per-session heartbeat sequence, so reordered requests cannot move it backwards.
     pub seq_id: u64,
     /// Observation timestamp in Unix milliseconds.
     pub reported_at_ms: i64,
+}
+
+/// A non-blocking notification from an unmanaged agent session (`POST /ipc/v1/unmanaged/notify`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct UnmanagedNotifyRequest {
+    /// The unmanaged session notifying.
+    pub session_id: String,
+    /// Runtime of the unmanaged session (`pi`, `opencode`, `antigravity`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_kind: Option<AgentRuntimeKind>,
+    /// Working directory of the unmanaged session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// Human-readable session label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_label: Option<String>,
+    /// Short notification title.
+    pub title: String,
+    /// Notification body.
+    pub message: String,
+    /// Observation timestamp in Unix milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_at_ms: Option<i64>,
 }
 
 // ---------------------------------------------------------------------------
@@ -268,6 +336,8 @@ pub enum LocalIpcResponse {
     HumanAnswered(HumanAskAnswer),
     /// The heartbeat was recorded.
     HeartbeatAcknowledged(HeartbeatAcknowledged),
+    /// The unmanaged notification was scrubbed and queued.
+    NotifyAccepted(UnmanagedNotifyAccepted),
     /// The submission was rejected; the agent must repair these fields in-turn.
     Violations(IpcValidationErrorResponse),
 }
@@ -343,6 +413,15 @@ pub struct HeartbeatAcknowledged {
     pub session_id: String,
     /// The heartbeat sequence the Worker recorded.
     pub acknowledged_seq_id: u64,
+}
+
+/// `200` answer to an unmanaged notification (`POST /ipc/v1/unmanaged/notify`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct UnmanagedNotifyAccepted {
+    /// The session acknowledged.
+    pub session_id: String,
+    /// Stable notification identifier generated by the Worker.
+    pub notification_id: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -768,6 +847,10 @@ mod tests {
                 "human_ask",
                 LocalIpcRequest::HumanAsk(HumanAskRequest {
                     session_id: "sess-9".to_string(),
+                    client_ask_id: Some("ask-client-1".to_string()),
+                    agent_kind: None,
+                    cwd: None,
+                    session_label: None,
                     ticket_id: Some("T1".to_string()),
                     question: "Should T2 reuse the existing glob helper?".to_string(),
                     options: vec!["reuse".to_string(), "extract".to_string()],
@@ -779,11 +862,30 @@ mod tests {
                 "unmanaged_heartbeat",
                 LocalIpcRequest::UnmanagedHeartbeat(UnmanagedHeartbeatRequest {
                     session_id: "sess-term".to_string(),
+                    agent_kind: Some(AgentRuntimeKind::Pi),
+                    pid: Some(4242),
                     cwd: Some("<REPO_ROOT>".to_string()),
+                    session_label: Some("demo".to_string()),
                     state: AgentRunState::Running,
                     active_tool: Some("edit".to_string()),
+                    tool_call_id: Some("tc-1".to_string()),
+                    tool_started_at_ms: Some(1_732_000_000_000),
+                    last_turn_duration_ms: None,
+                    turn_summary: None,
                     seq_id: 7,
                     reported_at_ms: 1_732_000_000_000,
+                }),
+            ),
+            (
+                "unmanaged_notify",
+                LocalIpcRequest::UnmanagedNotify(UnmanagedNotifyRequest {
+                    session_id: "sess-term".to_string(),
+                    agent_kind: Some(AgentRuntimeKind::OpenCode),
+                    cwd: Some("<HOME>/scratch".to_string()),
+                    session_label: Some("scratch".to_string()),
+                    title: "Build finished".to_string(),
+                    message: "All targets compiled cleanly.".to_string(),
+                    reported_at_ms: Some(1_732_000_000_000),
                 }),
             ),
         ]

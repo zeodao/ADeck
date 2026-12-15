@@ -45,6 +45,9 @@ export const PANEL_TICKET_ID_ENV = "PANEL_TICKET_ID";
  */
 export const PANEL_BRIEF_ID_ENV = "PANEL_BRIEF_ID";
 
+/** Set to `"0"` to opt out of unmanaged `pi` auto-onboarding (`ADR-0018`). */
+export const PANEL_UNMANAGED_ENV = "PANEL_UNMANAGED";
+
 /** How often an unmanaged session reports a heartbeat when nothing else happens. */
 export const PANEL_HEARTBEAT_INTERVAL_MS_ENV = "PANEL_HEARTBEAT_INTERVAL_MS";
 
@@ -85,6 +88,10 @@ export interface BridgeConfig {
   readonly orchestratorPid: number | undefined;
   /** True when running inside a `pi-subagents` child process rather than the parent orchestrator. */
   readonly isSubagentChild: boolean;
+  /** False when `PANEL_UNMANAGED=0` explicitly opts out of unmanaged reporting/tools. */
+  readonly unmanagedEnabled: boolean;
+  /** Process ID for workstation liveness supervision. */
+  readonly pid: number;
   /** How often the unmanaged probe reports while idle. */
   readonly heartbeatIntervalMs: number;
 }
@@ -130,12 +137,13 @@ export function loadBridgeConfig(
   const isSubagentChild =
     env[PI_SUBAGENT_CHILD_ENV]?.trim() === "1" ||
     (orchestratorPid !== undefined && pid !== orchestratorPid);
+  const unmanagedEnabled = env[PANEL_UNMANAGED_ENV]?.trim() !== "0";
   // Zero-config discovery for an unmanaged session (`docs/specs/production-hardening-and-fixes.md`
   // D-H6): `local_ipc` publishes its loopback endpoint under `~/.panel`, and a developer's own `pi`
   // needs no environment at all to report to it. A managed session never looks there — its endpoint
   // is the Worker that spawned it, and a file left behind by another Worker would be the wrong one.
   const published =
-    sessionId === undefined && injectedUrl === undefined && injectedToken === undefined
+    sessionId === undefined && unmanagedEnabled && injectedUrl === undefined && injectedToken === undefined
       ? readPublishedIpc(home)
       : { url: undefined, token: undefined };
   return {
@@ -149,6 +157,8 @@ export function loadBridgeConfig(
     ipcToken: injectedToken ?? published.token,
     orchestratorPid,
     isSubagentChild,
+    unmanagedEnabled,
+    pid,
     heartbeatIntervalMs: parseInterval(env[PANEL_HEARTBEAT_INTERVAL_MS_ENV]),
   };
 }

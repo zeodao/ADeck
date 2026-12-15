@@ -81,7 +81,7 @@ function TicketCanvasNode({ data }: NodeProps<TicketFlowNode>): ReactElement {
       data-testid={`ticket-node-${ticket.ticket_id}`}
       data-ticket-id={ticket.ticket_id}
       style={{ width: DAG_NODE_WIDTH, minHeight: DAG_NODE_HEIGHT }}
-      className={`rounded-[10px] border bg-panel p-3.5 shadow-[var(--shadow-card)] space-y-2.5 text-ink ${
+      className={`rounded-md border bg-panel p-3.5 shadow-[var(--shadow-card)] space-y-2.5 text-ink ${
         holdsMergeLock
           ? "border-merge border-t-[3px] border-t-merge ring-1 ring-merge/40"
           : visual.cardBorder
@@ -96,7 +96,7 @@ function TicketCanvasNode({ data }: NodeProps<TicketFlowNode>): ReactElement {
         <strong className="text-sm font-semibold text-ink leading-snug line-clamp-2">
           {ticket.spec.title}
         </strong>
-        <code className="font-mono-tabular shrink-0 rounded border border-border-subtle bg-subtle px-1.5 py-0.5 text-[11px] font-semibold text-ink-secondary">
+        <code className="font-mono-tabular shrink-0 rounded border border-border-subtle bg-subtle px-1.5 py-0.5 text-2xs font-semibold text-ink-secondary">
           {ticket.ticket_id}
         </code>
       </div>
@@ -136,7 +136,7 @@ function TicketCanvasNode({ data }: NodeProps<TicketFlowNode>): ReactElement {
       )}
 
       {ticket.depends_on.length > 0 && (
-        <p className="font-mono-tabular text-[11px] text-ink-muted m-0 truncate">
+        <p className="font-mono-tabular text-2xs text-ink-muted m-0 truncate">
           {t("dag.afterDepends", { deps: ticket.depends_on.join(", ") })}
         </p>
       )}
@@ -247,11 +247,11 @@ function DagCanvasInner({ tickets, lockHolderId }: DagCanvasProps): ReactElement
     <div
       data-testid="dag-canvas"
       aria-label={t("dag.canvas.ariaLabel")}
-      className="relative h-[500px] w-full overflow-hidden rounded-[12px] border border-border-subtle bg-subtle/40"
+      className="relative h-[500px] w-full overflow-hidden rounded-lg border border-border-subtle bg-subtle/40"
     >
       <div
         data-testid="dag-canvas-toolbar"
-        className="absolute top-3 right-3 z-20 flex items-center gap-1.5 rounded-[10px] border border-border-strong bg-panel/90 p-1 shadow-[var(--shadow-card)] backdrop-blur-md"
+        className="absolute top-3 right-3 z-20 flex items-center gap-1.5 rounded-md border border-border-strong bg-panel/90 p-1 shadow-[var(--shadow-card)] backdrop-blur-md"
       >
         <Button
           variant="ghost"
@@ -306,7 +306,7 @@ function DagCanvasInner({ tickets, lockHolderId }: DagCanvasProps): ReactElement
           zoomable
           nodeColor="var(--accent-primary)"
           maskColor="color-mix(in oklab, var(--surface-canvas) 75%, transparent)"
-          className="!rounded-[8px] !border !border-border-strong !bg-panel/90"
+          className="!rounded-sm !border !border-border-strong !bg-panel/90"
         />
       </ReactFlow>
     </div>

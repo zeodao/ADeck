@@ -811,7 +811,9 @@ impl WorkflowEngine {
         let reply = match decision {
             Stage2Decision::ContinueGrill => self.continue_grill(&card, resolution).await?,
             Stage2Decision::FinishGrill => self.finish_grill(&card, resolution).await?,
-            Stage2Decision::RejectAndReExplore => self.reject_and_re_explore(&card).await?,
+            Stage2Decision::RejectAndReExplore => {
+                self.reject_and_re_explore(&card, resolution).await?
+            }
             Stage2Decision::RefineMcpSolution => {
                 self.refine_mcp_solution(&card, resolution).await?
             }
@@ -990,7 +992,11 @@ impl WorkflowEngine {
 
     /// `round + 1` with a fresh exploration: the previous round's card is superseded and
     /// `DispatchExplore` is enqueued for the new round.
-    async fn reject_and_re_explore(&self, card: &AttentionCard) -> Result<Stage2Reply, HubError> {
+    async fn reject_and_re_explore(
+        &self,
+        card: &AttentionCard,
+        resolution: &AttentionResolution,
+    ) -> Result<Stage2Reply, HubError> {
         let (brief, round, previous) = self.round_of(card).await?;
         let next_round = round + 1;
         let head_commit_sha = head_commit_sha(&brief, round, previous.as_ref())?;
@@ -1028,6 +1034,7 @@ impl WorkflowEngine {
                 next_round,
                 head_commit_sha: &head_commit_sha,
                 carried: None,
+                resolution: Some(resolution),
                 resolved_at_ms: now_ms(),
             })
             .await?;
@@ -1098,6 +1105,7 @@ impl WorkflowEngine {
                     grill_ledger: carried_grill,
                     domain_doc_draft: carried_draft,
                 }),
+                resolution: Some(resolution),
                 resolved_at_ms: now_ms(),
             })
             .await?;
@@ -1302,18 +1310,22 @@ impl WorkflowEngine {
         &self,
         card: &AttentionCard,
     ) -> Result<(BriefRow, u32, Option<Stage2RoundRow>), HubError> {
+        let brief_id = card
+            .brief_id
+            .as_deref()
+            .ok_or_else(|| HubError::UnknownBrief(String::new()))?;
         let round = card
             .proposal_round
             .ok_or_else(|| HubError::MissingRoundArtifact {
-                brief_id: card.brief_id.clone(),
+                brief_id: brief_id.to_string(),
                 round: 0,
                 missing: "proposal_round",
             })?;
         let brief = self
             .db
-            .brief(&card.brief_id)
+            .brief(brief_id)
             .await?
-            .ok_or_else(|| HubError::UnknownBrief(card.brief_id.clone()))?;
+            .ok_or_else(|| HubError::UnknownBrief(brief_id.to_string()))?;
         let row = self.db.stage2_round(&brief.brief_id, round).await?;
         Ok((brief, round, row))
     }
@@ -1560,9 +1572,13 @@ fn stage2_spec_gate_card(brief: &BriefRow, round: u32, report: &ComparisonReport
         answer_to: None,
         tier2_approval: None,
         project_id: brief.project_id.clone(),
-        brief_id: brief.brief_id.clone(),
+        brief_id: Some(brief.brief_id.clone()),
         proposal_round: Some(round),
         ticket_id: None,
+        session_id: None,
+        agent_kind: None,
+        session_cwd: None,
+        session_label: None,
         kind: AttentionKind::Stage2SpecGate,
         tier: AttentionTier::TierTwo,
         status: AttentionStatus::Open,
@@ -1683,9 +1699,13 @@ fn stage2_grill_card(
         answer_to: None,
         tier2_approval: None,
         project_id: brief.project_id.clone(),
-        brief_id: brief.brief_id.clone(),
+        brief_id: Some(brief.brief_id.clone()),
         proposal_round: Some(round),
         ticket_id: None,
+        session_id: None,
+        agent_kind: None,
+        session_cwd: None,
+        session_label: None,
         kind: AttentionKind::Stage2Grill,
         tier: AttentionTier::TierTwo,
         status: AttentionStatus::Open,
@@ -1769,9 +1789,13 @@ fn stage2_session_failure_card(
         answer_to: None,
         tier2_approval: None,
         project_id: brief.project_id.clone(),
-        brief_id: brief.brief_id.clone(),
+        brief_id: Some(brief.brief_id.clone()),
         proposal_round: Some(round),
         ticket_id: None,
+        session_id: None,
+        agent_kind: None,
+        session_cwd: None,
+        session_label: None,
         kind: AttentionKind::DegradedRecovery,
         tier: if options.len() >= 2 {
             AttentionTier::TierOne
@@ -1806,9 +1830,13 @@ fn degraded_recovery_card(brief: &BriefRow, round: u32, detail: &str) -> Attenti
         answer_to: None,
         tier2_approval: None,
         project_id: brief.project_id.clone(),
-        brief_id: brief.brief_id.clone(),
+        brief_id: Some(brief.brief_id.clone()),
         proposal_round: Some(round),
         ticket_id: None,
+        session_id: None,
+        agent_kind: None,
+        session_cwd: None,
+        session_label: None,
         kind: AttentionKind::DegradedRecovery,
         // A binary choice, so it is eligible for Quick Batch.
         tier: AttentionTier::TierOne,

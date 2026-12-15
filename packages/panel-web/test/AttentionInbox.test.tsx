@@ -23,6 +23,7 @@ import { emptyPanelData } from "../src/api/events";
 import type { PanelState } from "../src/api/sse_store";
 import { SseStore } from "../src/api/sse_store";
 import { formatWaitAge } from "../src/lib/format";
+import { navigate } from "../src/lib/router";
 import {
   AttentionInbox,
   quickBatchGroups,
@@ -31,12 +32,19 @@ import {
   targetPaneForCard,
   unlockBadge,
 } from "../src/views/AttentionInbox";
-import { attentionCard, quickBatch } from "./support/fixtures";
+import {
+  attentionCard,
+  briefSummary,
+  projectResponse,
+  quickBatch,
+  requirementBrief,
+} from "./support/fixtures";
 import { FakeTimers, MockEventSourceFactory, MockHub } from "./support/mock_transport";
 import type { MockEventSource } from "./support/mock_transport";
 
 afterEach(() => {
   vi.useRealTimers();
+  navigate({ kind: "inbox", filterBriefId: null }, { replace: true });
   cleanup();
 });
 
@@ -495,10 +503,10 @@ describe("AttentionInbox", () => {
       );
 
       await user.click(screen.getByTestId("inspect-card-card-s2"));
-      expect(onInspectCard).toHaveBeenCalledWith("proj-alpha", "brief-s2", "spec-studio");
+      expect(onInspectCard).toHaveBeenCalledWith("proj-alpha", "brief-s2", "specify");
 
       await user.click(screen.getByTestId("inspect-card-card-s3"));
-      expect(onInspectCard).toHaveBeenCalledWith("proj-beta", "brief-s3", "pipeline-dag");
+      expect(onInspectCard).toHaveBeenCalledWith("proj-beta", "brief-s3", "implement");
 
       expect(screen.queryByTestId("inspect-card-card-unscoped")).toBeNull();
     });
@@ -922,7 +930,7 @@ describe("AttentionInbox", () => {
 
       // Enter triggers Inspect on active card.
       await user.keyboard("{Enter}");
-      expect(onInspectCard).toHaveBeenCalledWith("proj-1", "brief-1", "pipeline-dag");
+      expect(onInspectCard).toHaveBeenCalledWith("proj-1", "brief-1", "implement");
 
       // Pressing "1" on Tier 2 NEVER submits silently; opens native <dialog> confirmation.
       await user.keyboard("1");
@@ -1081,5 +1089,212 @@ describe("AttentionInbox", () => {
     });
     expect(targetPaneForCard(stage3Card)).toBe("pipeline-dag");
     expect(targetPaneForCard(stage2Card)).toBe("spec-studio");
+  });
+
+  describe("project / brief chip and brief filtering (Ticket 06)", () => {
+    test("renders project / brief chip for brief-scoped cards and project-only chip when brief_id is empty", () => {
+      const project = projectResponse({ project_id: "p1", name: "ADeck Panel" });
+      const brief = briefSummary({
+        brief_id: "b1",
+        project_id: "p1",
+        requirement: requirementBrief({ brief_id: "b1", project_id: "p1", title: "Brief Workspace" }),
+      });
+      const briefCard = attentionCard({ card_id: "c1", project_id: "p1", brief_id: "b1" });
+      const projectOnlyCard = attentionCard({
+        card_id: "c2",
+        project_id: "p1",
+        brief_id: "",
+        kind: "pre_flight_dirty_tree",
+      });
+      const unknownCard = attentionCard({ card_id: "c3", project_id: "p-missing", brief_id: "b-missing" });
+
+      renderState(
+        stateWith([briefCard, projectOnlyCard, unknownCard], {
+          projectsById: { p1: project },
+          briefsById: { b1: brief },
+        }),
+      );
+
+      const chip1 = screen.getByTestId("card-brief-chip-c1");
+      expect(chip1.tagName).toBe("BUTTON");
+      expect(chip1).toHaveTextContent("ADeck Panel / Brief Workspace");
+      expect(chip1).toHaveAttribute("title", "ADeck Panel / Brief Workspace");
+
+      const chip2 = screen.getByTestId("card-brief-chip-c2");
+      expect(chip2.tagName).toBe("SPAN");
+      expect(chip2).toHaveTextContent("ADeck Panel");
+      expect(chip2).toHaveAttribute("title", "ADeck Panel");
+
+      const chip3 = screen.getByTestId("card-brief-chip-c3");
+      expect(chip3.tagName).toBe("BUTTON");
+      expect(chip3).toHaveTextContent("Unknown project / Unknown brief");
+    });
+
+    test("clicking a brief chip filters the feed via #/inbox?brief=X while preserving global priority order, and Clear filter restores all cards", async () => {
+      const user = userEvent.setup();
+      const project = projectResponse({ project_id: "p1", name: "ADeck Panel" });
+      const b1 = briefSummary({
+        brief_id: "b1",
+        project_id: "p1",
+        requirement: requirementBrief({ brief_id: "b1", project_id: "p1", title: "Alpha Brief" }),
+      });
+      const b2 = briefSummary({
+        brief_id: "b2",
+        project_id: "p1",
+        requirement: requirementBrief({ brief_id: "b2", project_id: "p1", title: "Beta Brief" }),
+      });
+      const cards = [
+        attentionCard({ card_id: "c1", project_id: "p1", brief_id: "b1", title: "B1 High", priority_score: 90 }),
+        attentionCard({ card_id: "c2", project_id: "p1", brief_id: "b2", title: "B2 Mid", priority_score: 70 }),
+        attentionCard({ card_id: "c3", project_id: "p1", brief_id: "b1", title: "B1 Low", priority_score: 50 }),
+      ];
+
+      renderState(
+        stateWith(cards, {
+          projectsById: { p1: project },
+          briefsById: { b1, b2 },
+        }),
+      );
+
+      expect(feedTitles()).toEqual(["B1 High", "B2 Mid", "B1 Low"]);
+
+      await user.click(screen.getByTestId("card-brief-chip-c1"));
+      expect(window.location.hash).toBe("#/inbox?brief=b1");
+      expect(feedTitles()).toEqual(["B1 High", "B1 Low"]);
+      expect(screen.getByTestId("inbox-brief-filter-bar")).toHaveTextContent("Showing cards for Alpha Brief");
+
+      await user.click(screen.getByTestId("inbox-clear-filter"));
+      expect(window.location.hash).toBe("#/inbox");
+      expect(screen.queryByTestId("inbox-brief-filter-bar")).toBeNull();
+      expect(feedTitles()).toEqual(["B1 High", "B2 Mid", "B1 Low"]);
+    });
+
+    test("QuickBatch under brief filter excludes all hidden cards from other briefs in the same batch_group_id", async () => {
+      const user = userEvent.setup();
+      const hub = new MockHub();
+      hub.reply("POST", BATCH_PATH, {
+        batch_group_id: "batch-cross",
+        chosen_option_id: "approve",
+        resolved_card_ids: ["c1"],
+      });
+
+      const cards = [
+        attentionCard({ card_id: "c1", brief_id: "b1", title: "B1 Card 1", priority_score: 80 }),
+        attentionCard({ card_id: "c2", brief_id: "b1", title: "B1 Card 2", priority_score: 70 }),
+        attentionCard({ card_id: "c3", brief_id: "b2", title: "B2 Hidden Card", priority_score: 60 }),
+      ];
+      const batch = quickBatch({
+        batch_group_id: "batch-cross",
+        card_ids: ["c1", "c2", "c3"],
+      });
+
+      navigate({ kind: "inbox", filterBriefId: "b1" }, { replace: true });
+      renderState(stateWith(cards, { quickBatches: [batch] }), signedInClient(hub));
+
+      const batchBanner = screen.getByTestId("quick-batch-batch-cross");
+      expect(within(batchBanner).getByText("B1 Card 1")).toBeInTheDocument();
+      expect(within(batchBanner).getByText("B1 Card 2")).toBeInTheDocument();
+      expect(within(batchBanner).queryByText("B2 Hidden Card")).toBeNull();
+
+      // Uncheck c2 so only c1 is selected; c3 (hidden) + c2 (unchecked) must both be excluded.
+      const checkboxes = within(batchBanner).getAllByRole("checkbox");
+      expect(checkboxes).toHaveLength(2);
+      await user.click(checkboxes[1]!);
+      await user.click(within(batchBanner).getByRole("button", { name: /approve batch \(1\)/i }));
+
+      await waitFor(() => expect(hub.requestsTo("POST", BATCH_PATH)).toHaveLength(1));
+      const payload = hub.requestsTo("POST", BATCH_PATH)[0]?.body as {
+        batch_group_id: string;
+        chosen_option_id: string;
+        exclude_card_ids: string[];
+      };
+      expect(payload.batch_group_id).toBe("batch-cross");
+      expect(payload.chosen_option_id).toBe("approve");
+      expect(payload.exclude_card_ids).toEqual(expect.arrayContaining(["c2", "c3"]));
+      expect(payload.exclude_card_ids).toHaveLength(2);
+    });
+
+    test("long question and option description clamp by default and toggle with Show more / Show less", async () => {
+      const user = userEvent.setup();
+      const longQuestion = Array.from({ length: 8 }, (_, idx) => `Question line ${idx + 1}`).join("\n");
+      const longDesc = Array.from({ length: 8 }, (_, idx) => `Option line ${idx + 1}`).join("\n");
+      const card = attentionCard({
+        card_id: "c-long",
+        question: longQuestion,
+        options: [
+          { option_id: "opt1", label: "Option 1", description: longDesc },
+        ],
+      });
+
+      renderState(stateWith([card]));
+
+      const questionEl = screen.getByTestId("card-question-c-long");
+      const questionToggle = screen.getByTestId("card-question-c-long-toggle");
+      expect(questionEl.className).toContain("line-clamp-6");
+      expect(questionToggle).toHaveTextContent("Show more");
+      expect(questionToggle).toHaveAttribute("aria-expanded", "false");
+
+      await user.click(questionToggle);
+      expect(questionEl.className).not.toContain("line-clamp-6");
+      expect(questionToggle).toHaveTextContent("Show less");
+      expect(questionToggle).toHaveAttribute("aria-expanded", "true");
+
+      await user.click(questionToggle);
+      expect(questionEl.className).toContain("line-clamp-6");
+
+      const descEl = screen.getByTestId("card-option-desc-c-long-opt1");
+      const descToggle = screen.getByTestId("card-option-desc-c-long-opt1-toggle");
+      expect(descEl.className).toContain("line-clamp-6");
+      expect(descToggle).toHaveTextContent("Show more");
+
+      await user.click(descToggle);
+      expect(descEl.className).not.toContain("line-clamp-6");
+      expect(descToggle).toHaveTextContent("Show less");
+    });
+
+    test("keyboard navigation (j/k, 1-9, Enter) operates on the filtered visible card list", async () => {
+      const user = userEvent.setup();
+      const hub = new MockHub();
+      hub.reply("POST", resolvePath("c2"), {
+        card_id: "c2",
+        resolution: { chosen_option_id: "approve", resolved_at_ms: NOW },
+        dispatched_ticket_ids: [],
+      });
+      const onInspectCard = vi.fn();
+
+      const cards = [
+        attentionCard({ card_id: "c1", project_id: "p1", brief_id: "b1", title: "Hidden B1", priority_score: 90 }),
+        attentionCard({ card_id: "c2", project_id: "p1", brief_id: "b2", title: "Visible B2 First", priority_score: 70 }),
+        attentionCard({ card_id: "c3", project_id: "p1", brief_id: "b2", title: "Visible B2 Second", priority_score: 50 }),
+      ];
+
+      navigate({ kind: "inbox", filterBriefId: "b2" }, { replace: true });
+      render(
+        <AttentionInbox
+          state={stateWith(cards)}
+          client={signedInClient(hub)}
+          now={() => NOW}
+          onInspectCard={onInspectCard}
+        />,
+      );
+
+      // j moves to first visible card (c2), second j moves to c3, third j stays at c3
+      await user.keyboard("j");
+      expect(cardElement("c2")).toHaveAttribute("data-keyboard-active", "true");
+      await user.keyboard("j");
+      expect(cardElement("c3")).toHaveAttribute("data-keyboard-active", "true");
+      await user.keyboard("j");
+      expect(cardElement("c3")).toHaveAttribute("data-keyboard-active", "true");
+
+      // Enter inspects active visible card c3
+      await user.keyboard("{Enter}");
+      expect(onInspectCard).toHaveBeenCalledWith("p1", "b2", "specify");
+
+      // k moves back to c2, then 1 resolves c2
+      await user.keyboard("k");
+      expect(cardElement("c2")).toHaveAttribute("data-keyboard-active", "true");
+      await user.keyboard("1");
+      await waitFor(() => expect(hub.requestsTo("POST", resolvePath("c2"))).toHaveLength(1));
+    });
   });
 });
