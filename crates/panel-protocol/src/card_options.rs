@@ -93,6 +93,8 @@ card_options! {
     CARD_OPTION_CANCEL_BRIEF => "cancel_brief",
     /// Unmanaged notice: dismiss a non-blocking notification or interactive-idle notice.
     CARD_OPTION_DISMISS_NOTICE => "dismiss_notice",
+    /// Unmanaged interactive-idle (`pi` only): send a remote reply as the next user message.
+    CARD_OPTION_REPLY_UNMANAGED_PI => "reply_unmanaged_pi",
     /// Unmanaged long tool: snooze the >1h tool reminder for another interval.
     CARD_OPTION_SNOOZE_LONG_TOOL => "snooze_long_tool",
     /// Unmanaged unexpected stop: acknowledge an unmanaged process crash alert.
@@ -150,6 +152,7 @@ mod tests {
                 ("CARD_OPTION_STAGE3_COLD_RESUME", "stage3_cold_resume"),
                 ("CARD_OPTION_CANCEL_BRIEF", "cancel_brief"),
                 ("CARD_OPTION_DISMISS_NOTICE", "dismiss_notice"),
+                ("CARD_OPTION_REPLY_UNMANAGED_PI", "reply_unmanaged_pi"),
                 ("CARD_OPTION_SNOOZE_LONG_TOOL", "snooze_long_tool"),
                 ("CARD_OPTION_ACK_UNEXPECTED_STOP", "ack_unexpected_stop"),
                 ("CARD_OPTION_ACK_WORKER_OFFLINE", "ack_worker_offline"),
@@ -192,7 +195,7 @@ mod tests {
             ids.push(option.option_id);
         }
 
-        assert_eq!(names.len(), 22, "the Hub routes twenty-two card options");
+        assert_eq!(names.len(), 23, "the Hub routes twenty-three card options");
     }
 
     /// The exported name is the constant's own identifier, so the generated TypeScript cannot drift
@@ -219,6 +222,7 @@ mod tests {
             CARD_OPTION_STAGE3_COLD_RESUME,
             CARD_OPTION_CANCEL_BRIEF,
             CARD_OPTION_DISMISS_NOTICE,
+            CARD_OPTION_REPLY_UNMANAGED_PI,
             CARD_OPTION_SNOOZE_LONG_TOOL,
             CARD_OPTION_ACK_UNEXPECTED_STOP,
             CARD_OPTION_ACK_WORKER_OFFLINE,
@@ -231,7 +235,7 @@ mod tests {
             "the exported identifier is stringified from the constant itself"
         );
         assert_eq!(
-            CARD_OPTION_CONSTANTS[21].name, "CARD_OPTION_ACK_WORKER_OFFLINE",
+            CARD_OPTION_CONSTANTS[22].name, "CARD_OPTION_ACK_WORKER_OFFLINE",
             "the list ends where the declaration ends"
         );
     }

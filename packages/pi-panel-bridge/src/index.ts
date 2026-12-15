@@ -18,7 +18,7 @@
 import { basename } from "node:path";
 
 import type { BridgeConfig } from "./config.ts";
-import { isManagedSession, loadBridgeConfig } from "./config.ts";
+import { isManagedSession, loadBridgeConfig, readPublishedIpc } from "./config.ts";
 import { PanelIpcClient, missingIpcTransport, type IpcTransport } from "./ipc-client.ts";
 import type { BridgeHost } from "./pi-api.ts";
 import { createGitRoQueryTool } from "./tools/git-ro-query.ts";
@@ -64,7 +64,7 @@ export default function piPanelBridge(host: BridgeHost, options: BridgeExtension
   });
 
   registerProfileTools(host, config, client, probe);
-  registerLifecycle(host, probe, options.now ?? Date.now);
+  registerLifecycle(host, config, client, probe, options.now ?? Date.now);
 }
 
 /** Registers the tools the session's role profile is allowed to have. */
@@ -124,24 +124,78 @@ function registerProfileTools(
   }
 }
 
-/** Wires the unmanaged probe to the lifecycle events. Inert in a managed session. */
+/** Wires the unmanaged probe and remote-reply poller to lifecycle events. Inert in a managed session. */
 function registerLifecycle(
   host: BridgeHost,
+  config: BridgeConfig,
+  client: IpcTransport,
   probe: UnmanagedHeartbeatProbe,
   now: () => number,
 ): void {
   let turnStartedAtMs: number | undefined;
+  let pollerStopped = false;
+  let pollerStarted = false;
+  let backoffTimer: NodeJS.Timeout | undefined;
+
+  const startRemoteReplyPoller = (): void => {
+    if (
+      pollerStarted ||
+      pollerStopped ||
+      isManagedSession(config) ||
+      !config.unmanagedEnabled ||
+      typeof host.sendUserMessage !== "function"
+    ) {
+      return;
+    }
+    pollerStarted = true;
+    const sendUserMessage = host.sendUserMessage.bind(host);
+    void (async () => {
+      let backoffMs = 1_000;
+      while (!pollerStopped) {
+        const outcome = await client.post(
+          "/ipc/v1/unmanaged/poll-input",
+          "unmanaged_poll_input",
+          { session_id: probe.sessionId, wait_ms: 15_000 },
+          { timeoutMs: 25_000 },
+        );
+        if (pollerStopped) {
+          break;
+        }
+        if (outcome.kind === "accepted") {
+          backoffMs = 1_000;
+          const data = asRecord(asRecord(outcome.body)?.["data"]);
+          const messages = Array.isArray(data?.["messages"])
+            ? data["messages"].filter((m): m is string => typeof m === "string" && m.length > 0)
+            : [];
+          for (const msg of messages) {
+            if (pollerStopped) {
+              break;
+            }
+            sendUserMessage(msg, { deliverAs: "followUp" });
+          }
+          continue;
+        }
+        await sleepUnref(backoffMs, (timer) => {
+          backoffTimer = timer;
+        });
+        backoffMs = Math.min(backoffMs * 2, 5_000);
+      }
+    })();
+  };
+
   host.on("session_start", () => {
     probe.start();
+    startRemoteReplyPoller();
   });
   host.on("agent_start", () => {
     turnStartedAtMs = now();
     probe.reportRunning();
   });
-  host.on("agent_end", () => {
+  host.on("agent_end", (event) => {
     const durationMs = turnStartedAtMs === undefined ? undefined : Math.max(0, now() - turnStartedAtMs);
     turnStartedAtMs = undefined;
-    probe.reportIdle(durationMs);
+    const lastAssistantMessage = extractLastAssistantMessage(event?.messages);
+    probe.reportIdle(durationMs, lastAssistantMessage);
   });
   host.on("tool_execution_start", (event) => {
     probe.reportActiveTool(event.toolName, event.toolCallId);
@@ -150,16 +204,89 @@ function registerLifecycle(
     probe.reportActiveTool(undefined);
   });
   host.on("session_shutdown", async () => {
+    pollerStopped = true;
+    if (backoffTimer !== undefined) {
+      clearTimeout(backoffTimer);
+      backoffTimer = undefined;
+    }
     await probe.stop("completed");
+  });
+}
+
+/** Extracts the final visible assistant text from `AgentEndEvent.messages`. */
+export function extractLastAssistantMessage(messages: readonly unknown[] | undefined): string | undefined {
+  if (!Array.isArray(messages)) {
+    return undefined;
+  }
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const msg = asRecord(messages[i]);
+    if (msg?.["role"] !== "assistant") {
+      continue;
+    }
+    const content = msg["content"];
+    if (typeof content === "string") {
+      const trimmed = content.trim();
+      if (trimmed.length > 0) {
+        return trimmed;
+      }
+      continue;
+    }
+    if (Array.isArray(content)) {
+      const textParts: string[] = [];
+      for (const block of content) {
+        const part = asRecord(block);
+        if (part?.["type"] === "text" && typeof part["text"] === "string") {
+          const text = part["text"].trim();
+          if (text.length > 0) {
+            textParts.push(text);
+          }
+        }
+      }
+      if (textParts.length > 0) {
+        return textParts.join("\n");
+      }
+    }
+  }
+  return undefined;
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return typeof value === "object" && value !== null ? (value as Record<string, unknown>) : undefined;
+}
+
+function sleepUnref(ms: number, onTimer: (timer: NodeJS.Timeout) => void): Promise<void> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    timer.unref?.();
+    onTimer(timer);
   });
 }
 
 /** The IPC transport the environment describes. */
 function transportFor(config: BridgeConfig): IpcTransport {
-  if (config.ipcUrl === undefined || config.ipcToken === undefined) {
-    return missingIpcTransport(
-      "PANEL_IPC_URL/PANEL_IPC_TOKEN are not set, so this session has no panel-worker IPC endpoint",
-    );
+  if (isManagedSession(config) || config.ipcFromEnv) {
+    if (config.ipcUrl === undefined || config.ipcToken === undefined) {
+      return missingIpcTransport(
+        "PANEL_IPC_URL/PANEL_IPC_TOKEN are not set, so this session has no panel-worker IPC endpoint",
+      );
+    }
+    return new PanelIpcClient({ baseUrl: config.ipcUrl, token: config.ipcToken });
   }
-  return new PanelIpcClient({ baseUrl: config.ipcUrl, token: config.ipcToken });
+  return {
+    post(endpoint, kind, data, options) {
+      const published = readPublishedIpc(config.homeDir);
+      if (published.url === undefined || published.token === undefined) {
+        return Promise.resolve({
+          kind: "transport_error",
+          message: "panel-worker local IPC is not available (~/.panel/ipc.addr or ipc.token missing)",
+        });
+      }
+      return new PanelIpcClient({ baseUrl: published.url, token: published.token }).post(
+        endpoint,
+        kind,
+        data,
+        options,
+      );
+    },
+  };
 }

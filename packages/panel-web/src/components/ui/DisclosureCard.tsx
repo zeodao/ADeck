@@ -1,5 +1,6 @@
 import { ChevronDown } from "lucide-react";
 import type { ReactElement, ReactNode } from "react";
+import { HeadingTooltip } from "./HeadingTooltip";
 
 export interface DisclosureCardProps {
   /** Short label rendered in `<summary>` (keep plain text/spans — never headings inside `<summary>`). */
@@ -41,15 +42,18 @@ export function DisclosureCard({
             strokeWidth={1.75}
             aria-hidden="true"
           />
-          <span>{title}</span>
+          {description !== undefined ? (
+            <HeadingTooltip content={description} focusable={false}>
+              <span>{title}</span>
+            </HeadingTooltip>
+          ) : (
+            <span>{title}</span>
+          )}
         </span>
         {meta !== undefined && <span className="inline-flex flex-wrap items-center gap-1.5">{meta}</span>}
       </summary>
 
       <div className="mt-3 pt-3 border-t border-border-subtle space-y-3">
-        {description !== undefined && (
-          <p className="text-xs text-ink-secondary m-0">{description}</p>
-        )}
         {children}
       </div>
     </details>

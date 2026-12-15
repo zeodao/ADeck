@@ -1128,6 +1128,28 @@
         "message"
       ],
       "type": "object"
+    },
+    "UnmanagedPollInputRequest": {
+      "description": "Long-poll request from an unmanaged `pi` bridge asking for queued remote replies.",
+      "properties": {
+        "session_id": {
+          "description": "Unmanaged `pi` session identifier.",
+          "type": "string"
+        },
+        "wait_ms": {
+          "description": "Optional long-poll timeout in milliseconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "session_id"
+      ],
+      "type": "object"
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -1226,6 +1248,23 @@
         },
         "type": {
           "const": "unmanaged_notify",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Poll for queued remote replies for an unmanaged `pi` session.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/UnmanagedPollInputRequest"
+        },
+        "type": {
+          "const": "unmanaged_poll_input",
           "type": "string"
         }
       },

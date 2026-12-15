@@ -1,4 +1,5 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { AttentionCard, PanelClient } from "../src/api/client";
@@ -215,5 +216,107 @@ describe("Unmanaged AttentionInbox, Anonymous Project & FleetMonitor", () => {
     expect(screen.getByTestId("session-runtime-unm-1")).toHaveTextContent("pi");
     expect(screen.getByTestId("session-label-unm-1")).toHaveTextContent("proj");
     expect(screen.getByTestId("session-tool-elapsed-unm-1")).toHaveTextContent("(>1h)");
+  });
+
+  it("renders multi-line idle message, inline pi reply composer, read-only opencode card, and dismiss_notice QuickBatch", async () => {
+    const user = userEvent.setup();
+    const resolveCard = vi.fn(async () => ({
+      card_id: "card-pi",
+      chosen_option_id: "reply_unmanaged_pi",
+      resolved_card_ids: ["card-pi"],
+      dispatched_ticket_ids: [],
+    }));
+    const resolveBatch = vi.fn(async () => ({
+      batch_group_id: "batch-idle",
+      resolved_card_ids: ["card-pi", "card-pi-2"],
+      excluded_card_ids: [],
+    }));
+
+    const base = emptyPanelData();
+    const state: PanelState = {
+      ...base,
+      connection: "live",
+      snapshotAtMs: 1_732_000_010_000,
+      quickBatchesStale: false,
+      projectsById: {
+        "anon:w1": {
+          project_id: "anon:w1",
+          name: "Anonymous Project (w1)",
+          is_anonymous: true,
+          worker_id: "w1",
+          current_stage: "discuss",
+          baseline_commit_sha: null,
+          baseline_facts: null,
+        },
+      },
+      attentionCardsById: {
+        "card-pi": unmanagedCard({
+          card_id: "card-pi",
+          kind: "unmanaged_interactive_idle",
+          agent_kind: "pi",
+          session_id: "pi-1",
+          question: "Line 1\nLine 2\nShould I apply plan A?",
+          options: [
+            { option_id: "reply_unmanaged_pi", label: "Reply & Continue", description: "" },
+            { option_id: "dismiss_notice", label: "Dismiss", description: "" },
+          ],
+        }),
+        "card-pi-2": unmanagedCard({
+          card_id: "card-pi-2",
+          kind: "unmanaged_interactive_idle",
+          agent_kind: "pi",
+          session_id: "pi-2",
+          question: "Second idle pi",
+          options: [
+            { option_id: "reply_unmanaged_pi", label: "Reply & Continue", description: "" },
+            { option_id: "dismiss_notice", label: "Dismiss", description: "" },
+          ],
+        }),
+        "card-oc": unmanagedCard({
+          card_id: "card-oc",
+          kind: "unmanaged_interactive_idle",
+          agent_kind: "opencode",
+          session_id: "oc-1",
+          question: "OpenCode idle",
+          options: [{ option_id: "dismiss_notice", label: "Dismiss", description: "" }],
+        }),
+      },
+      quickBatches: [
+        {
+          batch_group_id: "batch-idle",
+          project_id: "anon:w1",
+          kind: "unmanaged_interactive_idle",
+          card_ids: ["card-pi", "card-pi-2"],
+        },
+      ],
+    };
+
+    const client = { resolveCard, resolveBatch } as unknown as PanelClient;
+    render(<AttentionInbox state={state} client={client} now={() => 1_732_000_010_000} />);
+
+    // Multi-line formatting is preserved.
+    const questionEl = screen.getByTestId("card-question-card-pi");
+    expect(questionEl.className).toContain("whitespace-pre-wrap");
+
+    // pi card has inline reply composer; opencode card does not.
+    const input = screen.getByTestId("unmanaged-pi-reply-input-card-pi");
+    expect(screen.queryByTestId("unmanaged-pi-reply-input-card-oc")).not.toBeInTheDocument();
+
+    await user.type(input, "Proceed with plan A");
+    await user.click(screen.getByTestId("unmanaged-pi-reply-send-card-pi"));
+    expect(resolveCard).toHaveBeenCalledWith("card-pi", {
+      chosen_option_id: "reply_unmanaged_pi",
+      note: "Proceed with plan A",
+    });
+
+    // QuickBatch defaults to dismiss_notice (never reply_unmanaged_pi).
+    const batchCard = screen.getByTestId("quick-batch-batch-idle");
+    await user.click(within(batchCard).getByRole("button", { name: /apply/i }));
+    expect(resolveBatch).toHaveBeenCalledWith(
+      expect.objectContaining({
+        batch_group_id: "batch-idle",
+        chosen_option_id: "dismiss_notice",
+      }),
+    );
   });
 });

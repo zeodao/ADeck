@@ -150,9 +150,9 @@ pub use panel_protocol::{
     CARD_OPTION_ACCEPT_AND_MERGE, CARD_OPTION_ACCEPT_AND_TAG, CARD_OPTION_ACK_UNEXPECTED_STOP,
     CARD_OPTION_ACK_WORKER_OFFLINE, CARD_OPTION_CANCEL_BRIEF, CARD_OPTION_DISMISS_NOTICE,
     CARD_OPTION_PREFLIGHT_COMMIT_ALL, CARD_OPTION_PREFLIGHT_RETRY_AFTER_MANUAL_CLEANUP,
-    CARD_OPTION_PREFLIGHT_STASH_UNRELATED_AND_COMMIT_DOCS, CARD_OPTION_SNOOZE_LONG_TOOL,
-    CARD_OPTION_STAGE3_COLD_RESUME, CARD_OPTION_STAGE4_REJECT_AND_REWORK,
-    CARD_OPTION_TIER2_APPROVE, CARD_OPTION_TIER2_DENY,
+    CARD_OPTION_PREFLIGHT_STASH_UNRELATED_AND_COMMIT_DOCS, CARD_OPTION_REPLY_UNMANAGED_PI,
+    CARD_OPTION_SNOOZE_LONG_TOOL, CARD_OPTION_STAGE3_COLD_RESUME,
+    CARD_OPTION_STAGE4_REJECT_AND_REWORK, CARD_OPTION_TIER2_APPROVE, CARD_OPTION_TIER2_DENY,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -290,6 +290,15 @@ pub enum HubEvent {
         /// The newly frozen brief summary.
         brief: BriefSummary,
     },
+    /// A stopped `RequirementBrief` was soft-archived and hidden from active views.
+    BriefArchived {
+        /// The project that owns the brief.
+        project_id: String,
+        /// The archived brief identifier.
+        brief_id: String,
+        /// When it was archived, in Unix milliseconds.
+        archived_at_ms: i64,
+    },
     /// An agent session heartbeat, managed or unmanaged.
     AgentTelemetry {
         /// The heartbeat itself.
@@ -350,6 +359,7 @@ impl HubEvent {
             HubEvent::ProjectSynced { .. } => "project_synced",
             HubEvent::BaselineScanned { .. } => "baseline_scanned",
             HubEvent::BriefCreated { .. } => "brief_created",
+            HubEvent::BriefArchived { .. } => "brief_archived",
             HubEvent::AgentTelemetry { .. } => "agent_telemetry",
             HubEvent::SessionEnded { .. } => "session_ended",
             HubEvent::WorkerWarning { .. } => "worker_warning",
@@ -2325,11 +2335,29 @@ fn unmanaged_interactive_idle_card(
         status: AttentionStatus::Open,
         title: format!("{label} finished turn ({secs}s) and is idle"),
         question: summary.to_string(),
-        options: vec![AttentionOption {
-            option_id: CARD_OPTION_DISMISS_NOTICE.to_string(),
-            label: "Dismiss".to_string(),
-            description: "Acknowledge and dismiss this interactive idle notice.".to_string(),
-        }],
+        options: if event.agent_kind == Some(AgentRuntimeKind::Pi) {
+            vec![
+                AttentionOption {
+                    option_id: CARD_OPTION_REPLY_UNMANAGED_PI.to_string(),
+                    label: "Reply & Continue".to_string(),
+                    description:
+                        "Send your reply as the next user message to this local pi session."
+                            .to_string(),
+                },
+                AttentionOption {
+                    option_id: CARD_OPTION_DISMISS_NOTICE.to_string(),
+                    label: "Dismiss".to_string(),
+                    description: "Acknowledge and dismiss this interactive idle notice."
+                        .to_string(),
+                },
+            ]
+        } else {
+            vec![AttentionOption {
+                option_id: CARD_OPTION_DISMISS_NOTICE.to_string(),
+                label: "Dismiss".to_string(),
+                description: "Acknowledge and dismiss this interactive idle notice.".to_string(),
+            }]
+        },
         priority: AttentionPriorityFactors {
             downstream_blocked_count: 0,
             stage_weight: 0.1,
@@ -2514,6 +2542,8 @@ enum ResolveRoute {
     Stage3ColdResume,
     /// `cancel_brief` on a recovery card: cancel the requirement and tear down worktrees.
     CancelBrief,
+    /// `reply_unmanaged_pi` on an `UnmanagedInteractiveIdle` card: send a remote reply via `InjectFeedback`.
+    ReplyUnmanagedPi,
     /// Anything else: record the answer — and reply to the Worker when the card carries an ask,
     /// and/or cold-resume `DispatchImplementFlow` for `Stage3BlockedQuestion`.
     DecisionReply,
@@ -2523,6 +2553,11 @@ enum ResolveRoute {
 fn resolve_route(card: &AttentionCard, option_id: &str) -> ResolveRoute {
     if option_id == CARD_OPTION_CANCEL_BRIEF {
         return ResolveRoute::CancelBrief;
+    }
+    if card.kind == AttentionKind::UnmanagedInteractiveIdle
+        && option_id == CARD_OPTION_REPLY_UNMANAGED_PI
+    {
+        return ResolveRoute::ReplyUnmanagedPi;
     }
     if card.kind == AttentionKind::DegradedRecovery && option_id == CARD_OPTION_STAGE3_COLD_RESUME {
         return ResolveRoute::Stage3ColdResume;
@@ -2571,9 +2606,12 @@ fn resolve_route(card: &AttentionCard, option_id: &str) -> ResolveRoute {
 /// own), which also drops a group of one. That is also why a batch never has to deal with the
 /// `DecisionReply` exception: a Tier 2 card is resolved on its own and resumed, not replied to.
 fn is_batchable(card: &AttentionCard) -> bool {
-    card.options
-        .iter()
-        .all(|option| resolve_route(card, &option.option_id) == ResolveRoute::DecisionReply)
+    card.options.iter().all(|option| {
+        let route = resolve_route(card, &option.option_id);
+        route == ResolveRoute::DecisionReply
+            || (card.kind == AttentionKind::UnmanagedInteractiveIdle
+                && route == ResolveRoute::ReplyUnmanagedPi)
+    })
 }
 
 /// The `FinalizeAcceptanceMode` a Stage 4 option selects.
@@ -2654,6 +2692,15 @@ pub struct CancelBriefReply {
     pub stage: WorkflowStage,
     /// Open cards closed as part of cancelling the brief.
     pub closed_card_ids: Vec<String>,
+}
+
+/// Reply to `POST /api/v1/briefs/{brief_id}/archive`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ArchiveBriefReply {
+    /// The requirement archived.
+    pub brief_id: String,
+    /// When it was archived, in Unix milliseconds.
+    pub archived_at_ms: i64,
 }
 
 /// One Quick Batch decision, as `panel-web` posts it.
@@ -3228,7 +3275,7 @@ impl WebRuntime {
         if session.ended_at_ms.is_some() {
             return Err(HubError::SessionEnded(session.session_id));
         }
-        if !session.managed {
+        if !session.managed && session.agent_kind != Some(AgentRuntimeKind::Pi) {
             return Err(HubError::SessionNotManaged(session.session_id));
         }
         let envelope = self
@@ -3392,6 +3439,9 @@ impl WebRuntime {
             .brief(brief_id)
             .await?
             .ok_or_else(|| HubError::UnknownBrief(brief_id.to_string()))?;
+        if row.archived_at_ms.is_some() {
+            return Err(HubError::UnknownBrief(brief_id.to_string()));
+        }
         let round = self.db.stage2_round(brief_id, row.active_round).await?;
         let tickets = self
             .db
@@ -3606,6 +3656,7 @@ impl WebRuntime {
                 cancel_events
             }
             ResolveRoute::Stage2 => self.decide_stage2(&card, &resolution).await?,
+            ResolveRoute::ReplyUnmanagedPi => self.reply_unmanaged_pi(&card, &resolution).await?,
             ResolveRoute::DecisionReply => self.reply(&card, &resolution).await?,
         };
 
@@ -3774,6 +3825,96 @@ impl WebRuntime {
         ))
     }
 
+    /// Soft-archive a stopped requirement (`POST /api/v1/briefs/{brief_id}/archive`).
+    ///
+    /// Allowed only when the brief is not already archived, has zero open `AttentionCard`s in the
+    /// Attention Inbox, and has no running Stage 2 or Stage 3 execution.
+    pub async fn archive_brief(&self, brief_id: &str) -> Result<ArchiveBriefReply, HubError> {
+        let brief = self
+            .db
+            .brief(brief_id)
+            .await?
+            .ok_or_else(|| HubError::UnknownBrief(brief_id.to_string()))?;
+        if brief.archived_at_ms.is_some() {
+            return Err(HubError::BriefNotArchivable {
+                brief_id: brief.brief_id,
+                reason: "already archived",
+            });
+        }
+        let has_open_cards = self
+            .db
+            .brief_attention_cards(brief_id)
+            .await?
+            .into_iter()
+            .any(|card| card.status == AttentionStatus::Open);
+        if has_open_cards {
+            return Err(HubError::BriefNotArchivable {
+                brief_id: brief.brief_id,
+                reason: "has open attention cards in Attention Inbox",
+            });
+        }
+        match brief.stage {
+            WorkflowStage::Specify
+                if matches!(
+                    brief.stage2_substate,
+                    Stage2SubState::WorkerExploring
+                        | Stage2SubState::McpSolving
+                        | Stage2SubState::WorkerComparing
+                ) =>
+            {
+                return Err(HubError::BriefNotArchivable {
+                    brief_id: brief.brief_id,
+                    reason: "Stage 2 execution is still running",
+                });
+            }
+            WorkflowStage::Implement => {
+                let ledger = self.db.implement_flow_ledger(brief_id).await?;
+                let tickets = self.db.tickets(brief_id).await?;
+                let any_ticket_running = tickets.iter().any(|t| {
+                    matches!(
+                        t.status,
+                        TicketStatus::Running
+                            | TicketStatus::VerifyingTicket
+                            | TicketStatus::MergingIntegration
+                    )
+                });
+                let flow_running = ledger.is_none()
+                    || ledger.is_some_and(|l| {
+                        l.state == panel_protocol::domain::ImplementFlowRunState::Running
+                    });
+                if any_ticket_running || flow_running {
+                    return Err(HubError::BriefNotArchivable {
+                        brief_id: brief.brief_id,
+                        reason: "Stage 3 implementation is still running",
+                    });
+                }
+            }
+            _ => {}
+        }
+
+        let archived_at_ms = now_ms();
+        let updated = self
+            .db
+            .archive_brief(&brief.brief_id, archived_at_ms)
+            .await?;
+        if !updated {
+            return Err(HubError::BriefNotArchivable {
+                brief_id: brief.brief_id,
+                reason: "already archived",
+            });
+        }
+        self.publish(vec![HubEvent::BriefArchived {
+            project_id: brief.project_id,
+            brief_id: brief.brief_id.clone(),
+            archived_at_ms,
+        }])
+        .await;
+        Ok(ArchiveBriefReply {
+            brief_id: brief.brief_id,
+            archived_at_ms,
+        })
+    }
+
     /// Resolve every selected card of one Quick Batch, in one transaction.
     ///
     /// Every card of a Quick Batch is reply-routed by construction ([`is_batchable`] is the group's
@@ -3824,7 +3965,7 @@ impl WebRuntime {
             }
             let resolution = self.resolution_for(&card, &single, commander)?;
             let option_id = resolution.chosen_option_id.clone().unwrap_or_default();
-            if !is_batchable(&card) {
+            if !is_batchable(&card) || option_id == CARD_OPTION_REPLY_UNMANAGED_PI {
                 return Err(HubError::DecisionNotOwned {
                     card_id: card.card_id.clone(),
                     option_id,
@@ -3914,6 +4055,52 @@ impl WebRuntime {
         if card.answer_to.is_some() {
             self.reply_to_worker(card, resolution).await?;
         }
+        let mut events = vec![HubEvent::AttentionCardResolved {
+            card_id: card.card_id.clone(),
+            card_kind: card.kind,
+            resolution: resolution.clone(),
+        }];
+        events.extend(resumed);
+        Ok(events)
+    }
+
+    /// Resolve an `UnmanagedInteractiveIdle` card for `pi` by enqueuing `InjectFeedback`.
+    async fn reply_unmanaged_pi(
+        &self,
+        card: &AttentionCard,
+        resolution: &AttentionResolution,
+    ) -> Result<Vec<HubEvent>, HubError> {
+        let message = resolution.note.trim();
+        if message.is_empty() {
+            return Err(HubError::InvalidRequest(
+                "reply note must not be empty".to_string(),
+            ));
+        }
+        let session_id = card.session_id.as_deref().ok_or_else(|| {
+            HubError::InvalidRequest("idle card is missing session_id".to_string())
+        })?;
+        let session = self
+            .db
+            .agent_session(session_id)
+            .await?
+            .ok_or_else(|| HubError::UnknownSession(session_id.to_string()))?;
+        if session.ended_at_ms.is_some() {
+            return Err(HubError::SessionEnded(session.session_id));
+        }
+        if session.agent_kind != Some(AgentRuntimeKind::Pi) {
+            return Err(HubError::SessionNotManaged(session.session_id));
+        }
+        let resumed = self.scheduler.record_resolution(card, resolution).await?;
+        self.gateway
+            .enqueue_command(
+                &session.worker_id,
+                None,
+                HubCommand::InjectFeedback(InjectFeedbackCommand {
+                    session_id: session.session_id,
+                    message: message.to_string(),
+                }),
+            )
+            .await?;
         let mut events = vec![HubEvent::AttentionCardResolved {
             card_id: card.card_id.clone(),
             card_kind: card.kind,
@@ -4438,6 +4625,15 @@ pub async fn cancel_brief_route(
     Ok(Json(state.web.cancel_brief(&brief_id).await?))
 }
 
+/// `POST /api/v1/briefs/{brief_id}/archive`: soft-archive a stopped requirement.
+pub async fn archive_brief_route(
+    State(state): State<AppState>,
+    Path(brief_id): Path<String>,
+    _session: WebSession,
+) -> Result<Json<ArchiveBriefReply>, WebError> {
+    Ok(Json(state.web.archive_brief(&brief_id).await?))
+}
+
 /// `POST /api/v1/attention-inbox/batch-resolve`: one Quick Batch decision.
 pub async fn batch_resolve_route(
     State(state): State<AppState>,
@@ -4531,6 +4727,7 @@ impl From<HubError> for WebError {
             | HubError::UnboundProject(_)
             | HubError::Stage2SessionNotRetryable { .. }
             | HubError::DuplicateBrief(_)
+            | HubError::BriefNotArchivable { .. }
             | HubError::SessionNotManaged(_)
             | HubError::SessionEnded(_) => Self::new(StatusCode::CONFLICT, "conflict", message),
             HubError::Db(DbError::WorkerRevoked { .. }) => {
@@ -7632,6 +7829,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn archive_brief_requires_stopped_empty_inbox_and_hides_from_lists() {
+        let h = harness().await;
+        let card_id = h.reach_spec_gate(&h.brief).await;
+        assert!(!card_id.is_empty());
+
+        // Cannot archive while an open AttentionCard exists in the inbox.
+        let (status, err) = h
+            .post_json(
+                &format!("/api/v1/briefs/{}/archive", h.brief.brief_id),
+                &json!({}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{err}");
+
+        // Cancel the brief so it is stopped with zero open cards.
+        let (status, _) = h
+            .post_json(
+                &format!("/api/v1/briefs/{}/cancel", h.brief.brief_id),
+                &json!({}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+
+        // Now archiving succeeds.
+        let (status, body) = h
+            .post_json(
+                &format!("/api/v1/briefs/{}/archive", h.brief.brief_id),
+                &json!({}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["brief_id"], h.brief.brief_id);
+        assert!(body["archived_at_ms"].as_i64().is_some());
+
+        // Excluded from project brief list and detail returns 404.
+        let (list_status, list_body) = h
+            .get_json(&format!("/api/v1/projects/{}/briefs", h.project_id))
+            .await;
+        assert_eq!(list_status, StatusCode::OK);
+        assert!(list_body.as_array().unwrap().is_empty());
+
+        let (detail_status, _) = h
+            .get_json(&format!("/api/v1/briefs/{}", h.brief.brief_id))
+            .await;
+        assert_eq!(detail_status, StatusCode::NOT_FOUND);
+
+        // Re-archiving returns 409 Conflict.
+        let (again_status, _) = h
+            .post_json(
+                &format!("/api/v1/briefs/{}/archive", h.brief.brief_id),
+                &json!({}),
+            )
+            .await;
+        assert_eq!(again_status, StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
     async fn spec_query_error_is_persisted_and_broadcast() {
         let h = harness().await;
         h.freeze(&h.brief).await;
@@ -8170,5 +8424,149 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{after_cancel}");
         assert_eq!(after_cancel["rounds"][0]["outcome"], json!("cancelled"));
         assert_eq!(after_cancel["rounds"][0]["decision"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn unmanaged_pi_idle_card_reply_and_feedback_unlock_keep_non_pi_guarded() {
+        let h = harness().await;
+
+        // 1. Live unmanaged pi session + idle event -> card offers reply_unmanaged_pi + dismiss_notice.
+        h.publish(vec![
+            WorkerEvent::AgentHeartbeat(AgentHeartbeatEvent {
+                session_id: "pi-sess-1".to_string(),
+                managed: false,
+                agent_kind: Some(AgentRuntimeKind::Pi),
+                state: AgentRunState::Idle,
+                active_tool: None,
+                tool_started_at_ms: None,
+                cwd: Some("<HOME>/demo".to_string()),
+                session_label: Some("demo".to_string()),
+                reported_at_ms: 1_732_000_000_000,
+            }),
+            WorkerEvent::UnmanagedInteractiveIdleReported(UnmanagedInteractiveIdleReportedEvent {
+                session_id: "pi-sess-1".to_string(),
+                project_id: Some(panel_protocol::anonymous_project_id(&h.worker_id)),
+                agent_kind: Some(AgentRuntimeKind::Pi),
+                session_cwd: Some("<HOME>/demo".to_string()),
+                session_label: Some("demo".to_string()),
+                last_turn_duration_ms: 5_000,
+                turn_summary: Some("Should I apply plan A?".to_string()),
+                reported_at_ms: 1_732_000_005_000,
+            }),
+            WorkerEvent::AgentHeartbeat(AgentHeartbeatEvent {
+                session_id: "oc-sess-1".to_string(),
+                managed: false,
+                agent_kind: Some(AgentRuntimeKind::OpenCode),
+                state: AgentRunState::Idle,
+                active_tool: None,
+                tool_started_at_ms: None,
+                cwd: Some("<HOME>/demo".to_string()),
+                session_label: Some("oc".to_string()),
+                reported_at_ms: 1_732_000_000_000,
+            }),
+            WorkerEvent::UnmanagedInteractiveIdleReported(UnmanagedInteractiveIdleReportedEvent {
+                session_id: "oc-sess-1".to_string(),
+                project_id: Some(panel_protocol::anonymous_project_id(&h.worker_id)),
+                agent_kind: Some(AgentRuntimeKind::OpenCode),
+                session_cwd: Some("<HOME>/demo".to_string()),
+                session_label: Some("oc".to_string()),
+                last_turn_duration_ms: 5_000,
+                turn_summary: Some("OpenCode done".to_string()),
+                reported_at_ms: 1_732_000_006_000,
+            }),
+        ])
+        .await;
+
+        let (inbox_status, inbox) = h.get_json("/api/v1/attention-inbox").await;
+        assert_eq!(inbox_status, StatusCode::OK);
+        let cards = inbox["cards"].as_array().expect("cards array");
+        let pi_card = cards
+            .iter()
+            .find(|c| c["session_id"] == "pi-sess-1")
+            .expect("pi idle card");
+        let pi_opts: Vec<&str> = pi_card["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| o["option_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            pi_opts,
+            vec![CARD_OPTION_REPLY_UNMANAGED_PI, CARD_OPTION_DISMISS_NOTICE]
+        );
+
+        let oc_card = cards
+            .iter()
+            .find(|c| c["session_id"] == "oc-sess-1")
+            .expect("opencode idle card");
+        let oc_opts: Vec<&str> = oc_card["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| o["option_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(oc_opts, vec![CARD_OPTION_DISMISS_NOTICE]);
+
+        // Empty note is rejected with 400.
+        let pi_card_id = pi_card["card_id"].as_str().unwrap();
+        let (empty_status, _) = h
+            .post_json(
+                &format!("/api/v1/attention-inbox/{pi_card_id}/resolve"),
+                &json!({ "chosen_option_id": CARD_OPTION_REPLY_UNMANAGED_PI, "note": "   " }),
+            )
+            .await;
+        assert_eq!(empty_status, StatusCode::BAD_REQUEST);
+
+        // Non-empty note resolves the card and enqueues HubCommand::InjectFeedback.
+        let (ok_status, _) = h
+            .post_json(
+                &format!("/api/v1/attention-inbox/{pi_card_id}/resolve"),
+                &json!({
+                    "chosen_option_id": CARD_OPTION_REPLY_UNMANAGED_PI,
+                    "note": "Proceed with plan A"
+                }),
+            )
+            .await;
+        assert_eq!(ok_status, StatusCode::OK);
+
+        // Fleet feedback works for live unmanaged pi (200), blocked for opencode (409), abort blocked for all unmanaged (409).
+        let (fb_pi, _) = h
+            .post_json(
+                "/api/v1/sessions/pi-sess-1/feedback",
+                &json!({ "message": "Summarize next" }),
+            )
+            .await;
+        assert_eq!(fb_pi, StatusCode::OK);
+
+        let (fb_oc, _) = h
+            .post_json(
+                "/api/v1/sessions/oc-sess-1/feedback",
+                &json!({ "message": "Hello" }),
+            )
+            .await;
+        assert_eq!(fb_oc, StatusCode::CONFLICT);
+
+        let (abort_pi, _) = h
+            .post_json(
+                "/api/v1/sessions/pi-sess-1/abort",
+                &json!({ "reason": "stop" }),
+            )
+            .await;
+        assert_eq!(abort_pi, StatusCode::CONFLICT);
+
+        // Ending pi session blocks further feedback with 409.
+        h.publish(vec![WorkerEvent::SessionEnded(SessionEndedEvent {
+            session_id: "pi-sess-1".to_string(),
+            managed: false,
+            final_state: AgentRunState::Completed,
+        })])
+        .await;
+        let (fb_ended, _) = h
+            .post_json(
+                "/api/v1/sessions/pi-sess-1/feedback",
+                &json!({ "message": "Too late" }),
+            )
+            .await;
+        assert_eq!(fb_ended, StatusCode::CONFLICT);
     }
 }

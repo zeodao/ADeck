@@ -319,6 +319,26 @@ impl Sanitizer {
         out
     }
 
+    /// Non-rejecting in-place redaction for post-turn `Last Assistant Message` (`turn_summary`).
+    ///
+    /// Normalizes host paths (`<REPO_ROOT>`, `<WORKTREES_DIR>`, `<HOME>`), folds `>max_impl_lines`
+    /// implementation blocks into `[REDACTED_CODE_BLOCK: <N> lines]`, masks L1 secrets as
+    /// `[REDACTED_SECRET]` and L2 private network addresses as `[REDACTED_ADDR]`, and enforces a
+    /// `16 KB` (`16,384` UTF-8 byte) tail-preserving cap so trailing questions remain intact.
+    pub fn redact_last_assistant_message(&self, raw: &str) -> String {
+        const MAX_BYTES: usize = 16_384;
+        const TRUNCATED_HEAD_PREFIX: &str = "[…truncated head, showing last 16 KB]\n";
+
+        let normalized = self.scrub_str(raw).replace("\r\n", "\n");
+        let folded = fold_implementation_blocks(&normalized, self.config.max_impl_lines);
+        let redacted = redact_l1_l2_in_place(&folded);
+        let capped = truncate_tail_utf8(&redacted, MAX_BYTES, TRUNCATED_HEAD_PREFIX);
+
+        // Final safety pass in case head-truncation created a boundary token.
+        let final_folded = fold_implementation_blocks(&capped, self.config.max_impl_lines);
+        redact_l1_l2_in_place(&final_folded)
+    }
+
     fn scrub_node(
         &self,
         node: &mut serde_json::Value,
@@ -698,6 +718,12 @@ static CONTROLLED_ENTITY_ID: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid entity-id regex")
 });
 
+/// Bridge-minted unmanaged session identifiers (`unmanaged-<uuid>`, `opencode-<uuid>`, etc.).
+static UNMANAGED_SESSION_UUID: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:unmanaged|opencode|antigravity|agy)-[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+        .expect("valid unmanaged-session-uuid regex")
+});
+
 fn looks_like_opaque_token(token: &str) -> bool {
     let length = token.chars().count();
     // No upper bound: a JWT is routinely longer than 256 characters, and a long credential is
@@ -705,8 +731,8 @@ fn looks_like_opaque_token(token: &str) -> bool {
     if length < 20 {
         return false;
     }
-    if CONTROLLED_ENTITY_ID.is_match(token) {
-        // A Hub-minted identifier: high entropy, public by design.
+    if CONTROLLED_ENTITY_ID.is_match(token) || UNMANAGED_SESSION_UUID.is_match(token) {
+        // A Hub-minted or bridge-minted public identifier: high entropy, public by design.
         return false;
     }
     let is_opaque_char =
@@ -1051,6 +1077,223 @@ fn indented_blocks(text: &str, max_impl_lines: usize) -> Vec<ImplementationBlock
         reported_through = end;
     }
     blocks
+}
+
+/// Replaces contiguous L3 implementation blocks (> `max_impl_lines`) in place with
+/// `[REDACTED_CODE_BLOCK: <N> lines]`, preserving surrounding prose and trailing questions.
+fn fold_implementation_blocks(text: &str, max_impl_lines: usize) -> String {
+    if implementation_blocks(text, max_impl_lines).is_empty() {
+        return text.to_string();
+    }
+
+    let mut current = if text.contains("\\n") && !text.contains('\n') {
+        text.replace("\\r\\n", "\n").replace("\\n", "\n")
+    } else {
+        text.to_string()
+    };
+
+    for _ in 0..8 {
+        if implementation_blocks(&current, max_impl_lines).is_empty() {
+            break;
+        }
+        let lines: Vec<&str> = current.lines().collect();
+        if lines.is_empty() {
+            break;
+        }
+        let mut spans = brace_block_spans(&lines, max_impl_lines);
+        spans.extend(indented_block_spans(&lines, max_impl_lines));
+        if spans.is_empty() {
+            // Fallback for mixed literal `\n` sequences inside a line.
+            if current.contains("\\n") {
+                current = current.replace("\\r\\n", "\n").replace("\\n", "\n");
+                continue;
+            }
+            break;
+        }
+
+        spans.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+        let mut merged: Vec<(usize, usize, usize)> = Vec::new();
+        for (start, end, count) in spans {
+            if let Some(last) = merged.last_mut() {
+                if start <= last.1 {
+                    if end > last.1 {
+                        last.1 = end;
+                        last.2 = last.2.max(count);
+                    }
+                    continue;
+                }
+            }
+            merged.push((start, end, count));
+        }
+
+        let mut out_lines: Vec<String> = Vec::with_capacity(lines.len());
+        let mut cursor = 0usize;
+        for (start, end, count) in merged {
+            let start = start.min(lines.len().saturating_sub(1));
+            let end = end.min(lines.len().saturating_sub(1));
+            while cursor < start {
+                out_lines.push(lines[cursor].to_string());
+                cursor += 1;
+            }
+            out_lines.push(format!("[REDACTED_CODE_BLOCK: {count} lines]"));
+            cursor = end + 1;
+        }
+        while cursor < lines.len() {
+            out_lines.push(lines[cursor].to_string());
+            cursor += 1;
+        }
+        current = out_lines.join("\n");
+    }
+
+    current
+}
+
+fn brace_block_spans(lines: &[&str], max_impl_lines: usize) -> Vec<(usize, usize, usize)> {
+    let mut spans = Vec::new();
+    let mut depth: i32 = 0;
+    let mut run: Vec<String> = Vec::new();
+    let mut run_start: Option<usize> = None;
+    let mut run_end: usize = 0;
+    let mut run_has_control_flow = false;
+    let mut lexer = LexState::default();
+
+    for (idx, raw) in lines.iter().enumerate() {
+        let line = raw.trim();
+        if is_code_fence(line) {
+            continue;
+        }
+        if depth == 0 {
+            if run.len() > max_impl_lines && run_has_control_flow {
+                if let Some(start) = run_start {
+                    spans.push((start, run_end, run.len()));
+                }
+            }
+            run.clear();
+            run_start = None;
+            run_has_control_flow = false;
+        }
+
+        let analysed = strip_comment_and_string_literals(raw, &mut lexer);
+        let trimmed = analysed.trim();
+        if depth >= 1
+            && !trimmed.is_empty()
+            && trimmed.chars().any(|c| c.is_ascii_alphanumeric())
+            && !is_comment_line(line)
+            && !CONTRACT_DECL.is_match(trimmed)
+        {
+            if run_start.is_none() {
+                run_start = Some(idx);
+            }
+            run_end = idx;
+            run.push(line.to_string());
+            if has_control_flow(trimmed) {
+                run_has_control_flow = true;
+            }
+        }
+
+        depth = (depth + brace_delta(trimmed)).max(0);
+    }
+
+    if run.len() > max_impl_lines && run_has_control_flow {
+        if let Some(start) = run_start {
+            spans.push((start, run_end, run.len()));
+        }
+    }
+    spans
+}
+
+fn indented_block_spans(lines: &[&str], max_impl_lines: usize) -> Vec<(usize, usize, usize)> {
+    let mut lexer = LexState::default();
+    let mut depth = 0i32;
+    let mut scanned: Vec<ScannedLine<'_>> = Vec::with_capacity(lines.len());
+    for raw in lines {
+        let analysed = strip_comment_and_string_literals(raw, &mut lexer);
+        scanned.push(ScannedLine {
+            raw,
+            depth_before: depth,
+            indent: indent_of(raw),
+        });
+        depth = (depth + brace_delta(analysed.trim())).max(0);
+    }
+
+    let mut candidates: Vec<(usize, usize, usize)> = Vec::new();
+    for (index, line) in scanned.iter().enumerate() {
+        let trimmed = line.raw.trim();
+        if trimmed.is_empty() || is_code_fence(trimmed) || is_comment_line(trimmed) {
+            continue;
+        }
+        if line.depth_before != 0 || !opens_indented_block(trimmed) {
+            continue;
+        }
+        let header_indent = line.indent;
+        let mut body: Vec<&str> = Vec::new();
+        let mut body_end_idx = index;
+        for (offset, following) in scanned[index + 1..].iter().enumerate() {
+            let candidate = following.raw.trim();
+            if is_code_fence(candidate) {
+                break;
+            }
+            if candidate.is_empty() {
+                continue;
+            }
+            if following.depth_before == 0 && following.indent <= header_indent {
+                break;
+            }
+            body.push(candidate);
+            body_end_idx = index + 1 + offset;
+        }
+        if body.len() <= max_impl_lines {
+            continue;
+        }
+        if !body.iter().any(|l| has_control_flow(&strip_sql_literal(l))) {
+            continue;
+        }
+        candidates.push((index + 1, body_end_idx, body.len()));
+    }
+    candidates
+}
+
+fn redact_l1_l2_in_place(input: &str) -> String {
+    let mut text = input.to_string();
+    for _ in 0..64 {
+        let mut changed = false;
+        for rule in l1_rules() {
+            if let Some(found) = (rule.matches)(&text) {
+                if !found.is_empty() {
+                    text = text.replacen(&found, "[REDACTED_SECRET]", 1);
+                    changed = true;
+                }
+            }
+        }
+        if let Some(found) = high_entropy_token(&text) {
+            if !found.is_empty() {
+                text = text.replacen(&found, "[REDACTED_SECRET]", 1);
+                changed = true;
+            }
+        }
+        for leak in private_network_leaks(&text) {
+            if !leak.is_empty() {
+                text = text.replacen(&leak, "[REDACTED_ADDR]", 1);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    text
+}
+
+fn truncate_tail_utf8(text: &str, max_bytes: usize, prefix: &str) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    let budget = max_bytes.saturating_sub(prefix.len());
+    let mut start = text.len().saturating_sub(budget);
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    format!("{prefix}{}", &text[start..])
 }
 
 fn opens_indented_block(trimmed: &str) -> bool {
@@ -2593,5 +2836,38 @@ pub async fn settle(orders: &[Order], queue: &mut Queue, cap: u64) -> Result<Sum
             s2.scrub_str(&input2),
             "snap=<REPO_ROOT>/src/lib.rs wt=<WORKTREES_DIR>/proj-2 home=<HOME>/notes.txt"
         );
+    }
+
+    #[test]
+    fn redact_last_assistant_message_folds_l1_l2_l3_and_truncates_tail_16kb() {
+        let sanitizer = Sanitizer::new(SanitizerConfig::new(REPO_ROOT, HOME));
+        let mut body_lines = Vec::new();
+        body_lines.push("```rust".to_string());
+        body_lines.push("fn scan_repo() {".to_string());
+        for idx in 0..22 {
+            body_lines.push(format!("    if idx == {idx} {{ return; }}"));
+        }
+        body_lines.push("}".to_string());
+        body_lines.push("```".to_string());
+
+        let huge_head = "A".repeat(18_000);
+        let raw = format!(
+            "{huge_head}\nChecked {REPO_ROOT}/src/main.rs with key sk-1234567890abcdef123456 on 192.168.1.10.\n{}\nShould I apply plan A or plan B?",
+            body_lines.join("\n")
+        );
+
+        let redacted = sanitizer.redact_last_assistant_message(&raw);
+        assert!(redacted.len() <= 16_384);
+        assert!(redacted.starts_with("[…truncated head, showing last 16 KB]\n"));
+        assert!(redacted.contains("<REPO_ROOT>/src/main.rs"));
+        assert!(redacted.contains("[REDACTED_SECRET]"));
+        assert!(redacted.contains("[REDACTED_ADDR]"));
+        assert!(redacted.contains("[REDACTED_CODE_BLOCK:"));
+        assert!(redacted.ends_with("Should I apply plan A or plan B?"));
+        assert!(!redacted.contains("sk-1234567890abcdef123456"));
+        assert!(!redacted.contains("192.168.1.10"));
+
+        let mut payload = serde_json::json!({ "turn_summary": redacted });
+        assert!(sanitizer.scrub_value(&mut payload).is_empty());
     }
 }

@@ -157,6 +157,27 @@ export class SseStore {
     };
   }
 
+  /** Remove a brief from local store state immediately (e.g. after archiving). */
+  removeBriefLocally(briefId: string): void {
+    if (this.state.briefsById[briefId] === undefined) return;
+    const briefsById = { ...this.state.briefsById };
+    delete briefsById[briefId];
+    const roundsByBriefId = { ...this.state.roundsByBriefId };
+    delete roundsByBriefId[briefId];
+    const implementFlowLedgersByBriefId = { ...this.state.implementFlowLedgersByBriefId };
+    delete implementFlowLedgersByBriefId[briefId];
+    const specQueriesByBriefId = { ...this.state.specQueriesByBriefId };
+    delete specQueriesByBriefId[briefId];
+    this.state = {
+      ...this.state,
+      briefsById,
+      roundsByBriefId,
+      implementFlowLedgersByBriefId,
+      specQueriesByBriefId,
+    };
+    this.notify();
+  }
+
   /** Re-read `GET /api/v1/projects` immediately on user request (e.g. Stage 1 baseline refresh). */
   async refreshProjectsNow(): Promise<void> {
     if (this.disconnected) return;

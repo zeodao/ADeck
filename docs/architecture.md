@@ -171,7 +171,7 @@ flowchart TB
 ### M6：`agent-plugins`（双层 Agent 接入层：L2 `PiDriver` + L1 `pi-panel-bridge`）
 * **定位**：工作电脑编码 Agent 的标准化控制与探针适配层。
 * **核心职责**：
-  * **L2 `PiDriver`（内置于 `panel-worker`）**：实现通用 `AgentDriver` Trait，通过 `pi --mode rpc` 的 `stdin/stdout` JSONL 协议驱动托管会话，支持角色级工具白名单（`Stage2ReadOnly` 物理卸载写工具 vs `ImplementFlowOrchestrator` 注入 `PANEL_PROFILE=implement_flow_orchestrator` 与 `PANEL_ORCHESTRATOR_PID`）、实时引导注入（`HubCommand::InjectFeedback` → `streamingBehavior: "steer"`）、优雅中断与僵尸进程回收。
+  * **L2 `PiDriver`（内置于 `panel-worker`）**：实现通用 `AgentDriver` Trait，通过 `pi --mode rpc` 的 `stdin/stdout` JSONL 协议驱动托管会话，支持角色级工具白名单（`Stage2ReadOnly` 物理卸载写工具 vs `ImplementFlowOrchestrator` 注入 `PANEL_PROFILE=implement_flow_orchestrator` 与 `PANEL_ORCHESTRATOR_PID`）、实时引导注入（`HubCommand::InjectFeedback` → `streamingBehavior: "steer"`）、优雅中断与僵尸进程回收。对于非托管 `pi` 会话（`ADR-0019`），`panel-worker` 对 `Idle` 末轮回复（`turn_summary`）执行原地不拒收脱敏与 `16 KB` 尾部截断，并通过 `/ipc/v1/unmanaged/poll-input` 与 `CARD_OPTION_REPLY_UNMANAGED_PI` 支持远程回复唤醒。
   * **L1 `pi-panel-bridge`（TypeScript Extension）**：
     * 向 `pi` 编排器注入控制面专用工具：`submit_stage2_explore`、`submit_stage2_compare`、`ask_human_decision`、`git_ro_query`；在工具 `execute()` 内部同步调用 Worker `local_ipc` 执行 Schema + Sanitizer 校验，违规时直接将错误返回给 `pi` 在当前 Turn 内原地修正。
     * 通过 `PI_SUBAGENT_CHILD=1` 与 `process.pid !== PANEL_ORCHESTRATOR_PID` 识别 `pi-subagents` 子进程（`coder`/`reviewer`/`final-reviewer`），禁止子进程注册 `ask_human_decision` 或接管编排器生命周期。

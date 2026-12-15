@@ -52,7 +52,7 @@
 | Responsibility | L2 `PiDriver` (Rust, `stdin/stdout` JSONL) | L1 `pi-panel-bridge` (TypeScript Extension, `127.0.0.1` IPC) |
 | :--- | :--- | :--- |
 | **Session Scope** | Managed sessions spawned by `panel-worker` (`PANEL_SESSION_ID` set) | Managed `pi` sessions and Unmanaged `pi` / OpenCode / Antigravity sessions (`panel-unmanaged-bridge`, `ADR-0018`) |
-| **Lifecycle Telemetry** | **Sole authoritative source** for managed sessions | **Silent in managed sessions** (`PANEL_SESSION_ID != null`); **Active in unmanaged sessions** (`/ipc/v1/unmanaged/heartbeat` + `/ipc/v1/unmanaged/notify` + `ask_human_decision`) |
+| **Lifecycle Telemetry** | **Sole authoritative source** for managed sessions | **Silent in managed sessions** (`PANEL_SESSION_ID != null`); **Active in unmanaged sessions** (dynamic `~/.panel/ipc.addr` discovery, `/ipc/v1/unmanaged/heartbeat` with `agent_end` `Last Assistant Message`, `/ipc/v1/unmanaged/poll-input` → `sendUserMessage(..., { deliverAs: "followUp" })`, `/ipc/v1/unmanaged/notify`, and `ask_human_decision`) |
 | **Built-in Tool Restriction** | Passes `--tools read,grep,find,ls` in `Stage2ReadOnly` profile | Registers role-specific extension tools based on `PANEL_PROFILE` |
 | **Stage 2 Artifact Submission** | Awaits IPC completion signal from `local_ipc` | Registers `submit_stage2_explore` / `submit_stage2_compare`; returns `isError: true` on IPC `422` for in-turn self-repair |
 | **Stage 3 编排与子进程隔离** | `ImplementFlowOrchestrator` 注入 `PANEL_PROFILE=implement_flow_orchestrator` 与 `PANEL_ORCHESTRATOR_PID` | `pi-subagents` 子进程（`PI_SUBAGENT_CHILD=1` 或 PID 不匹配）跳过 `ask_human_decision` 注册与编排器 Hook |

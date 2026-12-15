@@ -61,6 +61,7 @@ export {
   CARD_OPTION_PREFLIGHT_STASH_UNRELATED_AND_COMMIT_DOCS,
   CARD_OPTION_REFINE_MCP_SOLUTION,
   CARD_OPTION_REJECT_AND_RE_EXPLORE,
+  CARD_OPTION_REPLY_UNMANAGED_PI,
   CARD_OPTION_RETRY_MCP,
   CARD_OPTION_RETRY_STAGE2_SESSION,
   CARD_OPTION_SNOOZE_LONG_TOOL,
@@ -293,6 +294,11 @@ export interface CancelBriefReply {
   brief_id: string;
   stage: WorkflowStage;
   closed_card_ids: string[];
+}
+
+export interface ArchiveBriefReply {
+  brief_id: string;
+  archived_at_ms: number;
 }
 
 /** `POST /api/v1/attention-inbox/batch-resolve` request body. */

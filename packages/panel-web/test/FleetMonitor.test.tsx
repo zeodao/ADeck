@@ -432,4 +432,47 @@ describe("FleetMonitor", () => {
     expect(screen.queryByTestId("abort-confirm-sess-T1")).toBeNull();
     expect(onAbortSession).not.toHaveBeenCalled();
   });
+
+  test("enables Send Message for unmanaged pi sessions while keeping OpenCode/Antigravity read-only and Abort disabled", async () => {
+    const user = userEvent.setup();
+    const onInjectFeedback = vi.fn(async () => undefined);
+    const piUnmanaged = agentHeartbeat({
+      session_id: "unm-pi-1",
+      managed: false,
+      agent_kind: "pi",
+      state: "idle",
+      cwd: "<HOME>/proj-pi",
+      reported_at_ms: 1_732_000_002_000,
+    });
+    const ocUnmanaged = agentHeartbeat({
+      session_id: "unm-oc-1",
+      managed: false,
+      agent_kind: "opencode",
+      state: "idle",
+      cwd: "<HOME>/proj-oc",
+      reported_at_ms: 1_732_000_003_000,
+    });
+
+    const { store } = await live(scriptedHub(), [piUnmanaged, ocUnmanaged]);
+    renderMonitor(store, { onInjectFeedback });
+
+    const unmanaged = screen.getByTestId("unmanaged-sessions");
+    expect(within(unmanaged).queryByRole("button", { name: /abort session/i })).toBeNull();
+
+    expect(screen.queryByTestId("unmanaged-send-message-unm-oc-1")).toBeNull();
+
+    const piBtn = screen.getByTestId("unmanaged-send-message-unm-pi-1");
+    expect(piBtn).not.toBeDisabled();
+    await user.click(piBtn);
+
+    const row = screen.getByTestId("session-unm-pi-1");
+    await user.type(within(row).getByRole("textbox"), "Summarize findings");
+    await user.click(within(row).getByRole("button", { name: /send feedback/i }));
+
+    await waitFor(() => expect(onInjectFeedback).toHaveBeenCalledTimes(1));
+    expect(onInjectFeedback).toHaveBeenCalledWith(
+      { session_id: "unm-pi-1", managed: false },
+      "Summarize findings",
+    );
+  });
 });

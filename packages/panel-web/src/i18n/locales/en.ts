@@ -79,6 +79,7 @@ export const en = {
       noProjectsHint: "Register a project and bind a Worker before creating briefs.",
       goToTokens: "Open Worker Tokens",
       newBrief: "New Brief",
+      archiveBrief: "Archive brief",
       noBriefsInProject: "No briefs yet",
       openCardsAria: "{{count}} open cards",
       missingRouteNotice:
@@ -103,6 +104,11 @@ export const en = {
     cancelBriefConfirm: "Confirm Cancel",
     cancelBriefOutcome: "Cancelled \"{{title}}\" and queued worktree cleanup.",
     cancelledBanner: "This requirement has been cancelled. All reached stages are read-only.",
+    archiveBriefButton: "Archive",
+    archivingBrief: "Archiving…",
+    archiveBriefTitle: "Archive Requirement",
+    archiveBriefPrompt: "Archive \"{{title}}\"? It will be hidden from active lists and views.",
+    archiveBriefConfirm: "Confirm Archive",
     discuss: {
       title: "Requirement Brief",
       goalLabel: "Goal",
@@ -245,6 +251,9 @@ export const en = {
     deletedAndBriefCancelledOutcome:
       "Deleted \"{{title}}\", cancelled its requirement, and queued worktree cleanup.",
     decidingOption: "Deciding {{label}}…",
+    unmanagedPiReplyPlaceholder: "Reply to this pi session (Ctrl/Cmd+Enter to send)…",
+    unmanagedPiSendReply: "Send Reply",
+    unmanagedPiSending: "Sending…",
     unlocks_one: "Unlocks {{count}} downstream ticket",
     unlocks_other: "Unlocks {{count}} downstream tickets",
     filterByBrief: "Filter by this brief",
@@ -679,6 +688,7 @@ export const en = {
     longToolElapsed: "{{elapsed}} (>1h)",
     anonymousProjectBlocked: "Anonymous Project hosts unmanaged sessions only and cannot create RequirementBrief workflows.",
     injectFeedback: "Inject Feedback",
+    unmanagedPiSendMessage: "Send Message",
     feedbackFor: "Feedback for {{sessionId}}",
     sendFeedback: "Send feedback",
     sendingFeedback: "Sending…",

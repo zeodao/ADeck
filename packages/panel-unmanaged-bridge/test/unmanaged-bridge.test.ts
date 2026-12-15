@@ -308,3 +308,105 @@ test("Antigravity Stdio MCP server reconnects with identical client_ask_id acros
     await rm(home, { recursive: true, force: true });
   }
 });
+
+test("OpenCode plugin aggregates message.part.updated assistant text onto session.idle and resets across turns", async () => {
+  const heartbeats: Array<Record<string, unknown>> = [];
+  const server = new FakeIpcServer((req, res) => {
+    if (req.path === "/ipc/v1/unmanaged/heartbeat") {
+      heartbeats.push((req.body.data ?? {}) as Record<string, unknown>);
+      res.statusCode = 200;
+      res.end(JSON.stringify({ type: "heartbeat_acknowledged", data: { session_id: "oc", acknowledged_seq_id: 1 } }));
+    }
+  });
+  await server.start();
+  const home = await setupHome(server.baseUrl);
+  try {
+    let clock = 10_000;
+    const plugin = await createOpenCodePanelPlugin(
+      { directory: "/tmp/oc-proj" },
+      { env: { HOME: home }, homeDir: home, now: () => clock, heartbeatIntervalMs: 60_000 },
+    );
+    await plugin.event({ event: { type: "message.updated", properties: { sessionID: "oc-1", info: { id: "m-1", role: "assistant" } } } });
+    await plugin.event({
+      event: {
+        type: "message.part.updated",
+        properties: { part: { id: "p-1", messageID: "m-1", type: "text", text: "Part one." } },
+      },
+    });
+    await plugin.event({
+      event: {
+        type: "message.part.updated",
+        properties: { part: { id: "p-2", messageID: "m-1", type: "text", text: "Part two?" } },
+      },
+    });
+    clock = 12_000;
+    await plugin.event({ event: { type: "session.idle", properties: { sessionID: "oc-1" } } });
+
+    const idle1 = heartbeats.find((h) => h.state === "idle");
+    assert.equal(idle1?.turn_summary, "Part one.\nPart two?");
+
+    // Second turn without new parts falls back cleanly without repeating turn 1's text.
+    clock = 15_000;
+    await plugin.event({ event: { type: "session.idle", properties: { sessionID: "oc-1" } } });
+    const idles = heartbeats.filter((h) => h.state === "idle");
+    assert.equal(idles.length, 2);
+    assert.equal(idles[1]?.turn_summary, undefined);
+    await plugin.shutdown();
+  } finally {
+    await server.stop();
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test("Antigravity hook-runner handles camelCase protojson fields and extracts final assistant text from transcriptPath", async () => {
+  const heartbeats: Array<Record<string, unknown>> = [];
+  const server = new FakeIpcServer((req, res) => {
+    if (req.path === "/ipc/v1/unmanaged/heartbeat") {
+      heartbeats.push((req.body.data ?? {}) as Record<string, unknown>);
+      res.statusCode = 200;
+      res.end(JSON.stringify({ type: "heartbeat_acknowledged", data: { session_id: "agy", acknowledged_seq_id: 1 } }));
+    }
+  });
+  await server.start();
+  const home = await setupHome(server.baseUrl);
+  const transcriptPath = join(home, "transcript.jsonl");
+  await writeFile(
+    transcriptPath,
+    [
+      JSON.stringify({ role: "user", content: "Check status" }),
+      JSON.stringify({ role: "assistant", content: [{ type: "thinking", text: "hidden" }] }),
+      JSON.stringify({ role: "assistant", content: [{ type: "text", text: "All checks passed.\nProceed?" }] }),
+    ].join("\n"),
+  );
+  try {
+    const out1 = await processAntigravityHook(
+      {
+        hookEventName: "PreToolUse",
+        conversationId: "conv-camel",
+        cwd: "/tmp/agy",
+        toolCall: { id: "tc-99", name: "run_command" },
+      },
+      { env: { HOME: home }, homeDir: home, now: () => 50_000 },
+    );
+    assert.deepEqual(out1, {});
+    assert.equal(heartbeats[0]?.active_tool, "run_command");
+    assert.equal(heartbeats[0]?.tool_call_id, "tc-99");
+
+    const out2 = await processAntigravityHook(
+      {
+        hookEventName: "Stop",
+        conversationId: "conv-camel",
+        cwd: "/tmp/agy",
+        terminationReason: "NO_TOOL_CALL",
+        transcriptPath,
+      },
+      { env: { HOME: home }, homeDir: home, now: () => 55_000 },
+    );
+    assert.deepEqual(out2, {});
+    assert.equal(heartbeats[1]?.state, "idle");
+    assert.equal(heartbeats[1]?.turn_summary, "All checks passed.\nProceed?");
+  } finally {
+    await server.stop();
+    await rm(home, { recursive: true, force: true });
+  }
+});

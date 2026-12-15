@@ -24,6 +24,7 @@ export const CARD_OPTION_STAGE4_REJECT_AND_REWORK = "stage4_reject_and_rework";
 export const CARD_OPTION_STAGE3_COLD_RESUME = "stage3_cold_resume";
 export const CARD_OPTION_CANCEL_BRIEF = "cancel_brief";
 export const CARD_OPTION_DISMISS_NOTICE = "dismiss_notice";
+export const CARD_OPTION_REPLY_UNMANAGED_PI = "reply_unmanaged_pi";
 export const CARD_OPTION_SNOOZE_LONG_TOOL = "snooze_long_tool";
 export const CARD_OPTION_ACK_UNEXPECTED_STOP = "ack_unexpected_stop";
 export const CARD_OPTION_ACK_WORKER_OFFLINE = "ack_worker_offline";
@@ -451,7 +452,8 @@ export type LocalIpcRequest =
   | { type: "tier2_gate_check"; data: Tier2GateCheckRequest }
   | { type: "human_ask"; data: HumanAskRequest }
   | { type: "unmanaged_heartbeat"; data: UnmanagedHeartbeatRequest }
-  | { type: "unmanaged_notify"; data: UnmanagedNotifyRequest };
+  | { type: "unmanaged_notify"; data: UnmanagedNotifyRequest }
+  | { type: "unmanaged_poll_input"; data: UnmanagedPollInputRequest };
 
 export type LocalIpcResponse =
   | { type: "stage2_explore_accepted"; data: Stage2ExploreAccepted }
@@ -460,6 +462,7 @@ export type LocalIpcResponse =
   | { type: "human_answered"; data: HumanAskAnswer }
   | { type: "heartbeat_acknowledged"; data: HeartbeatAcknowledged }
   | { type: "notify_accepted"; data: UnmanagedNotifyAccepted }
+  | { type: "unmanaged_input_batch"; data: UnmanagedInputBatch }
   | { type: "violations"; data: IpcValidationErrorResponse };
 
 export type McpJobStatus =
@@ -865,6 +868,11 @@ export interface UnmanagedHeartbeatRequest {
   turn_summary?: string | null;
 }
 
+export interface UnmanagedInputBatch {
+  messages?: Array<string>;
+  session_id: string;
+}
+
 export interface UnmanagedInteractiveIdleReportedEvent {
   agent_kind?: AgentRuntimeKind | null;
   last_turn_duration_ms: number;
@@ -914,6 +922,11 @@ export interface UnmanagedNotifyRequest {
   session_id: string;
   session_label?: string | null;
   title: string;
+}
+
+export interface UnmanagedPollInputRequest {
+  session_id: string;
+  wait_ms?: number | null;
 }
 
 export interface UnmanagedToolCompletedEvent {

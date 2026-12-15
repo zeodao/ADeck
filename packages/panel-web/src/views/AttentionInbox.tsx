@@ -28,6 +28,7 @@ import type { AttentionCard, AttentionKind, AttentionOption } from "../api/clien
 import {
   CARD_OPTION_ACCEPT_AND_MERGE,
   CARD_OPTION_ACCEPT_AND_TAG,
+  CARD_OPTION_REPLY_UNMANAGED_PI,
   CARD_OPTION_STAGE3_COLD_RESUME,
 } from "../api/hub_rest";
 import type { PanelState } from "../api/sse_store";
@@ -39,6 +40,7 @@ import {
   Card,
   ConfirmDialog,
   EmptyState,
+  HeadingTooltip,
   type BadgeTone,
 } from "../components/ui";
 import { formatWaitAge, messageOf } from "../lib/format";
@@ -213,14 +215,17 @@ export function recommendedOption(card: AttentionCard): AttentionOption | null {
 export function sharedBatchOptions(cards: readonly AttentionCard[]): AttentionOption[] {
   const first = cards[0];
   if (first === undefined) return [];
-  if (cards.length === 1) return first.options;
+  const batchable = (options: readonly AttentionOption[]) =>
+    options.filter((option) => option.option_id !== CARD_OPTION_REPLY_UNMANAGED_PI);
+  const firstBatchable = batchable(first.options);
+  if (cards.length === 1) return firstBatchable;
   const otherOptionSets = cards
     .slice(1)
-    .map((card) => new Set(card.options.map((option) => option.option_id)));
-  const intersection = first.options.filter((option) =>
+    .map((card) => new Set(batchable(card.options).map((option) => option.option_id)));
+  const intersection = firstBatchable.filter((option) =>
     otherOptionSets.every((set) => set.has(option.option_id)),
   );
-  return intersection.length > 0 ? intersection : first.options;
+  return intersection.length > 0 ? intersection : firstBatchable;
 }
 
 /**
@@ -490,13 +495,14 @@ export function AttentionInbox({
   }
 
   const decide = useCallback(
-    async (card: AttentionCard, option: AttentionOption): Promise<void> => {
+    async (card: AttentionCard, option: AttentionOption, note?: string): Promise<void> => {
       setPendingDecision({ cardId: card.card_id, optionId: option.option_id });
       setError(null);
       setOutcome(null);
       try {
         const reply = await client.resolveCard(card.card_id, {
           chosen_option_id: option.option_id,
+          ...(note === undefined ? {} : { note }),
         });
         const dispatched = reply.dispatched_ticket_ids.length;
         setOutcome(
@@ -639,16 +645,17 @@ export function AttentionInbox({
         <div className="space-y-1">
           <div className="flex items-center gap-2">
             <Inbox className="size-5 text-accent" strokeWidth={1.75} aria-hidden="true" />
-            <h1 id="inbox-title" className="text-xl font-semibold tracking-tight text-ink m-0">
-              {t("inbox.title")}
-            </h1>
+            <HeadingTooltip content={t("inbox.subtitle")}>
+              <h1 id="inbox-title" className="text-xl font-semibold tracking-tight text-ink m-0">
+                {t("inbox.title")}
+              </h1>
+            </HeadingTooltip>
             {cards.length > 0 && (
               <Badge tone="accent" mono>
                 {cards.length}
               </Badge>
             )}
           </div>
-          <p className="text-sm text-ink-secondary m-0">{t("inbox.subtitle")}</p>
         </div>
 
         <div className="relative hidden md:block">
@@ -964,7 +971,7 @@ export function AttentionInbox({
                   : null
               }
               deciding={deciding}
-              onDecide={(option) => void decide(card, option)}
+              onDecide={(option, note) => void decide(card, option, note)}
               onDelete={() => setPendingDeleteCard(card)}
               {...(onInspectCard === undefined ? {} : { onInspectCard })}
             />
@@ -1067,7 +1074,7 @@ function CardItem({
   keyboardActive: boolean;
   pendingOptionId: string | null;
   deciding: boolean;
-  onDecide: (option: AttentionOption) => void;
+  onDecide: (option: AttentionOption, note?: string) => void;
   onDelete: () => void;
   onInspectCard?: (
     projectId: string,
@@ -1076,6 +1083,7 @@ function CardItem({
   ) => void;
 }): ReactElement {
   const { t } = useTranslation();
+  const [piReplyDraft, setPiReplyDraft] = useState("");
   const recommended = recommendedOption(card);
   const briefId = card.brief_id?.trim() ? card.brief_id : null;
   const hasBrief = briefId !== null;
@@ -1208,66 +1216,147 @@ function CardItem({
 
       <ExpandableText
         text={card.question}
-        className="text-sm text-ink-secondary leading-relaxed m-0 whitespace-pre-line"
+        className="text-sm text-ink-secondary leading-relaxed m-0 whitespace-pre-wrap break-words"
         testId={`card-question-${card.card_id}`}
       >
         {renderQuestionWithCode(card.question)}
       </ExpandableText>
 
-      <ul className="grid grid-cols-1 gap-2 @md:flex @md:flex-wrap m-0 p-0 list-none">
-        {card.options.map((option, optionIndex) => {
-          const highlighted = recommended !== null && option.option_id === recommended.option_id;
-          const pending = pendingOptionId === option.option_id;
-          return (
-            <li
-              key={option.option_id}
-              data-option-id={option.option_id}
-              data-recommended={highlighted ? "true" : "false"}
-              className={`flex flex-col gap-1.5 rounded-sm border p-2.5 @md:min-w-[210px] @md:flex-1 ${
-                highlighted
-                  ? "border-accent-border bg-accent-soft"
-                  : "border-border-subtle bg-subtle/70"
-              }`}
-            >
-              <div className="flex flex-wrap items-center gap-2">
-                {optionIndex < 9 && (
-                  <kbd
-                    aria-hidden="true"
-                    className="hidden md:inline-flex [@media(pointer:coarse)]:hidden rounded border border-border-subtle bg-panel px-1.5 py-0.5 font-mono-tabular text-2xs text-ink-muted"
+      {card.kind === "unmanaged_interactive_idle" &&
+      card.options.some((o) => o.option_id === CARD_OPTION_REPLY_UNMANAGED_PI) ? (
+        <div
+          className="space-y-2 rounded-sm border border-border-subtle bg-subtle/70 p-2.5"
+          data-testid={`unmanaged-pi-reply-composer-${card.card_id}`}
+        >
+          <textarea
+            rows={2}
+            value={piReplyDraft}
+            disabled={deciding}
+            onChange={(event) => setPiReplyDraft(event.target.value)}
+            onKeyDown={(event) => {
+              if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
+                event.preventDefault();
+                const trimmed = piReplyDraft.trim();
+                const replyOption = card.options.find(
+                  (o) => o.option_id === CARD_OPTION_REPLY_UNMANAGED_PI,
+                );
+                if (trimmed && replyOption && !deciding) {
+                  onDecide(replyOption, trimmed);
+                }
+              }
+            }}
+            placeholder={t("inbox.unmanagedPiReplyPlaceholder")}
+            aria-label={t("inbox.unmanagedPiReplyPlaceholder")}
+            data-testid={`unmanaged-pi-reply-input-${card.card_id}`}
+            className="w-full rounded-sm border border-border-subtle bg-panel px-2.5 py-1.5 text-sm text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none"
+          />
+          <div className="flex flex-wrap items-center gap-2">
+            {(() => {
+              const replyOption = card.options.find(
+                (o) => o.option_id === CARD_OPTION_REPLY_UNMANAGED_PI,
+              );
+              const dismissOption = card.options.find(
+                (o) => o.option_id !== CARD_OPTION_REPLY_UNMANAGED_PI,
+              );
+              const replyPending = pendingOptionId === CARD_OPTION_REPLY_UNMANAGED_PI;
+              const dismissPending =
+                dismissOption !== undefined && pendingOptionId === dismissOption.option_id;
+              return (
+                <>
+                  {replyOption && (
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      disabled={deciding || piReplyDraft.trim() === ""}
+                      aria-busy={replyPending}
+                      data-testid={`unmanaged-pi-reply-send-${card.card_id}`}
+                      onClick={() => {
+                        const trimmed = piReplyDraft.trim();
+                        if (trimmed) {
+                          onDecide(replyOption, trimmed);
+                        }
+                      }}
+                    >
+                      {replyPending
+                        ? t("inbox.unmanagedPiSending")
+                        : t("inbox.unmanagedPiSendReply")}
+                    </Button>
+                  )}
+                  {dismissOption && (
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={deciding}
+                      aria-busy={dismissPending}
+                      data-testid={`unmanaged-pi-dismiss-${card.card_id}`}
+                      onClick={() => onDecide(dismissOption)}
+                    >
+                      {dismissPending
+                        ? t("inbox.decidingOption", { label: dismissOption.label })
+                        : dismissOption.label}
+                    </Button>
+                  )}
+                </>
+              );
+            })()}
+          </div>
+        </div>
+      ) : (
+        <ul className="grid grid-cols-1 gap-2 @md:flex @md:flex-wrap m-0 p-0 list-none">
+          {card.options.map((option, optionIndex) => {
+            const highlighted = recommended !== null && option.option_id === recommended.option_id;
+            const pending = pendingOptionId === option.option_id;
+            return (
+              <li
+                key={option.option_id}
+                data-option-id={option.option_id}
+                data-recommended={highlighted ? "true" : "false"}
+                className={`flex flex-col gap-1.5 rounded-sm border p-2.5 @md:min-w-[210px] @md:flex-1 ${
+                  highlighted
+                    ? "border-accent-border bg-accent-soft"
+                    : "border-border-subtle bg-subtle/70"
+                }`}
+              >
+                <div className="flex flex-wrap items-center gap-2">
+                  {optionIndex < 9 && (
+                    <kbd
+                      aria-hidden="true"
+                      className="hidden md:inline-flex [@media(pointer:coarse)]:hidden rounded border border-border-subtle bg-panel px-1.5 py-0.5 font-mono-tabular text-2xs text-ink-muted"
+                    >
+                      {optionIndex + 1}
+                    </kbd>
+                  )}
+                  <Button
+                    variant={highlighted ? "primary" : "secondary"}
+                    size="sm"
+                    className="w-full @md:w-auto min-h-[40px] @md:min-h-[32px]"
+                    disabled={deciding}
+                    aria-busy={pending}
+                    onClick={() => onDecide(option)}
                   >
-                    {optionIndex + 1}
-                  </kbd>
+                    {pending
+                      ? t("inbox.decidingOption", { label: option.label })
+                      : option.label}
+                  </Button>
+                  {highlighted && (
+                    <Badge tone="accent">
+                      <Sparkles className="size-3" strokeWidth={1.75} aria-hidden="true" />
+                      <span>{t("inbox.recommended")}</span>
+                    </Badge>
+                  )}
+                </div>
+                {option.description.trim() !== "" && (
+                  <ExpandableText
+                    text={option.description}
+                    className="text-xs text-ink-secondary m-0 whitespace-pre-line"
+                    testId={`card-option-desc-${card.card_id}-${option.option_id}`}
+                  />
                 )}
-                <Button
-                  variant={highlighted ? "primary" : "secondary"}
-                  size="sm"
-                  className="w-full @md:w-auto min-h-[40px] @md:min-h-[32px]"
-                  disabled={deciding}
-                  aria-busy={pending}
-                  onClick={() => onDecide(option)}
-                >
-                  {pending
-                    ? t("inbox.decidingOption", { label: option.label })
-                    : option.label}
-                </Button>
-                {highlighted && (
-                  <Badge tone="accent">
-                    <Sparkles className="size-3" strokeWidth={1.75} aria-hidden="true" />
-                    <span>{t("inbox.recommended")}</span>
-                  </Badge>
-                )}
-              </div>
-              {option.description.trim() !== "" && (
-                <ExpandableText
-                  text={option.description}
-                  className="text-xs text-ink-secondary m-0 whitespace-pre-line"
-                  testId={`card-option-desc-${card.card_id}-${option.option_id}`}
-                />
-              )}
-            </li>
-          );
-        })}
-      </ul>
+              </li>
+            );
+          })}
+        </ul>
+      )}
     </li>
   );
 }

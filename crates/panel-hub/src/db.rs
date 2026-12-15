@@ -128,7 +128,7 @@ pub const CORE_TABLES: [&str; 11] = [
 /// additive schema change is listed here as `(table, column, ddl)` and [`Db::init`] applies the ones
 /// the file is still missing. A fresh file already has the column from [`SCHEMA_SQL`] and the entry
 /// becomes a no-op, which is what makes the migration idempotent.
-const MIGRATIONS: [(&str, &str, &str); 16] = [
+const MIGRATIONS: [(&str, &str, &str); 17] = [
     (
         "projects",
         "default_target_branch",
@@ -180,6 +180,11 @@ const MIGRATIONS: [(&str, &str, &str); 16] = [
         "briefs",
         "implement_flow_ledger_json",
         "ALTER TABLE briefs ADD COLUMN implement_flow_ledger_json TEXT",
+    ),
+    (
+        "briefs",
+        "archived_at_ms",
+        "ALTER TABLE briefs ADD COLUMN archived_at_ms INTEGER",
     ),
     (
         "spec_queries",
@@ -306,7 +311,8 @@ CREATE TABLE IF NOT EXISTS briefs (
     frozen_spec_json           TEXT,
     acceptance_bundle_json     TEXT,
     implement_flow_ledger_json TEXT,
-    stage                      TEXT NOT NULL
+    stage                      TEXT NOT NULL,
+    archived_at_ms             INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS stage2_rounds (
@@ -626,6 +632,8 @@ pub struct BriefRow {
     pub active_round: u32,
     /// The macro `WorkflowStage` this brief owns (`briefs.stage`, `docs/adr/0011-…`).
     pub stage: WorkflowStage,
+    /// When this brief was soft-archived, in Unix milliseconds (`None` while active/visible).
+    pub archived_at_ms: Option<i64>,
 }
 
 /// One `(brief_id, round)` Stage 2 round and the artifacts it has produced so far.
@@ -1976,7 +1984,7 @@ impl Db {
     pub async fn brief(&self, brief_id: &str) -> Result<Option<BriefRow>> {
         let row = sqlx::query(
             "SELECT brief_id, project_id, requirement_json, fast_track, stage2_substate, \
-                    active_round, stage \
+                    active_round, stage, archived_at_ms \
              FROM briefs WHERE brief_id = ?",
         )
         .bind(brief_id)
@@ -1985,17 +1993,29 @@ impl Db {
         row.as_ref().map(brief_from_row).transpose()
     }
 
-    /// Every brief of `project_id`, newest last — the Stage 1 list read model.
+    /// Every unarchived brief of `project_id`, newest last — the Stage 1 list read model.
     pub async fn briefs(&self, project_id: &str) -> Result<Vec<BriefRow>> {
         let rows = sqlx::query(
             "SELECT brief_id, project_id, requirement_json, fast_track, stage2_substate, \
-                    active_round, stage \
-             FROM briefs WHERE project_id = ? ORDER BY rowid ASC",
+                    active_round, stage, archived_at_ms \
+             FROM briefs WHERE project_id = ? AND archived_at_ms IS NULL ORDER BY rowid ASC",
         )
         .bind(project_id)
         .fetch_all(&self.pool)
         .await?;
         rows.iter().map(brief_from_row).collect()
+    }
+
+    /// Soft-archive `brief_id` if not already archived, returning whether a row was updated.
+    pub async fn archive_brief(&self, brief_id: &str, archived_at_ms: i64) -> Result<bool> {
+        let result = sqlx::query(
+            "UPDATE briefs SET archived_at_ms = ? WHERE brief_id = ? AND archived_at_ms IS NULL",
+        )
+        .bind(archived_at_ms)
+        .bind(brief_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
     }
 
     /// The `WorkflowStage` `brief_id` owns, or `None` when the identifier is unknown.
@@ -3592,6 +3612,7 @@ fn brief_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<BriefRow> {
         )?,
         active_round: row.get::<i64, _>("active_round").max(0) as u32,
         stage: from_wire("briefs.stage", &row.get::<String, _>("stage"))?,
+        archived_at_ms: row.get("archived_at_ms"),
     })
 }
 

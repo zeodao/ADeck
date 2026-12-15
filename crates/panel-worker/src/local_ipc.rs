@@ -40,7 +40,7 @@
 //! a bridge authenticates with; the address file is how an **unmanaged** `pi` — which has no
 //! `PANEL_IPC_URL` in its environment — discovers the port this Worker actually bound.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::Write;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -62,12 +62,13 @@ use panel_protocol::{
     HumanDecisionRequestedEvent, IpcValidationErrorResponse, LocalIpcProtocol, LocalIpcRequest,
     LocalIpcResponse, SanitizedRepoFacts, Stage2CompareAccepted, Stage2CompareSubmitRequest,
     Stage2ExploreAccepted, Stage2ExploreSubmitRequest, Tier2Decision, Tier2GateDecision,
-    UnmanagedHeartbeatRequest, UnmanagedNotificationRequestedEvent, UnmanagedNotifyAccepted,
-    UnmanagedNotifyRequest, ViolationEntry, ViolationSource, WorkerEvent, WorkerEventEnvelope,
+    UnmanagedHeartbeatRequest, UnmanagedInputBatch, UnmanagedNotificationRequestedEvent,
+    UnmanagedNotifyAccepted, UnmanagedNotifyRequest, UnmanagedPollInputRequest, ViolationEntry,
+    ViolationSource, WorkerEvent, WorkerEventEnvelope,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use tokio::net::TcpListener;
-use tokio::sync::{broadcast, oneshot};
+use tokio::sync::{broadcast, oneshot, Notify};
 
 pub use panel_protocol::IPC_TOKEN_HEADER;
 
@@ -727,7 +728,76 @@ struct IpcState {
     idle_notify_min_turn_secs: u64,
     long_tool_threshold_secs: u64,
     unmanaged_ledger: Arc<Mutex<UnmanagedSessionLedger>>,
+    unmanaged_input_queues: Arc<UnmanagedInputQueues>,
     next_notification_id: Arc<AtomicU64>,
+}
+
+/// Per-session FIFO input queue + wakeup notifier for unmanaged `pi` remote replies.
+#[derive(Default)]
+struct UnmanagedInputQueues {
+    inner: Mutex<HashMap<String, UnmanagedInputEntry>>,
+}
+
+struct UnmanagedInputEntry {
+    messages: VecDeque<String>,
+    notify: Arc<Notify>,
+}
+
+impl UnmanagedInputQueues {
+    fn entry_notify(&self, session_id: &str) -> Arc<Notify> {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = guard
+            .entry(session_id.to_string())
+            .or_insert_with(|| UnmanagedInputEntry {
+                messages: VecDeque::new(),
+                notify: Arc::new(Notify::new()),
+            });
+        Arc::clone(&entry.notify)
+    }
+
+    fn push(&self, session_id: &str, message: String) {
+        let notify = {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let entry =
+                guard
+                    .entry(session_id.to_string())
+                    .or_insert_with(|| UnmanagedInputEntry {
+                        messages: VecDeque::new(),
+                        notify: Arc::new(Notify::new()),
+                    });
+            entry.messages.push_back(message);
+            Arc::clone(&entry.notify)
+        };
+        notify.notify_waiters();
+    }
+
+    fn drain(&self, session_id: &str) -> Vec<String> {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(entry) = guard.get_mut(session_id) else {
+            return Vec::new();
+        };
+        entry.messages.drain(..).collect()
+    }
+
+    fn purge(&self, session_id: &str) {
+        let removed = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(session_id);
+        if let Some(entry) = removed {
+            entry.notify.notify_waiters();
+        }
+    }
 }
 
 impl IpcState {
@@ -774,6 +844,7 @@ pub struct RunningLocalIpc {
     session_briefs: Arc<Mutex<HashMap<String, String>>>,
     session_sanitizers: Arc<Mutex<HashMap<String, Sanitizer>>>,
     unmanaged_ledger: Arc<Mutex<UnmanagedSessionLedger>>,
+    unmanaged_input_queues: Arc<UnmanagedInputQueues>,
     long_tool_threshold_secs: u64,
     accepted: broadcast::Sender<AcceptedStage2Artifact>,
     shutdown: Option<oneshot::Sender<()>>,
@@ -895,7 +966,38 @@ impl RunningLocalIpc {
         for sid in supervision.cancel_asks_for_sessions {
             self.decisions.cancel_session_asks(&sid);
         }
+        for event in &supervision.events {
+            if let WorkerEvent::SessionEnded(ended) = event {
+                self.unmanaged_input_queues.purge(&ended.session_id);
+            }
+        }
         supervision.events
+    }
+
+    /// Queues a remote `InjectFeedback` message for a live unmanaged `pi` session.
+    ///
+    /// Returns `true` if the session is active in `unmanaged_ledger` with
+    /// `agent_kind == Some(AgentRuntimeKind::Pi)`.
+    pub fn enqueue_unmanaged_pi_input(&self, session_id: &str, message: String) -> bool {
+        let is_unmanaged_pi = {
+            let ledger = self
+                .unmanaged_ledger
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            ledger
+                .get(session_id)
+                .is_some_and(|rec| rec.agent_kind == Some(panel_protocol::AgentRuntimeKind::Pi))
+        };
+        if !is_unmanaged_pi {
+            return false;
+        }
+        self.unmanaged_input_queues.push(session_id, message);
+        true
+    }
+
+    /// Clears any unread queued input messages for an ended unmanaged session.
+    pub fn purge_unmanaged_input(&self, session_id: &str) {
+        self.unmanaged_input_queues.purge(session_id);
     }
 
     /// Snapshot of active unmanaged sessions for `ReconcileSnapshot`.
@@ -991,6 +1093,7 @@ impl LocalIpcServer {
         let unmanaged_ledger = Arc::new(Mutex::new(UnmanagedSessionLedger::load(
             config.unmanaged_ledger_path.clone(),
         )));
+        let unmanaged_input_queues = Arc::new(UnmanagedInputQueues::default());
         let state = IpcState {
             token: Arc::new(token.clone()),
             sanitizer: config.sanitizer,
@@ -1008,6 +1111,7 @@ impl LocalIpcServer {
             idle_notify_min_turn_secs: config.idle_notify_min_turn_secs,
             long_tool_threshold_secs: config.long_tool_threshold_secs,
             unmanaged_ledger: Arc::clone(&unmanaged_ledger),
+            unmanaged_input_queues: Arc::clone(&unmanaged_input_queues),
             next_notification_id: Arc::new(AtomicU64::new(0)),
         };
 
@@ -1031,6 +1135,7 @@ impl LocalIpcServer {
             session_briefs,
             session_sanitizers,
             unmanaged_ledger,
+            unmanaged_input_queues,
             long_tool_threshold_secs: config.long_tool_threshold_secs,
             accepted: accepted_tx,
             shutdown: Some(shutdown_tx),
@@ -1154,6 +1259,9 @@ async fn handle_ipc(
         LocalIpcRequest::HumanAsk(request) => handle_human_ask(state, request).await,
         LocalIpcRequest::UnmanagedHeartbeat(request) => handle_heartbeat(state, request).await,
         LocalIpcRequest::UnmanagedNotify(request) => handle_unmanaged_notify(state, request).await,
+        LocalIpcRequest::UnmanagedPollInput(request) => {
+            handle_unmanaged_poll_input(state, request).await
+        }
     }
 }
 
@@ -1960,6 +2068,9 @@ async fn handle_heartbeat(state: IpcState, request: UnmanagedHeartbeatRequest) -
 
     let target = state.resolve_unmanaged(request.cwd.as_deref());
     let mut scrubbed = request.clone();
+    if let Some(summary) = scrubbed.turn_summary.as_deref() {
+        scrubbed.turn_summary = Some(target.sanitizer.redact_last_assistant_message(summary));
+    }
     violations.extend(scrub_artifact(&target.sanitizer, "", &mut scrubbed));
     if !violations.is_empty() {
         return validation_response(Some(request.session_id), violations);
@@ -2020,6 +2131,9 @@ async fn handle_heartbeat(state: IpcState, request: UnmanagedHeartbeatRequest) -
         )
     };
     for event in events {
+        if let WorkerEvent::SessionEnded(ended) = &event {
+            state.unmanaged_input_queues.purge(&ended.session_id);
+        }
         if let Err(response) = enqueue_sanitized(&state, event) {
             return *response;
         }
@@ -2112,6 +2226,57 @@ async fn handle_unmanaged_notify(state: IpcState, request: UnmanagedNotifyReques
     ipc_response(LocalIpcResponse::NotifyAccepted(UnmanagedNotifyAccepted {
         session_id: scrubbed.session_id,
         notification_id,
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// Unmanaged `pi` input poll
+// ---------------------------------------------------------------------------
+
+async fn handle_unmanaged_poll_input(
+    state: IpcState,
+    request: UnmanagedPollInputRequest,
+) -> Response {
+    let violations = require_text(&[RequiredText::new(
+        "session_id",
+        &request.session_id,
+        "poll_input.empty_session_id",
+        "the poll request carries no session id",
+        "report the session id derived for this unmanaged pi session",
+    )]);
+    if !violations.is_empty() {
+        return validation_response(Some(request.session_id), violations);
+    }
+
+    let initial = state.unmanaged_input_queues.drain(&request.session_id);
+    if !initial.is_empty() {
+        return ipc_response(LocalIpcResponse::UnmanagedInputBatch(UnmanagedInputBatch {
+            session_id: request.session_id,
+            messages: initial,
+        }));
+    }
+
+    let wait_ms = request.wait_ms.unwrap_or(15_000).min(25_000);
+    if wait_ms > 0 {
+        let notify = state
+            .unmanaged_input_queues
+            .entry_notify(&request.session_id);
+        let notified = notify.notified();
+        // Re-check after registering `notified()` so a concurrent push is never missed.
+        let quick = state.unmanaged_input_queues.drain(&request.session_id);
+        if !quick.is_empty() {
+            return ipc_response(LocalIpcResponse::UnmanagedInputBatch(UnmanagedInputBatch {
+                session_id: request.session_id,
+                messages: quick,
+            }));
+        }
+        let _ = tokio::time::timeout(Duration::from_millis(wait_ms), notified).await;
+    }
+
+    let messages = state.unmanaged_input_queues.drain(&request.session_id);
+    ipc_response(LocalIpcResponse::UnmanagedInputBatch(UnmanagedInputBatch {
+        session_id: request.session_id,
+        messages,
     }))
 }
 
@@ -3666,5 +3831,182 @@ mod tests {
             ans.resolution.resolution_kind,
             AttentionResolutionKind::Superseded
         );
+    }
+
+    #[tokio::test]
+    async fn idle_heartbeat_redacts_in_place_without_422_while_notify_still_rejects() {
+        let ipc = TestIpc::start().await;
+
+        let mut impl_lines = vec!["fn helper() {".to_string()];
+        for i in 0..20 {
+            impl_lines.push(format!("    if x == {i} {{ return; }}"));
+        }
+        impl_lines.push("}".to_string());
+        let huge_prefix = "P".repeat(17_000);
+        let raw_summary = format!(
+            "{huge_prefix}\nRead {}/src/lib.rs with sk-1234567890abcdef123456 on 192.168.10.5.\n{}\nShould I proceed with plan A?",
+            ipc.repo_root.display(),
+            impl_lines.join("\n")
+        );
+
+        let (idle_status, idle_body) = ipc
+            .post(&LocalIpcRequest::UnmanagedHeartbeat(
+                UnmanagedHeartbeatRequest {
+                    session_id: "pi-unm-1".to_string(),
+                    agent_kind: Some(panel_protocol::AgentRuntimeKind::Pi),
+                    pid: None,
+                    cwd: None,
+                    session_label: None,
+                    state: AgentRunState::Idle,
+                    active_tool: None,
+                    tool_call_id: None,
+                    tool_started_at_ms: None,
+                    last_turn_duration_ms: None,
+                    turn_summary: Some(raw_summary),
+                    seq_id: 1,
+                    reported_at_ms: 1_732_000_000_000,
+                },
+            ))
+            .await;
+        assert_eq!(idle_status, 200, "idle body: {idle_body}");
+        let events = ipc.sink.events();
+        let idle_event = events
+            .iter()
+            .find_map(|event| match event {
+                WorkerEvent::UnmanagedInteractiveIdleReported(ev) => Some(ev),
+                _ => None,
+            })
+            .expect("UnmanagedInteractiveIdleReported emitted");
+        let summary = idle_event.turn_summary.as_deref().expect("turn_summary");
+        assert!(summary.len() <= 16_384);
+        assert!(summary.contains("[REDACTED_SECRET]"));
+        assert!(summary.contains("[REDACTED_ADDR]"));
+        assert!(summary.contains("[REDACTED_CODE_BLOCK:"));
+        assert!(summary.ends_with("Should I proceed with plan A?"));
+
+        // Notify still rejects L1/L2/L3 violations with 422.
+        let (notify_status, _) = ipc
+            .post(&LocalIpcRequest::UnmanagedNotify(UnmanagedNotifyRequest {
+                session_id: "pi-unm-1".to_string(),
+                agent_kind: Some(panel_protocol::AgentRuntimeKind::Pi),
+                cwd: None,
+                session_label: None,
+                title: "Leak".to_string(),
+                message: "Key sk-1234567890abcdef123456".to_string(),
+                reported_at_ms: None,
+            }))
+            .await;
+        assert_eq!(notify_status, 422);
+    }
+
+    #[tokio::test]
+    async fn unmanaged_pi_input_queue_wakes_poll_in_fifo_order_and_purges_on_end() {
+        let ipc = TestIpc::start().await;
+
+        // Register an active unmanaged `pi` session via heartbeat.
+        let (hb_status, hb_body) = ipc
+            .post(&LocalIpcRequest::UnmanagedHeartbeat(
+                UnmanagedHeartbeatRequest {
+                    session_id: "pi-poll-1".to_string(),
+                    agent_kind: Some(panel_protocol::AgentRuntimeKind::Pi),
+                    pid: None,
+                    cwd: None,
+                    session_label: None,
+                    state: AgentRunState::Idle,
+                    active_tool: None,
+                    tool_call_id: None,
+                    tool_started_at_ms: None,
+                    last_turn_duration_ms: None,
+                    turn_summary: None,
+                    seq_id: 1,
+                    reported_at_ms: 1_732_000_000_000,
+                },
+            ))
+            .await;
+        assert_eq!(hb_status, 200, "hb body: {hb_body}");
+
+        // Start a long poll in the background.
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let url = format!(
+            "{}{}",
+            ipc.server.base_url(),
+            LocalIpcProtocol::UNMANAGED_POLL_INPUT
+        );
+        let token = ipc.server.token().to_string();
+        let poll_task = tokio::spawn(async move {
+            client
+                .post(url)
+                .header(IPC_TOKEN_HEADER, token)
+                .json(&LocalIpcRequest::UnmanagedPollInput(
+                    UnmanagedPollInputRequest {
+                        session_id: "pi-poll-1".to_string(),
+                        wait_ms: Some(5000),
+                    },
+                ))
+                .send()
+                .await
+                .unwrap()
+                .json::<LocalIpcResponse>()
+                .await
+                .unwrap()
+        });
+
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(ipc
+            .server
+            .enqueue_unmanaged_pi_input("pi-poll-1", "First reply".to_string()));
+        assert!(ipc
+            .server
+            .enqueue_unmanaged_pi_input("pi-poll-1", "Second reply".to_string()));
+
+        let resp = tokio::time::timeout(Duration::from_secs(2), poll_task)
+            .await
+            .expect("poll woke up")
+            .unwrap();
+        let LocalIpcResponse::UnmanagedInputBatch(batch) = resp else {
+            panic!("expected UnmanagedInputBatch, got {resp:?}");
+        };
+        assert_eq!(batch.session_id, "pi-poll-1");
+        assert_eq!(batch.messages, vec!["First reply", "Second reply"]);
+
+        // Queue another message, then end the session; unread queue must be purged.
+        assert!(ipc
+            .server
+            .enqueue_unmanaged_pi_input("pi-poll-1", "Stale reply".to_string()));
+        let (end_status, _) = ipc
+            .post(&LocalIpcRequest::UnmanagedHeartbeat(
+                UnmanagedHeartbeatRequest {
+                    session_id: "pi-poll-1".to_string(),
+                    agent_kind: Some(panel_protocol::AgentRuntimeKind::Pi),
+                    pid: None,
+                    cwd: None,
+                    session_label: None,
+                    state: AgentRunState::Completed,
+                    active_tool: None,
+                    tool_call_id: None,
+                    tool_started_at_ms: None,
+                    last_turn_duration_ms: None,
+                    turn_summary: None,
+                    seq_id: 2,
+                    reported_at_ms: 1_732_000_005_000,
+                },
+            ))
+            .await;
+        assert_eq!(end_status, 200);
+
+        let (after_status, after_val) = ipc
+            .post(&LocalIpcRequest::UnmanagedPollInput(
+                UnmanagedPollInputRequest {
+                    session_id: "pi-poll-1".to_string(),
+                    wait_ms: Some(0),
+                },
+            ))
+            .await;
+        assert_eq!(after_status, 200);
+        let after_end: LocalIpcResponse = serde_json::from_value(after_val).unwrap();
+        let LocalIpcResponse::UnmanagedInputBatch(after_batch) = after_end else {
+            panic!("expected UnmanagedInputBatch, got {after_end:?}");
+        };
+        assert!(after_batch.messages.is_empty());
     }
 }

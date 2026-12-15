@@ -2584,11 +2584,23 @@ impl Daemon {
                         );
                     }
                     Ok(false) => {
-                        eprintln!(
-                            "panel-worker: inject_feedback for session `{}` ignored: session is \
-                             not running or has already exited",
-                            command.session_id
-                        );
+                        if self.ipc.enqueue_unmanaged_pi_input(
+                            &command.session_id,
+                            command.message.clone(),
+                        ) {
+                            println!(
+                                "panel-worker: queued remote reply for unmanaged pi session `{}` \
+                                 ({} bytes)",
+                                command.session_id,
+                                command.message.len()
+                            );
+                        } else {
+                            eprintln!(
+                                "panel-worker: inject_feedback for session `{}` ignored: session is \
+                                 not running or has already exited",
+                                command.session_id
+                            );
+                        }
                     }
                     Err(error) => {
                         eprintln!(

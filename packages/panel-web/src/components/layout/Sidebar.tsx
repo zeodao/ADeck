@@ -1,7 +1,8 @@
-import type { WorkflowStage } from "../../api/client";
+import type { ImplementFlowLedgerSnapshot, WorkflowStage } from "../../api/client";
 import type { BriefSummary, ProjectResponse } from "../../api/hub_rest";
 import {
   Activity,
+  Archive,
   ChevronDown,
   ChevronRight,
   FolderGit2,
@@ -19,8 +20,9 @@ import { useEffect, useRef, useState } from "react";
 import type { KeyboardEvent, ReactElement } from "react";
 import { useTranslation } from "react-i18next";
 
+import { isBriefArchivable } from "../../lib/brief_archive";
 import { navigate, serializeRoute, type Route } from "../../lib/router";
-import { Badge, type BadgeTone, StatusDot } from "../ui";
+import { ArchiveBriefDialog, Badge, type BadgeTone, StatusDot } from "../ui";
 import { LocaleToggle } from "./LocaleToggle";
 import { ThemeToggle } from "./ThemeToggle";
 
@@ -38,6 +40,8 @@ export interface SidebarProps {
   onToggleCollapse: () => void;
   username: string;
   onLogout: () => void;
+  implementFlowLedgersByBriefId?: Readonly<Record<string, ImplementFlowLedgerSnapshot>>;
+  onArchiveBrief?: (brief: BriefSummary) => Promise<void>;
 }
 
 const GLOBAL_NAV_ITEMS: readonly {
@@ -78,18 +82,22 @@ interface ProjectBriefTreeProps {
   projects: readonly ProjectResponse[];
   briefs: readonly BriefSummary[];
   openCardsByBriefId: Readonly<Record<string, number>>;
+  implementFlowLedgersByBriefId?: Readonly<Record<string, ImplementFlowLedgerSnapshot>>;
   activeProjectId: string | null;
   activeBriefId: string | null;
   onAfterSelect?: () => void;
+  onRequestArchive?: (brief: BriefSummary) => void;
 }
 
 function ProjectBriefTree({
   projects,
   briefs,
   openCardsByBriefId,
+  implementFlowLedgersByBriefId,
   activeProjectId,
   activeBriefId,
   onAfterSelect,
+  onRequestArchive,
 }: ProjectBriefTreeProps): ReactElement {
   const { t } = useTranslation();
   const [collapsedProjects, setCollapsedProjects] = useState<ReadonlySet<string>>(() => new Set());
@@ -247,8 +255,13 @@ function ProjectBriefTree({
                         briefId: brief.brief_id,
                       });
 
+                      const ledger = implementFlowLedgersByBriefId?.[brief.brief_id];
+                      const canArchive =
+                        onRequestArchive !== undefined &&
+                        isBriefArchivable(brief, cardCount, ledger);
+
                       return (
-                        <li key={brief.brief_id}>
+                        <li key={brief.brief_id} className="group flex items-center gap-1">
                           <a
                             href={href}
                             data-tree-item="true"
@@ -263,7 +276,7 @@ function ProjectBriefTree({
                               });
                               onAfterSelect?.();
                             }}
-                            className={`flex items-center justify-between gap-1.5 rounded-lg border px-2 py-1.5 text-xs transition-colors ${
+                            className={`flex min-w-0 flex-1 items-center justify-between gap-1.5 rounded-lg border px-2 py-1.5 text-xs transition-colors ${
                               isCurrent
                                 ? "border-accent-border bg-accent-soft text-ink font-medium"
                                 : "border-transparent text-ink-secondary hover:bg-elevated hover:text-ink"
@@ -293,6 +306,18 @@ function ProjectBriefTree({
                               )}
                             </span>
                           </a>
+                          {canArchive && (
+                            <button
+                              type="button"
+                              data-testid={`archive-brief-${brief.brief_id}`}
+                              aria-label={`${t("shell.nav.archiveBrief")} (${brief.requirement.title})`}
+                              title={t("shell.nav.archiveBrief")}
+                              onClick={() => onRequestArchive(brief)}
+                              className="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-ink-muted opacity-0 group-hover:opacity-100 focus-visible:opacity-100 hover:bg-elevated hover:text-ink cursor-pointer transition-opacity"
+                            >
+                              <Archive className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+                            </button>
+                          )}
                         </li>
                       );
                     })
@@ -326,8 +351,23 @@ export function Sidebar({
   onToggleCollapse,
   username,
   onLogout,
+  implementFlowLedgersByBriefId,
+  onArchiveBrief,
 }: SidebarProps): ReactElement {
   const { t } = useTranslation();
+  const [archiveTarget, setArchiveTarget] = useState<BriefSummary | null>(null);
+  const [archiving, setArchiving] = useState(false);
+
+  async function confirmArchive(): Promise<void> {
+    if (archiveTarget === null || onArchiveBrief === undefined) return;
+    setArchiving(true);
+    try {
+      await onArchiveBrief(archiveTarget);
+      setArchiveTarget(null);
+    } finally {
+      setArchiving(false);
+    }
+  }
   const [drawerOpen, setDrawerOpen] = useState(false);
   const drawerRef = useRef<HTMLDialogElement | null>(null);
   const pressedOutsideRef = useRef(false);
@@ -536,8 +576,10 @@ export function Sidebar({
               projects={projects}
               briefs={briefs}
               openCardsByBriefId={openCardsByBriefId}
+              {...(implementFlowLedgersByBriefId === undefined ? {} : { implementFlowLedgersByBriefId })}
               activeProjectId={activeProjectId}
               activeBriefId={activeBriefId}
+              {...(onArchiveBrief === undefined ? {} : { onRequestArchive: setArchiveTarget })}
             />
           </div>
         )}
@@ -582,9 +624,11 @@ export function Sidebar({
             projects={projects}
             briefs={briefs}
             openCardsByBriefId={openCardsByBriefId}
+            {...(implementFlowLedgersByBriefId === undefined ? {} : { implementFlowLedgersByBriefId })}
             activeProjectId={activeProjectId}
             activeBriefId={activeBriefId}
             onAfterSelect={() => setDrawerOpen(false)}
+            {...(onArchiveBrief === undefined ? {} : { onRequestArchive: setArchiveTarget })}
           />
         )}
       </dialog>
@@ -625,6 +669,20 @@ export function Sidebar({
           </button>
         </div>
       </div>
+      <ArchiveBriefDialog
+        open={archiveTarget !== null}
+        title={t("workspace.archiveBriefTitle")}
+        description={t("workspace.archiveBriefPrompt", {
+          title: archiveTarget?.requirement.title ?? "",
+        })}
+        confirmLabel={t("workspace.archiveBriefConfirm")}
+        archivingLabel={t("workspace.archivingBrief")}
+        archiving={archiving}
+        onConfirm={() => void confirmArchive()}
+        onCancel={() => {
+          if (!archiving) setArchiveTarget(null);
+        }}
+      />
     </aside>
   );
 }

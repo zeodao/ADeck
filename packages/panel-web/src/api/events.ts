@@ -202,6 +202,21 @@ const FRAMES = {
     }
     return { brief: brief as unknown as BriefSummary };
   }),
+  /** A stopped `RequirementBrief` was soft-archived and hidden from active views. */
+  brief_archived: frame<{ project_id: string; brief_id: string; archived_at_ms: number }>((data) => {
+    if (
+      typeof data["project_id"] !== "string" ||
+      typeof data["brief_id"] !== "string" ||
+      typeof data["archived_at_ms"] !== "number"
+    ) {
+      return null;
+    }
+    return {
+      project_id: data["project_id"],
+      brief_id: data["brief_id"],
+      archived_at_ms: data["archived_at_ms"],
+    };
+  }),
   /** An agent session heartbeat, managed or unmanaged. */
   agent_telemetry: frame<{ heartbeat: AgentHeartbeatEvent }>((data) => {
     const heartbeat = data["heartbeat"];
@@ -536,6 +551,25 @@ export function applyEvent(data: PanelData, event: HubEvent): PanelData {
       return {
         ...data,
         briefsById: { ...data.briefsById, [brief.brief_id]: brief },
+      };
+    }
+    case "brief_archived": {
+      const briefId = event.data.brief_id;
+      if (data.briefsById[briefId] === undefined) return data;
+      const briefsById = { ...data.briefsById };
+      delete briefsById[briefId];
+      const roundsByBriefId = { ...data.roundsByBriefId };
+      delete roundsByBriefId[briefId];
+      const implementFlowLedgersByBriefId = { ...data.implementFlowLedgersByBriefId };
+      delete implementFlowLedgersByBriefId[briefId];
+      const specQueriesByBriefId = { ...data.specQueriesByBriefId };
+      delete specQueriesByBriefId[briefId];
+      return {
+        ...data,
+        briefsById,
+        roundsByBriefId,
+        implementFlowLedgersByBriefId,
+        specQueriesByBriefId,
       };
     }
     case "agent_telemetry": {

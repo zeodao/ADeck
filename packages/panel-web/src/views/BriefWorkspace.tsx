@@ -7,13 +7,18 @@ import { selectOpenCards } from "../api/sse_store";
 import { Stage4Review } from "../components/dag";
 import {
   AlertBanner,
+  ArchiveBriefButton,
+  ArchiveBriefDialog,
+  ArchiveBriefErrorBanner,
   Badge,
   type BadgeTone,
   CancelBriefButton,
   CancelBriefDialog,
   CancelBriefFeedback,
+  useArchiveBrief,
   useCancelBrief,
 } from "../components/ui";
+import { isBriefArchivable } from "../lib/brief_archive";
 import {
   DiscussReadOnlyView,
   SpecifyTab,
@@ -36,6 +41,7 @@ export interface BriefWorkspaceProps {
   bundle: AcceptanceBundle | null;
   briefOverride?: BriefSummary | undefined;
   onBriefCreated?: (brief: BriefSummary) => void;
+  onBriefArchived?: (briefId: string) => void;
   now?: () => number;
 }
 
@@ -75,6 +81,7 @@ export function BriefWorkspace({
   bundle,
   briefOverride,
   onBriefCreated,
+  onBriefArchived,
   now = () => Date.now(),
 }: BriefWorkspaceProps): ReactElement {
   const { t } = useTranslation();
@@ -93,6 +100,14 @@ export function BriefWorkspace({
     briefId ?? undefined,
     brief?.stage,
     t("workspace.cancelBriefOutcome", { title: brief?.requirement.title ?? "" }),
+  );
+  const archiveBrief = useArchiveBrief(
+    client,
+    briefId ?? undefined,
+    (archivedId) => {
+      onBriefArchived?.(archivedId);
+      navigate({ kind: "inbox", filterBriefId: null });
+    },
   );
 
   if (briefId === null) {
@@ -164,6 +179,9 @@ export function BriefWorkspace({
   const isHistoricalRound =
     stage === "specify" && round !== null && round !== undefined && round !== brief.active_round;
   const showCancelButton = !isCancelled && !isAcceptSignedOff && !isHistoricalRound;
+  const ledger = state.implementFlowLedgersByBriefId[briefId] ?? null;
+  const showArchiveButton =
+    !isHistoricalRound && isBriefArchivable(brief, openCards.length, ledger);
 
   const isSpecifyReadOnly =
     isCancelled || stageIndex(lastReached) > stageIndex("specify");
@@ -183,17 +201,31 @@ export function BriefWorkspace({
           </Badge>
         </div>
 
-        {showCancelButton && (
-          <CancelBriefButton
-            cancelling={cancelBrief.cancelling}
-            label={t("workspace.cancelBriefButton")}
-            cancellingLabel={t("workspace.cancellingBrief")}
-            testId="workspace-cancel-brief-btn"
-            onClick={cancelBrief.openConfirm}
-          />
+        {(showArchiveButton || showCancelButton) && (
+          <div className="flex items-center gap-2">
+            {showArchiveButton && (
+              <ArchiveBriefButton
+                archiving={archiveBrief.archiving}
+                label={t("workspace.archiveBriefButton")}
+                archivingLabel={t("workspace.archivingBrief")}
+                testId="workspace-archive-brief-btn"
+                onClick={archiveBrief.openConfirm}
+              />
+            )}
+            {showCancelButton && (
+              <CancelBriefButton
+                cancelling={cancelBrief.cancelling}
+                label={t("workspace.cancelBriefButton")}
+                cancellingLabel={t("workspace.cancellingBrief")}
+                testId="workspace-cancel-brief-btn"
+                onClick={cancelBrief.openConfirm}
+              />
+            )}
+          </div>
         )}
       </header>
 
+      <ArchiveBriefErrorBanner error={archiveBrief.error} />
       <CancelBriefFeedback
         isCancelled={isCancelled}
         cancelledBanner={t("workspace.cancelledBanner")}
@@ -266,6 +298,17 @@ export function BriefWorkspace({
         testId="workspace-cancel-brief-confirm"
         onConfirm={() => void cancelBrief.executeCancel()}
         onCancel={cancelBrief.closeConfirm}
+      />
+
+      <ArchiveBriefDialog
+        open={archiveBrief.confirmOpen}
+        title={t("workspace.archiveBriefTitle")}
+        description={t("workspace.archiveBriefPrompt", { title: brief.requirement.title })}
+        confirmLabel={t("workspace.archiveBriefConfirm")}
+        archivingLabel={t("workspace.archivingBrief")}
+        archiving={archiveBrief.archiving}
+        onConfirm={() => void archiveBrief.executeArchive()}
+        onCancel={archiveBrief.closeConfirm}
       />
     </section>
   );

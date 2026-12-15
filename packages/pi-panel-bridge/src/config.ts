@@ -84,6 +84,8 @@ export interface BridgeConfig {
   readonly ipcUrl: string | undefined;
   /** `PANEL_IPC_TOKEN`. */
   readonly ipcToken: string | undefined;
+  /** True when `PANEL_IPC_URL` or `PANEL_IPC_TOKEN` was explicitly injected via environment. */
+  readonly ipcFromEnv: boolean;
   /** `PANEL_ORCHESTRATOR_PID`, when set. */
   readonly orchestratorPid: number | undefined;
   /** True when running inside a `pi-subagents` child process rather than the parent orchestrator. */
@@ -155,6 +157,7 @@ export function loadBridgeConfig(
     profile,
     ipcUrl: injectedUrl ?? published.url,
     ipcToken: injectedToken ?? published.token,
+    ipcFromEnv: injectedUrl !== undefined || injectedToken !== undefined,
     orchestratorPid,
     isSubagentChild,
     unmanagedEnabled,
@@ -171,7 +174,7 @@ export function loadBridgeConfig(
  * equally ordinary (the daemon writes the token first and the address once it is bound), and the
  * unset half stays unset rather than being invented.
  */
-function readPublishedIpc(home: string): { url: string | undefined; token: string | undefined } {
+export function readPublishedIpc(home: string): { url: string | undefined; token: string | undefined } {
   const paths = panelIpcPaths(home);
   return {
     url: publishedUrl(readTrimmed(paths.addrFile)),

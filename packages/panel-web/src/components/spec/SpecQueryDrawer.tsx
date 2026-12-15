@@ -4,7 +4,7 @@ import { useTranslation } from "react-i18next";
 
 import type { PanelClient, SpecQueryResult } from "../../api/client";
 import { messageOf } from "../../lib/format";
-import { AlertBanner, Badge, Button, Card } from "../ui";
+import { AlertBanner, Badge, Button, Card, HeadingTooltip } from "../ui";
 
 export interface SpecQueryDrawerProps {
   open: boolean;
@@ -74,14 +74,15 @@ export function SpecQueryDrawer({
               strokeWidth={1.75}
               aria-hidden="true"
             />
-            <h3 id="spec-query-heading" className="text-sm font-semibold text-ink m-0">
-              {t("spec.stage2.specQuery.heading")}
-            </h3>
+            <HeadingTooltip content={t("spec.stage2.specQuery.hint")}>
+              <h3 id="spec-query-heading" className="text-sm font-semibold text-ink m-0">
+                {t("spec.stage2.specQuery.heading")}
+              </h3>
+            </HeadingTooltip>
             <Badge tone="info" mono>
               {queries.length}
             </Badge>
           </div>
-          <p className="text-xs text-ink-secondary m-0">{t("spec.stage2.specQuery.hint")}</p>
         </div>
 
         <Button

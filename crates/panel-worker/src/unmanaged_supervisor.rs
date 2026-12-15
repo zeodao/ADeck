@@ -27,7 +27,7 @@ use crate::sanitizer::{
 };
 
 /// Default minimum turn duration (seconds) before `Running -> Idle` emits an inbox notice.
-pub const DEFAULT_IDLE_NOTIFY_MIN_TURN_SECS: u64 = 30;
+pub const DEFAULT_IDLE_NOTIFY_MIN_TURN_SECS: u64 = 0;
 
 /// Default single-tool elapsed duration (seconds) before emitting `UnmanagedLongToolDetected`.
 pub const DEFAULT_LONG_TOOL_THRESHOLD_SECS: u64 = 3600;
@@ -265,6 +265,8 @@ pub struct UnmanagedSessionRecord {
     pub session_label: Option<String>,
     pub state: AgentRunState,
     pub started_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_started_at_ms: Option<i64>,
     pub last_seen_ms: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_tool: Option<String>,
@@ -396,6 +398,7 @@ impl UnmanagedSessionLedger {
                 session_label: session_label.clone(),
                 state: AgentRunState::AwaitingHuman,
                 started_at_ms: now_ms,
+                turn_started_at_ms: None,
                 last_seen_ms: now_ms,
                 active_tool: None,
                 tool_call_id: None,
@@ -557,15 +560,27 @@ impl UnmanagedSessionLedger {
             },
         ));
 
-        // Emit UnmanagedInteractiveIdleReported on Running -> Idle when turn >= threshold.
+        // Emit UnmanagedInteractiveIdleReported on Running/Starting -> Idle when turn >= threshold.
         if update.state == AgentRunState::Idle
-            && matches!(prev_state, Some(AgentRunState::Running) | None)
+            && matches!(
+                prev_state,
+                Some(AgentRunState::Running | AgentRunState::Starting) | None
+            )
         {
-            let turn_ms = update.last_turn_duration_ms.unwrap_or(0);
+            let computed_turn_ms = prev
+                .as_ref()
+                .and_then(|r| r.turn_started_at_ms)
+                .map(|start| {
+                    u64::try_from(update.reported_at_ms.saturating_sub(start).max(0)).unwrap_or(0)
+                });
+            let turn_ms = match update.last_turn_duration_ms {
+                Some(ms) if ms > 0 => ms,
+                _ => computed_turn_ms.unwrap_or(0),
+            };
+            let has_measured_duration =
+                update.last_turn_duration_ms.is_some() || computed_turn_ms.is_some();
             let min_ms = idle_notify_min_turn_secs.saturating_mul(1000);
-            if idle_notify_min_turn_secs == 0
-                || (update.last_turn_duration_ms.is_some() && turn_ms >= min_ms)
-            {
+            if idle_notify_min_turn_secs == 0 || (has_measured_duration && turn_ms >= min_ms) {
                 events.push(WorkerEvent::UnmanagedInteractiveIdleReported(
                     panel_protocol::UnmanagedInteractiveIdleReportedEvent {
                         session_id: update.session_id.clone(),
@@ -581,6 +596,21 @@ impl UnmanagedSessionLedger {
             }
         }
 
+        let turn_started_at_ms = match update.state {
+            AgentRunState::Running => prev
+                .as_ref()
+                .filter(|r| {
+                    matches!(
+                        r.state,
+                        AgentRunState::Running | AgentRunState::AwaitingHuman
+                    )
+                })
+                .and_then(|r| r.turn_started_at_ms)
+                .or(Some(update.reported_at_ms)),
+            AgentRunState::AwaitingHuman => prev.as_ref().and_then(|r| r.turn_started_at_ms),
+            _ => None,
+        };
+
         let record = UnmanagedSessionRecord {
             session_id: update.session_id.clone(),
             project_id: update.project_id,
@@ -594,6 +624,7 @@ impl UnmanagedSessionLedger {
                 .as_ref()
                 .map(|r| r.started_at_ms)
                 .unwrap_or(update.reported_at_ms),
+            turn_started_at_ms,
             last_seen_ms: update.reported_at_ms,
             active_tool: update.active_tool,
             tool_call_id: update.tool_call_id,

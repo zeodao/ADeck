@@ -83,20 +83,20 @@ pub use auth::{
 pub use db::{Db, DbError};
 pub use mcp_client::{BlindMcpClient, McpCallPolicy, McpJobTicket};
 pub use web_api::{
-    abort_session_route, acceptance_bundle_route, attention_inbox, batch_resolve_route,
-    brief_detail_route, brief_round_detail_route, brief_rounds_route, cancel_brief_route,
-    create_brief_route, create_project_route, delete_card_route, event_stream, health_route,
-    inject_feedback_route, integration_branch, list_briefs_route, list_projects_route,
-    list_sessions_route, project_detail_route, resolve_card_route, spec_query_route,
-    update_project_route, AbortSessionRequest, AcceptanceBundleResponse, AgentSessionResponse,
-    AttentionInboxResponse, BatchResolveReply, BatchResolveRequest, BriefDetailResponse,
-    BriefSummary, CancelBriefReply, CreateBriefReply, CreateBriefRequest, CreateProjectRequest,
-    DeleteCardQuery, DeleteCardReply, EventBus, HubEvent, ImplementFlowScheduler,
-    InjectFeedbackRequest, PostSpecQueryRequest, ProjectDetailResponse, ProjectResponse,
-    ResolveCardRequest, ResolveReply, RoundListResponse, RoundOutcome, RoundResponse, RoundSummary,
-    SchedulerConfig, SessionActionReply, SessionListQuery, SessionListResponse,
-    SpecQueryAcceptedReply, TicketResponse, UpdateProjectRequest, WebError, WebRuntime,
-    CARD_OPTION_ACCEPT_AND_MERGE, CARD_OPTION_ACCEPT_AND_TAG, CARD_OPTION_CANCEL_BRIEF,
+    abort_session_route, acceptance_bundle_route, archive_brief_route, attention_inbox,
+    batch_resolve_route, brief_detail_route, brief_round_detail_route, brief_rounds_route,
+    cancel_brief_route, create_brief_route, create_project_route, delete_card_route, event_stream,
+    health_route, inject_feedback_route, integration_branch, list_briefs_route,
+    list_projects_route, list_sessions_route, project_detail_route, resolve_card_route,
+    spec_query_route, update_project_route, AbortSessionRequest, AcceptanceBundleResponse,
+    AgentSessionResponse, AttentionInboxResponse, BatchResolveReply, BatchResolveRequest,
+    BriefDetailResponse, BriefSummary, CancelBriefReply, CreateBriefReply, CreateBriefRequest,
+    CreateProjectRequest, DeleteCardQuery, DeleteCardReply, EventBus, HubEvent,
+    ImplementFlowScheduler, InjectFeedbackRequest, PostSpecQueryRequest, ProjectDetailResponse,
+    ProjectResponse, ResolveCardRequest, ResolveReply, RoundListResponse, RoundOutcome,
+    RoundResponse, RoundSummary, SchedulerConfig, SessionActionReply, SessionListQuery,
+    SessionListResponse, SpecQueryAcceptedReply, TicketResponse, UpdateProjectRequest, WebError,
+    WebRuntime, CARD_OPTION_ACCEPT_AND_MERGE, CARD_OPTION_ACCEPT_AND_TAG, CARD_OPTION_CANCEL_BRIEF,
     CARD_OPTION_PREFLIGHT_COMMIT_ALL, CARD_OPTION_PREFLIGHT_RETRY_AFTER_MANUAL_CLEANUP,
     CARD_OPTION_PREFLIGHT_STASH_UNRELATED_AND_COMMIT_DOCS, CARD_OPTION_STAGE3_COLD_RESUME,
     CARD_OPTION_STAGE4_REJECT_AND_REWORK, CARD_OPTION_TIER2_APPROVE, CARD_OPTION_TIER2_DENY,
@@ -209,6 +209,14 @@ pub enum HubError {
         round: u32,
         /// The artifact the step needs, e.g. `worker_proposal`.
         missing: &'static str,
+    },
+    /// The brief cannot be archived while still running or holding open inbox cards.
+    #[error("brief `{brief_id}` cannot be archived: {reason}")]
+    BriefNotArchivable {
+        /// The requirement that could not be archived.
+        brief_id: String,
+        /// Why archiving was rejected.
+        reason: &'static str,
     },
     /// No `attention_cards` row carries this identifier.
     #[error("unknown attention card `{0}`")]
@@ -483,6 +491,10 @@ pub fn router_with_web_dist(state: AppState, web_dist: Option<PathBuf>) -> Route
             get(brief_round_detail_route),
         )
         .route("/api/v1/briefs/{brief_id}/cancel", post(cancel_brief_route))
+        .route(
+            "/api/v1/briefs/{brief_id}/archive",
+            post(archive_brief_route),
+        )
         .route(
             "/api/v1/briefs/{brief_id}/spec-query",
             post(spec_query_route),

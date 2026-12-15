@@ -14,7 +14,7 @@ import {
   Terminal,
 } from "lucide-react";
 import { useState } from "react";
-import type { ReactElement } from "react";
+import type { FormEvent, ReactElement } from "react";
 import { useTranslation } from "react-i18next";
 
 import type { AgentHeartbeatEvent, PanelClient } from "../api/client";
@@ -27,6 +27,7 @@ import {
   Card,
   ConfirmDialog,
   EmptyState,
+  HeadingTooltip,
   StatusDot,
   type StatusDotTone,
 } from "../components/ui";
@@ -119,16 +120,17 @@ export function FleetMonitor({
       <header className="space-y-1">
         <div className="flex items-center gap-2">
           <Activity className="size-5 text-accent" strokeWidth={1.75} aria-hidden="true" />
-          <h1 id="fleet-title" className="text-xl font-semibold tracking-tight text-ink m-0">
-            {t("fleet.title")}
-          </h1>
+          <HeadingTooltip content={t("fleet.subtitle")}>
+            <h1 id="fleet-title" className="text-xl font-semibold tracking-tight text-ink m-0">
+              {t("fleet.title")}
+            </h1>
+          </HeadingTooltip>
           {fleet.length > 0 && (
             <Badge tone="accent" mono>
               {fleet.length}
             </Badge>
           )}
         </div>
-        <p className="text-sm text-ink-secondary m-0">{t("fleet.subtitle")}</p>
       </header>
 
       <WslWarnings warnings={allWarnings} />
@@ -210,19 +212,24 @@ export function FleetMonitor({
                     strokeWidth={1.75}
                     aria-hidden="true"
                   />
-                  <h3 className="text-sm font-semibold text-ink m-0">
-                    {t("fleet.unmanagedHeading")}
-                  </h3>
+                  <HeadingTooltip
+                    content={
+                      <>
+                        {t("fleet.unmanagedHintPrefix")}{" "}
+                        <code className="font-mono-tabular text-ink">/ipc/v1/unmanaged/heartbeat</code>
+                        {t("fleet.unmanagedHintSuffix")}
+                      </>
+                    }
+                  >
+                    <h3 className="text-sm font-semibold text-ink m-0">
+                      {t("fleet.unmanagedHeading")}
+                    </h3>
+                  </HeadingTooltip>
                 </div>
                 <Badge tone="neutral" mono>
                   {unmanaged.length}
                 </Badge>
               </div>
-              <p className="text-xs text-ink-secondary m-0">
-                {t("fleet.unmanagedHintPrefix")}{" "}
-                <code className="font-mono-tabular text-ink">/ipc/v1/unmanaged/heartbeat</code>
-                {t("fleet.unmanagedHintSuffix")}
-              </p>
             </div>
 
             <div className="overflow-x-auto">
@@ -244,80 +251,21 @@ export function FleetMonitor({
                     <th scope="col" className="px-4 py-2.5">
                       {t("fleet.colLastHeartbeat")}
                     </th>
+                    <th scope="col" className="px-4 py-2.5 text-right">
+                      {t("fleet.colActions")}
+                    </th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-border-subtle">
-                  {unmanaged.map((session) => {
-                    const dot = heartbeatDotVisual(session.state);
-                    const highlighted = highlightSessionId === session.session_id;
-                    const toolElapsedMs =
-                      session.active_tool && session.tool_started_at_ms
-                        ? Math.max(0, nowMs - session.tool_started_at_ms)
-                        : null;
-                    const isLongTool = toolElapsedMs !== null && toolElapsedMs >= 3_600_000;
-                    const toolElapsedText =
-                      toolElapsedMs !== null
-                        ? `${Math.floor(toolElapsedMs / 60_000)}m`
-                        : null;
-                    return (
-                      <tr
-                        key={session.session_id}
-                        data-testid={`session-${session.session_id}`}
-                        data-highlighted={highlighted ? "true" : "false"}
-                        className={`hover:bg-subtle/60 ${highlighted ? "bg-accent-soft/40 ring-2 ring-inset ring-accent/50" : ""}`}
-                      >
-                        <td className="px-4 py-3">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <code className="font-mono-tabular rounded border border-border-subtle bg-subtle px-1.5 py-0.5 text-xs text-ink">
-                              {session.session_id}
-                            </code>
-                            {session.agent_kind && (
-                              <Badge tone="accent" data-testid={`session-runtime-${session.session_id}`}>
-                                {agentRuntimeLabel(session.agent_kind, t)}
-                              </Badge>
-                            )}
-                            {session.session_label && (
-                              <Badge tone="neutral" data-testid={`session-label-${session.session_id}`}>
-                                {session.session_label}
-                              </Badge>
-                            )}
-                            <Badge tone="neutral" data-testid="session-tag">
-                              <Terminal className="size-3" strokeWidth={1.75} aria-hidden="true" />
-                              <span>{unmanagedSessionTag(session.cwd)}</span>
-                            </Badge>
-                          </div>
-                        </td>
-                        <td className="px-4 py-3">
-                          <span className="inline-flex items-center gap-1.5 text-xs text-ink">
-                            <StatusDot tone={dot.tone} pulse={dot.pulse} />
-                            <span className="font-mono-tabular">{agentRunStateLabel(session.state, t)}</span>
-                          </span>
-                        </td>
-                        <td className="font-mono-tabular px-4 py-3 text-xs text-ink-secondary">
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <span>{session.active_tool ?? "—"}</span>
-                            {toolElapsedText !== null && (
-                              <Badge
-                                tone={isLongTool ? "warning" : "neutral"}
-                                mono
-                                data-testid={`session-tool-elapsed-${session.session_id}`}
-                              >
-                                {isLongTool
-                                  ? t("fleet.longToolElapsed", { elapsed: toolElapsedText })
-                                  : toolElapsedText}
-                              </Badge>
-                            )}
-                          </div>
-                        </td>
-                        <td
-                          className="font-mono-tabular px-4 py-3 text-xs text-ink-secondary whitespace-nowrap"
-                          data-testid={`session-age-${session.session_id}`}
-                        >
-                          {formatHeartbeatAge(session.reported_at_ms, nowMs)}
-                        </td>
-                      </tr>
-                    );
-                  })}
+                  {unmanaged.map((session) => (
+                    <UnmanagedSessionRow
+                      key={session.session_id}
+                      session={session}
+                      nowMs={nowMs}
+                      highlighted={highlightSessionId === session.session_id}
+                      onInjectFeedback={onInjectFeedback}
+                    />
+                  ))}
                 </tbody>
               </table>
             </div>
@@ -363,6 +311,173 @@ function mergeWarnings(
     merged.push(warning);
   }
   return merged;
+}
+
+/** One unmanaged terminal session row; enables remote user message sending for `pi` only. */
+function UnmanagedSessionRow({
+  session,
+  nowMs,
+  highlighted,
+  onInjectFeedback,
+}: {
+  session: AgentHeartbeatEvent;
+  nowMs: number;
+  highlighted: boolean;
+  onInjectFeedback?: ((target: FleetSessionTarget, feedback: string) => void | Promise<void>) | undefined;
+}): ReactElement {
+  const { t } = useTranslation();
+  const [composing, setComposing] = useState(false);
+  const [draft, setDraft] = useState("");
+  const [sending, setSending] = useState(false);
+  const [status, setStatus] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const isPi = session.agent_kind === "pi";
+  const dot = heartbeatDotVisual(session.state);
+  const toolElapsedMs =
+    session.active_tool && session.tool_started_at_ms
+      ? Math.max(0, nowMs - session.tool_started_at_ms)
+      : null;
+  const isLongTool = toolElapsedMs !== null && toolElapsedMs >= 3_600_000;
+  const toolElapsedText =
+    toolElapsedMs !== null ? `${Math.floor(toolElapsedMs / 60_000)}m` : null;
+
+  async function submitMessage(event: FormEvent): Promise<void> {
+    event.preventDefault();
+    const message = draft.trim();
+    if (!isPi || message === "" || onInjectFeedback === undefined) return;
+    setSending(true);
+    setStatus(null);
+    setError(null);
+    try {
+      await onInjectFeedback({ session_id: session.session_id, managed: false }, message);
+      setDraft("");
+      setComposing(false);
+      setStatus(t("fleet.feedbackSent", { sessionId: session.session_id }));
+    } catch (failure) {
+      setError(messageOf(failure));
+    } finally {
+      setSending(false);
+    }
+  }
+
+  return (
+    <tr
+      data-testid={`session-${session.session_id}`}
+      data-highlighted={highlighted ? "true" : "false"}
+      className={`hover:bg-subtle/60 align-top ${highlighted ? "bg-accent-soft/40 ring-2 ring-inset ring-accent/50" : ""}`}
+    >
+      <td className="px-4 py-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <code className="font-mono-tabular rounded border border-border-subtle bg-subtle px-1.5 py-0.5 text-xs text-ink">
+            {session.session_id}
+          </code>
+          {session.agent_kind && (
+            <Badge tone="accent" data-testid={`session-runtime-${session.session_id}`}>
+              {agentRuntimeLabel(session.agent_kind, t)}
+            </Badge>
+          )}
+          {session.session_label && (
+            <Badge tone="neutral" data-testid={`session-label-${session.session_id}`}>
+              {session.session_label}
+            </Badge>
+          )}
+          <Badge tone="neutral" data-testid="session-tag">
+            <Terminal className="size-3" strokeWidth={1.75} aria-hidden="true" />
+            <span>{unmanagedSessionTag(session.cwd)}</span>
+          </Badge>
+        </div>
+      </td>
+      <td className="px-4 py-3">
+        <span className="inline-flex items-center gap-1.5 text-xs text-ink">
+          <StatusDot tone={dot.tone} pulse={dot.pulse} />
+          <span className="font-mono-tabular">{agentRunStateLabel(session.state, t)}</span>
+        </span>
+      </td>
+      <td className="font-mono-tabular px-4 py-3 text-xs text-ink-secondary">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span>{session.active_tool ?? "—"}</span>
+          {toolElapsedText !== null && (
+            <Badge
+              tone={isLongTool ? "warning" : "neutral"}
+              mono
+              data-testid={`session-tool-elapsed-${session.session_id}`}
+            >
+              {isLongTool
+                ? t("fleet.longToolElapsed", { elapsed: toolElapsedText })
+                : toolElapsedText}
+            </Badge>
+          )}
+        </div>
+      </td>
+      <td
+        className="font-mono-tabular px-4 py-3 text-xs text-ink-secondary whitespace-nowrap"
+        data-testid={`session-age-${session.session_id}`}
+      >
+        {formatHeartbeatAge(session.reported_at_ms, nowMs)}
+      </td>
+      <td className="px-4 py-3 text-right space-y-2">
+        {isPi ? (
+          <>
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              <Button
+                variant="secondary"
+                size="sm"
+                disabled={onInjectFeedback === undefined || sending}
+                data-testid={`unmanaged-send-message-${session.session_id}`}
+                onClick={() => {
+                  setComposing((open) => !open);
+                  setError(null);
+                }}
+              >
+                <MessageSquarePlus className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+                <span>{t("fleet.unmanagedPiSendMessage")}</span>
+              </Button>
+            </div>
+            {composing && (
+              <form onSubmit={submitMessage} className="space-y-2 text-left">
+                <label className="block space-y-1">
+                  <span className="text-xs font-medium text-ink-secondary">
+                    {t("fleet.feedbackFor", { sessionId: session.session_id })}
+                  </span>
+                  <textarea
+                    rows={2}
+                    value={draft}
+                    onChange={(event) => setDraft(event.target.value)}
+                    disabled={sending}
+                    className="w-full rounded-sm border border-border-subtle bg-subtle px-2.5 py-1.5 text-sm text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none"
+                  />
+                </label>
+                <div className="flex justify-end gap-2">
+                  <Button
+                    type="submit"
+                    variant="primary"
+                    size="sm"
+                    disabled={sending || draft.trim() === ""}
+                    aria-busy={sending}
+                  >
+                    {sending ? t("fleet.sendingFeedback") : t("fleet.sendFeedback")}
+                  </Button>
+                </div>
+              </form>
+            )}
+          </>
+        ) : (
+          <span className="text-xs text-ink-muted">—</span>
+        )}
+        {status !== null && (
+          <p role="status" className="text-xs text-success m-0">
+            {status}
+          </p>
+        )}
+        {error !== null && (
+          <p role="alert" className="text-xs text-danger m-0">
+            {error}
+          </p>
+        )}
+      </td>
+    </tr>
+  );
 }
 
 /** One managed session: its `PANEL_SESSION_ID`, the work it is bound to, and its two controls. */

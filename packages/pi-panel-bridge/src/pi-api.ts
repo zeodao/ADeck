@@ -17,8 +17,9 @@ import type {
   ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 
-/** What the extension factory is handed: the two `ExtensionAPI` surfaces the bridge registers on. */
-export type BridgeHost = Pick<ExtensionAPI, "on" | "registerTool">;
+/** What the extension factory is handed: the `ExtensionAPI` surfaces the bridge registers on. */
+export type BridgeHost = Pick<ExtensionAPI, "on" | "registerTool"> &
+  Partial<Pick<ExtensionAPI, "sendUserMessage">>;
 
 /** A tool result; `isError: true` is how in-turn self-repair reaches the model. */
 export type ToolExecutionResult<TDetails = unknown> = AgentToolResult<TDetails>;

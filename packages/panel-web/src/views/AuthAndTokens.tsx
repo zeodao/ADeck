@@ -29,7 +29,7 @@ import type {
   WorkerTokenSummary,
 } from "../api/hub_rest";
 import { LocaleToggle, ThemeToggle } from "../components/layout";
-import { AlertBanner, Badge, Button, Card, ConfirmDialog, StatusDot } from "../components/ui";
+import { AlertBanner, Badge, Button, Card, ConfirmDialog, HeadingTooltip, StatusDot } from "../components/ui";
 import { formatLastSeen, messageOf } from "../lib/format";
 import { useAgeTick } from "../lib/use_age_tick";
 
@@ -289,10 +289,11 @@ function LoginPanel({
           <div className="mx-auto flex size-11 items-center justify-center rounded-md border border-accent-border bg-accent-soft text-accent">
             <Radar className="size-5" strokeWidth={1.75} aria-hidden="true" />
           </div>
-          <h1 id="login-title" className="text-xl font-semibold tracking-tight text-ink m-0">
-            {t("auth.loginTitle")}
-          </h1>
-          <p className="text-xs text-ink-secondary m-0">{t("auth.loginSubtitle")}</p>
+          <HeadingTooltip content={t("auth.loginSubtitle")}>
+            <h1 id="login-title" className="text-xl font-semibold tracking-tight text-ink m-0">
+              {t("auth.loginTitle")}
+            </h1>
+          </HeadingTooltip>
         </div>
 
         <form className="space-y-4" onSubmit={(event) => void submit(event)}>
@@ -491,11 +492,12 @@ function TokenConsole({
       <header className="space-y-1">
         <div className="flex items-center gap-2">
           <KeyRound className="size-5 text-accent" strokeWidth={1.75} aria-hidden="true" />
-          <h1 id="tokens-title" className="text-xl font-semibold tracking-tight text-ink m-0">
-            {t("auth.tokensTitle")}
-          </h1>
+          <HeadingTooltip content={t("auth.tokensSubtitle")}>
+            <h1 id="tokens-title" className="text-xl font-semibold tracking-tight text-ink m-0">
+              {t("auth.tokensTitle")}
+            </h1>
+          </HeadingTooltip>
         </div>
-        <p className="text-sm text-ink-secondary m-0">{t("auth.tokensSubtitle")}</p>
       </header>
 
       {/* Issue Node Token Card */}

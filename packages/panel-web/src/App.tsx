@@ -455,9 +455,34 @@ export function App({ client, store, now, clipboard }: AppProps): ReactElement {
     setLocalBriefs((current) => ({ ...current, [brief.brief_id]: brief }));
   }, []);
 
+  const handleBriefArchivedLocally = useCallback(
+    (briefId: string): void => {
+      store?.removeBriefLocally(briefId);
+      setLocalBriefs((current) => {
+        if (current[briefId] === undefined) return current;
+        const next = { ...current };
+        delete next[briefId];
+        return next;
+      });
+    },
+    [store],
+  );
+
+  const handleArchiveBrief = useCallback(
+    async (brief: BriefSummary): Promise<void> => {
+      await client.archiveBrief(brief.brief_id);
+      handleBriefArchivedLocally(brief.brief_id);
+      if (routeBriefId === brief.brief_id) {
+        navigate({ kind: "inbox", filterBriefId: null });
+      }
+    },
+    [client, handleBriefArchivedLocally, routeBriefId],
+  );
+
   const viewProps: ViewProps & {
     activeBrief?: BriefSummary | undefined;
     onBriefCreated?: (brief: BriefSummary) => void;
+    onBriefArchived?: (briefId: string) => void;
   } = {
     client,
     session,
@@ -477,6 +502,7 @@ export function App({ client, store, now, clipboard }: AppProps): ReactElement {
     onProjectSaved: handleProjectSaved,
     activeBrief,
     onBriefCreated: handleBriefCreated,
+    onBriefArchived: handleBriefArchivedLocally,
   };
 
   if (bootstrapping) {
@@ -553,6 +579,10 @@ export function App({ client, store, now, clipboard }: AppProps): ReactElement {
         onToggleCollapse={toggleSidebar}
         username={session.username}
         onLogout={() => void logout()}
+        {...(state?.implementFlowLedgersByBriefId === undefined
+          ? {}
+          : { implementFlowLedgersByBriefId: state.implementFlowLedgersByBriefId })}
+        onArchiveBrief={handleArchiveBrief}
       />
 
       <div className="flex min-w-0 flex-1 flex-col pb-[calc(64px+env(safe-area-inset-bottom))] md:pb-0">
@@ -761,6 +791,7 @@ function RouteView({
   view: ViewProps & {
     activeBrief?: BriefSummary | undefined;
     onBriefCreated?: (brief: BriefSummary) => void;
+    onBriefArchived?: (briefId: string) => void;
   };
 }): ReactElement {
   const { t } = useTranslation();
@@ -869,6 +900,7 @@ function RouteView({
           round={round}
           bundle={bundle}
           briefOverride={view.activeBrief}
+          {...(view.onBriefArchived === undefined ? {} : { onBriefArchived: view.onBriefArchived })}
           {...(now === undefined ? {} : { now })}
         />
       );

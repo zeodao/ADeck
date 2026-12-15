@@ -1003,6 +1003,27 @@
       ],
       "type": "object"
     },
+    "UnmanagedInputBatch": {
+      "description": "`200` answer to an unmanaged `pi` input poll (`POST /ipc/v1/unmanaged/poll-input`).",
+      "properties": {
+        "messages": {
+          "default": [],
+          "description": "Queued remote reply messages in FIFO order.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "session_id": {
+          "description": "The session whose input queue was drained.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id"
+      ],
+      "type": "object"
+    },
     "UnmanagedNotifyAccepted": {
       "description": "`200` answer to an unmanaged notification (`POST /ipc/v1/unmanaged/notify`).",
       "properties": {
@@ -1176,6 +1197,23 @@
         },
         "type": {
           "const": "notify_accepted",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Queued remote reply messages for an unmanaged `pi` session.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/UnmanagedInputBatch"
+        },
+        "type": {
+          "const": "unmanaged_input_batch",
           "type": "string"
         }
       },

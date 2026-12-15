@@ -36,6 +36,7 @@ import { isRecord } from "../lib/record";
 import type {
   AbortSessionRequest,
   AcceptanceBundleResponse,
+  ArchiveBriefReply,
   AttentionInboxResponse,
   BatchResolveReply,
   BatchResolveRequest,
@@ -390,6 +391,14 @@ export class PanelClient {
     return this.request<CancelBriefReply>(
       "POST",
       `/api/v1/briefs/${encodeURIComponent(briefId)}/cancel`,
+    );
+  }
+
+  /** `POST /api/v1/briefs/{brief_id}/archive`: soft-archive a stopped requirement. */
+  archiveBrief(briefId: string): Promise<ArchiveBriefReply> {
+    return this.request<ArchiveBriefReply>(
+      "POST",
+      `/api/v1/briefs/${encodeURIComponent(briefId)}/archive`,
     );
   }
 

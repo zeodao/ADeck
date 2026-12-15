@@ -389,3 +389,102 @@ test("a managed session with no IPC endpoint still reports the misconfiguration"
   assert.equal(result.isError, true);
   assert.match(result.content.map((part) => part.text ?? "").join("\n"), /PANEL_IPC_URL|did not answer/);
 });
+
+test("unmanaged agent_end extracts full last assistant text and dynamic IPC + poll-input delivers followUp messages", async () => {
+  const { mkdtempSync, mkdirSync, writeFileSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+
+  const tempHome = mkdtempSync(join(tmpdir(), "pi-bridge-dyn-"));
+  let pollCount = 0;
+  let queuedMessage: string | undefined = "Proceed with plan A";
+  const server = await FakeIpcServer.start((req) => {
+    if (req.path === "/ipc/v1/unmanaged/poll-input") {
+      pollCount += 1;
+      const messages = queuedMessage ? [queuedMessage] : [];
+      queuedMessage = undefined;
+      return {
+        status: 200,
+        body: {
+          type: "unmanaged_input_batch",
+          data: {
+            session_id: String((req.body as { data?: { session_id?: string } }).data?.session_id ?? ""),
+            messages,
+          },
+        },
+      };
+    }
+    return {
+      status: 200,
+      body: { type: "heartbeat_acknowledged", data: { session_id: "s", acknowledged_seq_id: 1 } },
+    };
+  });
+
+  try {
+    const sentMessages: Array<{ content: unknown; options: unknown }> = [];
+    const host = new FakeExtensionHost();
+    const hostWithSend = Object.assign(asHost(host), {
+      sendUserMessage(content: unknown, options?: unknown) {
+        sentMessages.push({ content, options });
+      },
+    });
+
+    // Initialize bridge BEFORE ~/.panel/ipc.addr exists.
+    piPanelBridge(hostWithSend, {
+      env: { HOME: tempHome, PATH: process.env.PATH },
+      cwd: worktree,
+      heartbeatIntervalMs: 60_000,
+    });
+
+    // Now publish ~/.panel/ipc.addr + ipc.token dynamically.
+    const panelDir = join(tempHome, ".panel");
+    mkdirSync(panelDir, { recursive: true });
+    writeFileSync(join(panelDir, "ipc.token"), "tok-abc\n");
+    writeFileSync(join(panelDir, "ipc.addr"), `${server.baseUrl}\n`);
+
+    await host.emit("session_start", { type: "session_start", reason: "startup" });
+    await host.emit("agent_start", { type: "agent_start" });
+    await host.emit("agent_end", {
+      type: "agent_end",
+      messages: [
+        { role: "user", content: "Scan repo" },
+        {
+          role: "assistant",
+          content: [
+            { type: "thinking", thinking: "internal reasoning" },
+            { type: "toolCall", id: "tc-1", name: "read", arguments: {} },
+          ],
+        },
+        {
+          role: "assistant",
+          content: [
+            { type: "thinking", thinking: "more secret thought" },
+            { type: "text", text: "Finished scanning.\nShould I apply plan A or plan B?" },
+          ],
+        },
+      ],
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 120));
+
+    const heartbeats = server.requestsTo("/ipc/v1/unmanaged/heartbeat");
+    const idleHb = heartbeats.find(
+      (r) => (r.body as { data?: { state?: string } }).data?.state === "idle",
+    );
+    assert.ok(idleHb, "expected idle heartbeat");
+    assert.equal(
+      (idleHb.body as { data?: { turn_summary?: string } }).data?.turn_summary,
+      "Finished scanning.\nShould I apply plan A or plan B?",
+    );
+
+    assert.ok(pollCount >= 1, "expected poll-input request");
+    assert.deepEqual(sentMessages, [
+      { content: "Proceed with plan A", options: { deliverAs: "followUp" } },
+    ]);
+
+    await host.emit("session_shutdown", { type: "session_shutdown" });
+  } finally {
+    await server.stop();
+    rmSync(tempHome, { recursive: true, force: true });
+  }
+});

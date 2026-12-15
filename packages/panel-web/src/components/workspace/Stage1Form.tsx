@@ -6,7 +6,7 @@ import { useTranslation } from "react-i18next";
 import type { PanelClient, RepoBaselineFacts, ModuleTopologyEntry } from "../../api/client";
 import type { BriefSummary } from "../../api/hub_rest";
 import { messageOf } from "../../lib/format";
-import { AlertBanner, Badge, Button, Card, LoadingState } from "../ui";
+import { AlertBanner, Badge, Button, Card, HeadingTooltip, LoadingState } from "../ui";
 
 const INPUT_CLASS =
   "w-full rounded-lg border border-border-subtle bg-canvas px-3 py-2 text-sm text-ink placeholder:text-ink-muted focus-visible:border-accent focus-visible:outline-2 focus-visible:outline-accent";
@@ -125,14 +125,13 @@ export function Stage1Form({
           {/* Left column: RepoBaselineFacts */}
           <div className="space-y-4 lg:col-span-5">
             <Card className="space-y-4">
-              <div className="space-y-1.5">
-                <div className="flex items-center gap-2">
-                  <FolderTree className="size-4 text-accent" strokeWidth={1.75} aria-hidden="true" />
+              <div className="flex items-center gap-2">
+                <FolderTree className="size-4 text-accent" strokeWidth={1.75} aria-hidden="true" />
+                <HeadingTooltip content={t("spec.stage1.modulesHint")}>
                   <h3 className="text-sm font-semibold text-ink m-0">
                     {t("spec.stage1.modulesHeading")}
                   </h3>
-                </div>
-                <p className="text-xs text-ink-secondary m-0">{t("spec.stage1.modulesHint")}</p>
+                </HeadingTooltip>
               </div>
 
               <ul
@@ -276,11 +275,10 @@ export function Stage1Form({
                       className="size-4 accent-accent"
                     />
                     <Zap className="size-4 text-accent" strokeWidth={1.75} aria-hidden="true" />
-                    <span>{t("spec.stage1.fastTrackLabel")}</span>
+                    <HeadingTooltip content={t("spec.stage1.fastTrackHint")} focusable={false}>
+                      <span>{t("spec.stage1.fastTrackLabel")}</span>
+                    </HeadingTooltip>
                   </label>
-                  <p className="mt-1.5 pl-6 text-xs text-ink-secondary m-0 leading-relaxed">
-                    {t("spec.stage1.fastTrackHint")}
-                  </p>
                 </div>
 
                 <div className="flex items-center justify-end pt-1">

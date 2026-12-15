@@ -68,6 +68,39 @@ export async function createOpenCodePanelPlugin(
   let toolStartedAtMs: number | null = null;
   let turnStartedAtMs: number | undefined;
   let stopped = false;
+  const assistantMessageIds = new Set<string>();
+  const assistantParts = new Map<string, Map<string, string>>();
+  let latestAssistantMessageId: string | undefined;
+
+  const extractTurnSummary = (fallbackSummary: unknown): string | undefined => {
+    const orderedIds = [...assistantMessageIds];
+    for (let i = orderedIds.length - 1; i >= 0; i -= 1) {
+      const msgId = orderedIds[i];
+      if (!msgId) {
+        continue;
+      }
+      const parts = assistantParts.get(msgId);
+      if (!parts || parts.size === 0) {
+        continue;
+      }
+      const joined = [...parts.values()]
+        .map((t) => t.trim())
+        .filter((t) => t.length > 0)
+        .join("\n");
+      if (joined.length > 0) {
+        return joined;
+      }
+    }
+    return typeof fallbackSummary === "string" && fallbackSummary.trim().length > 0
+      ? fallbackSummary.trim()
+      : undefined;
+  };
+
+  const resetTurnBuffer = (): void => {
+    assistantMessageIds.clear();
+    assistantParts.clear();
+    latestAssistantMessageId = undefined;
+  };
 
   const sendHeartbeat = async (
     nextState: AgentRunState,
@@ -188,12 +221,18 @@ export async function createOpenCodePanelPlugin(
     },
 
     async event({ event }) {
+      const info =
+        typeof event.properties?.info === "object" && event.properties.info !== null
+          ? (event.properties.info as Record<string, unknown>)
+          : undefined;
       const propSessionId =
         typeof event.properties?.sessionID === "string"
           ? event.properties.sessionID
-          : typeof (event.properties?.info as { id?: unknown } | undefined)?.id === "string"
-            ? String((event.properties?.info as { id: string }).id)
-            : undefined;
+          : typeof info?.sessionID === "string"
+            ? info.sessionID
+            : event.type.startsWith("session.") && typeof info?.id === "string"
+              ? info.id
+              : undefined;
       if (propSessionId) {
         sessionId = propSessionId;
       }
@@ -202,7 +241,58 @@ export async function createOpenCodePanelPlugin(
         case "session.created":
           await sendHeartbeat("starting");
           break;
-        case "message.updated":
+        case "message.updated": {
+          if (turnStartedAtMs === undefined) {
+            turnStartedAtMs = now();
+          }
+          if (info?.role === "assistant" && typeof info.id === "string") {
+            assistantMessageIds.add(info.id);
+            latestAssistantMessageId = info.id;
+            if (Array.isArray(info.parts)) {
+              const map = assistantParts.get(info.id) ?? new Map<string, string>();
+              info.parts.forEach((rawPart, idx) => {
+                if (typeof rawPart === "object" && rawPart !== null) {
+                  const p = rawPart as Record<string, unknown>;
+                  if (p.type === "text" && typeof p.text === "string") {
+                    const partId = typeof p.id === "string" ? p.id : `idx-${idx}`;
+                    map.set(partId, p.text);
+                  }
+                }
+              });
+              assistantParts.set(info.id, map);
+            }
+          }
+          await sendHeartbeat("running");
+          break;
+        }
+        case "message.part.updated": {
+          if (turnStartedAtMs === undefined) {
+            turnStartedAtMs = now();
+          }
+          const part =
+            typeof event.properties?.part === "object" && event.properties.part !== null
+              ? (event.properties.part as Record<string, unknown>)
+              : (event.properties as Record<string, unknown> | undefined);
+          const msgId =
+            typeof part?.messageID === "string"
+              ? part.messageID
+              : typeof event.properties?.messageID === "string"
+                ? event.properties.messageID
+                : latestAssistantMessageId;
+          if (
+            msgId &&
+            part?.type === "text" &&
+            typeof part.text === "string" &&
+            (assistantMessageIds.has(msgId) || part.role === "assistant")
+          ) {
+            assistantMessageIds.add(msgId);
+            const map = assistantParts.get(msgId) ?? new Map<string, string>();
+            const partId = typeof part.id === "string" ? part.id : `part-${map.size}`;
+            map.set(partId, part.text);
+            assistantParts.set(msgId, map);
+          }
+          break;
+        }
         case "session.updated":
           if (turnStartedAtMs === undefined) {
             turnStartedAtMs = now();
@@ -216,8 +306,8 @@ export async function createOpenCodePanelPlugin(
           activeTool = null;
           toolCallId = null;
           toolStartedAtMs = null;
-          const summary =
-            typeof event.properties?.summary === "string" ? event.properties.summary : undefined;
+          const summary = extractTurnSummary(event.properties?.summary);
+          resetTurnBuffer();
           await sendHeartbeat("idle", {
             last_turn_duration_ms: durationMs,
             ...(summary === undefined ? {} : { turn_summary: summary }),
