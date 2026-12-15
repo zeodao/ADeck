@@ -462,6 +462,7 @@ impl ExploreCompareRunner {
                             .to_path_buf()
                     });
                 crate::sanitizer::SanitizerConfig::new(self.worktrees.repo_root(), home)
+                    .with_enabled(true)
             }
         };
         if session_sanitizer_config.worktrees_dir.is_none() {
@@ -1141,6 +1142,7 @@ mod tests {
                     let _ = self.events.send(AgentTelemetryEvent::SessionEnded {
                         session_id: self.cfg.session_id.clone(),
                         will_retry: false,
+                        last_assistant_message: None,
                     });
                     Ok(())
                 }
@@ -1191,6 +1193,7 @@ mod tests {
             let _ = self.events.send(AgentTelemetryEvent::SessionEnded {
                 session_id: self.cfg.session_id.clone(),
                 will_retry: false,
+                last_assistant_message: None,
             });
             Ok(())
         }
@@ -1603,10 +1606,10 @@ mod tests {
         // is an outbound payload and earns the same L2 rewriting as every completion.
         let runner = harness
             .runner(driver, Duration::from_secs(30))
-            .with_sanitizer(Sanitizer::new(crate::SanitizerConfig::new(
-                &harness.repo.root,
-                &harness.repo.root,
-            )));
+            .with_sanitizer(Sanitizer::new(
+                crate::SanitizerConfig::new(&harness.repo.root, &harness.repo.root)
+                    .with_enabled(true),
+            ));
 
         runner
             .run(request)

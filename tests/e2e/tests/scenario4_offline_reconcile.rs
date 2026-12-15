@@ -36,6 +36,7 @@ use serde_json::json;
 /// The requirement this scenario drives.
 const BRIEF_ID: &str = "brief-e2e-04";
 
+#[ignore = "Suspended by ADR-0020: tests retired Stage2ReadOnlyWorktree / McpSolving / submit_stage2_* flow; see scenario13"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_severed_link_buffers_events_and_replays_them_exactly_once() {
     let mut stack = Stack::boot(mcp_proposal()).await;

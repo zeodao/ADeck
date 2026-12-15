@@ -136,6 +136,8 @@ wire_state_enum! {
         WorkerExploring => "worker_exploring",
         /// Stage 2.1b: multi-round `/grill-with-docs` Q&A waiting for the Commander's answers.
         WaitGrillAnswer => "wait_grill_answer",
+        /// Stage 2.1c: same persistent session finalizing `spec.md`, `issues/*.md`, and domain docs.
+        WrappingUp => "wrapping_up",
         /// Stage 2.2: blind external `McpProposal` generation (skipped when `fast_track`).
         McpSolving => "mcp_solving",
         /// Stage 2.3: evidence-based reality checks and synthesis.
@@ -164,11 +166,17 @@ impl Stage2SubState {
         let allowed = match (self, next) {
             (Stage2SubState::WorkerExploring, Stage2SubState::WorkerExploring) => true,
             (Stage2SubState::WorkerExploring, Stage2SubState::WaitGrillAnswer) => true,
+            (Stage2SubState::WorkerExploring, Stage2SubState::FailedDegraded) => true,
             (Stage2SubState::WorkerExploring, Stage2SubState::McpSolving) => !fast_track,
             (Stage2SubState::WorkerExploring, Stage2SubState::WaitDecision) => fast_track,
             (Stage2SubState::WaitGrillAnswer, Stage2SubState::WorkerExploring) => true,
+            (Stage2SubState::WaitGrillAnswer, Stage2SubState::WrappingUp) => true,
             (Stage2SubState::WaitGrillAnswer, Stage2SubState::McpSolving) => !fast_track,
             (Stage2SubState::WaitGrillAnswer, Stage2SubState::WorkerComparing) => fast_track,
+            (Stage2SubState::WrappingUp, Stage2SubState::WaitDecision) => true,
+            (Stage2SubState::WrappingUp, Stage2SubState::WorkerExploring) => true,
+            (Stage2SubState::WrappingUp, Stage2SubState::FailedDegraded) => true,
+            (Stage2SubState::WrappingUp, Stage2SubState::WrappingUp) => true,
             (Stage2SubState::McpSolving, Stage2SubState::WorkerComparing) => true,
             (Stage2SubState::McpSolving, Stage2SubState::FailedDegraded) => true,
             (Stage2SubState::WorkerComparing, Stage2SubState::WaitDecision) => true,
@@ -336,9 +344,18 @@ mod tests {
             Stage2SubState::WaitGrillAnswer,
         ),
         (
+            Stage2SubState::WorkerExploring,
+            Stage2SubState::FailedDegraded,
+        ),
+        (
             Stage2SubState::WaitGrillAnswer,
             Stage2SubState::WorkerExploring,
         ),
+        (Stage2SubState::WaitGrillAnswer, Stage2SubState::WrappingUp),
+        (Stage2SubState::WrappingUp, Stage2SubState::WaitDecision),
+        (Stage2SubState::WrappingUp, Stage2SubState::WorkerExploring),
+        (Stage2SubState::WrappingUp, Stage2SubState::FailedDegraded),
+        (Stage2SubState::WrappingUp, Stage2SubState::WrappingUp),
         (Stage2SubState::McpSolving, Stage2SubState::WorkerComparing),
         (Stage2SubState::McpSolving, Stage2SubState::FailedDegraded),
         (
@@ -490,9 +507,12 @@ mod tests {
     }
 
     #[test]
-    fn stage2_only_worker_exploring_replays_itself() {
+    fn stage2_only_worker_exploring_and_wrapping_up_replay_themselves() {
         for &state in Stage2SubState::ALL {
-            let expected = state == Stage2SubState::WorkerExploring;
+            let expected = matches!(
+                state,
+                Stage2SubState::WorkerExploring | Stage2SubState::WrappingUp
+            );
             for fast_track in [false, true] {
                 assert_eq!(
                     state.can_transition_to(state, fast_track).is_ok(),
@@ -500,6 +520,52 @@ mod tests {
                     "self-transition verdict for {state:?} (fast_track = {fast_track})"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn stage2_conversational_grill_and_wrapping_up_edges() {
+        for fast_track in [false, true] {
+            allowed(
+                Stage2SubState::WorkerExploring
+                    .can_transition_to(Stage2SubState::WaitGrillAnswer, fast_track),
+            );
+            allowed(
+                Stage2SubState::WorkerExploring
+                    .can_transition_to(Stage2SubState::FailedDegraded, fast_track),
+            );
+            allowed(
+                Stage2SubState::WaitGrillAnswer
+                    .can_transition_to(Stage2SubState::WrappingUp, fast_track),
+            );
+            allowed(
+                Stage2SubState::WrappingUp
+                    .can_transition_to(Stage2SubState::WaitDecision, fast_track),
+            );
+            allowed(
+                Stage2SubState::WrappingUp
+                    .can_transition_to(Stage2SubState::WorkerExploring, fast_track),
+            );
+            allowed(
+                Stage2SubState::WrappingUp
+                    .can_transition_to(Stage2SubState::FailedDegraded, fast_track),
+            );
+            allowed(
+                Stage2SubState::WaitDecision
+                    .can_transition_to(Stage2SubState::SpecFrozen, fast_track),
+            );
+            allowed(
+                Stage2SubState::WaitDecision
+                    .can_transition_to(Stage2SubState::WorkerExploring, fast_track),
+            );
+            rejected(
+                Stage2SubState::WaitGrillAnswer
+                    .can_transition_to(Stage2SubState::SpecFrozen, fast_track),
+            );
+            rejected(
+                Stage2SubState::WrappingUp
+                    .can_transition_to(Stage2SubState::SpecFrozen, fast_track),
+            );
         }
     }
 

@@ -829,6 +829,7 @@ impl ImplementFlowRunner {
                         Ok(AgentTelemetryEvent::SessionEnded {
                             session_id: ended,
                             will_retry,
+                            ..
                         }) if ended == session_id && !will_retry => {
                             self.poll_and_emit_ledger(
                                 project_id,
@@ -1613,9 +1614,11 @@ pub fn build_implement_flow_prompt(
     mode: &ImplementFlowMode,
 ) -> String {
     let normalized_spec = spec_path.strip_prefix("<REPO_ROOT>/").unwrap_or(spec_path);
+    let zh_rule = crate::stage2_grill_runner::MANDATORY_ZH_CN_PROMPT_RULE;
     match mode {
         ImplementFlowMode::Initial => format!(
             "/pi-matt-implement-flow\n\n\
+             {zh_rule}\n\n\
              Execute the implementation flow for brief `{brief_id}` on branch `{integration_branch}`.\n\
              Spec: `{normalized_spec}`\n\
              Issues: `.scratch/{brief_id}/issues/`\n\
@@ -1638,6 +1641,7 @@ pub fn build_implement_flow_prompt(
             };
             format!(
                 "/pi-matt-implement-flow\n\n\
+                 {zh_rule}\n\n\
                  Cold Resume for brief `{brief_id}` on branch `{integration_branch}`.\n\
                  Spec: `{normalized_spec}`\n\
                  Ledger directory: `.pi/matt-implement/{brief_id}/`\n\n\
@@ -1649,6 +1653,7 @@ pub fn build_implement_flow_prompt(
         }
         ImplementFlowMode::Stage4Rework { feedback } => format!(
             "/pi-matt-implement-flow\n\n\
+             {zh_rule}\n\n\
              Stage 4 Reject & Rework for brief `{brief_id}` on branch `{integration_branch}`.\n\
              Spec: `{normalized_spec}`\n\
              Ledger directory: `.pi/matt-implement/{brief_id}/`\n\n\
@@ -1967,6 +1972,11 @@ fn sync_scratch_to_worktree(
         return Ok(());
     }
     let dst = integration_worktree.join(".scratch").join(brief_id);
+    if let (Ok(canon_src), Ok(canon_dst)) = (src.canonicalize(), dst.canonicalize()) {
+        if canon_src == canon_dst {
+            return Ok(());
+        }
+    }
     crate::worktree_mgr::copy_dir_skip_symlinks(&src, &dst)?;
     Ok(())
 }
@@ -2288,6 +2298,7 @@ mod tests {
             let _ = self.events.send(AgentTelemetryEvent::SessionEnded {
                 session_id: self.session_id.clone(),
                 will_retry: false,
+                last_assistant_message: None,
             });
             Ok(())
         }
@@ -2300,6 +2311,7 @@ mod tests {
             let _ = self.events.send(AgentTelemetryEvent::SessionEnded {
                 session_id: self.session_id.clone(),
                 will_retry: false,
+                last_assistant_message: None,
             });
             Ok(())
         }

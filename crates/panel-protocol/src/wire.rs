@@ -34,8 +34,8 @@ use serde::{Deserialize, Serialize};
 use crate::domain::{
     AcceptanceBundle, AgentRuntimeKind, AttentionResolution, ComparisonReport, DomainDocDraft,
     ImplementFlowLedgerSnapshot, OpenQuestion, ProposalBody, RepoBaselineFacts, RequirementBrief,
-    SanitizedRepoFacts, SpecQueryRequest, SpecQueryResult, Stage2GrillLedger, TicketDAGDraft,
-    VerifyReport,
+    SanitizedRepoFacts, SpecQueryRequest, SpecQueryResult, Stage2ChatTurn, Stage2GrillLedger,
+    Stage2SpecSnapshot, TicketDAGDraft, VerifyReport,
 };
 use crate::state::{AgentRunState, Stage2SubState, TicketStatus};
 
@@ -65,6 +65,8 @@ pub enum HubCommand {
     ScanBaseline(ScanBaselineCommand),
     /// Stage 2.1: explore the requirement in a read-only snapshot worktree.
     DispatchExplore(DispatchExploreCommand),
+    /// Stage 2 (`ADR-0020`): start, continue, wrap up, or revise a persistent `Stage2GrillSession`.
+    DispatchStage2Grill(DispatchStage2GrillCommand),
     /// Stage 2.3: compare the Worker proposal against the blind external proposal.
     DispatchCompare(DispatchCompareCommand),
     /// Stage 2: run a fresh read-only `pi` session to summarize or answer a spec query.
@@ -93,6 +95,7 @@ impl HubCommand {
         match self {
             HubCommand::ScanBaseline(_) => "scan_baseline",
             HubCommand::DispatchExplore(_) => "dispatch_explore",
+            HubCommand::DispatchStage2Grill(_) => "dispatch_stage2_grill",
             HubCommand::DispatchCompare(_) => "dispatch_compare",
             HubCommand::RunSpecQuery(_) => "run_spec_query",
             HubCommand::PrepareImplementFlowBranch(_) => "prepare_implement_flow_branch",
@@ -147,6 +150,46 @@ pub struct DispatchExploreCommand {
     /// Accumulated exposed files, prior Q&A history, and Commander notes from earlier rounds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grill_ledger: Option<Stage2GrillLedger>,
+}
+
+/// Dispatch mode for [`DispatchStage2GrillCommand`] (`ADR-0020`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Stage2GrillDispatchMode {
+    /// Start a fresh `/grill-with-docs` conversation in `IntegrationWorktree`.
+    Initial,
+    /// Continue the conversation with a Commander natural-language reply.
+    CommanderReply {
+        /// Non-empty Commander reply message.
+        message: String,
+    },
+    /// Instruct the session to finalize domain docs, `.scratch/<brief_id>/spec.md`, and `issues/*.md`.
+    WrapUp {
+        /// Optional Commander closing note.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+    },
+    /// Return from `WaitDecision` to revise `spec.md`, `issues/*.md`, or domain docs.
+    ReviseFromDecision {
+        /// Non-empty Commander revision feedback.
+        feedback: String,
+    },
+}
+
+/// Stage 2 (`ADR-0020`): drive the persistent `Stage2GrillSession` inside `IntegrationWorktree`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DispatchStage2GrillCommand {
+    /// The frozen Stage 1 output driving the exploration.
+    pub brief: RequirementBrief,
+    /// 1-based Stage 2 round being explored.
+    pub proposal_round: u32,
+    /// Target branch from which `panel/<brief_id>/integration` is cut.
+    pub target_branch: String,
+    /// Which turn/action to execute in the persistent session.
+    pub mode: Stage2GrillDispatchMode,
+    /// Prior conversation turns used for cold recovery if the Worker restarted.
+    #[serde(default)]
+    pub chat_history: Vec<Stage2ChatTurn>,
 }
 
 /// Stage 2.3: compare and synthesise, given both proposals.
@@ -328,6 +371,10 @@ pub enum WorkerEvent {
     BaselineScanned(BaselineScannedEvent),
     /// Stage 2.1 finished: sanitized facts plus the Worker's own proposal.
     Stage2ExploreCompleted(Stage2ExploreCompletedEvent),
+    /// Stage 2 (`ADR-0020`): one conversational `/grill-with-docs` turn finished.
+    Stage2GrillTurnCompleted(Stage2GrillTurnCompletedEvent),
+    /// Stage 2 (`ADR-0020`): wrap-up finished and produced a `Stage2SpecSnapshot`.
+    Stage2WrapUpCompleted(Stage2WrapUpCompletedEvent),
     /// Stage 2.3 finished: the bias-checked decision package.
     Stage2CompareCompleted(Stage2CompareCompletedEvent),
     /// A Stage 2 session failed and needs a Commander decision.
@@ -381,6 +428,8 @@ impl WorkerEvent {
         match self {
             WorkerEvent::BaselineScanned(_) => "baseline_scanned",
             WorkerEvent::Stage2ExploreCompleted(_) => "stage2_explore_completed",
+            WorkerEvent::Stage2GrillTurnCompleted(_) => "stage2_grill_turn_completed",
+            WorkerEvent::Stage2WrapUpCompleted(_) => "stage2_wrap_up_completed",
             WorkerEvent::Stage2CompareCompleted(_) => "stage2_compare_completed",
             WorkerEvent::Stage2Failed(_) => "stage2_failed",
             WorkerEvent::TicketStatusChanged(_) => "ticket_status_changed",
@@ -496,6 +545,34 @@ pub struct Stage2ExploreCompletedEvent {
     /// Optional `/grill-with-docs` domain doc updates (`GLOSSARY.md` + `docs/adr/`).
     #[serde(default)]
     pub domain_doc_draft: Option<DomainDocDraft>,
+}
+
+/// Stage 2 (`ADR-0020`): one conversational `/grill-with-docs` turn finished.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Stage2GrillTurnCompletedEvent {
+    /// The requirement explored.
+    pub brief_id: String,
+    /// 1-based Stage 2 round.
+    pub proposal_round: u32,
+    /// 1-based turn index of this assistant reply.
+    pub turn_index: u32,
+    /// Raw Markdown reply emitted by the persistent `Stage2GrillSession`.
+    pub assistant_message: String,
+    /// `<REPO_ROOT>`-relative paths rolled back by the Worker after this turn, if any.
+    #[serde(default)]
+    pub rolled_back_paths: Vec<String>,
+}
+
+/// Stage 2 (`ADR-0020`): wrap-up finished, domain docs were committed, and `spec.md` + `issues/*.md`
+/// are ready for read-only review at `WaitDecision`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Stage2WrapUpCompletedEvent {
+    /// The requirement wrapped up.
+    pub brief_id: String,
+    /// 1-based Stage 2 round.
+    pub proposal_round: u32,
+    /// The read-only snapshot presented at `WaitDecision`.
+    pub snapshot: Stage2SpecSnapshot,
 }
 
 /// Stage 2.3 output: the complete, bias-checked decision package.
@@ -2661,5 +2738,60 @@ mod tests {
             !validator.is_valid(&unknown),
             "the union is closed: an unknown directive tag is rejected"
         );
+    }
+
+    #[test]
+    fn stage2_grill_command_and_events_round_trip() {
+        let cmd = HubCommand::DispatchStage2Grill(DispatchStage2GrillCommand {
+            brief: sample_brief(),
+            proposal_round: 1,
+            target_branch: "main".to_string(),
+            mode: Stage2GrillDispatchMode::CommanderReply {
+                message: "请补充错误处理细节".to_string(),
+            },
+            chat_history: vec![Stage2ChatTurn {
+                turn_index: 1,
+                role: crate::domain::Stage2ChatRole::Assistant,
+                content: "需要确认重试策略".to_string(),
+                created_at_ms: 1_732_000_000_000,
+                rolled_back_paths: vec![],
+            }],
+        });
+        assert_eq!(cmd.wire_kind(), "dispatch_stage2_grill");
+        let cmd_json = serde_json::to_string(&cmd).expect("serialize");
+        let cmd_back: HubCommand = serde_json::from_str(&cmd_json).expect("deserialize");
+        assert_eq!(cmd, cmd_back);
+
+        let turn_ev = WorkerEvent::Stage2GrillTurnCompleted(Stage2GrillTurnCompletedEvent {
+            brief_id: "brief-1".to_string(),
+            proposal_round: 1,
+            turn_index: 1,
+            assistant_message: "请确认以下问题".to_string(),
+            rolled_back_paths: vec!["src/main.rs".to_string()],
+        });
+        assert_eq!(turn_ev.event_kind(), "stage2_grill_turn_completed");
+        let turn_json = serde_json::to_string(&turn_ev).expect("serialize");
+        let turn_back: WorkerEvent = serde_json::from_str(&turn_json).expect("deserialize");
+        assert_eq!(turn_ev, turn_back);
+
+        let wrap_ev = WorkerEvent::Stage2WrapUpCompleted(Stage2WrapUpCompletedEvent {
+            brief_id: "brief-1".to_string(),
+            proposal_round: 1,
+            snapshot: crate::domain::Stage2SpecSnapshot {
+                brief_id: "brief-1".to_string(),
+                proposal_round: 1,
+                integration_branch: "panel/brief-1/integration".to_string(),
+                head_commit_sha: "abc1234".to_string(),
+                spec_path: ".scratch/brief-1/spec.md".to_string(),
+                spec_markdown: "# Spec".to_string(),
+                tickets: vec![],
+                domain_doc_commit_sha: None,
+                domain_doc_diff: String::new(),
+            },
+        });
+        assert_eq!(wrap_ev.event_kind(), "stage2_wrap_up_completed");
+        let wrap_json = serde_json::to_string(&wrap_ev).expect("serialize");
+        let wrap_back: WorkerEvent = serde_json::from_str(&wrap_json).expect("deserialize");
+        assert_eq!(wrap_ev, wrap_back);
     }
 }

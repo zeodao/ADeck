@@ -147,3 +147,15 @@ test("PANEL_PROFILE=implement_flow_orchestrator and subagent child isolation fla
   );
   assert.equal(envFlagChild.isSubagentChild, true);
 });
+
+test("PANEL_PROFILE=stage2_grill is managed and defaults ownedPaths to brief doc allowlist", () => {
+  const config = loadBridgeConfig(
+    {
+      PANEL_PROFILE: "stage2_grill",
+      PANEL_BRIEF_ID: "brief_123",
+    },
+    { cwd: home },
+  );
+  assert.equal(config.profile, "stage2_grill");
+  assert.deepEqual(config.ownedPaths, ["GLOSSARY.md", "docs/adr/**", ".scratch/brief_123/**"]);
+});

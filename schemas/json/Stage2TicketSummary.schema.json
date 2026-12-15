@@ -1,0 +1,48 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Summary of one `.scratch/<brief_id>/issues/<NN>-<slug>.md` ticket materialized in Stage 2.",
+  "properties": {
+    "blocked_by": {
+      "default": [],
+      "description": "Upstream ticket numbers parsed from `**Blocked by:**`.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "markdown": {
+      "description": "Full Markdown contents of the ticket file.",
+      "type": "string"
+    },
+    "number": {
+      "description": "Ticket number (e.g. `\"01\"`).",
+      "type": "string"
+    },
+    "path": {
+      "description": "`<REPO_ROOT>`-relative file path (e.g. `.scratch/<brief_id>/issues/01-foo.md`).",
+      "type": "string"
+    },
+    "slug": {
+      "description": "Ticket slug derived from the filename (e.g. `\"protocol-contracts\"`).",
+      "type": "string"
+    },
+    "status": {
+      "description": "Ticket status parsed from `**Status:** <status>`.",
+      "type": "string"
+    },
+    "title": {
+      "description": "Ticket title parsed from `# NN: <title>`.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "number",
+    "slug",
+    "title",
+    "status",
+    "path",
+    "markdown"
+  ],
+  "title": "Stage2TicketSummary",
+  "type": "object"
+}

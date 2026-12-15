@@ -657,6 +657,12 @@ pub struct RoundResponse {
     /// Optional `/grill-with-docs` domain doc updates (`GLOSSARY.md` + `docs/adr/`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub domain_doc_draft: Option<DomainDocDraft>,
+    /// Chronological Stage 2 persistent `/grill-with-docs` conversation turns (`ADR-0020`).
+    #[serde(default)]
+    pub chat_turns: Vec<panel_protocol::domain::Stage2ChatTurn>,
+    /// Read-only Stage 2 wrap-up snapshot (`spec.md`, `issues/*.md`, domain doc diff).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec_snapshot: Option<panel_protocol::domain::Stage2SpecSnapshot>,
 }
 
 /// Lifecycle outcome of one Stage 2 proposal round.
@@ -882,6 +888,67 @@ impl ImplementFlowScheduler {
             .stage2_round(brief_id, round)
             .await?
             .ok_or_else(|| missing_artifact(brief_id, round, "stage2_rounds row"))?;
+
+        if let Some(snapshot) = stage2_round.spec_snapshot.clone() {
+            brief
+                .stage2_substate
+                .can_transition_to(Stage2SubState::SpecFrozen, brief.fast_track)
+                .map_err(HubError::Transition)?;
+            brief
+                .stage
+                .can_transition_to(WorkflowStage::Implement)
+                .map_err(HubError::Transition)?;
+            let worker_id = self.project_worker(&brief.project_id).await?;
+            let target_branch = self.project_target_branch(&brief.project_id).await?;
+
+            let frozen = self
+                .db
+                .freeze_stage2_spec_snapshot(
+                    &brief.brief_id,
+                    round,
+                    resolution,
+                    resolution.resolved_at_ms,
+                )
+                .await?;
+            if !frozen {
+                return Err(HubError::StaleRound {
+                    brief_id: brief.brief_id.clone(),
+                    round,
+                    active_round: brief.active_round,
+                });
+            }
+            let _ = self
+                .db
+                .transition_brief_stage(&brief.brief_id, brief.stage, WorkflowStage::Implement)
+                .await?;
+            self.gateway
+                .enqueue_command(
+                    &worker_id,
+                    Some(&brief.project_id),
+                    HubCommand::DispatchImplementFlow(DispatchImplementFlowCommand {
+                        brief_id: brief.brief_id.clone(),
+                        spec_path: snapshot.spec_path,
+                        integration_branch: snapshot.integration_branch,
+                        target_branch,
+                        resume: None,
+                    }),
+                )
+                .await?;
+            return Ok(vec![
+                HubEvent::AttentionCardResolved {
+                    card_id: card.card_id.clone(),
+                    card_kind: card.kind,
+                    resolution: resolution.clone(),
+                },
+                HubEvent::ProjectStageChanged {
+                    project_id: brief.project_id.clone(),
+                    brief_id: Some(brief.brief_id.clone()),
+                    from: brief.stage,
+                    to: WorkflowStage::Implement,
+                },
+            ]);
+        }
+
         let report = stage2_round
             .comparison_report
             .clone()
@@ -3074,6 +3141,8 @@ impl WebRuntime {
                 Ok(())
             }
             WorkerEvent::Stage2ExploreCompleted(_)
+            | WorkerEvent::Stage2GrillTurnCompleted(_)
+            | WorkerEvent::Stage2WrapUpCompleted(_)
             | WorkerEvent::Stage2CompareCompleted(_)
             | WorkerEvent::Stage2Failed(_) => self.apply_stage2(event).await,
             WorkerEvent::AgentHeartbeat(heartbeat) => {
@@ -3726,6 +3795,19 @@ impl WebRuntime {
         Ok(())
     }
 
+    /// Recover any Stage 2 conversational grill briefs left in `WorkerExploring` or `WrappingUp`
+    /// when a Worker reconnects without an active `stage2-grill-*` session (`ADR-0020`).
+    pub async fn recover_lost_stage2_grill_sessions(
+        &self,
+        worker_id: &str,
+        active_sessions: &[panel_protocol::wire::ActiveSessionReport],
+        already_reenqueued: &[panel_protocol::wire::HubCommandEnvelope],
+    ) -> Result<Vec<panel_protocol::wire::HubCommandEnvelope>, HubError> {
+        self.engine
+            .recover_lost_stage2_grill_sessions(worker_id, active_sessions, already_reenqueued)
+            .await
+    }
+
     /// Cancel an in-flight requirement (`POST /api/v1/briefs/{brief_id}/cancel`): transition
     /// `briefs.stage` to `Cancelled`, close all open cards for the brief, abort active sessions,
     /// and enqueue `HubCommand::CancelBrief`.
@@ -4319,6 +4401,8 @@ fn is_permanent_apply_error(err: &HubError) -> bool {
 fn stage2_brief_id(event: &WorkerEvent) -> Option<&str> {
     match event {
         WorkerEvent::Stage2ExploreCompleted(event) => Some(event.brief_id.as_str()),
+        WorkerEvent::Stage2GrillTurnCompleted(event) => Some(event.brief_id.as_str()),
+        WorkerEvent::Stage2WrapUpCompleted(event) => Some(event.brief_id.as_str()),
         WorkerEvent::Stage2CompareCompleted(event) => Some(event.brief_id.as_str()),
         WorkerEvent::Stage2Failed(event) => Some(event.brief_id.as_str()),
         _ => None,
@@ -4374,6 +4458,8 @@ fn round_response_from_row(round: Stage2RoundRow) -> RoundResponse {
         grill_questions: round.grill_questions,
         grill_ledger: round.grill_ledger,
         domain_doc_draft,
+        chat_turns: round.chat_turns,
+        spec_snapshot: round.spec_snapshot,
     }
 }
 
@@ -4751,6 +4837,7 @@ impl From<HubError> for WebError {
             ),
             HubError::UnknownCardOption { .. }
             | HubError::UnansweredOpenQuestions { .. }
+            | HubError::MissingDecisionNote { .. }
             | HubError::ReportMismatch { .. }
             | HubError::BundleMismatch { .. }
             | HubError::Dag(_)
@@ -5230,7 +5317,7 @@ mod tests {
             assert!(
                 matches!(
                     body["command"]["command"]["type"].as_str(),
-                    Some("dispatch_explore")
+                    Some("dispatch_stage2_grill" | "dispatch_explore")
                 ),
                 "freezing queues the round-1 exploration: {body}"
             );
@@ -5238,6 +5325,10 @@ mod tests {
             let commands = self.poll().await;
             assert!(
                 commands.iter().any(|command| matches!(
+                    command,
+                    HubCommand::DispatchStage2Grill(command)
+                        if command.brief.brief_id == brief.brief_id && command.proposal_round == 1
+                ) || matches!(
                     command,
                     HubCommand::DispatchExplore(command)
                         if command.brief.brief_id == brief.brief_id && command.proposal_round == 1
@@ -8568,5 +8659,210 @@ mod tests {
             )
             .await;
         assert_eq!(fb_ended, StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn stage2_conversational_grill_wrap_up_return_freeze_and_reconcile() {
+        use panel_protocol::domain::{Stage2SpecSnapshot, Stage2TicketSummary};
+        use panel_protocol::wire::{
+            ReconcileDirective, Stage2GrillDispatchMode, Stage2GrillTurnCompletedEvent,
+            Stage2WrapUpCompletedEvent,
+        };
+        use panel_protocol::{
+            CARD_OPTION_REPLY_GRILL, CARD_OPTION_RETURN_TO_GRILL, CARD_OPTION_WRAP_UP_GRILL,
+        };
+
+        let h = harness().await;
+        let mut brief = h.brief.clone();
+        brief.brief_id = "brief_grill_conv".to_string();
+        h.freeze(&brief).await;
+
+        // Turn 1: Worker completes initial grill turn.
+        h.publish(vec![WorkerEvent::Stage2GrillTurnCompleted(
+            Stage2GrillTurnCompletedEvent {
+                brief_id: brief.brief_id.clone(),
+                proposal_round: 1,
+                turn_index: 1,
+                assistant_message: "请问需要支持多分支并发吗？".to_string(),
+                rolled_back_paths: vec!["src/lib.rs".to_string()],
+            },
+        )])
+        .await;
+
+        let (_, inbox1) = h.get_json("/api/v1/attention-inbox").await;
+        let card1 = inbox1["cards"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["kind"] == "stage2_grill")
+            .unwrap()
+            .clone();
+        let card1_id = card1["card_id"].as_str().unwrap();
+
+        // Empty reply_grill note is rejected with 422.
+        let (empty_status, _) = h
+            .post_json(
+                &format!("/api/v1/attention-inbox/{card1_id}/resolve"),
+                &json!({ "chosen_option_id": CARD_OPTION_REPLY_GRILL, "note": "   " }),
+            )
+            .await;
+        assert_eq!(empty_status, StatusCode::UNPROCESSABLE_ENTITY);
+
+        // Non-empty reply_grill transitions back to WorkerExploring and dispatches CommanderReply.
+        let (reply_status, _) = h
+            .post_json(
+                &format!("/api/v1/attention-inbox/{card1_id}/resolve"),
+                &json!({ "chosen_option_id": CARD_OPTION_REPLY_GRILL, "note": "需要支持" }),
+            )
+            .await;
+        assert_eq!(reply_status, StatusCode::OK);
+        let cmds = h.poll().await;
+        assert!(cmds.iter().any(|c| matches!(
+            c,
+            HubCommand::DispatchStage2Grill(cmd)
+                if matches!(cmd.mode, Stage2GrillDispatchMode::CommanderReply { ref message } if message == "需要支持")
+                && cmd.chat_history.len() == 2
+        )));
+
+        // Simulate Worker reconnect while in WorkerExploring with no active Stage2 session -> auto-recovers.
+        let (rec_status, rec_body) = h.reconcile().await;
+        assert_eq!(rec_status, StatusCode::OK);
+        let directive: ReconcileDirective = serde_json::from_value(rec_body).unwrap();
+        assert!(directive
+            .reenqueue_commands
+            .iter()
+            .any(|env| matches!(env.command, HubCommand::DispatchStage2Grill(_))));
+
+        // Turn 2: Worker finishes turn 2 -> Commander triggers wrap_up_grill.
+        h.publish(vec![WorkerEvent::Stage2GrillTurnCompleted(
+            Stage2GrillTurnCompletedEvent {
+                brief_id: brief.brief_id.clone(),
+                proposal_round: 1,
+                turn_index: 2,
+                assistant_message: "已明确，可以收尾。".to_string(),
+                rolled_back_paths: vec![],
+            },
+        )])
+        .await;
+        let (_, inbox2) = h.get_json("/api/v1/attention-inbox").await;
+        let card2_id = inbox2["cards"][0]["card_id"].as_str().unwrap().to_string();
+        let (wrap_status, _) = h
+            .post_json(
+                &format!("/api/v1/attention-inbox/{card2_id}/resolve"),
+                &json!({ "chosen_option_id": CARD_OPTION_WRAP_UP_GRILL, "note": "" }),
+            )
+            .await;
+        assert_eq!(wrap_status, StatusCode::OK);
+        let wrap_cmds = h.poll().await;
+        assert!(wrap_cmds.iter().any(|c| matches!(
+            c,
+            HubCommand::DispatchStage2Grill(cmd)
+                if matches!(cmd.mode, Stage2GrillDispatchMode::WrapUp { .. })
+        )));
+
+        // Worker emits Stage2WrapUpCompleted -> WaitDecision + Stage2SpecGate card.
+        let snapshot = Stage2SpecSnapshot {
+            brief_id: brief.brief_id.clone(),
+            proposal_round: 1,
+            integration_branch: format!("panel/{}/integration", brief.brief_id),
+            head_commit_sha: "deadbeef".to_string(),
+            spec_path: format!(".scratch/{}/spec.md", brief.brief_id),
+            spec_markdown: "# Spec\n".to_string(),
+            tickets: vec![Stage2TicketSummary {
+                number: "01".to_string(),
+                slug: "core".to_string(),
+                title: "核心实现".to_string(),
+                status: "ready-for-agent".to_string(),
+                blocked_by: vec![],
+                path: format!(".scratch/{}/issues/01-core.md", brief.brief_id),
+                markdown: "# 01: 核心实现\n".to_string(),
+            }],
+            domain_doc_commit_sha: Some("cafe1234".to_string()),
+            domain_doc_diff: "diff --git a/GLOSSARY.md b/GLOSSARY.md".to_string(),
+        };
+        h.publish(vec![WorkerEvent::Stage2WrapUpCompleted(
+            Stage2WrapUpCompletedEvent {
+                brief_id: brief.brief_id.clone(),
+                proposal_round: 1,
+                snapshot: snapshot.clone(),
+            },
+        )])
+        .await;
+
+        // Round endpoint exposes chat_turns and spec_snapshot.
+        let (round_status, round_body) = h
+            .get_json(&format!("/api/v1/briefs/{}/rounds/1", brief.brief_id))
+            .await;
+        assert_eq!(round_status, StatusCode::OK);
+        assert_eq!(round_body["chat_turns"].as_array().unwrap().len(), 3);
+        assert_eq!(round_body["spec_snapshot"]["head_commit_sha"], "deadbeef");
+
+        // Gate card: empty return_to_grill is rejected (422); non-empty dispatches ReviseFromDecision.
+        let (_, inbox3) = h.get_json("/api/v1/attention-inbox").await;
+        let gate_id = inbox3["cards"][0]["card_id"].as_str().unwrap().to_string();
+        let (empty_ret, _) = h
+            .post_json(
+                &format!("/api/v1/attention-inbox/{gate_id}/resolve"),
+                &json!({ "chosen_option_id": CARD_OPTION_RETURN_TO_GRILL, "note": "" }),
+            )
+            .await;
+        assert_eq!(empty_ret, StatusCode::UNPROCESSABLE_ENTITY);
+
+        let (ret_status, _) = h
+            .post_json(
+                &format!("/api/v1/attention-inbox/{gate_id}/resolve"),
+                &json!({ "chosen_option_id": CARD_OPTION_RETURN_TO_GRILL, "note": "补充验收命令" }),
+            )
+            .await;
+        assert_eq!(ret_status, StatusCode::OK);
+        let ret_cmds = h.poll().await;
+        assert!(ret_cmds.iter().any(|c| matches!(
+            c,
+            HubCommand::DispatchStage2Grill(cmd)
+                if matches!(cmd.mode, Stage2GrillDispatchMode::ReviseFromDecision { ref feedback } if feedback == "补充验收命令")
+        )));
+
+        // Simulate Turn 3 -> WrapUp -> Stage2WrapUpCompleted -> approve_and_freeze -> DispatchImplementFlow.
+        h.publish(vec![WorkerEvent::Stage2GrillTurnCompleted(
+            Stage2GrillTurnCompletedEvent {
+                brief_id: brief.brief_id.clone(),
+                proposal_round: 1,
+                turn_index: 3,
+                assistant_message: "已补充。".to_string(),
+                rolled_back_paths: vec![],
+            },
+        )])
+        .await;
+        let (_, inbox4) = h.get_json("/api/v1/attention-inbox").await;
+        let card4_id = inbox4["cards"][0]["card_id"].as_str().unwrap().to_string();
+        h.post_json(
+            &format!("/api/v1/attention-inbox/{card4_id}/resolve"),
+            &json!({ "chosen_option_id": CARD_OPTION_WRAP_UP_GRILL, "note": "" }),
+        )
+        .await;
+        h.publish(vec![WorkerEvent::Stage2WrapUpCompleted(
+            Stage2WrapUpCompletedEvent {
+                brief_id: brief.brief_id.clone(),
+                proposal_round: 1,
+                snapshot,
+            },
+        )])
+        .await;
+        let (_, inbox5) = h.get_json("/api/v1/attention-inbox").await;
+        let gate2_id = inbox5["cards"][0]["card_id"].as_str().unwrap().to_string();
+        let (freeze_status, _) = h
+            .post_json(
+                &format!("/api/v1/attention-inbox/{gate2_id}/resolve"),
+                &json!({ "chosen_option_id": CARD_OPTION_APPROVE_AND_FREEZE }),
+            )
+            .await;
+        assert_eq!(freeze_status, StatusCode::OK);
+
+        let impl_cmds = h.poll().await;
+        assert!(impl_cmds.iter().any(|c| matches!(
+            c,
+            HubCommand::DispatchImplementFlow(cmd)
+                if cmd.brief_id == brief.brief_id && cmd.spec_path == format!(".scratch/{}/spec.md", brief.brief_id)
+        )));
     }
 }

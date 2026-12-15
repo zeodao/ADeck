@@ -2,7 +2,9 @@
 
 > **模块定位**：编码 Agent（首发支持 `pi`）的双层标准化接入与控制层，由内嵌于 `panel-worker` 的 **L2 托管进程驱动层（`AgentDriver` / `PiDriver` via `pi --mode rpc`）** 与加载于 `pi` 内部的 **L1 原生扩展插件（`pi-panel-bridge` TypeScript Extension）** 组成。  
 > **依赖边界**：L2（`crates/panel-worker/src/drivers/`）与 L1（`packages/pi-panel-bridge/`）均消费 `panel-protocol`（M1）导出的契约；L1 通过 `127.0.0.1` HTTP + `X-Panel-Ipc-Token` 与 `panel-worker::local_ipc`（M4）同步交互。  
-> **关联文档**：[architecture.md](file:///home/zd/panel/docs/architecture.md) · [GLOSSARY.md](file:///home/zd/panel/GLOSSARY.md) · [m4-panel-worker.md](file:///home/zd/panel/docs/specs/m4-panel-worker.md)
+> **关联文档**：[architecture.md](file:///home/zd/panel/docs/architecture.md) · [GLOSSARY.md](file:///home/zd/panel/GLOSSARY.md) · [m4-panel-worker.md](file:///home/zd/panel/docs/specs/m4-panel-worker.md) · [ADR-0020](file:///home/zd/panel/docs/adr/0020-stage2-persistent-grill-session-and-shared-integration-worktree.md)
+>
+> > **ADR-0020 状态说明**：新增 `AgentSessionProfile::Stage2Grill`（`PANEL_PROFILE=stage2_grill`），保留完整原生工具并在 `pi-panel-bridge` 挂载 `tool_call` 白名单写保护（仅放行 `GLOSSARY.md`、`docs/adr/**`、`.scratch/<brief_id>/**`），L2 `telemetry.rs` 直接从 `agent_end`/`turn_end` 提取 `last_assistant_message`；旧版 `stage2_explore` / `stage2_compare` 与 `submit_stage2_*` 在主链路已退役（Retired）。
 
 ---
 

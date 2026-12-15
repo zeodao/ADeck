@@ -15,6 +15,9 @@ export const PANEL_SESSION_ID_ENV = "PANEL_SESSION_ID";
 /** The role profile the session is constrained to. */
 export const PANEL_PROFILE_ENV = "PANEL_PROFILE";
 
+/** Comma-separated owned path globs injected by `panel-worker`. */
+export const PANEL_OWNED_PATHS_ENV = "PANEL_OWNED_PATHS";
+
 /** `http://127.0.0.1:<port>` of the Worker's `local_ipc` server. */
 export const PANEL_IPC_URL_ENV = "PANEL_IPC_URL";
 
@@ -64,7 +67,11 @@ export const IPC_ADDR_FILE = "ipc.addr";
 export const IPC_TOKEN_FILE = "ipc.token";
 
 /** The role profiles `PiDriver` can inject. */
-export type PanelProfile = "stage2_explore" | "stage2_compare" | "implement_flow_orchestrator";
+export type PanelProfile =
+  | "stage2_explore"
+  | "stage2_compare"
+  | "stage2_grill"
+  | "implement_flow_orchestrator";
 
 /** A parsed, immutable view of the environment. */
 export interface BridgeConfig {
@@ -80,6 +87,8 @@ export interface BridgeConfig {
   readonly homeDir: string;
   /** `PANEL_PROFILE`, or `undefined` when the session declares none. */
   readonly profile: PanelProfile | undefined;
+  /** Owned path globs (`PANEL_OWNED_PATHS`, or `stage2_grill` default doc allowlist). */
+  readonly ownedPaths: readonly string[];
   /** `PANEL_IPC_URL`, without a trailing slash. */
   readonly ipcUrl: string | undefined;
   /** `PANEL_IPC_TOKEN`. */
@@ -100,7 +109,7 @@ export interface BridgeConfig {
 
 /** True when this session was spawned and is driven by `panel-worker`. */
 export function isManagedSession(config: BridgeConfig): boolean {
-  return config.sessionId !== undefined;
+  return config.sessionId !== undefined || config.profile === "stage2_grill";
 }
 
 /** Where `local_ipc` publishes its endpoint for a developer's own `pi` to find. */
@@ -148,13 +157,16 @@ export function loadBridgeConfig(
     sessionId === undefined && unmanagedEnabled && injectedUrl === undefined && injectedToken === undefined
       ? readPublishedIpc(home)
       : { url: undefined, token: undefined };
+  const briefId = nonEmpty(env[PANEL_BRIEF_ID_ENV]);
+  const ownedPaths = resolveOwnedPaths(env[PANEL_OWNED_PATHS_ENV], profile, briefId);
   return {
     cwd: options.cwd ?? process.cwd(),
     homeDir: home,
     sessionId,
     ticketId: nonEmpty(env[PANEL_TICKET_ID_ENV]),
-    briefId: nonEmpty(env[PANEL_BRIEF_ID_ENV]),
+    briefId,
     profile,
+    ownedPaths,
     ipcUrl: injectedUrl ?? published.url,
     ipcToken: injectedToken ?? published.token,
     ipcFromEnv: injectedUrl !== undefined || injectedToken !== undefined,
@@ -210,11 +222,30 @@ function parseProfile(raw: string | undefined): PanelProfile | undefined {
   switch (raw?.trim()) {
     case "stage2_explore":
     case "stage2_compare":
+    case "stage2_grill":
     case "implement_flow_orchestrator":
       return raw.trim() as PanelProfile;
     default:
       return undefined;
   }
+}
+
+function resolveOwnedPaths(
+  raw: string | undefined,
+  profile: PanelProfile | undefined,
+  briefId: string | undefined,
+): readonly string[] {
+  const parsed = raw
+    ?.split(",")
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
+  if (parsed !== undefined && parsed.length > 0) {
+    return parsed;
+  }
+  if (profile === "stage2_grill") {
+    return ["GLOSSARY.md", "docs/adr/**", briefId !== undefined ? `.scratch/${briefId}/**` : ".scratch/**"];
+  }
+  return [];
 }
 
 function parseInterval(raw: string | undefined): number {

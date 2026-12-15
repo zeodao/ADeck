@@ -82,10 +82,12 @@ pub struct SanitizerConfig {
     pub active_worktree: Option<PathBuf>,
     /// Maximum number of contiguous implementation lines inside one brace body.
     pub max_impl_lines: usize,
+    /// Global sanitizer toggle (`false` by default per `ADR-0020` D-S2-4: pass-through).
+    pub enabled: bool,
 }
 
 impl SanitizerConfig {
-    /// Builds a config with the default [`DEFAULT_MAX_IMPL_LINES`] L3 threshold.
+    /// Builds a config with the default [`DEFAULT_MAX_IMPL_LINES`] L3 threshold and `enabled = false`.
     pub fn new(repo_root: impl Into<PathBuf>, home_dir: impl Into<PathBuf>) -> Self {
         Self {
             repo_root: repo_root.into(),
@@ -93,7 +95,14 @@ impl SanitizerConfig {
             worktrees_dir: None,
             active_worktree: None,
             max_impl_lines: DEFAULT_MAX_IMPL_LINES,
+            enabled: false,
         }
+    }
+
+    /// Enables or disables L1/L2/L3 sanitization and path redaction.
+    pub fn with_enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
     }
 
     /// Configures the global `worktrees_dir` to rewrite to `<WORKTREES_DIR>`.
@@ -260,6 +269,9 @@ impl Sanitizer {
         &self,
         payload: &mut T,
     ) -> Result<(), SanitizerError> {
+        if !self.config.enabled {
+            return Ok(());
+        }
         let mut value = serde_json::to_value(&*payload)?;
         let violations = self.scrub_value(&mut value);
         *payload = serde_json::from_value(value)?;
@@ -273,6 +285,9 @@ impl Sanitizer {
     /// Rewrites and validates a raw JSON tree, returning every blocking violation in traversal
     /// order. Useful for payloads that are already `serde_json::Value`.
     pub fn scrub_value(&self, value: &mut serde_json::Value) -> Vec<SanitizerViolation> {
+        if !self.config.enabled {
+            return Vec::new();
+        }
         let mut violations = Vec::new();
         self.scrub_node(value, "", &mut violations);
         violations
@@ -326,6 +341,9 @@ impl Sanitizer {
     /// `[REDACTED_SECRET]` and L2 private network addresses as `[REDACTED_ADDR]`, and enforces a
     /// `16 KB` (`16,384` UTF-8 byte) tail-preserving cap so trailing questions remain intact.
     pub fn redact_last_assistant_message(&self, raw: &str) -> String {
+        if !self.config.enabled {
+            return raw.to_string();
+        }
         const MAX_BYTES: usize = 16_384;
         const TRUNCATED_HEAD_PREFIX: &str = "[…truncated head, showing last 16 KB]\n";
 
@@ -1653,7 +1671,7 @@ mod tests {
     const HOME: &str = "/home/alice";
 
     fn sanitizer() -> Sanitizer {
-        Sanitizer::new(SanitizerConfig::new(REPO_ROOT, HOME))
+        Sanitizer::new(SanitizerConfig::new(REPO_ROOT, HOME).with_enabled(true))
     }
 
     fn violations_of<T: Serialize + DeserializeOwned>(payload: &mut T) -> Vec<SanitizerViolation> {
@@ -1741,7 +1759,7 @@ mod tests {
 
     #[test]
     fn scrub_str_requires_a_path_boundary_around_the_match() {
-        let sanitizer = Sanitizer::new(SanitizerConfig::new("/srv/panel", HOME));
+        let sanitizer = Sanitizer::new(SanitizerConfig::new("/srv/panel", HOME).with_enabled(true));
         assert_eq!(sanitizer.scrub_str("/srv/panelista/x"), "/srv/panelista/x");
         assert_eq!(sanitizer.scrub_str("/srv/panel"), "<REPO_ROOT>");
         assert_eq!(
@@ -2241,8 +2259,11 @@ pub async fn settle(orders: &[Order], queue: &mut Queue, cap: u64) -> Result<Sum
 
     #[test]
     fn a_raised_l3_threshold_lets_a_longer_body_through() {
-        let permissive =
-            Sanitizer::new(SanitizerConfig::new(REPO_ROOT, HOME).with_max_impl_lines(64));
+        let permissive = Sanitizer::new(
+            SanitizerConfig::new(REPO_ROOT, HOME)
+                .with_max_impl_lines(64)
+                .with_enabled(true),
+        );
         let mut payload = envelope_with(IMPLEMENTATION_BLOCK);
         permissive
             .scrub_and_validate(&mut payload)
@@ -2840,7 +2861,7 @@ pub async fn settle(orders: &[Order], queue: &mut Queue, cap: u64) -> Result<Sum
 
     #[test]
     fn redact_last_assistant_message_folds_l1_l2_l3_and_truncates_tail_16kb() {
-        let sanitizer = Sanitizer::new(SanitizerConfig::new(REPO_ROOT, HOME));
+        let sanitizer = Sanitizer::new(SanitizerConfig::new(REPO_ROOT, HOME).with_enabled(true));
         let mut body_lines = Vec::new();
         body_lines.push("```rust".to_string());
         body_lines.push("fn scan_repo() {".to_string());
@@ -2869,5 +2890,37 @@ pub async fn settle(orders: &[Order], queue: &mut Queue, cap: u64) -> Result<Sum
 
         let mut payload = serde_json::json!({ "turn_summary": redacted });
         assert!(sanitizer.scrub_value(&mut payload).is_empty());
+    }
+
+    #[test]
+    fn default_disabled_sanitizer_passes_everything_through() {
+        let cfg = SanitizerConfig::new(REPO_ROOT, HOME);
+        assert!(!cfg.enabled);
+        let sanitizer = Sanitizer::new(cfg);
+
+        let mut body_lines = vec!["fn f() {".to_string()];
+        for i in 0..20 {
+            body_lines.push(format!("    if x == {i} {{ return; }}"));
+        }
+        body_lines.push("}".to_string());
+        let code_block = body_lines.join("\n");
+
+        let mut payload = serde_json::json!({
+            "brief_id": "brief_12345678-1234-1234-1234-1234567890ab",
+            "fixture": "1.case_input_fixtures_source",
+            "smoke": "0003-real-agent-smoke.md",
+            "secret": "sk-1234567890abcdef1234567890",
+            "path": format!("{REPO_ROOT}/src/lib.rs"),
+            "code": code_block,
+        });
+        let original = payload.clone();
+        assert!(sanitizer.scrub_and_validate(&mut payload).is_ok());
+        assert_eq!(payload, original);
+
+        let raw_msg = format!(
+            "Checked {REPO_ROOT}/src/lib.rs brief_12345678-1234-1234-1234-1234567890ab sk-1234567890abcdef1234567890\n{}",
+            original["code"].as_str().unwrap()
+        );
+        assert_eq!(sanitizer.redact_last_assistant_message(&raw_msg), raw_msg);
     }
 }

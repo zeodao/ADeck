@@ -82,6 +82,8 @@ pub enum AgentTelemetryEvent {
         session_id: String,
         /// True when `pi` said it intends to retry the run automatically.
         will_retry: bool,
+        /// Final visible assistant Markdown message extracted from `agent_end` (or `turn_end` fallback).
+        last_assistant_message: Option<String>,
     },
 }
 
@@ -161,9 +163,55 @@ pub fn parse_stdout_line(session_id: &str, line: &str) -> Option<AgentTelemetryE
                 .get("willRetry")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
+            last_assistant_message: record
+                .get("messages")
+                .and_then(Value::as_array)
+                .and_then(|msgs| extract_last_assistant_message_from_messages(msgs)),
         }),
         _ => None,
     }
+}
+
+/// Fallback extractor for `turn_end` records when `agent_end` omits `messages`.
+pub fn extract_turn_end_assistant_message(line: &str) -> Option<String> {
+    let record: Value = serde_json::from_str(line.trim()).ok()?;
+    if record.get("type")?.as_str()? != "turn_end" {
+        return None;
+    }
+    extract_assistant_message_text(record.get("message")?)
+}
+
+fn extract_last_assistant_message_from_messages(messages: &[Value]) -> Option<String> {
+    for msg in messages.iter().rev() {
+        if let Some(text) = extract_assistant_message_text(msg) {
+            return Some(text);
+        }
+    }
+    None
+}
+
+fn extract_assistant_message_text(msg: &Value) -> Option<String> {
+    if msg.get("role").and_then(Value::as_str) != Some("assistant") {
+        return None;
+    }
+    let content = msg.get("content")?;
+    if let Some(raw) = content.as_str() {
+        let trimmed = raw.trim();
+        return (!trimmed.is_empty()).then(|| trimmed.to_string());
+    }
+    let blocks = content.as_array()?;
+    let mut parts = Vec::new();
+    for block in blocks {
+        if block.get("type").and_then(Value::as_str) == Some("text") {
+            if let Some(text) = block.get("text").and_then(Value::as_str) {
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    parts.push(trimmed.to_string());
+                }
+            }
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("\n"))
 }
 
 fn string_field(record: &Value, field: &str) -> Option<String> {
@@ -248,6 +296,36 @@ mod tests {
             Some(AgentTelemetryEvent::SessionEnded {
                 session_id: SESSION.to_owned(),
                 will_retry: true,
+                last_assistant_message: None,
+            })
+        );
+    }
+
+    #[test]
+    fn agent_end_extracts_last_assistant_text_ignoring_thinking_and_tool_calls() {
+        let line = json!({
+            "type": "agent_end",
+            "willRetry": false,
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "thinking", "thinking": "secret"},
+                        {"type": "toolCall", "id": "t1", "name": "bash", "arguments": {}},
+                        {"type": "text", "text": "第一段说明"},
+                        {"type": "text", "text": "第二段提问？"}
+                    ]
+                }
+            ]
+        })
+        .to_string();
+        assert_eq!(
+            parse_stdout_line(SESSION, &line),
+            Some(AgentTelemetryEvent::SessionEnded {
+                session_id: SESSION.to_owned(),
+                will_retry: false,
+                last_assistant_message: Some("第一段说明\n第二段提问？".to_string()),
             })
         );
     }

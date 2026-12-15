@@ -202,6 +202,7 @@ async fn real_local_pi_unmanaged_idle_message_and_remote_reply_e2e() {
     let wcfg = {
         let mut wcfg = stack.worker_config();
         wcfg.panel_dir = temp_home.join(".panel");
+        wcfg.sanitizer_enabled = true;
         wcfg
     };
     stack.start_worker_with(wcfg).await;

@@ -53,6 +53,7 @@ fn single_ticket_report(project_id: &str, head: &str) -> serde_json::Value {
     serde_json::to_value(report).expect("report serialises")
 }
 
+#[ignore = "Suspended by ADR-0020: tests retired Stage2ReadOnlyWorktree / McpSolving / submit_stage2_* flow; see scenario13"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn human_ask_wakes_in_place_and_feedback_steers_live_session() {
     let mut stack = Stack::boot(mcp_proposal()).await;

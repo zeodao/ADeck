@@ -13,6 +13,11 @@
       "type": "string"
     },
     {
+      "const": "wrapping_up",
+      "description": "Stage 2.1c: same persistent session finalizing `spec.md`, `issues/*.md`, and domain docs.",
+      "type": "string"
+    },
+    {
       "const": "mcp_solving",
       "description": "Stage 2.2: blind external `McpProposal` generation (skipped when `fast_track`).",
       "type": "string"

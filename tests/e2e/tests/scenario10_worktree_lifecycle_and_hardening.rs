@@ -336,6 +336,7 @@ fn integration_dir(custom_wt: &Path, project_id: &str, brief_id: &str) -> std::p
         .join(format!("{brief_id}-integration"))
 }
 
+#[ignore = "Suspended by ADR-0020: tests retired Stage2ReadOnlyWorktree / McpSolving / submit_stage2_* flow; see scenario13"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn worktree_lifecycle_reconnect_and_cancel_hardening() {
     let mut stack = Stack::boot(mcp_proposal()).await;

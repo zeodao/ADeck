@@ -2,7 +2,9 @@
 
 > **模块定位**：外网侧 B/S 主控服务端（Rust + Axum + SQLite WAL），负责全局四阶段工作流状态机推进、Attention Inbox 动态优先级排序与 Quick Batch 聚合、防锚定调用 `solution-mcp`、Worker `25s` HTTPS Long-Polling 网关与三域鉴权隔离。  
 > **依赖边界**：依赖 `panel-protocol`（M1）；通过 HTTP Bearer Token 单向调用 `solution-mcp`（M3）；面向 `panel-web`（M5）提供 REST + SSE 接口；**严禁存储或处理任何未脱敏私有源码**。  
-> **关联文档**：[architecture.md](file:///home/zd/panel/docs/architecture.md) · [GLOSSARY.md](file:///home/zd/panel/GLOSSARY.md) · [m1-panel-protocol.md](file:///home/zd/panel/docs/specs/m1-panel-protocol.md)
+> **关联文档**：[architecture.md](file:///home/zd/panel/docs/architecture.md) · [GLOSSARY.md](file:///home/zd/panel/GLOSSARY.md) · [m1-panel-protocol.md](file:///home/zd/panel/docs/specs/m1-panel-protocol.md) · [ADR-0020](file:///home/zd/panel/docs/adr/0020-stage2-persistent-grill-session-and-shared-integration-worktree.md)
+>
+> > **ADR-0020 状态说明**：Stage 2 主引擎已切换为持久对话式 Grill → `WrappingUp` → `WaitDecision`（只读 `Stage2SpecSnapshot`）→ 原地 `DispatchImplementFlow`；旧版 `McpSolving` 盲 MCP 双方案在主链路中已暂停（Suspended），仅保留兼容历史轮次数据反序列化与旧卡审阅。
 
 ---
 

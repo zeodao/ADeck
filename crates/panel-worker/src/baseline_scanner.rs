@@ -210,7 +210,9 @@ impl BaselineScanner {
             .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
             .unwrap_or_else(|| root.to_path_buf());
         Sanitizer::new(
-            SanitizerConfig::new(root, home_dir).with_max_impl_lines(self.max_impl_lines),
+            SanitizerConfig::new(root, home_dir)
+                .with_max_impl_lines(self.max_impl_lines)
+                .with_enabled(true),
         )
     }
 }

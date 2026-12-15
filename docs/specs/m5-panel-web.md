@@ -2,7 +2,9 @@
 
 > **模块定位**：面向人类的 TypeScript B/S 统一决策面板与全局态势感知台（`packages/panel-web`），严格围绕“低认知负荷、结论优先、按 ROI 决策（Human-on-the-Loop）”设计。  
 > **依赖边界**：直接引用 `panel-protocol`（M1）自动导出的 TypeScript 类型（`.d.ts`）；通过 REST API + SSE 与 `panel-hub`（M2）交互；**不直接连接 `panel-worker` 或 `solution-mcp`**。  
-> **关联文档**：[architecture.md](file:///home/zd/panel/docs/architecture.md) · [GLOSSARY.md](file:///home/zd/panel/GLOSSARY.md) · [m2-panel-hub.md](file:///home/zd/panel/docs/specs/m2-panel-hub.md)
+> **关联文档**：[architecture.md](file:///home/zd/panel/docs/architecture.md) · [GLOSSARY.md](file:///home/zd/panel/GLOSSARY.md) · [m2-panel-hub.md](file:///home/zd/panel/docs/specs/m2-panel-hub.md) · [ADR-0020](file:///home/zd/panel/docs/adr/0020-stage2-persistent-grill-session-and-shared-integration-worktree.md)
+>
+> > **ADR-0020 状态说明**：`GrillReviewPanel` 已升级为多轮自然语言对话工作台（取代 `OpenQuestionPicker`），`SpecSnapshotGatePanel` 提供只读 `spec.md` / 工票 / `domain_doc_diff` 审阅冻结与退回修改，且 `AttentionInbox` 对 `stage2_grill` / `stage2_spec_gate` 实施防盲点保护；旧版 `ReportPanel` 仅在查看无 `spec_snapshot` 的历史轮次时回退保留。
 
 ---
 

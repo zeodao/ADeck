@@ -47,6 +47,7 @@ async fn unmanaged_supervision_and_anonymous_project_e2e() {
     let mut wcfg = stack.worker_config();
     wcfg.idle_notify_min_turn_secs = Some(1);
     wcfg.long_tool_threshold_secs = Some(1);
+    wcfg.sanitizer_enabled = true;
     let home_dir = wcfg.home_dir();
     let scratch_dir = home_dir.join("scratch-demo");
     fs::create_dir_all(&scratch_dir).expect("create ~/scratch-demo");

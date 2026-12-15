@@ -120,16 +120,19 @@ test.describe("Attention Inbox", () => {
   }) => {
     const card1 = attentionCard({
       card_id: "card-b1",
+      kind: "stage3_blocked_question",
       title: "Approve helper A",
       priority_score: 50,
     });
     const card2 = attentionCard({
       card_id: "card-b2",
+      kind: "stage3_blocked_question",
       title: "Approve helper B",
       priority_score: 40,
     });
     const card3 = attentionCard({
       card_id: "card-b3",
+      kind: "stage3_blocked_question",
       title: "Approve helper C",
       priority_score: 30,
     });

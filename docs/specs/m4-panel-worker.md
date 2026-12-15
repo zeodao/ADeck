@@ -2,7 +2,9 @@
 
 > **模块定位**：工作电脑（Linux / WSL）上的单二进制本地执行守护进程，负责企业代理友好的出站通信、三层确定性脱敏网关（`Sanitizer`）、项目基线扫描、Stage 2 只读快照探索与对比融合调度及本地文档物化（`spec_materializer`）、无状态只读 `SpecQuery`、Stage 3 分支预检与会话级 `/pi-matt-implement-flow` 编排（`implement_flow_runner`）、Stage 4 脱敏验收包生成与 `ReworkStage4` 返工以及本地 Loopback IPC 宿主服务。  
 > **依赖边界**：依赖 `panel-protocol`（M1）；内嵌 L2 `PiDriver`（M6-L2）；通过 `127.0.0.1` IPC 对接 L1 `pi-panel-bridge`（M6-L1）；**仅主动出站连接外网 `panel-hub`（M2），绝不向公网或局域网开放入站端口**。  
-> **关联文档**：[architecture.md](file:///home/zd/panel/docs/architecture.md) · [GLOSSARY.md](file:///home/zd/panel/GLOSSARY.md) · [m6-agent-plugins.md](file:///home/zd/panel/docs/specs/m6-agent-plugins.md)
+> **关联文档**：[architecture.md](file:///home/zd/panel/docs/architecture.md) · [GLOSSARY.md](file:///home/zd/panel/GLOSSARY.md) · [m6-agent-plugins.md](file:///home/zd/panel/docs/specs/m6-agent-plugins.md) · [ADR-0020](file:///home/zd/panel/docs/adr/0020-stage2-persistent-grill-session-and-shared-integration-worktree.md)
+>
+> > **ADR-0020 状态说明**：`Stage2ReadOnlyWorktree` 与 `submit_stage2_*` 主链路已退役（Retired）；Stage 2/3 全程共用 `IntegrationWorktree`（含零拷贝 gitignore 软链挂载与 `post-checkout` 穿透至子 `pi-worktree-*`），由 `Stage2GrillRunner` 保活单会话、事后回滚越界代码改动并在 `WrapUp` 自动 commit 领域文档；`Sanitizer` 默认旁路关闭（`sanitizer_enabled = false`）。
 
 ---
 

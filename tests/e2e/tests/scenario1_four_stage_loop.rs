@@ -41,6 +41,7 @@ fn integration_branch() -> String {
     format!("panel/{BRIEF_ID}/integration")
 }
 
+#[ignore = "Suspended by ADR-0020: tests retired Stage2ReadOnlyWorktree / McpSolving / submit_stage2_* flow; see scenario13"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_four_stages_run_end_to_end_and_merge_into_main() {
     let mut stack = Stack::boot(mcp_proposal()).await;

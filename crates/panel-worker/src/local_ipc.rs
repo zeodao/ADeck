@@ -618,10 +618,10 @@ impl LocalIpcConfig {
             bind_addr: SocketAddr::from((LOOPBACK_ADDR, 0)),
             token_path,
             addr_path,
-            sanitizer: Sanitizer::new(crate::sanitizer::SanitizerConfig::new(
-                repo_root,
-                home_dir.clone(),
-            )),
+            sanitizer: Sanitizer::new(
+                crate::sanitizer::SanitizerConfig::new(repo_root, home_dir.clone())
+                    .with_enabled(true),
+            ),
             human_ask_timeout: None,
             worker_id: "worker-local".to_string(),
             home_dir,
@@ -823,13 +823,18 @@ impl IpcState {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
-        resolve_unmanaged_target(
+        let mut resolved = resolve_unmanaged_target(
             cwd,
             &projects,
             &self.worker_id,
             &self.home_dir,
             self.worktrees_dir.as_deref(),
-        )
+        );
+        if self.sanitizer.config().enabled {
+            let cfg = resolved.sanitizer.config().clone().with_enabled(true);
+            resolved.sanitizer = Sanitizer::new(cfg);
+        }
+        resolved
     }
 }
 
@@ -3731,7 +3736,8 @@ mod tests {
         let session_sanitizer = Sanitizer::new(
             crate::sanitizer::SanitizerConfig::new(&proj2_repo, &ipc.home_dir)
                 .with_worktrees_dir(&worktrees_dir)
-                .with_active_worktree(&snapshot_dir),
+                .with_active_worktree(&snapshot_dir)
+                .with_enabled(true),
         );
         ipc.server
             .register_session_sanitizer("sess-proj2", session_sanitizer);

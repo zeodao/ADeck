@@ -1,0 +1,110 @@
+{
+  "$defs": {
+    "Stage2TicketSummary": {
+      "description": "Summary of one `.scratch/<brief_id>/issues/<NN>-<slug>.md` ticket materialized in Stage 2.",
+      "properties": {
+        "blocked_by": {
+          "default": [],
+          "description": "Upstream ticket numbers parsed from `**Blocked by:**`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "markdown": {
+          "description": "Full Markdown contents of the ticket file.",
+          "type": "string"
+        },
+        "number": {
+          "description": "Ticket number (e.g. `\"01\"`).",
+          "type": "string"
+        },
+        "path": {
+          "description": "`<REPO_ROOT>`-relative file path (e.g. `.scratch/<brief_id>/issues/01-foo.md`).",
+          "type": "string"
+        },
+        "slug": {
+          "description": "Ticket slug derived from the filename (e.g. `\"protocol-contracts\"`).",
+          "type": "string"
+        },
+        "status": {
+          "description": "Ticket status parsed from `**Status:** <status>`.",
+          "type": "string"
+        },
+        "title": {
+          "description": "Ticket title parsed from `# NN: <title>`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "number",
+        "slug",
+        "title",
+        "status",
+        "path",
+        "markdown"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Read-only Stage 2 wrap-up snapshot presented at `WaitDecision` (`ADR-0020`).",
+  "properties": {
+    "brief_id": {
+      "description": "Owning requirement identifier.",
+      "type": "string"
+    },
+    "domain_doc_commit_sha": {
+      "description": "Commit SHA of finalized `GLOSSARY.md` / `docs/adr/` changes, if any were committed.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "domain_doc_diff": {
+      "default": "",
+      "description": "Unified diff of committed domain documentation changes, if any.",
+      "type": "string"
+    },
+    "head_commit_sha": {
+      "description": "Current `HEAD` commit SHA on `integration_branch`.",
+      "type": "string"
+    },
+    "integration_branch": {
+      "description": "`panel/<brief_id>/integration` branch name.",
+      "type": "string"
+    },
+    "proposal_round": {
+      "description": "1-based Stage 2 round this snapshot belongs to.",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "spec_markdown": {
+      "description": "Full Markdown contents of `spec.md`.",
+      "type": "string"
+    },
+    "spec_path": {
+      "description": "`<REPO_ROOT>`-relative path to the spec file (`.scratch/<brief_id>/spec.md`).",
+      "type": "string"
+    },
+    "tickets": {
+      "description": "Parsed summaries of `.scratch/<brief_id>/issues/*.md`.",
+      "items": {
+        "$ref": "#/$defs/Stage2TicketSummary"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "brief_id",
+    "proposal_round",
+    "integration_branch",
+    "head_commit_sha",
+    "spec_path",
+    "spec_markdown",
+    "tickets"
+  ],
+  "title": "Stage2SpecSnapshot",
+  "type": "object"
+}

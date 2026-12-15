@@ -557,6 +557,10 @@ pub fn session_binding(command: &HubCommand) -> SessionBinding {
             brief_id: command.brief.brief_id.clone(),
             proposal_round: command.proposal_round,
         },
+        HubCommand::DispatchStage2Grill(command) => SessionBinding::Stage2 {
+            brief_id: command.brief.brief_id.clone(),
+            proposal_round: command.proposal_round,
+        },
         HubCommand::DispatchCompare(command) => SessionBinding::Stage2 {
             brief_id: command.brief.brief_id.clone(),
             proposal_round: command.proposal_round,
@@ -722,13 +726,28 @@ pub async fn reconcile(
         .reconcile_directive_with_lost_stage3(&snapshot)
         .await
     {
-        Ok((directive, lost_stage3_brief_ids)) => {
+        Ok((mut directive, lost_stage3_brief_ids)) => {
             for brief_id in lost_stage3_brief_ids {
                 if let Err(err) = state.web.on_stage3_session_lost(&brief_id).await {
                     eprintln!(
                         "panel-hub: could not open Stage 3 recovery card for `{brief_id}`: {err}"
                     );
                 }
+            }
+            match state
+                .web
+                .recover_lost_stage2_grill_sessions(
+                    &node.worker_id,
+                    &snapshot.active_sessions,
+                    &directive.reenqueue_commands,
+                )
+                .await
+            {
+                Ok(recovered) => directive.reenqueue_commands.extend(recovered),
+                Err(err) => eprintln!(
+                    "panel-hub: could not recover Stage 2 grill sessions for `{}`: {err}",
+                    node.worker_id
+                ),
             }
             (StatusCode::OK, Json(directive)).into_response()
         }

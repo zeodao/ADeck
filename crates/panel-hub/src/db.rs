@@ -35,8 +35,8 @@ use panel_protocol::domain::{
     anonymous_project_id, AcceptanceBundle, AgentRuntimeKind, AttentionCard, AttentionKind,
     AttentionResolution, AttentionStatus, ComparisonReport, DomainDocDraft,
     ImplementFlowLedgerSnapshot, OpenQuestion, ProposalBody, RepoBaselineFacts, RequirementBrief,
-    SanitizedRepoFacts, SpecQueryResult, Stage2GrillLedger, TicketDAGDraft, TicketSpec,
-    VerifyReport, ANONYMOUS_PROJECT_NAME,
+    SanitizedRepoFacts, SpecQueryResult, Stage2ChatRole, Stage2ChatTurn, Stage2GrillLedger,
+    Stage2SpecSnapshot, TicketDAGDraft, TicketSpec, VerifyReport, ANONYMOUS_PROJECT_NAME,
 };
 use panel_protocol::state::{AgentRunState, Stage2SubState, TicketStatus, WorkflowStage};
 use panel_protocol::wire::{WorkerEvent, WorkerEventEnvelope};
@@ -128,7 +128,7 @@ pub const CORE_TABLES: [&str; 11] = [
 /// additive schema change is listed here as `(table, column, ddl)` and [`Db::init`] applies the ones
 /// the file is still missing. A fresh file already has the column from [`SCHEMA_SQL`] and the entry
 /// becomes a no-op, which is what makes the migration idempotent.
-const MIGRATIONS: [(&str, &str, &str); 17] = [
+const MIGRATIONS: [(&str, &str, &str); 19] = [
     (
         "projects",
         "default_target_branch",
@@ -175,6 +175,16 @@ const MIGRATIONS: [(&str, &str, &str); 17] = [
         "stage2_rounds",
         "domain_doc_draft_json",
         "ALTER TABLE stage2_rounds ADD COLUMN domain_doc_draft_json TEXT",
+    ),
+    (
+        "stage2_rounds",
+        "chat_turns_json",
+        "ALTER TABLE stage2_rounds ADD COLUMN chat_turns_json TEXT",
+    ),
+    (
+        "stage2_rounds",
+        "spec_snapshot_json",
+        "ALTER TABLE stage2_rounds ADD COLUMN spec_snapshot_json TEXT",
     ),
     (
         "briefs",
@@ -328,6 +338,8 @@ CREATE TABLE IF NOT EXISTS stage2_rounds (
     grill_questions_json   TEXT,
     grill_ledger_json      TEXT,
     domain_doc_draft_json  TEXT,
+    chat_turns_json        TEXT,
+    spec_snapshot_json     TEXT,
     PRIMARY KEY (brief_id, round)
 );
 
@@ -663,6 +675,10 @@ pub struct Stage2RoundRow {
     pub grill_ledger: Option<Stage2GrillLedger>,
     /// Optional `/grill-with-docs` domain doc updates (`GLOSSARY.md` + `docs/adr/`).
     pub domain_doc_draft: Option<DomainDocDraft>,
+    /// Chronological Stage 2 persistent `/grill-with-docs` conversation turns (`ADR-0020`).
+    pub chat_turns: Vec<Stage2ChatTurn>,
+    /// Read-only Stage 2 wrap-up snapshot (`spec.md`, `issues/*.md`, domain doc diff).
+    pub spec_snapshot: Option<Stage2SpecSnapshot>,
 }
 
 /// Who recorded one round's Stage 2.1 artifacts; the verdict of
@@ -2006,6 +2022,34 @@ impl Db {
         rows.iter().map(brief_from_row).collect()
     }
 
+    /// All active Stage 2 briefs in `WorkerExploring` or `WrappingUp` assigned to `worker_id`,
+    /// paired with the project's `default_target_branch` (`ADR-0020` reconnect recovery).
+    pub async fn active_stage2_grill_briefs_for_worker(
+        &self,
+        worker_id: &str,
+    ) -> Result<Vec<(BriefRow, String)>> {
+        let rows = sqlx::query(
+            "SELECT b.brief_id, b.project_id, b.requirement_json, b.fast_track, b.stage2_substate, \
+                    b.active_round, b.stage, b.archived_at_ms, p.default_target_branch \
+             FROM briefs b \
+             JOIN projects p ON p.project_id = b.project_id \
+             WHERE p.worker_id = ? \
+               AND b.stage = 'specify' \
+               AND b.stage2_substate IN ('worker_exploring', 'wrapping_up') \
+             ORDER BY b.brief_id ASC",
+        )
+        .bind(worker_id)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let brief = brief_from_row(row)?;
+            let target_branch: String = row.get("default_target_branch");
+            out.push((brief, target_branch));
+        }
+        Ok(out)
+    }
+
     /// Soft-archive `brief_id` if not already archived, returning whether a row was updated.
     pub async fn archive_brief(&self, brief_id: &str, archived_at_ms: i64) -> Result<bool> {
         let result = sqlx::query(
@@ -2418,6 +2462,302 @@ impl Db {
         Ok(true)
     }
 
+    /// Record an Assistant turn from `Stage2GrillTurnCompleted` and transition
+    /// `WorkerExploring -> WaitGrillAnswer` (`ADR-0020`).
+    pub async fn record_stage2_grill_turn(
+        &self,
+        brief_id: &str,
+        round: u32,
+        turn: Stage2ChatTurn,
+    ) -> Result<Option<Vec<Stage2ChatTurn>>> {
+        let mut tx = self.pool.begin().await?;
+        let advanced = sqlx::query(
+            "UPDATE briefs SET stage2_substate = ? \
+             WHERE brief_id = ? AND stage2_substate = ? AND active_round = ?",
+        )
+        .bind(wire(
+            &Stage2SubState::WaitGrillAnswer,
+            "briefs.stage2_substate",
+        )?)
+        .bind(brief_id)
+        .bind(wire(
+            &Stage2SubState::WorkerExploring,
+            "briefs.stage2_substate",
+        )?)
+        .bind(i64::from(round))
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            > 0;
+        if !advanced {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+
+        let existing_json: Option<String> = sqlx::query_scalar(
+            "SELECT chat_turns_json FROM stage2_rounds WHERE brief_id = ? AND round = ?",
+        )
+        .bind(brief_id)
+        .bind(i64::from(round))
+        .fetch_optional(&mut *tx)
+        .await?
+        .flatten();
+        let mut turns: Vec<Stage2ChatTurn> =
+            optional_json_column("stage2_rounds.chat_turns_json", existing_json)?
+                .unwrap_or_default();
+        turns.push(turn);
+        let turns_json = serde_json::to_string(&turns).map_err(|source| DbError::Json {
+            column: "stage2_rounds.chat_turns_json",
+            source,
+        })?;
+
+        sqlx::query(
+            "UPDATE stage2_rounds \
+             SET chat_turns_json = ?, grill_round = grill_round + 1 \
+             WHERE brief_id = ? AND round = ?",
+        )
+        .bind(turns_json)
+        .bind(brief_id)
+        .bind(i64::from(round))
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        Ok(Some(turns))
+    }
+
+    /// Append a Commander reply and transition `WaitGrillAnswer -> WorkerExploring` (`ADR-0020`).
+    pub async fn reply_stage2_grill_turn(
+        &self,
+        brief_id: &str,
+        round: u32,
+        commander_message: &str,
+        created_at_ms: i64,
+        resolution: &AttentionResolution,
+        resolved_at_ms: i64,
+    ) -> Result<Option<Vec<Stage2ChatTurn>>> {
+        let mut tx = self.pool.begin().await?;
+        let advanced = sqlx::query(
+            "UPDATE briefs SET stage2_substate = ? \
+             WHERE brief_id = ? AND stage2_substate = ? AND active_round = ?",
+        )
+        .bind(wire(
+            &Stage2SubState::WorkerExploring,
+            "briefs.stage2_substate",
+        )?)
+        .bind(brief_id)
+        .bind(wire(
+            &Stage2SubState::WaitGrillAnswer,
+            "briefs.stage2_substate",
+        )?)
+        .bind(i64::from(round))
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            > 0;
+        if !advanced {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+
+        let turns = append_chat_turn_tx(
+            &mut tx,
+            brief_id,
+            round,
+            Stage2ChatRole::Commander,
+            commander_message.to_string(),
+            created_at_ms,
+        )
+        .await?;
+
+        resolve_attention_card_tx(&mut tx, resolution, resolved_at_ms).await?;
+        tx.commit().await?;
+        Ok(Some(turns))
+    }
+
+    /// Transition `WaitGrillAnswer -> WrappingUp` and optionally record a closing Commander note.
+    pub async fn start_stage2_wrap_up(
+        &self,
+        brief_id: &str,
+        round: u32,
+        note: Option<&str>,
+        created_at_ms: i64,
+        resolution: &AttentionResolution,
+        resolved_at_ms: i64,
+    ) -> Result<Option<Vec<Stage2ChatTurn>>> {
+        let mut tx = self.pool.begin().await?;
+        let advanced = sqlx::query(
+            "UPDATE briefs SET stage2_substate = ? \
+             WHERE brief_id = ? AND stage2_substate = ? AND active_round = ?",
+        )
+        .bind(wire(&Stage2SubState::WrappingUp, "briefs.stage2_substate")?)
+        .bind(brief_id)
+        .bind(wire(
+            &Stage2SubState::WaitGrillAnswer,
+            "briefs.stage2_substate",
+        )?)
+        .bind(i64::from(round))
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            > 0;
+        if !advanced {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+
+        let turns = if let Some(trimmed) = note.map(str::trim).filter(|s| !s.is_empty()) {
+            append_chat_turn_tx(
+                &mut tx,
+                brief_id,
+                round,
+                Stage2ChatRole::Commander,
+                trimmed.to_string(),
+                created_at_ms,
+            )
+            .await?
+        } else {
+            load_chat_turns_tx(&mut tx, brief_id, round).await?
+        };
+
+        resolve_attention_card_tx(&mut tx, resolution, resolved_at_ms).await?;
+        tx.commit().await?;
+        Ok(Some(turns))
+    }
+
+    /// Persist `Stage2SpecSnapshot` and transition `WrappingUp -> WaitDecision` (`ADR-0020`).
+    pub async fn record_stage2_wrap_up_snapshot(
+        &self,
+        brief_id: &str,
+        round: u32,
+        snapshot: &Stage2SpecSnapshot,
+    ) -> Result<bool> {
+        let snapshot_json = serde_json::to_string(snapshot).map_err(|source| DbError::Json {
+            column: "stage2_rounds.spec_snapshot_json",
+            source,
+        })?;
+
+        let mut tx = self.pool.begin().await?;
+        let advanced = sqlx::query(
+            "UPDATE briefs SET stage2_substate = ? \
+             WHERE brief_id = ? AND stage2_substate = ? AND active_round = ?",
+        )
+        .bind(wire(
+            &Stage2SubState::WaitDecision,
+            "briefs.stage2_substate",
+        )?)
+        .bind(brief_id)
+        .bind(wire(&Stage2SubState::WrappingUp, "briefs.stage2_substate")?)
+        .bind(i64::from(round))
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            > 0;
+        if !advanced {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+
+        sqlx::query(
+            "UPDATE stage2_rounds SET spec_snapshot_json = ?, head_commit_sha = ? \
+             WHERE brief_id = ? AND round = ?",
+        )
+        .bind(snapshot_json)
+        .bind(&snapshot.head_commit_sha)
+        .bind(brief_id)
+        .bind(i64::from(round))
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    /// Return from `WaitDecision` to `WorkerExploring` with mandatory Commander revision feedback.
+    pub async fn return_stage2_snapshot_to_grill(
+        &self,
+        brief_id: &str,
+        round: u32,
+        feedback: &str,
+        created_at_ms: i64,
+        resolution: &AttentionResolution,
+        resolved_at_ms: i64,
+    ) -> Result<Option<Vec<Stage2ChatTurn>>> {
+        let mut tx = self.pool.begin().await?;
+        let advanced = sqlx::query(
+            "UPDATE briefs SET stage2_substate = ? \
+             WHERE brief_id = ? AND stage2_substate = ? AND active_round = ?",
+        )
+        .bind(wire(
+            &Stage2SubState::WorkerExploring,
+            "briefs.stage2_substate",
+        )?)
+        .bind(brief_id)
+        .bind(wire(
+            &Stage2SubState::WaitDecision,
+            "briefs.stage2_substate",
+        )?)
+        .bind(i64::from(round))
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            > 0;
+        if !advanced {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+
+        let turns = append_chat_turn_tx(
+            &mut tx,
+            brief_id,
+            round,
+            Stage2ChatRole::Commander,
+            feedback.to_string(),
+            created_at_ms,
+        )
+        .await?;
+
+        resolve_attention_card_tx(&mut tx, resolution, resolved_at_ms).await?;
+        tx.commit().await?;
+        Ok(Some(turns))
+    }
+
+    /// Freeze `Stage2SpecSnapshot` (`WaitDecision -> SpecFrozen` and `Specify -> Implement`).
+    pub async fn freeze_stage2_spec_snapshot(
+        &self,
+        brief_id: &str,
+        round: u32,
+        resolution: &AttentionResolution,
+        resolved_at_ms: i64,
+    ) -> Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        let advanced = sqlx::query(
+            "UPDATE briefs SET stage2_substate = ?, stage = ? \
+             WHERE brief_id = ? AND stage2_substate = ? AND stage = ? AND active_round = ?",
+        )
+        .bind(wire(&Stage2SubState::SpecFrozen, "briefs.stage2_substate")?)
+        .bind(wire(&WorkflowStage::Implement, "briefs.stage")?)
+        .bind(brief_id)
+        .bind(wire(
+            &Stage2SubState::WaitDecision,
+            "briefs.stage2_substate",
+        )?)
+        .bind(wire(&WorkflowStage::Specify, "briefs.stage")?)
+        .bind(i64::from(round))
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            > 0;
+        if !advanced {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+
+        resolve_attention_card_tx(&mut tx, resolution, resolved_at_ms).await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
     /// Stage 2.2 succeeded: record the blind proposal and move the round to `WorkerComparing`.
     ///
     /// Returns whether this call performed the transition; `false` means the round was superseded
@@ -2748,7 +3088,8 @@ impl Db {
         let row = sqlx::query(
             "SELECT brief_id, round, head_commit_sha, repo_facts_json, worker_proposal_json, \
                     mcp_task_id, mcp_proposal_json, comparison_report_json, \
-                    grill_round, grill_questions_json, grill_ledger_json, domain_doc_draft_json \
+                    grill_round, grill_questions_json, grill_ledger_json, domain_doc_draft_json, \
+                    chat_turns_json, spec_snapshot_json \
              FROM stage2_rounds WHERE brief_id = ? AND round = ?",
         )
         .bind(brief_id)
@@ -2763,7 +3104,8 @@ impl Db {
         let rows = sqlx::query(
             "SELECT brief_id, round, head_commit_sha, repo_facts_json, worker_proposal_json, \
                     mcp_task_id, mcp_proposal_json, comparison_report_json, \
-                    grill_round, grill_questions_json, grill_ledger_json, domain_doc_draft_json \
+                    grill_round, grill_questions_json, grill_ledger_json, domain_doc_draft_json, \
+                    chat_turns_json, spec_snapshot_json \
              FROM stage2_rounds WHERE brief_id = ? ORDER BY round ASC",
         )
         .bind(brief_id)
@@ -2879,6 +3221,18 @@ impl Db {
             supersede_attention_cards_tx(&mut tx, brief_id, round, resolved_at_ms).await?;
         tx.commit().await?;
         Ok(superseded)
+    }
+
+    /// Supersede any open Stage 2 cards (`stage2_grill` or `stage2_spec_gate`) for `brief_id`.
+    pub async fn supersede_brief_stage2_cards(&self, brief_id: &str) -> Result<()> {
+        sqlx::query(
+            "UPDATE attention_cards SET status = 'superseded' \
+             WHERE brief_id = ? AND status = 'open' AND kind IN ('stage2_grill', 'stage2_spec_gate')",
+        )
+        .bind(brief_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     /// Supersede all `Open` cards for `session_id` matching any of `kinds`, returning their `card_id`s.
@@ -3652,7 +4006,62 @@ fn round_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<Stage2RoundRow> {
             "stage2_rounds.domain_doc_draft_json",
             row.get("domain_doc_draft_json"),
         )?,
+        chat_turns: optional_json_column::<Vec<Stage2ChatTurn>>(
+            "stage2_rounds.chat_turns_json",
+            row.get("chat_turns_json"),
+        )?
+        .unwrap_or_default(),
+        spec_snapshot: optional_json_column(
+            "stage2_rounds.spec_snapshot_json",
+            row.get("spec_snapshot_json"),
+        )?,
     })
+}
+
+async fn load_chat_turns_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    brief_id: &str,
+    round: u32,
+) -> Result<Vec<Stage2ChatTurn>> {
+    let existing_json: Option<String> = sqlx::query_scalar(
+        "SELECT chat_turns_json FROM stage2_rounds WHERE brief_id = ? AND round = ?",
+    )
+    .bind(brief_id)
+    .bind(i64::from(round))
+    .fetch_optional(&mut **tx)
+    .await?
+    .flatten();
+    Ok(optional_json_column("stage2_rounds.chat_turns_json", existing_json)?.unwrap_or_default())
+}
+
+async fn append_chat_turn_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    brief_id: &str,
+    round: u32,
+    role: Stage2ChatRole,
+    content: String,
+    created_at_ms: i64,
+) -> Result<Vec<Stage2ChatTurn>> {
+    let mut turns = load_chat_turns_tx(tx, brief_id, round).await?;
+    let next_index = turns.iter().map(|t| t.turn_index).max().unwrap_or(0) + 1;
+    turns.push(Stage2ChatTurn {
+        turn_index: next_index,
+        role,
+        content,
+        created_at_ms,
+        rolled_back_paths: Vec::new(),
+    });
+    let turns_json = serde_json::to_string(&turns).map_err(|source| DbError::Json {
+        column: "stage2_rounds.chat_turns_json",
+        source,
+    })?;
+    sqlx::query("UPDATE stage2_rounds SET chat_turns_json = ? WHERE brief_id = ? AND round = ?")
+        .bind(turns_json)
+        .bind(brief_id)
+        .bind(i64::from(round))
+        .execute(&mut **tx)
+        .await?;
+    Ok(turns)
 }
 
 fn card_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<AttentionCard> {

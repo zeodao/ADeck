@@ -84,6 +84,7 @@ pub mod implement_flow_runner;
 pub mod local_ipc;
 pub mod sanitizer;
 pub mod spec_materializer;
+pub mod stage2_grill_runner;
 pub mod unmanaged_supervisor;
 pub mod worktree_mgr;
 

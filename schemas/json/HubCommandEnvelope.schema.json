@@ -349,6 +349,44 @@
       ],
       "type": "object"
     },
+    "DispatchStage2GrillCommand": {
+      "description": "Stage 2 (`ADR-0020`): drive the persistent `Stage2GrillSession` inside `IntegrationWorktree`.",
+      "properties": {
+        "brief": {
+          "$ref": "#/$defs/RequirementBrief",
+          "description": "The frozen Stage 1 output driving the exploration."
+        },
+        "chat_history": {
+          "default": [],
+          "description": "Prior conversation turns used for cold recovery if the Worker restarted.",
+          "items": {
+            "$ref": "#/$defs/Stage2ChatTurn"
+          },
+          "type": "array"
+        },
+        "mode": {
+          "$ref": "#/$defs/Stage2GrillDispatchMode",
+          "description": "Which turn/action to execute in the persistent session."
+        },
+        "proposal_round": {
+          "description": "1-based Stage 2 round being explored.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "target_branch": {
+          "description": "Target branch from which `panel/<brief_id>/integration` is cut.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "brief",
+        "proposal_round",
+        "target_branch",
+        "mode"
+      ],
+      "type": "object"
+    },
     "DomainDocDraft": {
       "description": "Stage 2 `/grill-with-docs` domain documentation updates (`GLOSSARY.md` + `docs/adr/`).",
       "properties": {
@@ -505,6 +543,23 @@
             },
             "type": {
               "const": "dispatch_explore",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Stage 2 (`ADR-0020`): start, continue, wrap up, or revise a persistent `Stage2GrillSession`.",
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/DispatchStage2GrillCommand"
+            },
+            "type": {
+              "const": "dispatch_stage2_grill",
               "type": "string"
             }
           },
@@ -1071,6 +1126,139 @@
         "question"
       ],
       "type": "object"
+    },
+    "Stage2ChatRole": {
+      "description": "Speaker role in a Stage 2 persistent `/grill-with-docs` conversation (`ADR-0020`).",
+      "oneOf": [
+        {
+          "const": "assistant",
+          "description": "Assistant reply emitted by the persistent `Stage2GrillSession`.",
+          "type": "string"
+        },
+        {
+          "const": "commander",
+          "description": "Natural-language reply or revision feedback from the Commander.",
+          "type": "string"
+        },
+        {
+          "const": "system",
+          "description": "Control-plane notice (e.g. cold recovery or wrap-up instruction).",
+          "type": "string"
+        }
+      ]
+    },
+    "Stage2ChatTurn": {
+      "description": "One chronological turn in a Stage 2 persistent `/grill-with-docs` conversation (`ADR-0020`).",
+      "properties": {
+        "content": {
+          "description": "Markdown text content of the turn.",
+          "type": "string"
+        },
+        "created_at_ms": {
+          "description": "Creation timestamp in Unix milliseconds.",
+          "format": "int64",
+          "type": "integer"
+        },
+        "role": {
+          "$ref": "#/$defs/Stage2ChatRole",
+          "description": "Speaker role for this turn."
+        },
+        "rolled_back_paths": {
+          "default": [],
+          "description": "`<REPO_ROOT>`-relative paths rolled back by the Worker after this turn, if any.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "turn_index": {
+          "description": "1-based chronological turn index within the `(brief_id, proposal_round)` session.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "turn_index",
+        "role",
+        "content",
+        "created_at_ms"
+      ],
+      "type": "object"
+    },
+    "Stage2GrillDispatchMode": {
+      "description": "Dispatch mode for [`DispatchStage2GrillCommand`] (`ADR-0020`).",
+      "oneOf": [
+        {
+          "description": "Start a fresh `/grill-with-docs` conversation in `IntegrationWorktree`.",
+          "properties": {
+            "type": {
+              "const": "initial",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Continue the conversation with a Commander natural-language reply.",
+          "properties": {
+            "message": {
+              "description": "Non-empty Commander reply message.",
+              "type": "string"
+            },
+            "type": {
+              "const": "commander_reply",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "message"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Instruct the session to finalize domain docs, `.scratch/<brief_id>/spec.md`, and `issues/*.md`.",
+          "properties": {
+            "note": {
+              "description": "Optional Commander closing note.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "const": "wrap_up",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Return from `WaitDecision` to revise `spec.md`, `issues/*.md`, or domain docs.",
+          "properties": {
+            "feedback": {
+              "description": "Non-empty Commander revision feedback.",
+              "type": "string"
+            },
+            "type": {
+              "const": "revise_from_decision",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "feedback"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "Stage2GrillLedger": {
       "description": "Accumulated multi-round `/grill-with-docs` ledger carried across Stage 2 exploration rounds.",

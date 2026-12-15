@@ -28,6 +28,7 @@ import type { AttentionCard, AttentionKind, AttentionOption } from "../api/clien
 import {
   CARD_OPTION_ACCEPT_AND_MERGE,
   CARD_OPTION_ACCEPT_AND_TAG,
+  CARD_OPTION_REPLY_GRILL,
   CARD_OPTION_REPLY_UNMANAGED_PI,
   CARD_OPTION_STAGE3_COLD_RESUME,
 } from "../api/hub_rest";
@@ -215,6 +216,9 @@ export function recommendedOption(card: AttentionCard): AttentionOption | null {
 export function sharedBatchOptions(cards: readonly AttentionCard[]): AttentionOption[] {
   const first = cards[0];
   if (first === undefined) return [];
+  if (cards.some((c) => c.kind === "stage2_grill" || c.kind === "stage2_spec_gate")) {
+    return [];
+  }
   const batchable = (options: readonly AttentionOption[]) =>
     options.filter((option) => option.option_id !== CARD_OPTION_REPLY_UNMANAGED_PI);
   const firstBatchable = batchable(first.options);
@@ -1084,6 +1088,7 @@ function CardItem({
 }): ReactElement {
   const { t } = useTranslation();
   const [piReplyDraft, setPiReplyDraft] = useState("");
+  const [grillReplyDraft, setGrillReplyDraft] = useState("");
   const recommended = recommendedOption(card);
   const briefId = card.brief_id?.trim() ? card.brief_id : null;
   const hasBrief = briefId !== null;
@@ -1222,7 +1227,96 @@ function CardItem({
         {renderQuestionWithCode(card.question)}
       </ExpandableText>
 
-      {card.kind === "unmanaged_interactive_idle" &&
+      {card.kind === "stage2_grill" || card.kind === "stage2_spec_gate" ? (
+        <div
+          className="space-y-2 rounded-sm border border-border-subtle bg-subtle/70 p-2.5"
+          data-testid={`stage2-inbox-guard-${card.card_id}`}
+        >
+          {card.kind === "stage2_grill" &&
+          card.options.some((o) => o.option_id === CARD_OPTION_REPLY_GRILL) ? (
+            <>
+              <textarea
+                rows={2}
+                value={grillReplyDraft}
+                disabled={deciding}
+                onChange={(event) => setGrillReplyDraft(event.target.value)}
+                onKeyDown={(event) => {
+                  if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
+                    event.preventDefault();
+                    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+                    const trimmed = grillReplyDraft.trim();
+                    const replyOption = card.options.find(
+                      (o) => o.option_id === CARD_OPTION_REPLY_GRILL,
+                    );
+                    if (trimmed && replyOption && !deciding) {
+                      onDecide(replyOption, trimmed);
+                    }
+                  }
+                }}
+                placeholder={t("inbox.stage2GrillReplyPlaceholder")}
+                aria-label={t("inbox.stage2GrillReplyPlaceholder")}
+                data-testid={`stage2-grill-reply-input-${card.card_id}`}
+                className="w-full rounded-sm border border-border-subtle bg-panel px-2.5 py-1.5 text-sm text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none"
+              />
+              <div className="flex flex-wrap items-center gap-2">
+                {(() => {
+                  const replyOption = card.options.find(
+                    (o) => o.option_id === CARD_OPTION_REPLY_GRILL,
+                  );
+                  const replyPending = pendingOptionId === CARD_OPTION_REPLY_GRILL;
+                  return (
+                    <>
+                      {replyOption && (
+                        <Button
+                          variant="primary"
+                          size="sm"
+                          disabled={deciding || grillReplyDraft.trim() === ""}
+                          aria-busy={replyPending}
+                          data-testid={`stage2-grill-reply-send-${card.card_id}`}
+                          onClick={() => {
+                            const trimmed = grillReplyDraft.trim();
+                            if (trimmed) {
+                              onDecide(replyOption, trimmed);
+                            }
+                          }}
+                        >
+                          {replyPending
+                            ? t("inbox.stage2GrillSending")
+                            : t("inbox.stage2GrillSendReply")}
+                        </Button>
+                      )}
+                      {onInspectCard && (
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          data-testid={`stage2-go-specify-${card.card_id}`}
+                          onClick={() => onInspectCard(card.project_id, briefId, targetStage)}
+                        >
+                          {t("inbox.stage2GoToSpecify")}
+                        </Button>
+                      )}
+                    </>
+                  );
+                })()}
+              </div>
+            </>
+          ) : (
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs text-ink-secondary">{t("inbox.stage2InspectPrompt")}</span>
+              {onInspectCard && (
+                <Button
+                  variant="primary"
+                  size="sm"
+                  data-testid={`stage2-go-specify-${card.card_id}`}
+                  onClick={() => onInspectCard(card.project_id, briefId, targetStage)}
+                >
+                  {t("inbox.stage2GoToSpecify")}
+                </Button>
+              )}
+            </div>
+          )}
+        </div>
+      ) : card.kind === "unmanaged_interactive_idle" &&
       card.options.some((o) => o.option_id === CARD_OPTION_REPLY_UNMANAGED_PI) ? (
         <div
           className="space-y-2 rounded-sm border border-border-subtle bg-subtle/70 p-2.5"

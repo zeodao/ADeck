@@ -436,6 +436,7 @@ pub struct WorktreeManager {
     repo_root: PathBuf,
     worktrees_dir: PathBuf,
     git_program: PathBuf,
+    exclude_symlinks: Vec<String>,
     /// Per-snapshot-path generation counter so an async `Drop` cleanup from an earlier
     /// `ReadOnlyWorktreeGuard` can never delete a freshly created snapshot at the same path.
     snapshot_generations: Arc<Mutex<HashMap<PathBuf, u64>>>,
@@ -472,9 +473,16 @@ impl WorktreeManager {
             // `git` is resolved through `PATH` on purpose: unlike the agent binary, Git is a
             // host-level tool the daemon does not ship or pin.
             git_program: PathBuf::from("git"),
+            exclude_symlinks: vec!["target".to_string()],
             snapshot_generations: Arc::new(Mutex::new(HashMap::new())),
             snapshot_locks: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Override top-level gitignored entry names excluded from worktree symlink mounting.
+    pub fn with_exclude_symlinks(mut self, exclude_symlinks: Vec<String>) -> Self {
+        self.exclude_symlinks = exclude_symlinks;
+        self
     }
 
     /// The `git` executable path.
@@ -668,6 +676,7 @@ impl WorktreeManager {
         };
         self.ensure_integration_branch(brief_id, &resolved_base)
             .await?;
+        self.install_post_checkout_hook(project_id).await?;
 
         if wt_path.join(".git").exists() {
             if let Ok(checked_out) = git(
@@ -678,6 +687,7 @@ impl WorktreeManager {
             .await
             {
                 if checked_out.trim() == branch {
+                    self.mount_gitignored_entries(&wt_path).await?;
                     return Ok(wt_path);
                 }
             }
@@ -691,7 +701,268 @@ impl WorktreeManager {
             &["worktree", "add", path_str, &branch],
         )
         .await?;
+        self.mount_gitignored_entries(&wt_path).await?;
         Ok(wt_path)
+    }
+
+    /// Idempotently mounts top-level gitignored entries from `repo_root` into `worktree_path`
+    /// via symlinks, and registers `/<entry>` + `/<entry>/` in the worktree's Git exclude file so
+    /// `git status --porcelain` stays clean (`ADR-0020` D-S2-1).
+    pub async fn mount_gitignored_entries(
+        &self,
+        worktree_path: &Path,
+    ) -> Result<(), WorktreeError> {
+        let scratch_dir = self.repo_root.join(".scratch");
+        std::fs::create_dir_all(&scratch_dir)
+            .map_err(|source| WorktreeError::io(&scratch_dir, source))?;
+
+        let mut candidates = Vec::new();
+        let entries = std::fs::read_dir(&self.repo_root)
+            .map_err(|source| WorktreeError::io(&self.repo_root, source))?;
+        for entry in entries {
+            let entry = entry.map_err(|source| WorktreeError::io(&self.repo_root, source))?;
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if name == ".git" || name == ".pi" || self.exclude_symlinks.iter().any(|ex| ex == &name)
+            {
+                continue;
+            }
+            candidates.push(name);
+        }
+        candidates.sort();
+        if candidates.is_empty() {
+            return Ok(());
+        }
+
+        let mut stdin_bytes = Vec::new();
+        for name in &candidates {
+            stdin_bytes.extend_from_slice(name.as_bytes());
+            stdin_bytes.push(0);
+        }
+
+        let mut child = Command::new(&self.git_program)
+            .arg("-C")
+            .arg(&self.repo_root)
+            .args(["check-ignore", "--stdin", "-z"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|source| WorktreeError::io(&self.git_program, source))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            use tokio::io::AsyncWriteExt;
+            stdin
+                .write_all(&stdin_bytes)
+                .await
+                .map_err(|source| WorktreeError::io(&self.git_program, source))?;
+        }
+        let output = child
+            .wait_with_output()
+            .await
+            .map_err(|source| WorktreeError::io(&self.git_program, source))?;
+        // exit code 0: some paths ignored; exit code 1: no paths ignored.
+        if !matches!(output.status.code(), Some(0 | 1)) {
+            return Err(WorktreeError::Git {
+                command: "git check-ignore --stdin -z".to_string(),
+                status: output.status.code(),
+                stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            });
+        }
+
+        let ignored: Vec<String> = output
+            .stdout
+            .split(|b| *b == 0)
+            .filter(|slice| !slice.is_empty())
+            .filter_map(|slice| std::str::from_utf8(slice).ok())
+            .map(str::to_owned)
+            .collect();
+        if ignored.is_empty() {
+            return Ok(());
+        }
+
+        let canonical_repo = self
+            .repo_root
+            .canonicalize()
+            .unwrap_or_else(|_| self.repo_root.clone());
+
+        for name in &ignored {
+            let target = canonical_repo.join(name);
+            let link_path = worktree_path.join(name);
+            match std::fs::symlink_metadata(&link_path) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    if std::fs::read_link(&link_path).ok().as_deref() == Some(target.as_path()) {
+                        continue;
+                    }
+                    std::fs::remove_file(&link_path)
+                        .map_err(|source| WorktreeError::io(&link_path, source))?;
+                    #[cfg(unix)]
+                    std::os::unix::fs::symlink(&target, &link_path)
+                        .map_err(|source| WorktreeError::io(&link_path, source))?;
+                }
+                Ok(_) => {
+                    // Existing tracked/real file or directory; do not clobber.
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    #[cfg(unix)]
+                    std::os::unix::fs::symlink(&target, &link_path)
+                        .map_err(|source| WorktreeError::io(&link_path, source))?;
+                }
+                Err(err) => return Err(WorktreeError::io(&link_path, err)),
+            }
+        }
+
+        // Register /<entry> and /<entry>/ in the worktree's Git exclude file so directory-slash
+        // rules in .gitignore don't treat symlinks as untracked files.
+        let exclude_rel = git(
+            worktree_path,
+            &self.git_program,
+            &["rev-parse", "--git-path", "info/exclude"],
+        )
+        .await?;
+        let exclude_path = if Path::new(&exclude_rel).is_absolute() {
+            PathBuf::from(&exclude_rel)
+        } else {
+            worktree_path.join(&exclude_rel)
+        };
+        if let Some(parent) = exclude_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|source| WorktreeError::io(parent, source))?;
+        }
+        let existing = std::fs::read_to_string(&exclude_path).unwrap_or_default();
+        let mut lines: Vec<String> = existing.lines().map(str::to_owned).collect();
+        let mut changed = false;
+        for name in &ignored {
+            for pattern in [format!("/{name}"), format!("/{name}/")] {
+                if !lines.iter().any(|l| l == &pattern) {
+                    lines.push(pattern);
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            let mut content = lines.join("\n");
+            content.push('\n');
+            std::fs::write(&exclude_path, content)
+                .map_err(|source| WorktreeError::io(&exclude_path, source))?;
+        }
+
+        Ok(())
+    }
+
+    /// Installs an idempotent `post-checkout` hook in `repo_root` that chains any pre-existing
+    /// user hook and automatically mounts gitignored symlinks into any child worktree created
+    /// under `<worktrees_dir>/<project_id>/` (`ADR-0020` D-S2-1).
+    pub async fn install_post_checkout_hook(&self, project_id: &str) -> Result<(), WorktreeError> {
+        validate_identifier("project_id", project_id)?;
+        let hooks_rel = git(
+            &self.repo_root,
+            &self.git_program,
+            &["rev-parse", "--git-path", "hooks"],
+        )
+        .await?;
+        let hooks_dir = if Path::new(&hooks_rel).is_absolute() {
+            PathBuf::from(&hooks_rel)
+        } else {
+            self.repo_root.join(&hooks_rel)
+        };
+        std::fs::create_dir_all(&hooks_dir)
+            .map_err(|source| WorktreeError::io(&hooks_dir, source))?;
+
+        let hook_path = hooks_dir.join("post-checkout");
+        let orig_path = hooks_dir.join("post-checkout.panel-orig");
+        const MARKER: &str = "# panel-worker-managed-post-checkout";
+
+        if hook_path.exists() {
+            let current = std::fs::read_to_string(&hook_path).unwrap_or_default();
+            if !current.contains(MARKER) && !orig_path.exists() {
+                std::fs::rename(&hook_path, &orig_path)
+                    .map_err(|source| WorktreeError::io(&hook_path, source))?;
+            }
+        }
+
+        let canonical_repo = self
+            .repo_root
+            .canonicalize()
+            .unwrap_or_else(|_| self.repo_root.clone());
+        let project_wt_dir = self.worktrees_dir.join(project_id);
+        let canonical_project_wt = project_wt_dir
+            .canonicalize()
+            .unwrap_or_else(|_| project_wt_dir.clone());
+        let excludes = self.exclude_symlinks.join("|");
+
+        let script = format!(
+            "#!/bin/sh\n\
+             {MARKER}\n\
+             HOOK_DIR=\"$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd -P)\"\n\
+             if [ -x \"$HOOK_DIR/post-checkout.panel-orig\" ]; then\n\
+               \"$HOOK_DIR/post-checkout.panel-orig\" \"$@\" || exit $?\n\
+             fi\n\
+             WT_PWD=\"$(pwd -P)\"\n\
+             PROJ_WT_RAW='{proj_raw}'\n\
+             PROJ_WT_CANON='{proj_canon}'\n\
+             case \"$WT_PWD\" in\n\
+               \"$PROJ_WT_RAW\"/*|\"$PROJ_WT_CANON\"/*) ;;\n\
+               *) exit 0 ;;\n\
+             esac\n\
+             REPO_ROOT='{repo}'\n\
+             mkdir -p \"$REPO_ROOT/.scratch\"\n\
+             EXCLUDE_FILE=\"$(git rev-parse --git-path info/exclude 2>/dev/null)\"\n\
+             if [ -n \"$EXCLUDE_FILE\" ]; then\n\
+               case \"$EXCLUDE_FILE\" in\n\
+                 /*) ;;\n\
+                 *) EXCLUDE_FILE=\"$WT_PWD/$EXCLUDE_FILE\" ;;\n\
+               esac\n\
+               mkdir -p \"$(dirname -- \"$EXCLUDE_FILE\")\"\n\
+               touch \"$EXCLUDE_FILE\"\n\
+             fi\n\
+             for entry in \"$REPO_ROOT\"/* \"$REPO_ROOT\"/.*; do\n\
+               [ -e \"$entry\" ] || continue\n\
+               name=\"$(basename -- \"$entry\")\"\n\
+               case \"$name\" in\n\
+                 .|..|.git|.pi{exclude_case}) continue ;;\n\
+               esac\n\
+               if git -C \"$REPO_ROOT\" check-ignore -q -- \"$name\" 2>/dev/null; then\n\
+                 if [ ! -e \"$WT_PWD/$name\" ] && [ ! -L \"$WT_PWD/$name\" ]; then\n\
+                   ln -s \"$REPO_ROOT/$name\" \"$WT_PWD/$name\"\n\
+                 fi\n\
+                 if [ -n \"$EXCLUDE_FILE\" ]; then\n\
+                   grep -qxF \"/$name\" \"$EXCLUDE_FILE\" || printf '/%s\\n' \"$name\" >> \"$EXCLUDE_FILE\"\n\
+                   grep -qxF \"/$name/\" \"$EXCLUDE_FILE\" || printf '/%s/\\n' \"$name\" >> \"$EXCLUDE_FILE\"\n\
+                 fi\n\
+               fi\n\
+             done\n\
+             exit 0\n",
+            proj_raw = project_wt_dir.to_string_lossy().replace('\'', "'\\''"),
+            proj_canon = canonical_project_wt.to_string_lossy().replace('\'', "'\\''"),
+            repo = canonical_repo.to_string_lossy().replace('\'', "'\\''"),
+            exclude_case = if excludes.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "|{}",
+                    self.exclude_symlinks
+                        .iter()
+                        .map(|s| s.replace('\'', ""))
+                        .collect::<Vec<_>>()
+                        .join("|")
+                )
+            },
+        );
+
+        std::fs::write(&hook_path, script)
+            .map_err(|source| WorktreeError::io(&hook_path, source))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&hook_path)
+                .map_err(|source| WorktreeError::io(&hook_path, source))?
+                .permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&hook_path, perms)
+                .map_err(|source| WorktreeError::io(&hook_path, source))?;
+        }
+
+        Ok(())
     }
 
     /// Surgically removes brief-owned worktrees under `<worktrees_dir>/<project_id>/<brief_id>-*`
@@ -2301,5 +2572,95 @@ mod tests {
             .expect("wsl warning on /mnt/d");
         assert_eq!(warning.drive_letter, 'd');
         assert_eq!(warning.mount_root, PathBuf::from("/mnt/d"));
+    }
+
+    #[tokio::test]
+    async fn integration_worktree_and_child_pi_worktree_mount_gitignored_entries_cleanly() {
+        let repo = TempRepo::init();
+        std::fs::write(
+            repo.root().join(".gitignore"),
+            "runtime/\n.env\ntestsets/\n.scratch/\ntarget/\n.pi/\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(repo.root().join("runtime")).unwrap();
+        std::fs::write(repo.root().join("runtime/tool.sh"), "#!/bin/sh\necho ok\n").unwrap();
+        std::fs::write(repo.root().join(".env"), "FOO=bar\n").unwrap();
+        std::fs::create_dir_all(repo.root().join("testsets")).unwrap();
+        std::fs::write(repo.root().join("testsets/case1.json"), "{}").unwrap();
+        std::fs::create_dir_all(repo.root().join("target")).unwrap();
+        std::fs::write(repo.root().join("target/debug"), "bin").unwrap();
+        std::fs::create_dir_all(repo.root().join(".pi")).unwrap();
+        std::fs::write(repo.root().join(".pi/state"), "local").unwrap();
+
+        repo.git(&["add", ".gitignore"]);
+        repo.git(&["commit", "-m", "add gitignore"]);
+
+        let wt_dir = tempfile::tempdir().unwrap();
+        let manager = WorktreeManager::with_worktrees_dir(repo.root(), wt_dir.path());
+        let integration_wt = manager
+            .ensure_integration_worktree("proj-1", "brief-1", "main", None)
+            .await
+            .expect("ensure integration worktree");
+
+        for mounted in ["runtime", ".env", "testsets", ".scratch"] {
+            let p = integration_wt.join(mounted);
+            assert!(
+                std::fs::symlink_metadata(&p)
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(false),
+                "{mounted} should be a symlink in integration worktree"
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(integration_wt.join(".env")).unwrap(),
+            "FOO=bar\n"
+        );
+        assert!(!integration_wt.join("target").exists());
+        assert!(!integration_wt.join(".pi").exists());
+
+        let status = git(
+            &integration_wt,
+            manager.git_program(),
+            &["status", "--porcelain"],
+        )
+        .await
+        .unwrap();
+        assert!(status.is_empty(), "expected clean status, got: {status}");
+
+        // Simulate Stage 3 `git worktree add` creating a child `pi-worktree-test`
+        let child_wt = wt_dir.path().join("proj-1").join("pi-worktree-test");
+        git(
+            repo.root(),
+            manager.git_program(),
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "panel/brief-1/child-test",
+                child_wt.to_str().unwrap(),
+                "panel/brief-1/integration",
+            ],
+        )
+        .await
+        .expect("git worktree add child");
+
+        for mounted in ["runtime", ".env", "testsets", ".scratch"] {
+            let p = child_wt.join(mounted);
+            assert!(
+                std::fs::symlink_metadata(&p)
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(false),
+                "{mounted} should be mounted by post-checkout in child worktree"
+            );
+        }
+        assert!(!child_wt.join("target").exists());
+        assert!(!child_wt.join(".pi").exists());
+        let child_status = git(&child_wt, manager.git_program(), &["status", "--porcelain"])
+            .await
+            .unwrap();
+        assert!(
+            child_status.is_empty(),
+            "expected clean child status, got: {child_status}"
+        );
     }
 }

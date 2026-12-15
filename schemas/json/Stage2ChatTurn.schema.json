@@ -1,0 +1,63 @@
+{
+  "$defs": {
+    "Stage2ChatRole": {
+      "description": "Speaker role in a Stage 2 persistent `/grill-with-docs` conversation (`ADR-0020`).",
+      "oneOf": [
+        {
+          "const": "assistant",
+          "description": "Assistant reply emitted by the persistent `Stage2GrillSession`.",
+          "type": "string"
+        },
+        {
+          "const": "commander",
+          "description": "Natural-language reply or revision feedback from the Commander.",
+          "type": "string"
+        },
+        {
+          "const": "system",
+          "description": "Control-plane notice (e.g. cold recovery or wrap-up instruction).",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "One chronological turn in a Stage 2 persistent `/grill-with-docs` conversation (`ADR-0020`).",
+  "properties": {
+    "content": {
+      "description": "Markdown text content of the turn.",
+      "type": "string"
+    },
+    "created_at_ms": {
+      "description": "Creation timestamp in Unix milliseconds.",
+      "format": "int64",
+      "type": "integer"
+    },
+    "role": {
+      "$ref": "#/$defs/Stage2ChatRole",
+      "description": "Speaker role for this turn."
+    },
+    "rolled_back_paths": {
+      "default": [],
+      "description": "`<REPO_ROOT>`-relative paths rolled back by the Worker after this turn, if any.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "turn_index": {
+      "description": "1-based chronological turn index within the `(brief_id, proposal_round)` session.",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    }
+  },
+  "required": [
+    "turn_index",
+    "role",
+    "content",
+    "created_at_ms"
+  ],
+  "title": "Stage2ChatTurn",
+  "type": "object"
+}

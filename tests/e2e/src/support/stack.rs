@@ -227,6 +227,8 @@ impl Stack {
             implement_flow_timeout: None,
             idle_notify_min_turn_secs: None,
             long_tool_threshold_secs: None,
+            sanitizer_enabled: false,
+            worktree_exclude_symlinks: vec!["target".to_string()],
         }
     }
 
@@ -299,27 +301,53 @@ pub async fn open_cards_of_kind(stack: &Stack, kind: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Wait for a `stage2_grill` card and resolve it with `CARD_OPTION_FINISH_GRILL`.
+/// Wait for a `stage2_grill` card and resolve it with `CARD_OPTION_WRAP_UP_GRILL` (or legacy `CARD_OPTION_FINISH_GRILL`).
 pub async fn wait_and_finish_grill(stack: &Stack) {
     wait_for("stage2_grill card", STEP_TIMEOUT, || async {
         !open_cards_of_kind(stack, "stage2_grill").await.is_empty()
     })
     .await;
-    let grill_card = open_cards_of_kind(stack, "stage2_grill")
+    let cards = stack
+        .commander
+        .inbox()
         .await
+        .get("cards")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let card = cards
         .into_iter()
-        .next()
+        .find(|c| c.get("kind").and_then(|v| v.as_str()) == Some("stage2_grill"))
         .expect("stage2_grill card");
+    let grill_card = card
+        .get("card_id")
+        .and_then(|v| v.as_str())
+        .expect("card_id")
+        .to_string();
+    let has_wrap_up = card
+        .get("options")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|opts| {
+            opts.iter().any(|o| {
+                o.get("option_id").and_then(|v| v.as_str())
+                    == Some(panel_protocol::CARD_OPTION_WRAP_UP_GRILL)
+            })
+        });
+    let option_id = if has_wrap_up {
+        panel_protocol::CARD_OPTION_WRAP_UP_GRILL
+    } else {
+        CARD_OPTION_FINISH_GRILL
+    };
     let (status, res) = stack
         .commander
         .post(
             &format!("/api/v1/attention-inbox/{grill_card}/resolve"),
-            serde_json::json!({ "chosen_option_id": CARD_OPTION_FINISH_GRILL }),
+            serde_json::json!({ "chosen_option_id": option_id }),
         )
         .await;
     assert!(
         (200..300).contains(&status),
-        "finish_grill must succeed: {status} {res}"
+        "{option_id} must succeed: {status} {res}"
     );
 }
 

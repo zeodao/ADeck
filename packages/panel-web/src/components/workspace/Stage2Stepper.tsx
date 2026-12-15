@@ -11,6 +11,7 @@ export interface Stage2StepperProps {
   grillRound?: number;
   fastTrack: boolean;
   hasComparisonReport: boolean;
+  hasSpecSnapshot?: boolean;
   isCancelled: boolean;
   specQueryOpen: boolean;
   onToggleSpecQuery: () => void;
@@ -19,12 +20,20 @@ export interface Stage2StepperProps {
 type StepKey =
   | "worker_exploring"
   | "wait_grill_answer"
+  | "wrapping_up"
   | "mcp_solving"
   | "worker_comparing"
   | "wait_decision"
   | "spec_frozen";
 
-const ALL_STEPS: readonly StepKey[] = [
+const CONVERSATIONAL_STEPS: readonly StepKey[] = [
+  "worker_exploring",
+  "wrapping_up",
+  "wait_decision",
+  "spec_frozen",
+];
+
+const LEGACY_STEPS: readonly StepKey[] = [
   "worker_exploring",
   "wait_grill_answer",
   "mcp_solving",
@@ -37,6 +46,7 @@ const STEP_LABEL_KEY: Record<
   StepKey,
   | "workspace.stage2Stepper.steps.worker_exploring"
   | "workspace.stage2Stepper.steps.wait_grill_answer"
+  | "workspace.stage2Stepper.steps.wrapping_up"
   | "workspace.stage2Stepper.steps.mcp_solving"
   | "workspace.stage2Stepper.steps.worker_comparing"
   | "workspace.stage2Stepper.steps.wait_decision"
@@ -44,6 +54,7 @@ const STEP_LABEL_KEY: Record<
 > = {
   worker_exploring: "workspace.stage2Stepper.steps.worker_exploring",
   wait_grill_answer: "workspace.stage2Stepper.steps.wait_grill_answer",
+  wrapping_up: "workspace.stage2Stepper.steps.wrapping_up",
   mcp_solving: "workspace.stage2Stepper.steps.mcp_solving",
   worker_comparing: "workspace.stage2Stepper.steps.worker_comparing",
   wait_decision: "workspace.stage2Stepper.steps.wait_decision",
@@ -61,16 +72,33 @@ export function Stage2Stepper({
   grillRound,
   fastTrack,
   hasComparisonReport,
+  hasSpecSnapshot = false,
   isCancelled,
   specQueryOpen,
   onToggleSpecQuery,
 }: Stage2StepperProps): ReactElement {
   const { t } = useTranslation();
-  const steps = fastTrack ? ALL_STEPS.filter((step) => step !== "mcp_solving") : ALL_STEPS;
+  const isLegacyFlow =
+    hasComparisonReport || substate === "mcp_solving" || substate === "worker_comparing";
+  const steps = isLegacyFlow
+    ? fastTrack
+      ? LEGACY_STEPS.filter((step) => step !== "mcp_solving")
+      : LEGACY_STEPS
+    : CONVERSATIONAL_STEPS;
 
   const failedStep: StepKey | null =
-    substate === "failed_degraded" ? (fastTrack ? "worker_comparing" : "mcp_solving") : null;
-  const activeStep: StepKey = failedStep ?? (substate as StepKey);
+    substate === "failed_degraded"
+      ? isLegacyFlow
+        ? fastTrack
+          ? "worker_comparing"
+          : "mcp_solving"
+        : "worker_exploring"
+      : null;
+  const normalizedSubstate: StepKey =
+    !isLegacyFlow && substate === "wait_grill_answer"
+      ? "worker_exploring"
+      : (substate as StepKey);
+  const activeStep: StepKey = failedStep ?? normalizedSubstate;
   const activeIndex = Math.max(0, steps.indexOf(activeStep));
 
   function stateOf(step: StepKey, index: number): StepVisualState {
@@ -78,7 +106,13 @@ export function Stage2Stepper({
     if (index < activeIndex) return "done";
     if (index > activeIndex) return "pending";
     if (step === "spec_frozen") return "done";
-    if (step === "wait_grill_answer" || step === "wait_decision") return "waiting_human";
+    if (
+      step === "wait_grill_answer" ||
+      step === "wait_decision" ||
+      (step === "worker_exploring" && substate === "wait_grill_answer")
+    ) {
+      return "waiting_human";
+    }
     return "running";
   }
 
@@ -165,7 +199,7 @@ export function Stage2Stepper({
         })}
       </ol>
 
-      {!isCancelled && substate === "wait_decision" && !hasComparisonReport && (
+      {!isCancelled && substate === "wait_decision" && !hasComparisonReport && !hasSpecSnapshot && (
         <AlertBanner tone="info" liveRole="status" data-testid="stage2-waiting-report-sync">
           {t("workspace.stage2Stepper.waitingComparisonSync")}
         </AlertBanner>

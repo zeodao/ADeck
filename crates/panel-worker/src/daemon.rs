@@ -61,6 +61,7 @@ use crate::implement_flow_runner::{
 use crate::local_ipc::{AcceptedStage2Artifact, LocalIpcConfig, LocalIpcError, RunningLocalIpc};
 use crate::sanitizer::{Sanitizer, SanitizerConfig};
 use crate::spec_materializer::{self, SpecQueryRunner};
+use crate::stage2_grill_runner::{stage2_grill_session_id, Stage2GrillRunner};
 use crate::worktree_mgr::{WorktreeError, WorktreeManager, WslMountWarning};
 use crate::{now_unix_millis, panel_home_dir, panel_home_dir_from};
 
@@ -211,6 +212,14 @@ impl ProjectConfig {
     }
 }
 
+/// Optional `[sanitizer]` section in `worker.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SanitizerTomlConfig {
+    /// Whether L1/L2/L3 sanitization and path redaction are enabled (`false` by default).
+    #[serde(default)]
+    pub enabled: Option<bool>,
+}
+
 /// Parsed shape of `~/.panel/worker.toml` or `worker.json`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkerConfigFile {
@@ -251,6 +260,15 @@ pub struct WorkerConfigFile {
     /// Single-tool elapsed duration in seconds before emitting `UnmanagedLongToolDetected` (default `3600`).
     #[serde(default)]
     pub long_tool_threshold_secs: Option<u64>,
+    /// Global sanitizer toggle (`false` by default per `ADR-0020` D-S2-4).
+    #[serde(default)]
+    pub sanitizer_enabled: Option<bool>,
+    /// Optional `[sanitizer]` table (`enabled = false` by default).
+    #[serde(default)]
+    pub sanitizer: Option<SanitizerTomlConfig>,
+    /// Top-level gitignored entry names excluded from worktree symlink mounting (default `["target"]`).
+    #[serde(default)]
+    pub worktree_exclude_symlinks: Option<Vec<String>>,
     /// Bound projects served by this single Worker process.
     #[serde(default)]
     pub projects: Vec<ProjectConfig>,
@@ -297,6 +315,10 @@ pub struct DaemonConfig {
     pub idle_notify_min_turn_secs: Option<u64>,
     /// Single-tool elapsed duration (secs) before emitting `UnmanagedLongToolDetected`.
     pub long_tool_threshold_secs: Option<u64>,
+    /// Global sanitizer toggle (`false` by default).
+    pub sanitizer_enabled: bool,
+    /// Top-level gitignored entry names excluded from worktree symlink mounting.
+    pub worktree_exclude_symlinks: Vec<String>,
 }
 
 /// Why the daemon could not be configured or started.
@@ -542,6 +564,18 @@ impl DaemonConfig {
             resolve_worktrees_dir(&panel_dir, &home_dir, file_cfg.as_ref(), &lookup);
         let implement_flow_timeout = resolve_implement_flow_timeout(file_cfg.as_ref(), &lookup)?;
 
+        let sanitizer_enabled = file_cfg
+            .as_ref()
+            .and_then(|cfg| {
+                cfg.sanitizer_enabled
+                    .or_else(|| cfg.sanitizer.as_ref().and_then(|s| s.enabled))
+            })
+            .unwrap_or(false);
+        let worktree_exclude_symlinks = file_cfg
+            .as_ref()
+            .and_then(|cfg| cfg.worktree_exclude_symlinks.clone())
+            .unwrap_or_else(|| vec!["target".to_string()]);
+
         Ok(Self {
             hub_base_url,
             worker_id,
@@ -566,6 +600,8 @@ impl DaemonConfig {
             long_tool_threshold_secs: file_cfg
                 .as_ref()
                 .and_then(|cfg| cfg.long_tool_threshold_secs),
+            sanitizer_enabled,
+            worktree_exclude_symlinks,
         })
     }
 
@@ -678,7 +714,9 @@ impl DaemonConfig {
             std::fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
         let home_dir = self.home_dir();
         Sanitizer::new(
-            SanitizerConfig::new(canonical_repo, home_dir).with_worktrees_dir(worktrees_dir),
+            SanitizerConfig::new(canonical_repo, home_dir)
+                .with_worktrees_dir(worktrees_dir)
+                .with_enabled(self.sanitizer_enabled),
         )
     }
 
@@ -1622,6 +1660,7 @@ struct ProjectRuntime {
     sanitizer: Sanitizer,
     worktrees: WorktreeManager,
     runner: Arc<ExploreCompareRunner>,
+    stage2_grill: Arc<Stage2GrillRunner>,
     implement_flow: Arc<ImplementFlowRunner>,
     spec_query: SpecQueryRunner,
     baseline: BaselineScanner,
@@ -1791,7 +1830,8 @@ impl Daemon {
         let sanitizer = self
             .config
             .sanitizer_for_repo_with_worktrees(&canonical_repo_root, worktrees_dir.to_path_buf());
-        let worktrees = WorktreeManager::with_worktrees_dir(&canonical_repo_root, worktrees_dir);
+        let worktrees = WorktreeManager::with_worktrees_dir(&canonical_repo_root, worktrees_dir)
+            .with_exclude_symlinks(self.config.worktree_exclude_symlinks.clone());
         let extension_paths = self.config.extension_paths();
         let outbound: Arc<dyn OutboundEventSink> =
             Arc::clone(&self.link) as Arc<dyn OutboundEventSink>;
@@ -1809,6 +1849,18 @@ impl Daemon {
             .with_extension_paths(extension_paths.clone())
             .with_session_registry(Arc::clone(&self.sessions)),
         );
+
+        let stage2_grill = Arc::new(Stage2GrillRunner::new(
+            project.project_id.clone(),
+            worktrees.clone(),
+            Arc::clone(&self.driver),
+            self.config.pi_binary_path.clone(),
+            extension_paths.clone(),
+            self.ipc.base_url(),
+            self.ipc.token().to_string(),
+            sanitizer.clone(),
+            Arc::clone(&outbound),
+        ));
 
         let agent = AgentSpawnDefaults {
             ipc_url: self.ipc.base_url(),
@@ -1840,6 +1892,7 @@ impl Daemon {
             sanitizer,
             worktrees,
             runner,
+            stage2_grill,
             implement_flow,
             spec_query,
             baseline,
@@ -1878,6 +1931,7 @@ impl Daemon {
                         sanitizer: existing.sanitizer.clone(),
                         worktrees: existing.worktrees.clone(),
                         runner: Arc::clone(&existing.runner),
+                        stage2_grill: Arc::clone(&existing.stage2_grill),
                         implement_flow: Arc::clone(&existing.implement_flow),
                         spec_query: existing.spec_query.clone(),
                         baseline: existing.baseline.clone(),
@@ -2155,6 +2209,16 @@ impl Daemon {
     async fn stop_session(&self, session_id: &str, ack_command: bool) -> bool {
         let _ = self.ipc.cancel_session_asks(session_id);
         self.link.untrack_session(session_id);
+        if session_id.starts_with("stage2-grill-") {
+            let runtimes = self
+                .projects
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .all_ordered();
+            for project in runtimes {
+                let _ = project.stage2_grill.abort_session(session_id).await;
+            }
+        }
         match self.sessions.abort_with_cmd(session_id) {
             Some((handle, ack_cmd_id)) => {
                 if let Some(handle) = handle {
@@ -2630,12 +2694,94 @@ impl Daemon {
                     None => self.resolve_project_for_brief(&command.brief_id).await,
                 };
                 if let Some(project) = project {
+                    project.stage2_grill.abort_brief(&command.brief_id).await;
                     project
                         .implement_flow
                         .cancel_brief(&project.config.project_id, &command.brief_id)
                         .await;
                 }
                 ack_sync(self, ack_cmd_id);
+            }
+            HubCommand::DispatchStage2Grill(command) => {
+                let Some(project) = self.project_runtime(&command.brief.project_id) else {
+                    let substate = if matches!(
+                        command.mode,
+                        panel_protocol::Stage2GrillDispatchMode::WrapUp { .. }
+                    ) {
+                        Stage2SubState::WrappingUp
+                    } else {
+                        Stage2SubState::WorkerExploring
+                    };
+                    self.emit_with_sanitizer(
+                        &self.config.sanitizer(),
+                        WorkerEvent::Stage2Failed(Stage2FailedEvent {
+                            brief_id: command.brief.brief_id,
+                            proposal_round: command.proposal_round,
+                            substate,
+                            error: format!(
+                                "unknown project `{}` for Stage 2 grill",
+                                command.brief.project_id
+                            ),
+                        }),
+                    );
+                    ack_sync(self, ack_cmd_id);
+                    return;
+                };
+
+                let session_id =
+                    stage2_grill_session_id(&command.brief.brief_id, command.proposal_round);
+                let brief_id = command.brief.brief_id.clone();
+                let round = command.proposal_round;
+                let substate = if matches!(
+                    command.mode,
+                    panel_protocol::Stage2GrillDispatchMode::WrapUp { .. }
+                ) {
+                    Stage2SubState::WrappingUp
+                } else {
+                    Stage2SubState::WorkerExploring
+                };
+                let grill = Arc::clone(&project.stage2_grill);
+                let link = Arc::clone(&self.link);
+                let sessions = Arc::clone(&self.sessions);
+                let sanitizer = project.sanitizer.clone();
+                let session_id_for_task = session_id.clone();
+                let cmd_id_for_task = ack_cmd_id.clone();
+                let handle = tokio::spawn(async move {
+                    let mut cleanup = SessionCleanupGuard::new(
+                        session_id_for_task.clone(),
+                        sessions,
+                        link.clone(),
+                    );
+                    link.track_session(ActiveSessionReport {
+                        session_id: session_id_for_task.clone(),
+                        scope: SessionScope::ManagedStage2,
+                        brief_id: Some(brief_id.clone()),
+                        proposal_round: Some(round),
+                        ticket_id: None,
+                        state: AgentRunState::Running,
+                        started_at_ms: now_unix_millis(),
+                    });
+                    cleanup.emit_running_heartbeat();
+                    let outcome = grill.handle(command).await;
+                    if let Err(err) = outcome {
+                        cleanup.final_state = AgentRunState::Failed;
+                        let event = WorkerEvent::Stage2Failed(Stage2FailedEvent {
+                            brief_id,
+                            proposal_round: round,
+                            substate,
+                            error: sanitizer.scrub_str(&err.to_string()),
+                        });
+                        let _ = link.enqueue(event);
+                    } else {
+                        cleanup.final_state = AgentRunState::Completed;
+                    }
+                    if let Some(id) = cmd_id_for_task {
+                        link.ack_command(id);
+                    }
+                });
+                let _ = self
+                    .sessions
+                    .try_track_with_cmd(session_id, handle, ack_cmd_id);
             }
         }
     }
@@ -3398,6 +3544,8 @@ mod tests {
             implement_flow_timeout: None,
             idle_notify_min_turn_secs: None,
             long_tool_threshold_secs: None,
+            sanitizer_enabled: false,
+            worktree_exclude_symlinks: vec!["target".to_string()],
         }
     }
 
@@ -3976,6 +4124,7 @@ mod tests {
                 let _ = tx.send(crate::drivers::AgentTelemetryEvent::SessionEnded {
                     session_id,
                     will_retry: false,
+                    last_assistant_message: None,
                 });
             }
         }
@@ -4057,6 +4206,7 @@ mod tests {
                 .send(crate::drivers::AgentTelemetryEvent::SessionEnded {
                     session_id: self.session_id.clone(),
                     will_retry: false,
+                    last_assistant_message: None,
                 });
             Ok(())
         }
@@ -4410,7 +4560,9 @@ mod tests {
 
         let warning = crate::worktree_mgr::detect_wsl_mnt_path(Path::new("/mnt/c/Users/dev/repo"))
             .expect("WSL warning fires on /mnt/c");
-        let sanitizer = Sanitizer::new(SanitizerConfig::new("/mnt/c/Users/dev/repo", "/home/dev"));
+        let sanitizer = Sanitizer::new(
+            SanitizerConfig::new("/mnt/c/Users/dev/repo", "/home/dev").with_enabled(true),
+        );
         daemon.emit_with_sanitizer(&sanitizer, wsl_warning_event(&warning));
 
         let events = queued_events(&link);

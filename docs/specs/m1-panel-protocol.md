@@ -2,7 +2,9 @@
 
 > **模块定位**：全系统唯一的跨模块契约、状态机迁移守卫（State Transition Guards）、纯函数结构校验器、JSON Schema 生成器与 TypeScript 类型导出单一事实源（Single Source of Truth）。  
 > **依赖边界**：纯数据结构与纯函数校验层，**严禁依赖任何网络、文件 I/O、异步运行时（Tokio）或数据库驱动**。  
-> **关联文档**：[architecture.md](file:///home/zd/panel/docs/architecture.md) · [GLOSSARY.md](file:///home/zd/panel/GLOSSARY.md) · [stage2-dual-proposal.md](file:///home/zd/panel/docs/specs/stage2-dual-proposal.md)
+> **关联文档**：[architecture.md](file:///home/zd/panel/docs/architecture.md) · [GLOSSARY.md](file:///home/zd/panel/GLOSSARY.md) · [stage2-dual-proposal.md](file:///home/zd/panel/docs/specs/stage2-dual-proposal.md) · [ADR-0020](file:///home/zd/panel/docs/adr/0020-stage2-persistent-grill-session-and-shared-integration-worktree.md)
+>
+> > **ADR-0020 状态说明**：Stage 2 主链路已由旧版 `Stage2ReadOnlyWorktree` / `submit_stage2_*` / 盲 MCP 双方案（已暂停 Suspended，仅保留枚举兼容历史数据）升级为持久单会话 `Stage2GrillSession`（`Stage2SubState::WrappingUp`、`Stage2ChatTurn`、`Stage2SpecSnapshot`、`DispatchStage2GrillCommand`、`Stage2GrillTurnCompletedEvent`、`Stage2WrapUpCompletedEvent`）与共享 `IntegrationWorktree`。
 
 ---
 

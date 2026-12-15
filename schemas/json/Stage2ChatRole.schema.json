@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Speaker role in a Stage 2 persistent `/grill-with-docs` conversation (`ADR-0020`).",
+  "oneOf": [
+    {
+      "const": "assistant",
+      "description": "Assistant reply emitted by the persistent `Stage2GrillSession`.",
+      "type": "string"
+    },
+    {
+      "const": "commander",
+      "description": "Natural-language reply or revision feedback from the Commander.",
+      "type": "string"
+    },
+    {
+      "const": "system",
+      "description": "Control-plane notice (e.g. cold recovery or wrap-up instruction).",
+      "type": "string"
+    }
+  ],
+  "title": "Stage2ChatRole"
+}

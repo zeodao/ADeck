@@ -63,6 +63,8 @@ pub const PANEL_IPC_TOKEN: &str = "PANEL_IPC_TOKEN";
 /// sessions so `pi-subagents` child processes do not register `ask_human_decision` or hijack
 /// session lifecycle (`ADR-0014`).
 pub const PANEL_ORCHESTRATOR_PID: &str = "PANEL_ORCHESTRATOR_PID";
+/// Comma-separated owned path globs injected for `stage2_grill` L1 write guard.
+pub const PANEL_OWNED_PATHS: &str = "PANEL_OWNED_PATHS";
 
 /// The environment variable naming the requirement brief a brief-scoped session works for.
 pub const PANEL_BRIEF_ID: &str = "PANEL_BRIEF_ID";
@@ -109,8 +111,11 @@ impl PiDriver {
     /// Spawn a session and keep the concrete handle, for callers that need `pi`-specific detail.
     pub async fn spawn_session(&self, cfg: SpawnConfig) -> Result<PiManagedSession, DriverError> {
         let mut command = if cfg!(unix)
-            && matches!(cfg.profile, AgentSessionProfile::ImplementFlowOrchestrator)
-        {
+            && matches!(
+                cfg.profile,
+                AgentSessionProfile::ImplementFlowOrchestrator
+                    | AgentSessionProfile::Stage2Grill { .. }
+            ) {
             let mut cmd = Command::new("/bin/sh");
             cmd.arg("-c")
                 .arg("export PANEL_ORCHESTRATOR_PID=$$; exec \"$0\" \"$@\"")
@@ -221,6 +226,15 @@ pub fn panel_environment(cfg: &SpawnConfig) -> Vec<(String, String)> {
     // A brief-scoped session owes the bridge its requirement brief (`docs/adr/0011-…`).
     if let Some(brief_id) = &cfg.brief_id {
         environment.push((PANEL_BRIEF_ID.to_owned(), brief_id.clone()));
+    }
+    if let AgentSessionProfile::Stage2Grill { brief_id } = &cfg.profile {
+        if cfg.brief_id.is_none() {
+            environment.push((PANEL_BRIEF_ID.to_owned(), brief_id.clone()));
+        }
+        environment.push((
+            PANEL_OWNED_PATHS.to_owned(),
+            format!("GLOSSARY.md,docs/adr/**,.scratch/{brief_id}/**"),
+        ));
     }
     environment
 }
@@ -364,13 +378,30 @@ fn spawn_event_reader(
         // Whether the most recent run was already closed by an `agent_end`. Starts `false` so a
         // child that dies before emitting anything is still reported as ended.
         let mut ended = false;
+        let mut last_turn_message: Option<String> = None;
         while let Ok(Some(line)) = lines.next_line().await {
-            if let Some(event) = telemetry::parse_stdout_line(&session_id, &line) {
-                match &event {
+            if let Some(turn_msg) = telemetry::extract_turn_end_assistant_message(&line) {
+                last_turn_message = Some(turn_msg);
+            }
+            if let Some(mut event) = telemetry::parse_stdout_line(&session_id, &line) {
+                match &mut event {
                     // A fresh run re-opens the session: an earlier `agent_end` no longer means
                     // the process is finished.
-                    AgentTelemetryEvent::SessionStarted { .. } => ended = false,
-                    AgentTelemetryEvent::SessionEnded { .. } => ended = true,
+                    AgentTelemetryEvent::SessionStarted { .. } => {
+                        ended = false;
+                        last_turn_message = None;
+                    }
+                    AgentTelemetryEvent::SessionEnded {
+                        last_assistant_message,
+                        ..
+                    } => {
+                        ended = true;
+                        if last_assistant_message.is_none() {
+                            *last_assistant_message = last_turn_message.take();
+                        } else {
+                            last_turn_message = None;
+                        }
+                    }
                     _ => {}
                 }
                 // No subscriber is not a failure, and a slow one must never stall the child.
@@ -384,6 +415,7 @@ fn spawn_event_reader(
             let _ = events.send(AgentTelemetryEvent::SessionEnded {
                 session_id: session_id.clone(),
                 will_retry: false,
+                last_assistant_message: last_turn_message.take(),
             });
         }
         // The leader is gone (and, deliberately, still unreaped).
@@ -972,6 +1004,7 @@ mod tests {
                 AgentTelemetryEvent::SessionEnded {
                     session_id: SESSION_ID.to_owned(),
                     will_retry: false,
+                    last_assistant_message: None,
                 },
             ]
         );
@@ -1014,6 +1047,7 @@ mod tests {
             AgentTelemetryEvent::SessionEnded {
                 session_id: SESSION_ID.to_owned(),
                 will_retry: false,
+                last_assistant_message: None,
             }
         );
     }

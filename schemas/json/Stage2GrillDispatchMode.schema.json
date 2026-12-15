@@ -1,0 +1,76 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Dispatch mode for [`DispatchStage2GrillCommand`] (`ADR-0020`).",
+  "oneOf": [
+    {
+      "description": "Start a fresh `/grill-with-docs` conversation in `IntegrationWorktree`.",
+      "properties": {
+        "type": {
+          "const": "initial",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Continue the conversation with a Commander natural-language reply.",
+      "properties": {
+        "message": {
+          "description": "Non-empty Commander reply message.",
+          "type": "string"
+        },
+        "type": {
+          "const": "commander_reply",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "message"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Instruct the session to finalize domain docs, `.scratch/<brief_id>/spec.md`, and `issues/*.md`.",
+      "properties": {
+        "note": {
+          "description": "Optional Commander closing note.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "type": {
+          "const": "wrap_up",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Return from `WaitDecision` to revise `spec.md`, `issues/*.md`, or domain docs.",
+      "properties": {
+        "feedback": {
+          "description": "Non-empty Commander revision feedback.",
+          "type": "string"
+        },
+        "type": {
+          "const": "revise_from_decision",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "feedback"
+      ],
+      "type": "object"
+    }
+  ],
+  "title": "Stage2GrillDispatchMode"
+}

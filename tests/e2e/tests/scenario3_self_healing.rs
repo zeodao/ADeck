@@ -44,6 +44,7 @@ const BRIEF_ID: &str = "brief-e2e-03";
 /// The requirement Part B drives straight through `ImplementFlowRunner`.
 const SEAM_BRIEF_ID: &str = "brief-e2e-03-seam";
 
+#[ignore = "Suspended by ADR-0020: tests retired Stage2ReadOnlyWorktree / McpSolving / submit_stage2_* flow; see scenario13"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn implement_flow_self_heals_without_human_escalation() {
     let mut stack = Stack::boot(mcp_proposal()).await;

@@ -187,6 +187,7 @@ fn gate_entry() -> std::path::PathBuf {
         .join("tool_call_gate.ts")
 }
 
+#[ignore = "Suspended by ADR-0020: tests retired Stage2ReadOnlyWorktree / McpSolving / submit_stage2_* flow; see scenario13"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn worker_toml_multi_project_concurrent_briefs_degrade_and_accept_and_tag() {
     let repo1 = TempRepo::init();

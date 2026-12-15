@@ -272,6 +272,14 @@ pub enum HubError {
         /// The mandatory questions still lacking an answer.
         question_ids: Vec<String>,
     },
+    /// Commander submitted an option that requires a non-empty natural-language `note`.
+    #[error("card `{card_id}` option `{option_id}` requires a non-empty note")]
+    MissingDecisionNote {
+        /// The card being resolved.
+        card_id: String,
+        /// The option that required a note (`reply_grill` or `return_to_grill`).
+        option_id: &'static str,
+    },
     /// An `AcceptanceBundle` arrived before every ticket of the brief succeeded.
     #[error(
         "brief `{brief_id}` is not ready for acceptance; unfinished tickets: {pending_tickets:?}"
@@ -770,11 +778,11 @@ mod tests {
             serde_json::from_slice(&bytes).expect("the poll answer is an envelope array");
         assert_eq!(envelopes.len(), 1, "the frozen brief's exploration is owed");
         match &envelopes[0].command {
-            HubCommand::DispatchExplore(command) => {
+            HubCommand::DispatchStage2Grill(command) => {
                 assert_eq!(command.proposal_round, 1);
                 assert_eq!(command.brief.brief_id, brief.brief_id);
             }
-            other => panic!("expected DispatchExplore, got {other:?}"),
+            other => panic!("expected DispatchStage2Grill, got {other:?}"),
         }
     }
 

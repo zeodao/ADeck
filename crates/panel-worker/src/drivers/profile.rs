@@ -49,6 +49,11 @@ pub enum AgentSessionProfile {
         /// True for the Stage 2.3 comparison round, false for the Stage 2.1 exploration round.
         is_compare: bool,
     },
+    /// A Stage 2 persistent `/grill-with-docs` session (`ADR-0020`).
+    Stage2Grill {
+        /// Owning requirement brief identifier, injected as `PANEL_BRIEF_ID` and used to scope `.scratch/<brief_id>/**`.
+        brief_id: String,
+    },
     /// A Stage 3 `/pi-matt-implement-flow` orchestrator session (`ADR-0014`).
     ImplementFlowOrchestrator,
 }
@@ -63,6 +68,7 @@ impl AgentSessionProfile {
             AgentSessionProfile::Stage2ReadOnly {
                 is_compare: true, ..
             } => "stage2_compare",
+            AgentSessionProfile::Stage2Grill { .. } => "stage2_grill",
             AgentSessionProfile::ImplementFlowOrchestrator => "implement_flow_orchestrator",
         }
     }
@@ -90,6 +96,7 @@ impl AgentSessionProfile {
                     STAGE2_READ_ONLY_TOOLS.join(",")
                 ))
             }
+            AgentSessionProfile::Stage2Grill { .. } => None,
             AgentSessionProfile::ImplementFlowOrchestrator => None,
         }
     }

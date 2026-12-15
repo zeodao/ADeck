@@ -52,6 +52,18 @@ class FakeExtensionHost {
       await (handler as (event: unknown, context: unknown) => unknown)(payload, {});
     }
   }
+
+  async fireToolCall(payload: unknown): Promise<{ block?: boolean; reason?: string } | undefined> {
+    for (const handler of this.handlers.get("tool_call") ?? []) {
+      const result = await (
+        handler as (event: unknown, context: unknown) => Promise<{ block?: boolean; reason?: string } | undefined> | { block?: boolean; reason?: string } | undefined
+      )(payload, {});
+      if (result !== undefined) {
+        return result;
+      }
+    }
+    return undefined;
+  }
 }
 
 /** The `ExtensionToolContext` a tool gets; the bridge's tools only need `cwd`. */
@@ -487,4 +499,98 @@ test("unmanaged agent_end extracts full last assistant text and dynamic IPC + po
     await server.stop();
     rmSync(tempHome, { recursive: true, force: true });
   }
+});
+
+test("stage2_grill registers doc write guard, skips submit_stage2_* tools, and stays silent for subagents", async () => {
+  const host = new FakeExtensionHost();
+  const requests: string[] = [];
+  const fakeClient = {
+    async post(endpoint: string) {
+      requests.push(endpoint);
+      return { kind: "accepted" as const, status: 200, body: {} };
+    },
+  };
+
+  piPanelBridge(asHost(host), {
+    env: env({
+      PANEL_PROFILE: "stage2_grill",
+      PANEL_BRIEF_ID: "brief_123",
+      PANEL_ORCHESTRATOR_PID: "4242",
+    }),
+    cwd: worktree,
+    client: fakeClient,
+    pid: 4242,
+  });
+
+  assert.deepEqual(host.toolNames(), []);
+  await host.emit("session_start", { type: "session_start" });
+  assert.deepEqual(requests, []);
+
+  // Allowed doc paths (relative and cwd-internal absolute)
+  for (const allowedPath of [
+    "GLOSSARY.md",
+    "docs/adr/0021-test.md",
+    ".scratch/brief_123/spec.md",
+    ".scratch/brief_123/issues/01-foo.md",
+    `${worktree}/GLOSSARY.md`,
+    `${worktree}/.scratch/brief_123/spec.md`,
+  ]) {
+    const res = await host.fireToolCall({
+      type: "tool_call",
+      toolCallId: "tc-allow",
+      toolName: "write",
+      input: { path: allowedPath, content: "ok" },
+    });
+    assert.equal(res, undefined, `expected ${allowedPath} to be allowed`);
+  }
+
+  // Non-write tools pass through
+  for (const toolName of ["bash", "read", "grep", "find", "ls"]) {
+    const res = await host.fireToolCall({
+      type: "tool_call",
+      toolCallId: `tc-${toolName}`,
+      toolName,
+      input: { path: "src/main.rs" },
+    });
+    assert.equal(res, undefined, `expected ${toolName} to pass through`);
+  }
+
+  // Disallowed paths are blocked synchronously with Chinese guidance
+  for (const blockedPath of [
+    "src/main.rs",
+    "crates/foo/lib.rs",
+    ".scratch/other_brief/spec.md",
+    "../outside.txt",
+    "/etc/hosts",
+  ]) {
+    const res = await host.fireToolCall({
+      type: "tool_call",
+      toolCallId: "tc-block",
+      toolName: "edit",
+      input: { file_path: blockedPath },
+    });
+    assert.equal(res?.block, true, `expected ${blockedPath} to be blocked`);
+    assert.match(res?.reason ?? "", /Stage 2 Grill 阶段禁止修改业务代码/);
+  }
+
+  // Subagent child stays completely silent
+  const childHost = new FakeExtensionHost();
+  piPanelBridge(asHost(childHost), {
+    env: env({
+      PANEL_PROFILE: "stage2_grill",
+      PANEL_BRIEF_ID: "brief_123",
+      PANEL_ORCHESTRATOR_PID: "4242",
+    }),
+    cwd: worktree,
+    client: fakeClient,
+    pid: 9999,
+  });
+  assert.deepEqual(childHost.toolNames(), []);
+  const childRes = await childHost.fireToolCall({
+    type: "tool_call",
+    toolCallId: "tc-child",
+    toolName: "write",
+    input: { path: "src/main.rs" },
+  });
+  assert.equal(childRes, undefined);
 });

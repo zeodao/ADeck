@@ -1557,6 +1557,106 @@
       ],
       "type": "object"
     },
+    "Stage2GrillTurnCompletedEvent": {
+      "description": "Stage 2 (`ADR-0020`): one conversational `/grill-with-docs` turn finished.",
+      "properties": {
+        "assistant_message": {
+          "description": "Raw Markdown reply emitted by the persistent `Stage2GrillSession`.",
+          "type": "string"
+        },
+        "brief_id": {
+          "description": "The requirement explored.",
+          "type": "string"
+        },
+        "proposal_round": {
+          "description": "1-based Stage 2 round.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "rolled_back_paths": {
+          "default": [],
+          "description": "`<REPO_ROOT>`-relative paths rolled back by the Worker after this turn, if any.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "turn_index": {
+          "description": "1-based turn index of this assistant reply.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "brief_id",
+        "proposal_round",
+        "turn_index",
+        "assistant_message"
+      ],
+      "type": "object"
+    },
+    "Stage2SpecSnapshot": {
+      "description": "Read-only Stage 2 wrap-up snapshot presented at `WaitDecision` (`ADR-0020`).",
+      "properties": {
+        "brief_id": {
+          "description": "Owning requirement identifier.",
+          "type": "string"
+        },
+        "domain_doc_commit_sha": {
+          "description": "Commit SHA of finalized `GLOSSARY.md` / `docs/adr/` changes, if any were committed.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "domain_doc_diff": {
+          "default": "",
+          "description": "Unified diff of committed domain documentation changes, if any.",
+          "type": "string"
+        },
+        "head_commit_sha": {
+          "description": "Current `HEAD` commit SHA on `integration_branch`.",
+          "type": "string"
+        },
+        "integration_branch": {
+          "description": "`panel/<brief_id>/integration` branch name.",
+          "type": "string"
+        },
+        "proposal_round": {
+          "description": "1-based Stage 2 round this snapshot belongs to.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "spec_markdown": {
+          "description": "Full Markdown contents of `spec.md`.",
+          "type": "string"
+        },
+        "spec_path": {
+          "description": "`<REPO_ROOT>`-relative path to the spec file (`.scratch/<brief_id>/spec.md`).",
+          "type": "string"
+        },
+        "tickets": {
+          "description": "Parsed summaries of `.scratch/<brief_id>/issues/*.md`.",
+          "items": {
+            "$ref": "#/$defs/Stage2TicketSummary"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "brief_id",
+        "proposal_round",
+        "integration_branch",
+        "head_commit_sha",
+        "spec_path",
+        "spec_markdown",
+        "tickets"
+      ],
+      "type": "object"
+    },
     "Stage2SubState": {
       "description": "The state machine inside Stage 2 (`Specify`), tracked per `(brief_id, proposal_round)`.\n\nStandard mode walks `WorkerExploring` → `McpSolving` → `WorkerComparing` → `WaitDecision`\n→ `SpecFrozen`; fast-track mode skips the blind external proposal.",
       "oneOf": [
@@ -1568,6 +1668,11 @@
         {
           "const": "wait_grill_answer",
           "description": "Stage 2.1b: multi-round `/grill-with-docs` Q&A waiting for the Commander's answers.",
+          "type": "string"
+        },
+        {
+          "const": "wrapping_up",
+          "description": "Stage 2.1c: same persistent session finalizing `spec.md`, `issues/*.md`, and domain docs.",
           "type": "string"
         },
         {
@@ -1596,6 +1701,77 @@
           "type": "string"
         }
       ]
+    },
+    "Stage2TicketSummary": {
+      "description": "Summary of one `.scratch/<brief_id>/issues/<NN>-<slug>.md` ticket materialized in Stage 2.",
+      "properties": {
+        "blocked_by": {
+          "default": [],
+          "description": "Upstream ticket numbers parsed from `**Blocked by:**`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "markdown": {
+          "description": "Full Markdown contents of the ticket file.",
+          "type": "string"
+        },
+        "number": {
+          "description": "Ticket number (e.g. `\"01\"`).",
+          "type": "string"
+        },
+        "path": {
+          "description": "`<REPO_ROOT>`-relative file path (e.g. `.scratch/<brief_id>/issues/01-foo.md`).",
+          "type": "string"
+        },
+        "slug": {
+          "description": "Ticket slug derived from the filename (e.g. `\"protocol-contracts\"`).",
+          "type": "string"
+        },
+        "status": {
+          "description": "Ticket status parsed from `**Status:** <status>`.",
+          "type": "string"
+        },
+        "title": {
+          "description": "Ticket title parsed from `# NN: <title>`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "number",
+        "slug",
+        "title",
+        "status",
+        "path",
+        "markdown"
+      ],
+      "type": "object"
+    },
+    "Stage2WrapUpCompletedEvent": {
+      "description": "Stage 2 (`ADR-0020`): wrap-up finished, domain docs were committed, and `spec.md` + `issues/*.md`\nare ready for read-only review at `WaitDecision`.",
+      "properties": {
+        "brief_id": {
+          "description": "The requirement wrapped up.",
+          "type": "string"
+        },
+        "proposal_round": {
+          "description": "1-based Stage 2 round.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "snapshot": {
+          "$ref": "#/$defs/Stage2SpecSnapshot",
+          "description": "The read-only snapshot presented at `WaitDecision`."
+        }
+      },
+      "required": [
+        "brief_id",
+        "proposal_round",
+        "snapshot"
+      ],
+      "type": "object"
     },
     "TicketDAGDraft": {
       "description": "The executable ticket graph produced in Stage 2 and frozen at `SpecFrozen`.",
@@ -2255,6 +2431,40 @@
             },
             "type": {
               "const": "stage2_explore_completed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Stage 2 (`ADR-0020`): one conversational `/grill-with-docs` turn finished.",
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/Stage2GrillTurnCompletedEvent"
+            },
+            "type": {
+              "const": "stage2_grill_turn_completed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Stage 2 (`ADR-0020`): wrap-up finished and produced a `Stage2SpecSnapshot`.",
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/Stage2WrapUpCompletedEvent"
+            },
+            "type": {
+              "const": "stage2_wrap_up_completed",
               "type": "string"
             }
           },

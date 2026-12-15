@@ -103,9 +103,14 @@ async fn main() {
                     ticket_id: ticket_id.as_deref(),
                     cwd: &cwd,
                 };
+                let mut custom_end_emitted = false;
                 match profile.as_str() {
                     "stage2_explore" => context.explore().await,
                     "stage2_compare" => context.compare().await,
+                    "stage2_grill" => {
+                        context.stage2_grill(&message);
+                        custom_end_emitted = true;
+                    }
                     "stage3_ticket" => context.ticket(&mut lines),
                     "implement_flow_orchestrator" => {
                         context.implement_flow(&message, &mut lines).await
@@ -113,7 +118,9 @@ async fn main() {
                     other => eprintln!("scripted-pi: no behaviour for profile {other:?}"),
                 }
                 emit("turn_end");
-                emit_settled();
+                if !custom_end_emitted {
+                    emit_settled();
+                }
             }
             Some("abort") => {
                 // A cooperative abort: the driver kills the group if this is not enough.
@@ -136,6 +143,40 @@ struct SessionContext<'a> {
 }
 
 impl<'a> SessionContext<'a> {
+    fn stage2_grill(&self, message: &str) {
+        let brief_id = self.active_brief_id();
+        let is_wrap_up = message.contains("Commander 已确认收尾");
+        let reply = if is_wrap_up {
+            let scratch_dir = self.cwd.join(".scratch").join(brief_id);
+            let issues_dir = scratch_dir.join("issues");
+            let _ = std::fs::create_dir_all(&issues_dir);
+            let _ = std::fs::write(
+                scratch_dir.join("spec.md"),
+                format!("# {brief_id} Spec\n\n已完成 Stage 2 探索与需求确认。\n"),
+            );
+            let _ = std::fs::write(
+                issues_dir.join("01-implement.md"),
+                "# 01: 核心实现\n\n**Status:** ready-for-agent\n**Blocked by:** —\n\n* `owned_paths`: `src/**`\n* `verify_cmds`: `cargo test`\n",
+            );
+            "已完成 `spec.md` 与工票落盘。".to_string()
+        } else {
+            "已完成仓库探索，暂无更多阻塞问题，可点击确认收尾。".to_string()
+        };
+        println!(
+            "{}",
+            serde_json::json!({
+                "type": "agent_end",
+                "messages": [{
+                    "role": "assistant",
+                    "content": [{ "type": "text", "text": reply }]
+                }],
+                "willRetry": false
+            })
+        );
+        println!("{}", serde_json::json!({ "type": "agent_settled" }));
+        let _ = std::io::stdout().flush();
+    }
+
     fn active_brief_id(&self) -> &'a str {
         self.brief_id
             .filter(|id| !id.is_empty())

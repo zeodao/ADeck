@@ -26,6 +26,7 @@ import {
 import { GrillReviewPanel } from "./GrillReviewPanel";
 import { ReportPanel, type StageTwoTransition } from "./ReportPanel";
 import { RoundTimeline } from "./RoundTimeline";
+import { SpecSnapshotGatePanel } from "./SpecSnapshotGatePanel";
 import { Stage2Stepper } from "./Stage2Stepper";
 
 export interface SpecifyTabProps {
@@ -114,6 +115,7 @@ export function SpecifyTab({
   const activeRound = pending?.round ?? hubRound;
   const effectiveProjectId = projectId ?? brief.project_id;
   const report = round?.comparison_report ?? null;
+  const specSnapshot = round?.spec_snapshot ?? null;
   const gate = cards.find((card) => card.kind === "stage2_spec_gate") ?? null;
   const grillCard = cards.find((card) => card.kind === "stage2_grill") ?? null;
   const recovery = cards.find((card) => card.kind === "degraded_recovery") ?? null;
@@ -142,6 +144,7 @@ export function SpecifyTab({
         {...(round?.grill_round !== undefined ? { grillRound: round.grill_round } : {})}
         fastTrack={brief.fast_track}
         hasComparisonReport={report !== null}
+        hasSpecSnapshot={specSnapshot !== null}
         isCancelled={isCancelled}
         specQueryOpen={specQueryOpen}
         onToggleSpecQuery={() => setSpecQueryOpen((open) => !open)}
@@ -214,6 +217,17 @@ export function SpecifyTab({
                 error: historicalError,
               })}
             </AlertBanner>
+          ) : historicalRound !== null && historicalRound.spec_snapshot != null ? (
+            <SpecSnapshotGatePanel
+              client={client}
+              projectId={effectiveProjectId}
+              briefId={brief.brief_id}
+              snapshot={historicalRound.spec_snapshot}
+              chatTurns={historicalRound.chat_turns ?? []}
+              gate={null}
+              onDecided={setPending}
+              readOnly
+            />
           ) : historicalRound !== null && historicalRound.comparison_report !== null ? (
             <ReportPanel
               client={client}
@@ -237,7 +251,18 @@ export function SpecifyTab({
           ) : null}
         </div>
       ) : isCancelled ? (
-        report !== null ? (
+        specSnapshot !== null ? (
+          <SpecSnapshotGatePanel
+            client={client}
+            projectId={effectiveProjectId}
+            briefId={brief.brief_id}
+            snapshot={specSnapshot}
+            chatTurns={round?.chat_turns ?? []}
+            gate={null}
+            onDecided={setPending}
+            readOnly
+          />
+        ) : report !== null ? (
           <ReportPanel
             client={client}
             report={report}
@@ -251,7 +276,9 @@ export function SpecifyTab({
         ) : null
       ) : substate === "failed_degraded" ? (
         <DegradedRecovery client={client} round={activeRound} card={recovery} onDecided={setPending} />
-      ) : (substate === "worker_exploring" || substate === "worker_comparing") &&
+      ) : (substate === "worker_exploring" ||
+          substate === "wrapping_up" ||
+          substate === "worker_comparing") &&
         recovery !== null ? (
         <Stage2SessionRecovery
           client={client}
@@ -259,13 +286,28 @@ export function SpecifyTab({
           substate={substate}
           card={recovery}
         />
-      ) : substate === "wait_grill_answer" ? (
+      ) : substate === "worker_exploring" ||
+        substate === "wait_grill_answer" ||
+        substate === "wrapping_up" ? (
         <GrillReviewPanel
           client={client}
           brief={brief}
           round={round}
           activeRound={activeRound}
+          substate={substate}
           card={grillCard}
+          onDecided={setPending}
+          readOnly={readOnly}
+        />
+      ) : specSnapshot !== null &&
+        (substate === "wait_decision" || (readOnly && substate === "spec_frozen")) ? (
+        <SpecSnapshotGatePanel
+          client={client}
+          projectId={effectiveProjectId}
+          briefId={brief.brief_id}
+          snapshot={specSnapshot}
+          chatTurns={round?.chat_turns ?? []}
+          gate={gate}
           onDecided={setPending}
           readOnly={readOnly}
         />
@@ -379,7 +421,7 @@ function Stage2SessionRecovery({
 }: {
   client: PanelClient;
   round: number;
-  substate: "worker_exploring" | "worker_comparing";
+  substate: "worker_exploring" | "wrapping_up" | "worker_comparing";
   card: AttentionCard;
 }): ReactElement {
   const { t } = useTranslation();

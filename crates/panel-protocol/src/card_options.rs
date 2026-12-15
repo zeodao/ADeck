@@ -101,6 +101,12 @@ card_options! {
     CARD_OPTION_ACK_UNEXPECTED_STOP => "ack_unexpected_stop",
     /// Worker offline: acknowledge a Worker poll-timeout alert.
     CARD_OPTION_ACK_WORKER_OFFLINE => "ack_worker_offline",
+    /// Stage 2 conversational grill: send a natural-language reply and continue exploring.
+    CARD_OPTION_REPLY_GRILL => "reply_grill",
+    /// Stage 2 conversational grill: finalize spec.md, issues/*.md, and domain docs.
+    CARD_OPTION_WRAP_UP_GRILL => "wrap_up_grill",
+    /// Stage 2 spec gate: return the spec snapshot to the persistent grill session for revision.
+    CARD_OPTION_RETURN_TO_GRILL => "return_to_grill",
 }
 
 #[cfg(test)]
@@ -156,6 +162,9 @@ mod tests {
                 ("CARD_OPTION_SNOOZE_LONG_TOOL", "snooze_long_tool"),
                 ("CARD_OPTION_ACK_UNEXPECTED_STOP", "ack_unexpected_stop"),
                 ("CARD_OPTION_ACK_WORKER_OFFLINE", "ack_worker_offline"),
+                ("CARD_OPTION_REPLY_GRILL", "reply_grill"),
+                ("CARD_OPTION_WRAP_UP_GRILL", "wrap_up_grill"),
+                ("CARD_OPTION_RETURN_TO_GRILL", "return_to_grill"),
             ]
         );
     }
@@ -195,7 +204,7 @@ mod tests {
             ids.push(option.option_id);
         }
 
-        assert_eq!(names.len(), 23, "the Hub routes twenty-three card options");
+        assert_eq!(names.len(), 26, "the Hub routes twenty-six card options");
     }
 
     /// The exported name is the constant's own identifier, so the generated TypeScript cannot drift
@@ -226,6 +235,9 @@ mod tests {
             CARD_OPTION_SNOOZE_LONG_TOOL,
             CARD_OPTION_ACK_UNEXPECTED_STOP,
             CARD_OPTION_ACK_WORKER_OFFLINE,
+            CARD_OPTION_REPLY_GRILL,
+            CARD_OPTION_WRAP_UP_GRILL,
+            CARD_OPTION_RETURN_TO_GRILL,
         ]) {
             assert_eq!(option.option_id, constant, "{}", option.name);
         }
@@ -235,7 +247,7 @@ mod tests {
             "the exported identifier is stringified from the constant itself"
         );
         assert_eq!(
-            CARD_OPTION_CONSTANTS[22].name, "CARD_OPTION_ACK_WORKER_OFFLINE",
+            CARD_OPTION_CONSTANTS[25].name, "CARD_OPTION_RETURN_TO_GRILL",
             "the list ends where the declaration ends"
         );
     }

@@ -867,71 +867,137 @@ describe("SpecStudio helpers", () => {
     ).toBeTruthy();
   });
 
-  test("Stage 2 wait_grill_answer renders grill questions, exposed files ledger, and gates finalization", async () => {
+  test("Stage 2 conversational grill renders chat_turns across running and wait_grill_answer, disables empty reply, and submits reply_grill / wrap_up_grill", async () => {
     const grillCard: AttentionCard = {
       ...gateCard(),
       card_id: "card-grill-1",
       kind: "stage2_grill",
       title: "Stage 2 grill",
-      question: "1 grill question(s) across 2 exposed file(s).",
+      question: "请问需要支持多分支并发吗？",
       options: [
         {
-          option_id: "continue_grill",
-          label: "Answer & Continue Grill",
-          description: "Dig deeper",
+          option_id: "reply_grill",
+          label: "Send Reply",
+          description: "Continue exploring",
         },
         {
-          option_id: "finish_grill",
-          label: "Finalize Grill & Proceed",
-          description: "Proceed to blind MCP",
+          option_id: "wrap_up_grill",
+          label: "Wrap Up",
+          description: "Generate spec and tickets",
         },
       ],
     };
 
     const user = userEvent.setup();
-    await mountStudio({
+    const { hub } = await mountStudio({
       substate: "wait_grill_answer",
       activeRound: 1,
       report: null,
       cards: [grillCard],
       roundOverride: {
-        grill_round: 2,
-        grill_questions: [
+        chat_turns: [
           {
-            question_id: "g2",
-            question: "Rotate refresh tokens on use?",
-            options: ["Yes", "No"],
-            mandatory: true,
-            answer: null,
+            turn_index: 1,
+            role: "assistant",
+            content: "请问需要支持多分支并发吗？",
+            created_at_ms: 1_732_000_000_000,
+            rolled_back_paths: ["src/lib.rs"],
           },
         ],
-        grill_ledger: {
-          exposed_files: ["<REPO_ROOT>/src/auth.rs", "<REPO_ROOT>/src/refresh.rs"],
-          qa_history: [
-            {
-              grill_round: 1,
-              question_id: "g1",
-              question: "Session TTL?",
-              options: ["7 days", "30 days"],
-              answer: "7 days",
-            },
-          ],
-          commander_notes: ["Check token refresh too"],
-        },
       },
     });
 
     expect(screen.getByTestId("grill-review-panel")).toBeInTheDocument();
-    expect(screen.getByText("Rotate refresh tokens on use?")).toBeInTheDocument();
-    expect(screen.getByText("<REPO_ROOT>/src/auth.rs")).toBeInTheDocument();
-    expect(screen.getByText("<REPO_ROOT>/src/refresh.rs")).toBeInTheDocument();
-    expect(screen.getByText("Session TTL?")).toBeInTheDocument();
+    expect(screen.getByText("请问需要支持多分支并发吗？")).toBeInTheDocument();
+    expect(screen.getByTestId("grill-turn-rollback-1")).toBeInTheDocument();
 
-    const finishBtn = screen.getByRole("button", { name: "Finalize Grill & Start Blind MCP" });
-    expect(finishBtn).toBeDisabled();
+    const sendBtn = screen.getByTestId("grill-send-reply-btn");
+    expect(sendBtn).toBeDisabled();
 
-    await user.click(screen.getByLabelText("Yes"));
-    expect(finishBtn).toBeEnabled();
+    await user.type(screen.getByTestId("grill-reply-input"), "需要支持");
+    expect(sendBtn).toBeEnabled();
+
+    await user.click(sendBtn);
+    await waitFor(() =>
+      expect(hub.requestsTo("POST", `${INBOX_PATH}/card-grill-1/resolve`)).toHaveLength(1),
+    );
+    expect(hub.requestsTo("POST", `${INBOX_PATH}/card-grill-1/resolve`)[0]?.body).toEqual({
+      chosen_option_id: "reply_grill",
+      note: "需要支持",
+    });
+  });
+
+  test("SpecSnapshotGatePanel renders read-only spec.md, tickets, domain_doc_diff, and supports approve_and_freeze / return_to_grill", async () => {
+    const user = userEvent.setup();
+    const snapshotGate: AttentionCard = {
+      ...gateCard(),
+      card_id: "card-snap-gate",
+      kind: "stage2_spec_gate",
+      options: [
+        { option_id: "approve_and_freeze", label: "Approve", description: "Freeze" },
+        { option_id: "return_to_grill", label: "Return", description: "Revise" },
+      ],
+    };
+
+    const { hub } = await mountStudio({
+      substate: "wait_decision",
+      activeRound: 1,
+      report: null,
+      cards: [snapshotGate],
+      roundOverride: {
+        chat_turns: [
+          {
+            turn_index: 1,
+            role: "assistant",
+            content: "已分析仓库。",
+            created_at_ms: 1_732_000_000_000,
+            rolled_back_paths: [],
+          },
+        ],
+        spec_snapshot: {
+          brief_id: "brief-1",
+          proposal_round: 1,
+          integration_branch: "panel/brief-1/integration",
+          head_commit_sha: "abc1234",
+          spec_path: ".scratch/brief-1/spec.md",
+          spec_markdown: "# 完整 Spec 文档\n包含架构与接口说明。",
+          tickets: [
+            {
+              number: "01",
+              slug: "core",
+              title: "核心实现",
+              status: "ready-for-agent",
+              blocked_by: [],
+              path: ".scratch/brief-1/issues/01-core.md",
+              markdown: "# 01: 核心实现\n验收标准...",
+            },
+          ],
+          domain_doc_commit_sha: "def56789",
+          domain_doc_diff: "diff --git a/GLOSSARY.md b/GLOSSARY.md\n+Term: Foo",
+        },
+      },
+    });
+
+    expect(screen.getByTestId("spec-snapshot-gate-panel")).toBeInTheDocument();
+    expect(screen.getByTestId("snapshot-spec-markdown")).toHaveTextContent("完整 Spec 文档");
+    expect(screen.getByTestId("snapshot-ticket-01")).toBeInTheDocument();
+    expect(screen.getByTestId("snapshot-domain-commit-sha")).toHaveTextContent("def56789");
+
+    await user.click(screen.getByTestId("toggle-return-to-grill-btn"));
+    const submitReturn = screen.getByTestId("submit-return-to-grill-btn");
+    expect(submitReturn).toBeDisabled();
+
+    await user.type(screen.getByTestId("return-to-grill-input"), "补充验收命令");
+    expect(submitReturn).toBeEnabled();
+    await user.click(submitReturn);
+
+    await waitFor(() =>
+      expect(hub.requestsTo("POST", `${INBOX_PATH}/card-snap-gate/resolve`)).toHaveLength(1),
+    );
+    expect(hub.requestsTo("POST", `${INBOX_PATH}/card-snap-gate/resolve`)[0]?.body).toEqual({
+      chosen_option_id: "return_to_grill",
+      note: "补充验收命令",
+    });
   });
 
   test("OpenQuestionPicker badges recommended option and supports custom answer when allow_custom_answer is true", async () => {

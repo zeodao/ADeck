@@ -477,6 +477,79 @@ pub struct TicketDraftItem {
     pub acceptance_criteria: Vec<String>,
 }
 
+/// Speaker role in a Stage 2 persistent `/grill-with-docs` conversation (`ADR-0020`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Stage2ChatRole {
+    /// Assistant reply emitted by the persistent `Stage2GrillSession`.
+    Assistant,
+    /// Natural-language reply or revision feedback from the Commander.
+    Commander,
+    /// Control-plane notice (e.g. cold recovery or wrap-up instruction).
+    System,
+}
+
+/// One chronological turn in a Stage 2 persistent `/grill-with-docs` conversation (`ADR-0020`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Stage2ChatTurn {
+    /// 1-based chronological turn index within the `(brief_id, proposal_round)` session.
+    pub turn_index: u32,
+    /// Speaker role for this turn.
+    pub role: Stage2ChatRole,
+    /// Markdown text content of the turn.
+    pub content: String,
+    /// Creation timestamp in Unix milliseconds.
+    pub created_at_ms: i64,
+    /// `<REPO_ROOT>`-relative paths rolled back by the Worker after this turn, if any.
+    #[serde(default)]
+    pub rolled_back_paths: Vec<String>,
+}
+
+/// Summary of one `.scratch/<brief_id>/issues/<NN>-<slug>.md` ticket materialized in Stage 2.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Stage2TicketSummary {
+    /// Ticket number (e.g. `"01"`).
+    pub number: String,
+    /// Ticket slug derived from the filename (e.g. `"protocol-contracts"`).
+    pub slug: String,
+    /// Ticket title parsed from `# NN: <title>`.
+    pub title: String,
+    /// Ticket status parsed from `**Status:** <status>`.
+    pub status: String,
+    /// Upstream ticket numbers parsed from `**Blocked by:**`.
+    #[serde(default)]
+    pub blocked_by: Vec<String>,
+    /// `<REPO_ROOT>`-relative file path (e.g. `.scratch/<brief_id>/issues/01-foo.md`).
+    pub path: String,
+    /// Full Markdown contents of the ticket file.
+    pub markdown: String,
+}
+
+/// Read-only Stage 2 wrap-up snapshot presented at `WaitDecision` (`ADR-0020`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Stage2SpecSnapshot {
+    /// Owning requirement identifier.
+    pub brief_id: String,
+    /// 1-based Stage 2 round this snapshot belongs to.
+    pub proposal_round: u32,
+    /// `panel/<brief_id>/integration` branch name.
+    pub integration_branch: String,
+    /// Current `HEAD` commit SHA on `integration_branch`.
+    pub head_commit_sha: String,
+    /// `<REPO_ROOT>`-relative path to the spec file (`.scratch/<brief_id>/spec.md`).
+    pub spec_path: String,
+    /// Full Markdown contents of `spec.md`.
+    pub spec_markdown: String,
+    /// Parsed summaries of `.scratch/<brief_id>/issues/*.md`.
+    pub tickets: Vec<Stage2TicketSummary>,
+    /// Commit SHA of finalized `GLOSSARY.md` / `docs/adr/` changes, if any were committed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain_doc_commit_sha: Option<String>,
+    /// Unified diff of committed domain documentation changes, if any.
+    #[serde(default)]
+    pub domain_doc_diff: String,
+}
+
 // ---------------------------------------------------------------------------
 // Stage 3 (`Implement`)
 // ---------------------------------------------------------------------------
@@ -1573,5 +1646,46 @@ mod tests {
         };
         let snap_json = round_trip(&snapshot);
         assert_eq!(snap_json["state"], "paused");
+    }
+
+    #[test]
+    fn stage2_chat_turn_ticket_summary_and_spec_snapshot_round_trip() {
+        let turn = Stage2ChatTurn {
+            turn_index: 1,
+            role: Stage2ChatRole::Assistant,
+            content: "请问需要支持并发吗？".to_string(),
+            created_at_ms: 1_732_000_000_000,
+            rolled_back_paths: vec!["src/lib.rs".to_string()],
+        };
+        let turn_json = round_trip(&turn);
+        assert_eq!(turn_json["role"], "assistant");
+        assert_eq!(turn_json["rolled_back_paths"][0], "src/lib.rs");
+
+        let ticket = Stage2TicketSummary {
+            number: "01".to_string(),
+            slug: "protocol-contracts".to_string(),
+            title: "Protocol contracts".to_string(),
+            status: "ready-for-agent".to_string(),
+            blocked_by: vec![],
+            path: ".scratch/brief_1/issues/01-protocol-contracts.md".to_string(),
+            markdown: "# 01: Protocol contracts\n".to_string(),
+        };
+        let ticket_json = round_trip(&ticket);
+        assert_eq!(ticket_json["number"], "01");
+
+        let spec_snapshot = Stage2SpecSnapshot {
+            brief_id: "brief_1".to_string(),
+            proposal_round: 1,
+            integration_branch: "panel/brief_1/integration".to_string(),
+            head_commit_sha: "abc1234".to_string(),
+            spec_path: ".scratch/brief_1/spec.md".to_string(),
+            spec_markdown: "# Spec\n".to_string(),
+            tickets: vec![ticket],
+            domain_doc_commit_sha: Some("def5678".to_string()),
+            domain_doc_diff: "diff --git a/GLOSSARY.md b/GLOSSARY.md".to_string(),
+        };
+        let snap_json = round_trip(&spec_snapshot);
+        assert_eq!(snap_json["brief_id"], "brief_1");
+        assert_eq!(snap_json["domain_doc_commit_sha"], "def5678");
     }
 }

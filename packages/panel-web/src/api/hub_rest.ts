@@ -32,8 +32,11 @@ import type {
   RepoBaselineFacts,
   RequirementBrief,
   SpecQueryResult,
+  Stage2ChatTurn,
   Stage2GrillLedger,
+  Stage2SpecSnapshot,
   Stage2SubState,
+  Stage2TicketSummary,
   TicketDAGDraft,
   TicketSpec,
   TicketStatus,
@@ -61,15 +64,20 @@ export {
   CARD_OPTION_PREFLIGHT_STASH_UNRELATED_AND_COMMIT_DOCS,
   CARD_OPTION_REFINE_MCP_SOLUTION,
   CARD_OPTION_REJECT_AND_RE_EXPLORE,
+  CARD_OPTION_REPLY_GRILL,
   CARD_OPTION_REPLY_UNMANAGED_PI,
   CARD_OPTION_RETRY_MCP,
   CARD_OPTION_RETRY_STAGE2_SESSION,
+  CARD_OPTION_RETURN_TO_GRILL,
   CARD_OPTION_SNOOZE_LONG_TOOL,
   CARD_OPTION_STAGE3_COLD_RESUME,
   CARD_OPTION_STAGE4_REJECT_AND_REWORK,
   CARD_OPTION_TIER2_APPROVE,
   CARD_OPTION_TIER2_DENY,
+  CARD_OPTION_WRAP_UP_GRILL,
 } from "../../../../schemas/typescript/panel-protocol";
+
+export type { Stage2ChatTurn, Stage2SpecSnapshot, Stage2TicketSummary };
 
 /**
  * One group of homogeneous `Tier 1` cards a single click may resolve
@@ -135,6 +143,8 @@ export interface RoundResponse {
   grill_questions?: OpenQuestion[];
   grill_ledger?: Stage2GrillLedger | null;
   domain_doc_draft?: DomainDocDraft | null;
+  chat_turns?: Stage2ChatTurn[];
+  spec_snapshot?: Stage2SpecSnapshot | null;
 }
 
 /** Lifecycle outcome of one Stage 2 proposal round. */

@@ -712,11 +712,12 @@ impl SpecQueryRunner {
     /// Builds the prompt sent to the stateless read-only `pi` session.
     pub fn build_prompt(request: &SpecQueryRequest) -> String {
         format!(
-            "You are a stateless, read-only specification assistant.\n\
+            "{zh_rule}\n\n\
+             You are a stateless, read-only specification assistant.\n\
              Inspect `.scratch/{brief_id}/spec.md`, `.scratch/{brief_id}/issues/`, `.scratch/{brief_id}/domain-doc-draft.md`, `GLOSSARY.md`, and `docs/adr/` in this repository.\n\
-             Answer the question concisely in Markdown and cite relevant `<REPO_ROOT>/...` file paths.\n\
-             Do not include secrets, private IP addresses, or implementation code blocks longer than 15 lines.\n\n\
+             Answer the question concisely in Simplified Chinese Markdown and cite relevant `<REPO_ROOT>/...` file paths.\n\n\
              Question:\n{question}",
+            zh_rule = crate::stage2_grill_runner::MANDATORY_ZH_CN_PROMPT_RULE,
             brief_id = request.brief_id,
             question = request.question.trim()
         )
@@ -1146,7 +1147,8 @@ mod tests {
             ),
         );
 
-        let sanitizer = Sanitizer::new(SanitizerConfig::new(&repo_root, &home_dir));
+        let sanitizer =
+            Sanitizer::new(SanitizerConfig::new(&repo_root, &home_dir).with_enabled(true));
         let runner = SpecQueryRunner::new(&mock_pi);
         let req = SpecQueryRequest {
             brief_id: "implement-flow-parity".to_string(),
@@ -1191,7 +1193,8 @@ mod tests {
             "printf 'Connect to 10.20.30.40 with ghp_1234567890abcdef1234567890abcdef1234\\n'",
         );
 
-        let sanitizer = Sanitizer::new(SanitizerConfig::new(&repo_root, &home_dir));
+        let sanitizer =
+            Sanitizer::new(SanitizerConfig::new(&repo_root, &home_dir).with_enabled(true));
         let runner = SpecQueryRunner::new(&mock_pi);
         let req = SpecQueryRequest {
             brief_id: "implement-flow-parity".to_string(),

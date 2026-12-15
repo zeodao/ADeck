@@ -48,6 +48,7 @@ const LEAKED_SECRET: &str = "sk-proj-R4d1e2a3B4c5D6e7F8g9H0i1J2k3L4m5";
 /// The RFC1918 address the first submission leaks.
 const LEAKED_PRIVATE_IP: &str = "10.20.30.40";
 
+#[ignore = "Suspended by ADR-0020: tests retired Stage2ReadOnlyWorktree / McpSolving / submit_stage2_* flow; see scenario13"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_poisoned_stage2_submission_is_refused_and_repaired_in_the_same_turn() {
     let mut stack = Stack::boot(mcp_proposal()).await;

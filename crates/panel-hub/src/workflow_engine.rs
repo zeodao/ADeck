@@ -76,18 +76,23 @@ use std::sync::Arc;
 use panel_protocol::domain::{
     AttentionCard, AttentionKind, AttentionOption, AttentionPriorityFactors, AttentionResolution,
     AttentionStatus, AttentionTier, ComparisonReport, OpenQuestion, ProposalBody, RealityVerdict,
-    RepoBaselineFacts, RequirementBrief, Stage2GrillLedger, Stage2GrillQaEntry,
+    RepoBaselineFacts, RequirementBrief, Stage2ChatRole, Stage2ChatTurn, Stage2GrillLedger,
+    Stage2GrillQaEntry, Stage2SpecSnapshot,
 };
 use panel_protocol::state::{Stage2SubState, WorkflowStage};
 use panel_protocol::wire::{
-    DispatchCompareCommand, DispatchExploreCommand, HubCommand, HubCommandEnvelope,
-    Stage2CompareCompletedEvent, Stage2ExploreCompletedEvent, Stage2FailedEvent, WorkerEvent,
+    ActiveSessionReport, DispatchCompareCommand, DispatchExploreCommand,
+    DispatchStage2GrillCommand, HubCommand, HubCommandEnvelope, SessionScope,
+    Stage2CompareCompletedEvent, Stage2ExploreCompletedEvent, Stage2FailedEvent,
+    Stage2GrillDispatchMode, Stage2GrillTurnCompletedEvent, Stage2WrapUpCompletedEvent,
+    WorkerEvent,
 };
 pub use panel_protocol::{
     CARD_OPTION_APPROVE_AND_FREEZE, CARD_OPTION_CONTINUE_GRILL,
     CARD_OPTION_DEGRADE_TO_SINGLE_PROPOSAL, CARD_OPTION_FINISH_GRILL,
-    CARD_OPTION_REFINE_MCP_SOLUTION, CARD_OPTION_REJECT_AND_RE_EXPLORE, CARD_OPTION_RETRY_MCP,
-    CARD_OPTION_RETRY_STAGE2_SESSION,
+    CARD_OPTION_REFINE_MCP_SOLUTION, CARD_OPTION_REJECT_AND_RE_EXPLORE, CARD_OPTION_REPLY_GRILL,
+    CARD_OPTION_RETRY_MCP, CARD_OPTION_RETRY_STAGE2_SESSION, CARD_OPTION_RETURN_TO_GRILL,
+    CARD_OPTION_WRAP_UP_GRILL,
 };
 
 use crate::db::{
@@ -118,6 +123,12 @@ pub enum Stage2Decision {
     RetryMcp,
     /// Abandon the blind proposal; compare with the Worker's proposal alone.
     DegradeToSingleProposal,
+    /// Stage 2 conversational grill (`ADR-0020`): send a non-empty reply and continue exploring.
+    ReplyGrill,
+    /// Stage 2 conversational grill (`ADR-0020`): finalize spec, tickets, and domain docs.
+    WrapUpGrill,
+    /// Stage 2 spec gate (`ADR-0020`): return the snapshot to the persistent grill session.
+    ReturnToGrill,
     /// Re-run the round's Stage 2.1/2.3 step after a Worker session was lost.
     ///
     /// A failed 2.1/2.3 session has no legal edge to `FailedDegraded` — the matrix only admits
@@ -136,6 +147,9 @@ impl Stage2Decision {
             Stage2Decision::RefineMcpSolution => CARD_OPTION_REFINE_MCP_SOLUTION,
             Stage2Decision::RetryMcp => CARD_OPTION_RETRY_MCP,
             Stage2Decision::DegradeToSingleProposal => CARD_OPTION_DEGRADE_TO_SINGLE_PROPOSAL,
+            Stage2Decision::ReplyGrill => CARD_OPTION_REPLY_GRILL,
+            Stage2Decision::WrapUpGrill => CARD_OPTION_WRAP_UP_GRILL,
+            Stage2Decision::ReturnToGrill => CARD_OPTION_RETURN_TO_GRILL,
             Stage2Decision::RetryStage2Session => CARD_OPTION_RETRY_STAGE2_SESSION,
         }
     }
@@ -149,6 +163,9 @@ impl Stage2Decision {
             CARD_OPTION_REFINE_MCP_SOLUTION => Some(Stage2Decision::RefineMcpSolution),
             CARD_OPTION_RETRY_MCP => Some(Stage2Decision::RetryMcp),
             CARD_OPTION_DEGRADE_TO_SINGLE_PROPOSAL => Some(Stage2Decision::DegradeToSingleProposal),
+            CARD_OPTION_REPLY_GRILL => Some(Stage2Decision::ReplyGrill),
+            CARD_OPTION_WRAP_UP_GRILL => Some(Stage2Decision::WrapUpGrill),
+            CARD_OPTION_RETURN_TO_GRILL => Some(Stage2Decision::ReturnToGrill),
             CARD_OPTION_RETRY_STAGE2_SESSION => Some(Stage2Decision::RetryStage2Session),
             _ => None,
         }
@@ -321,9 +338,6 @@ impl WorkflowEngine {
         brief: &RequirementBrief,
         head_commit_sha: &str,
     ) -> Result<HubCommandEnvelope, HubError> {
-        if !brief.fast_track {
-            self.require_mcp()?;
-        }
         if brief.brief_id.trim().is_empty() {
             return Err(HubError::InvalidRequest(
                 "a brief needs a non-empty brief_id".to_string(),
@@ -369,12 +383,12 @@ impl WorkflowEngine {
             .enqueue_command(
                 &worker_id,
                 Some(&brief.project_id),
-                HubCommand::DispatchExplore(DispatchExploreCommand {
+                HubCommand::DispatchStage2Grill(DispatchStage2GrillCommand {
                     brief: brief.clone(),
                     proposal_round: 1,
-                    head_commit_sha: head_commit_sha.to_string(),
-                    grill_round: 1,
-                    grill_ledger: None,
+                    target_branch: project.default_target_branch,
+                    mode: Stage2GrillDispatchMode::Initial,
+                    chat_history: Vec::new(),
                 }),
             )
             .await?)
@@ -400,6 +414,12 @@ impl WorkflowEngine {
             }
             WorkerEvent::Stage2ExploreCompleted(event) => {
                 self.on_stage2_explore_completed(event).await
+            }
+            WorkerEvent::Stage2GrillTurnCompleted(event) => {
+                self.on_stage2_grill_turn_completed(event).await
+            }
+            WorkerEvent::Stage2WrapUpCompleted(event) => {
+                self.on_stage2_wrap_up_completed(event).await
             }
             WorkerEvent::Stage2CompareCompleted(event) => {
                 match self.on_stage2_compare_completed(event).await? {
@@ -821,6 +841,9 @@ impl WorkflowEngine {
             Stage2Decision::DegradeToSingleProposal => {
                 self.degrade_to_single_proposal(&card, resolution).await?
             }
+            Stage2Decision::ReplyGrill => self.reply_grill(&card, resolution).await?,
+            Stage2Decision::WrapUpGrill => self.wrap_up_grill(&card, resolution).await?,
+            Stage2Decision::ReturnToGrill => self.return_to_grill(&card, resolution).await?,
             Stage2Decision::RetryStage2Session => {
                 self.retry_stage2_session(&card, resolution).await?
             }
@@ -919,6 +942,328 @@ impl WorkflowEngine {
             return Err(self.stale(&brief, round));
         }
         Ok(Stage2Reply::idle())
+    }
+
+    /// Stage 2 (`ADR-0020`): one conversational `/grill-with-docs` turn finished.
+    pub async fn on_stage2_grill_turn_completed(
+        &self,
+        event: &Stage2GrillTurnCompletedEvent,
+    ) -> Result<Stage2Reply, HubError> {
+        let Some(brief) = self
+            .active_brief(&event.brief_id, event.proposal_round)
+            .await?
+        else {
+            return Ok(Stage2Reply::idle());
+        };
+        if brief.stage2_substate == Stage2SubState::WaitGrillAnswer {
+            return Ok(Stage2Reply::idle());
+        }
+        brief
+            .stage2_substate
+            .can_transition_to(Stage2SubState::WaitGrillAnswer, brief.fast_track)?;
+
+        let turn = Stage2ChatTurn {
+            turn_index: event.turn_index,
+            role: Stage2ChatRole::Assistant,
+            content: event.assistant_message.clone(),
+            created_at_ms: now_ms(),
+            rolled_back_paths: event.rolled_back_paths.clone(),
+        };
+        let Some(_turns) = self
+            .db
+            .record_stage2_grill_turn(&event.brief_id, event.proposal_round, turn)
+            .await?
+        else {
+            return Ok(Stage2Reply::idle());
+        };
+
+        self.db
+            .supersede_brief_stage2_cards(&event.brief_id)
+            .await?;
+        let card = stage2_conversational_grill_card(
+            &brief,
+            event.proposal_round,
+            event.turn_index,
+            &event.assistant_message,
+        );
+        self.db.insert_attention_card(&card).await?;
+        Ok(Stage2Reply::with_card(card))
+    }
+
+    /// Stage 2 (`ADR-0020`): wrap-up finished and produced a read-only `Stage2SpecSnapshot`.
+    pub async fn on_stage2_wrap_up_completed(
+        &self,
+        event: &Stage2WrapUpCompletedEvent,
+    ) -> Result<Stage2Reply, HubError> {
+        let Some(brief) = self
+            .active_brief(&event.brief_id, event.proposal_round)
+            .await?
+        else {
+            return Ok(Stage2Reply::idle());
+        };
+        if brief.stage2_substate == Stage2SubState::WaitDecision {
+            return Ok(Stage2Reply::idle());
+        }
+        brief
+            .stage2_substate
+            .can_transition_to(Stage2SubState::WaitDecision, brief.fast_track)?;
+
+        let advanced = self
+            .db
+            .record_stage2_wrap_up_snapshot(&event.brief_id, event.proposal_round, &event.snapshot)
+            .await?;
+        if !advanced {
+            return Ok(Stage2Reply::idle());
+        }
+
+        self.db
+            .supersede_brief_stage2_cards(&event.brief_id)
+            .await?;
+        let card = stage2_snapshot_gate_card(&brief, event.proposal_round, &event.snapshot);
+        self.db.insert_attention_card(&card).await?;
+        Ok(Stage2Reply::with_card(card))
+    }
+
+    async fn reply_grill(
+        &self,
+        card: &AttentionCard,
+        resolution: &AttentionResolution,
+    ) -> Result<Stage2Reply, HubError> {
+        let message = resolution.note.trim();
+        if message.is_empty() {
+            return Err(HubError::MissingDecisionNote {
+                card_id: card.card_id.clone(),
+                option_id: CARD_OPTION_REPLY_GRILL,
+            });
+        }
+        let (brief, round, _) = self.round_of(card).await?;
+        brief
+            .stage2_substate
+            .can_transition_to(Stage2SubState::WorkerExploring, brief.fast_track)?;
+        let project = self
+            .db
+            .project(&brief.project_id)
+            .await?
+            .ok_or_else(|| HubError::UnknownProject(brief.project_id.clone()))?;
+        let worker_id = project
+            .worker_id
+            .ok_or_else(|| HubError::UnboundProject(brief.project_id.clone()))?;
+
+        let Some(turns) = self
+            .db
+            .reply_stage2_grill_turn(
+                &brief.brief_id,
+                round,
+                message,
+                now_ms(),
+                resolution,
+                now_ms(),
+            )
+            .await?
+        else {
+            return Err(self.stale(&brief, round));
+        };
+
+        self.gateway
+            .enqueue_command(
+                &worker_id,
+                Some(&brief.project_id),
+                HubCommand::DispatchStage2Grill(DispatchStage2GrillCommand {
+                    brief: brief.requirement.clone(),
+                    proposal_round: round,
+                    target_branch: project.default_target_branch,
+                    mode: Stage2GrillDispatchMode::CommanderReply {
+                        message: message.to_string(),
+                    },
+                    chat_history: turns,
+                }),
+            )
+            .await?;
+        Ok(Stage2Reply::idle())
+    }
+
+    async fn wrap_up_grill(
+        &self,
+        card: &AttentionCard,
+        resolution: &AttentionResolution,
+    ) -> Result<Stage2Reply, HubError> {
+        let (brief, round, _) = self.round_of(card).await?;
+        brief
+            .stage2_substate
+            .can_transition_to(Stage2SubState::WrappingUp, brief.fast_track)?;
+        let project = self
+            .db
+            .project(&brief.project_id)
+            .await?
+            .ok_or_else(|| HubError::UnknownProject(brief.project_id.clone()))?;
+        let worker_id = project
+            .worker_id
+            .ok_or_else(|| HubError::UnboundProject(brief.project_id.clone()))?;
+
+        let note = {
+            let trimmed = resolution.note.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        };
+        let Some(turns) = self
+            .db
+            .start_stage2_wrap_up(
+                &brief.brief_id,
+                round,
+                note.as_deref(),
+                now_ms(),
+                resolution,
+                now_ms(),
+            )
+            .await?
+        else {
+            return Err(self.stale(&brief, round));
+        };
+
+        self.gateway
+            .enqueue_command(
+                &worker_id,
+                Some(&brief.project_id),
+                HubCommand::DispatchStage2Grill(DispatchStage2GrillCommand {
+                    brief: brief.requirement.clone(),
+                    proposal_round: round,
+                    target_branch: project.default_target_branch,
+                    mode: Stage2GrillDispatchMode::WrapUp { note },
+                    chat_history: turns,
+                }),
+            )
+            .await?;
+        Ok(Stage2Reply::idle())
+    }
+
+    async fn return_to_grill(
+        &self,
+        card: &AttentionCard,
+        resolution: &AttentionResolution,
+    ) -> Result<Stage2Reply, HubError> {
+        let feedback = resolution.note.trim();
+        if feedback.is_empty() {
+            return Err(HubError::MissingDecisionNote {
+                card_id: card.card_id.clone(),
+                option_id: CARD_OPTION_RETURN_TO_GRILL,
+            });
+        }
+        let (brief, round, _) = self.round_of(card).await?;
+        brief
+            .stage2_substate
+            .can_transition_to(Stage2SubState::WorkerExploring, brief.fast_track)?;
+        let project = self
+            .db
+            .project(&brief.project_id)
+            .await?
+            .ok_or_else(|| HubError::UnknownProject(brief.project_id.clone()))?;
+        let worker_id = project
+            .worker_id
+            .ok_or_else(|| HubError::UnboundProject(brief.project_id.clone()))?;
+
+        let Some(turns) = self
+            .db
+            .return_stage2_snapshot_to_grill(
+                &brief.brief_id,
+                round,
+                feedback,
+                now_ms(),
+                resolution,
+                now_ms(),
+            )
+            .await?
+        else {
+            return Err(self.stale(&brief, round));
+        };
+
+        self.gateway
+            .enqueue_command(
+                &worker_id,
+                Some(&brief.project_id),
+                HubCommand::DispatchStage2Grill(DispatchStage2GrillCommand {
+                    brief: brief.requirement.clone(),
+                    proposal_round: round,
+                    target_branch: project.default_target_branch,
+                    mode: Stage2GrillDispatchMode::ReviseFromDecision {
+                        feedback: feedback.to_string(),
+                    },
+                    chat_history: turns,
+                }),
+            )
+            .await?;
+        Ok(Stage2Reply::idle())
+    }
+
+    /// Re-dispatch `DispatchStage2Grill` on Worker reconnect when a brief is in
+    /// `WorkerExploring` or `WrappingUp` and its `stage2-grill-...` session is absent.
+    pub async fn recover_lost_stage2_grill_sessions(
+        &self,
+        worker_id: &str,
+        active_sessions: &[ActiveSessionReport],
+        already_reenqueued: &[HubCommandEnvelope],
+    ) -> Result<Vec<HubCommandEnvelope>, HubError> {
+        let candidates = self
+            .db
+            .active_stage2_grill_briefs_for_worker(worker_id)
+            .await?;
+        let mut recovered = Vec::new();
+        for (brief, target_branch) in candidates {
+            let round = brief.active_round;
+            let expected_sid = format!("stage2-grill-{}-r{}", brief.brief_id, round);
+            let is_active = active_sessions.iter().any(|s| {
+                s.session_id == expected_sid
+                    || (s.scope == SessionScope::ManagedStage2
+                        && s.brief_id.as_deref() == Some(brief.brief_id.as_str())
+                        && s.proposal_round == Some(round))
+            });
+            if is_active {
+                continue;
+            }
+            let already_queued = already_reenqueued.iter().any(|env| {
+                matches!(
+                    &env.command,
+                    HubCommand::DispatchStage2Grill(cmd)
+                        if cmd.brief.brief_id == brief.brief_id && cmd.proposal_round == round
+                )
+            });
+            if already_queued {
+                continue;
+            }
+            let chat_history = self
+                .db
+                .stage2_round(&brief.brief_id, round)
+                .await?
+                .map(|r| r.chat_turns)
+                .unwrap_or_default();
+            let mode = if brief.stage2_substate == Stage2SubState::WrappingUp {
+                Stage2GrillDispatchMode::WrapUp { note: None }
+            } else if let Some(last_commander) = chat_history
+                .iter()
+                .rev()
+                .find(|t| t.role == Stage2ChatRole::Commander)
+            {
+                Stage2GrillDispatchMode::CommanderReply {
+                    message: last_commander.content.clone(),
+                }
+            } else {
+                Stage2GrillDispatchMode::Initial
+            };
+            let env = self
+                .gateway
+                .enqueue_command(
+                    worker_id,
+                    Some(&brief.project_id),
+                    HubCommand::DispatchStage2Grill(DispatchStage2GrillCommand {
+                        brief: brief.requirement,
+                        proposal_round: round,
+                        target_branch,
+                        mode,
+                        chat_history,
+                    }),
+                )
+                .await?;
+            recovered.push(env);
+        }
+        Ok(recovered)
     }
 
     /// Finalize the `/grill-with-docs` Q&A ledger and proceed to blind MCP (`McpSolving`) or
@@ -1255,7 +1600,9 @@ impl WorkflowEngine {
         // the round moved on between the card being read and the decision being applied, instead of
         // re-dispatching a step the round has already left.
         match brief.stage2_substate {
-            Stage2SubState::WorkerExploring | Stage2SubState::WorkerComparing => {}
+            Stage2SubState::WorkerExploring
+            | Stage2SubState::WrappingUp
+            | Stage2SubState::WorkerComparing => {}
             other => {
                 return Err(HubError::Stage2SessionNotRetryable {
                     brief_id: brief.brief_id.clone(),
@@ -1266,27 +1613,86 @@ impl WorkflowEngine {
 
         // The round's directive is rebuilt from the artifacts the round already holds, so a retry
         // re-runs the same step rather than starting a new round.
-        if brief.stage2_substate == Stage2SubState::WorkerExploring {
+        if brief.stage2_substate == Stage2SubState::WrappingUp {
             let row = self.db.stage2_round(&brief.brief_id, round).await?;
-            let row = round_artifact(&brief, round, row, "stage2_rounds row")?;
-            // A fresh exploration clears the claim by way of a new round row: the artifacts of the
-            // lost attempt must not make the retried upload look like a replay.
-            let head_commit_sha = head_commit_sha(&brief, round, Some(&row))?;
-            self.db.clear_stage2_explore(&brief.brief_id, round).await?;
-            let worker_id = self.project_worker(&brief.project_id).await?;
+            let chat_history = row.map(|r| r.chat_turns).unwrap_or_default();
+            let project = self
+                .db
+                .project(&brief.project_id)
+                .await?
+                .ok_or_else(|| HubError::UnknownProject(brief.project_id.clone()))?;
+            let worker_id = project
+                .worker_id
+                .ok_or_else(|| HubError::UnboundProject(brief.project_id.clone()))?;
             self.gateway
                 .enqueue_command(
                     &worker_id,
                     Some(&brief.project_id),
-                    HubCommand::DispatchExplore(DispatchExploreCommand {
+                    HubCommand::DispatchStage2Grill(DispatchStage2GrillCommand {
                         brief: brief.requirement.clone(),
                         proposal_round: round,
-                        head_commit_sha,
-                        grill_round: row.grill_round,
-                        grill_ledger: row.grill_ledger,
+                        target_branch: project.default_target_branch,
+                        mode: Stage2GrillDispatchMode::WrapUp { note: None },
+                        chat_history,
                     }),
                 )
                 .await?;
+        } else if brief.stage2_substate == Stage2SubState::WorkerExploring {
+            let row = self.db.stage2_round(&brief.brief_id, round).await?;
+            let row = round_artifact(&brief, round, row, "stage2_rounds row")?;
+            if row.worker_proposal.is_none() && row.head_commit_sha.is_some() {
+                let project = self
+                    .db
+                    .project(&brief.project_id)
+                    .await?
+                    .ok_or_else(|| HubError::UnknownProject(brief.project_id.clone()))?;
+                let worker_id = project
+                    .worker_id
+                    .ok_or_else(|| HubError::UnboundProject(brief.project_id.clone()))?;
+                let mode = if let Some(last) = row
+                    .chat_turns
+                    .iter()
+                    .rev()
+                    .find(|t| t.role == Stage2ChatRole::Commander)
+                {
+                    Stage2GrillDispatchMode::CommanderReply {
+                        message: last.content.clone(),
+                    }
+                } else {
+                    Stage2GrillDispatchMode::Initial
+                };
+                self.gateway
+                    .enqueue_command(
+                        &worker_id,
+                        Some(&brief.project_id),
+                        HubCommand::DispatchStage2Grill(DispatchStage2GrillCommand {
+                            brief: brief.requirement.clone(),
+                            proposal_round: round,
+                            target_branch: project.default_target_branch,
+                            mode,
+                            chat_history: row.chat_turns,
+                        }),
+                    )
+                    .await?;
+            } else {
+                // Legacy Stage 2.1 retry.
+                let head_commit_sha = head_commit_sha(&brief, round, Some(&row))?;
+                self.db.clear_stage2_explore(&brief.brief_id, round).await?;
+                let worker_id = self.project_worker(&brief.project_id).await?;
+                self.gateway
+                    .enqueue_command(
+                        &worker_id,
+                        Some(&brief.project_id),
+                        HubCommand::DispatchExplore(DispatchExploreCommand {
+                            brief: brief.requirement.clone(),
+                            proposal_round: round,
+                            head_commit_sha,
+                            grill_round: row.grill_round,
+                            grill_ledger: row.grill_ledger,
+                        }),
+                    )
+                    .await?;
+            }
         } else {
             // A lost comparison session is re-run with the package it already had.
             let mcp_proposal = self
@@ -1872,6 +2278,116 @@ fn degraded_recovery_card(brief: &BriefRow, round: u32, detail: &str) -> Attenti
         resolved_at_ms: None,
     }
 }
+
+fn stage2_conversational_grill_card(
+    brief: &BriefRow,
+    round: u32,
+    turn_index: u32,
+    assistant_message: &str,
+) -> AttentionCard {
+    AttentionCard {
+        card_id: format!("card_{}", random_hex(8)),
+        answer_to: None,
+        tier2_approval: None,
+        project_id: brief.project_id.clone(),
+        brief_id: Some(brief.brief_id.clone()),
+        proposal_round: Some(round),
+        ticket_id: None,
+        session_id: None,
+        agent_kind: None,
+        session_cwd: None,
+        session_label: None,
+        kind: AttentionKind::Stage2Grill,
+        tier: AttentionTier::TierTwo,
+        status: AttentionStatus::Open,
+        title: format!(
+            "Stage 2 `/grill-with-docs`（第 {turn_index} 轮）：{}",
+            brief.requirement.title
+        ),
+        question: assistant_message.to_string(),
+        options: vec![
+            AttentionOption {
+                option_id: CARD_OPTION_REPLY_GRILL.to_string(),
+                label: "发送回复（继续讨论）".to_string(),
+                description: "向持久 Stage 2 会话发送自然语言回复并继续探索。".to_string(),
+            },
+            AttentionOption {
+                option_id: CARD_OPTION_WRAP_UP_GRILL.to_string(),
+                label: "确认收尾（生成 Spec 与工票）".to_string(),
+                description: "定稿领域文档并生成 `.scratch/<brief_id>/spec.md` 与 `issues/*.md`。"
+                    .to_string(),
+            },
+        ],
+        priority: AttentionPriorityFactors {
+            downstream_blocked_count: 1,
+            stage_weight: 2.0,
+            quick_win_speed: 0.7,
+            business_priority: 0.0,
+            wait_age_ms: 0,
+        },
+        priority_score: 0.0,
+        batch_group_id: None,
+        created_at_ms: now_ms(),
+        resolved_at_ms: None,
+    }
+}
+
+fn stage2_snapshot_gate_card(
+    brief: &BriefRow,
+    round: u32,
+    snapshot: &Stage2SpecSnapshot,
+) -> AttentionCard {
+    AttentionCard {
+        card_id: format!("card_{}", random_hex(8)),
+        answer_to: None,
+        tier2_approval: None,
+        project_id: brief.project_id.clone(),
+        brief_id: Some(brief.brief_id.clone()),
+        proposal_round: Some(round),
+        ticket_id: None,
+        session_id: None,
+        agent_kind: None,
+        session_cwd: None,
+        session_label: None,
+        kind: AttentionKind::Stage2SpecGate,
+        tier: AttentionTier::TierTwo,
+        status: AttentionStatus::Open,
+        title: format!(
+            "Stage 2 Spec 审阅冻结（共 {} 张工票）：{}",
+            snapshot.tickets.len(),
+            brief.requirement.title
+        ),
+        question: format!(
+            "已落盘 `{}` 与 {} 张工票（分支 `{}`）。请审阅 Spec 全文、工票列表及领域文档变更后决定是否冻结启动 Stage 3。",
+            snapshot.spec_path,
+            snapshot.tickets.len(),
+            snapshot.integration_branch
+        ),
+        options: vec![
+            AttentionOption {
+                option_id: CARD_OPTION_APPROVE_AND_FREEZE.to_string(),
+                label: "确认冻结，启动 Stage 3 实现".to_string(),
+                description: "冻结 Spec 与工票并在 IntegrationWorktree 原地启动 Stage 3。".to_string(),
+            },
+            AttentionOption {
+                option_id: CARD_OPTION_RETURN_TO_GRILL.to_string(),
+                label: "退回智能体修改".to_string(),
+                description: "携带修改意见退回持久 Grill 会话修订 spec.md、工票或领域文档。".to_string(),
+            },
+        ],
+        priority: AttentionPriorityFactors {
+            downstream_blocked_count: snapshot.tickets.len() as u32,
+            stage_weight: 3.0,
+            quick_win_speed: 0.5,
+            business_priority: 0.0,
+            wait_age_ms: 0,
+        },
+        priority_score: 0.0,
+        batch_group_id: None,
+        created_at_ms: now_ms(),
+        resolved_at_ms: None,
+    }
+}
 #[cfg(test)]
 mod tests {
     //! Stage 2 workflow tests, one per acceptance criterion of ticket 06.
@@ -2172,12 +2688,11 @@ mod tests {
         );
 
         match &envelope.command {
-            HubCommand::DispatchExplore(command) => {
+            HubCommand::DispatchStage2Grill(command) => {
                 assert_eq!(command.proposal_round, 1);
-                assert_eq!(command.head_commit_sha, HEAD_COMMIT);
                 assert_eq!(command.brief.brief_id, h.brief.brief_id);
             }
-            other => panic!("expected DispatchExplore, got {other:?}"),
+            other => panic!("expected DispatchStage2Grill, got {other:?}"),
         }
 
         let stored =
@@ -3136,7 +3651,12 @@ mod tests {
             .outbox()
             .await
             .into_iter()
-            .filter(|command| matches!(command, HubCommand::DispatchExplore(_)))
+            .filter(|command| {
+                matches!(
+                    command,
+                    HubCommand::DispatchExplore(_) | HubCommand::DispatchStage2Grill(_)
+                )
+            })
             .count();
         assert_eq!(
             explores, 2,

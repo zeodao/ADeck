@@ -15,12 +15,13 @@
 // starts and stops from lifecycle events — `pi`'s docs are explicit that the factory must not open
 // timers or sockets because some invocations load extensions without starting a session.
 
-import { basename } from "node:path";
+import { basename, isAbsolute, relative, resolve } from "node:path";
 
 import type { BridgeConfig } from "./config.ts";
 import { isManagedSession, loadBridgeConfig, readPublishedIpc } from "./config.ts";
 import { PanelIpcClient, missingIpcTransport, type IpcTransport } from "./ipc-client.ts";
-import type { BridgeHost } from "./pi-api.ts";
+import { normalizeRepoPath, pathIsOwned } from "./owned-paths.ts";
+import type { BridgeHost, ToolCallEventResult } from "./pi-api.ts";
 import { createGitRoQueryTool } from "./tools/git-ro-query.ts";
 import { createHumanAskTool } from "./tools/human-ask.ts";
 import { createNotifyHumanTool } from "./tools/notify-human.ts";
@@ -83,6 +84,9 @@ function registerProfileTools(
     case "stage2_compare":
       host.registerTool(createGitRoQueryTool({ cwd: config.cwd }));
       host.registerTool(createSubmitCompareTool({ client, sessionId }));
+      break;
+    case "stage2_grill":
+      registerStage2GrillDocWriteGuard(host, config);
       break;
     case "implement_flow_orchestrator":
       host.registerTool(
@@ -248,6 +252,79 @@ export function extractLastAssistantMessage(messages: readonly unknown[] | undef
     }
   }
   return undefined;
+}
+
+function registerStage2GrillDocWriteGuard(host: BridgeHost, config: BridgeConfig): void {
+  const scratchScope = config.briefId !== undefined ? `.scratch/${config.briefId}/**` : ".scratch/**";
+  const writeToolNames = new Set(["write", "edit", "multi_edit"]);
+
+  host.on("tool_call", (event): ToolCallEventResult | undefined => {
+    if (!writeToolNames.has(event.toolName)) {
+      return undefined;
+    }
+    const targetPaths = extractWriteTargetPaths(asRecord(event.input));
+    if (targetPaths.length === 0) {
+      return {
+        block: true,
+        reason: `Stage 2 Grill 阶段禁止修改业务代码（目标路径缺失）；仅允许写入 GLOSSARY.md、docs/adr/** 与 ${scratchScope}。`,
+      };
+    }
+    for (const rawPath of targetPaths) {
+      const normalized = normalizeTargetToCwdRelative(config.cwd, rawPath);
+      if (normalized === undefined || !pathIsOwned(config.ownedPaths, normalized)) {
+        return {
+          block: true,
+          reason: `Stage 2 Grill 阶段禁止修改业务代码（目标路径：${rawPath}）；仅允许写入 GLOSSARY.md、docs/adr/** 与 ${scratchScope}。`,
+        };
+      }
+    }
+    return undefined;
+  });
+}
+
+function extractWriteTargetPaths(input: Record<string, unknown> | undefined): string[] {
+  if (input === undefined) {
+    return [];
+  }
+  const paths: string[] = [];
+  for (const key of ["path", "file_path", "filePath"]) {
+    const val = input[key];
+    if (typeof val === "string" && val.trim().length > 0) {
+      paths.push(val.trim());
+    }
+  }
+  if (Array.isArray(input["edits"])) {
+    for (const entry of input["edits"]) {
+      const rec = asRecord(entry);
+      if (rec === undefined) {
+        continue;
+      }
+      for (const key of ["path", "file_path", "filePath"]) {
+        const val = rec[key];
+        if (typeof val === "string" && val.trim().length > 0) {
+          paths.push(val.trim());
+        }
+      }
+    }
+  }
+  return paths;
+}
+
+function normalizeTargetToCwdRelative(cwd: string, rawPath: string): string | undefined {
+  const trimmed = rawPath.trim();
+  if (trimmed.length === 0) {
+    return undefined;
+  }
+  if (isAbsolute(trimmed)) {
+    const resolvedCwd = resolve(cwd);
+    const resolvedTarget = resolve(trimmed);
+    const rel = relative(resolvedCwd, resolvedTarget).replaceAll("\\", "/");
+    if (rel.length === 0 || rel === "." || rel.startsWith("..") || isAbsolute(rel)) {
+      return undefined;
+    }
+    return normalizeRepoPath(rel);
+  }
+  return normalizeRepoPath(trimmed);
 }
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {

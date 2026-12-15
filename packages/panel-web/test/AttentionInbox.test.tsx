@@ -231,9 +231,9 @@ describe("AttentionInbox", () => {
         stateWith([
           attentionCard({
             card_id: "card-1",
-            title: "Stage 2 spec gate: strong console",
+            title: "Stage 3 blocked: strong console",
             priority_score: 92,
-            kind: "stage2_spec_gate",
+            kind: "stage3_blocked_question",
             tier: "tier_2",
             created_at_ms: NOW - 5 * 60_000,
             priority: {
@@ -249,7 +249,7 @@ describe("AttentionInbox", () => {
 
       const card = cardElement("card-1");
       expect(card).toHaveTextContent("Unlocks 6 downstream tickets");
-      expect(card).toHaveTextContent("Stage 2 · Spec gate");
+      expect(card).toHaveTextContent("Stage 3 · Blocked question");
       expect(card).toHaveTextContent("Tier 2");
       expect(card).toHaveTextContent("waiting 5 min");
       // The Hub's card builders put the recommended/affirmative option first.
@@ -1179,9 +1179,9 @@ describe("AttentionInbox", () => {
       });
 
       const cards = [
-        attentionCard({ card_id: "c1", brief_id: "b1", title: "B1 Card 1", priority_score: 80 }),
-        attentionCard({ card_id: "c2", brief_id: "b1", title: "B1 Card 2", priority_score: 70 }),
-        attentionCard({ card_id: "c3", brief_id: "b2", title: "B2 Hidden Card", priority_score: 60 }),
+        attentionCard({ card_id: "c1", kind: "stage3_blocked_question", brief_id: "b1", title: "B1 Card 1", priority_score: 80 }),
+        attentionCard({ card_id: "c2", kind: "stage3_blocked_question", brief_id: "b1", title: "B1 Card 2", priority_score: 70 }),
+        attentionCard({ card_id: "c3", kind: "stage3_blocked_question", brief_id: "b2", title: "B2 Hidden Card", priority_score: 60 }),
       ];
       const batch = quickBatch({
         batch_group_id: "batch-cross",
@@ -1220,6 +1220,7 @@ describe("AttentionInbox", () => {
       const longDesc = Array.from({ length: 8 }, (_, idx) => `Option line ${idx + 1}`).join("\n");
       const card = attentionCard({
         card_id: "c-long",
+        kind: "stage3_blocked_question",
         question: longQuestion,
         options: [
           { option_id: "opt1", label: "Option 1", description: longDesc },
@@ -1295,6 +1296,36 @@ describe("AttentionInbox", () => {
       expect(cardElement("c2")).toHaveAttribute("data-keyboard-active", "true");
       await user.keyboard("1");
       await waitFor(() => expect(hub.requestsTo("POST", resolvePath("c2"))).toHaveLength(1));
+    });
+
+    test("stage2_grill and stage2_spec_gate cards prevent blind one-click submission", async () => {
+      const grillCard = attentionCard({
+        card_id: "c-s2-grill",
+        kind: "stage2_grill",
+        question: "请确认并发策略？",
+        options: [
+          { option_id: "reply_grill", label: "发送回复", description: "继续" },
+          { option_id: "wrap_up_grill", label: "确认收尾", description: "收尾" },
+        ],
+      });
+      const gateCard = attentionCard({
+        card_id: "c-s2-gate",
+        kind: "stage2_spec_gate",
+        question: "Spec 已生成",
+        options: [
+          { option_id: "approve_and_freeze", label: "确认冻结", description: "冻结" },
+          { option_id: "return_to_grill", label: "退回修改", description: "退回" },
+        ],
+      });
+
+      renderState(stateWith([grillCard, gateCard]));
+
+      expect(screen.getByTestId("stage2-inbox-guard-c-s2-grill")).toBeInTheDocument();
+      expect(screen.getByTestId("stage2-grill-reply-send-c-s2-grill")).toBeDisabled();
+      expect(screen.queryByRole("button", { name: "确认收尾" })).toBeNull();
+
+      expect(screen.getByTestId("stage2-inbox-guard-c-s2-gate")).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "确认冻结" })).toBeNull();
     });
   });
 });

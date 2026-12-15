@@ -1,7 +1,9 @@
 # Stage 2 专题实施 Spec：双方案独立生成、证据化对比融合与工票 DAG 拆解
 
 > **文档状态**：Stage 2 Full Implementation Spec (`/to-spec` + Cross-Module `/to-tickets` Traceability)  
-> **关联架构**：[architecture.md](file:///home/zd/panel/docs/architecture.md) · [GLOSSARY.md](file:///home/zd/panel/GLOSSARY.md)  
+> **关联架构**：[architecture.md](file:///home/zd/panel/docs/architecture.md) · [GLOSSARY.md](file:///home/zd/panel/GLOSSARY.md) · [stage2-persistent-grill-and-shared-worktree.md](file:///home/zd/panel/docs/specs/stage2-persistent-grill-and-shared-worktree.md) · [ADR-0020](file:///home/zd/panel/docs/adr/0020-stage2-persistent-grill-session-and-shared-integration-worktree.md)
+>
+> > **状态声明（Suspended / Superseded by ADR-0020）**：本文件描述的 `Stage2ReadOnlyWorktree`、`submit_stage2_*` 及外部盲 MCP 双方案对比流程已在主链路暂停（Suspended）；现行 Stage 2 主链路以 [stage2-persistent-grill-and-shared-worktree.md](file:///home/zd/panel/docs/specs/stage2-persistent-grill-and-shared-worktree.md)（`Stage2GrillSession` + 共享 `IntegrationWorktree`）为准。  
 > **覆盖模块**：M1 `panel-protocol` · M2 `panel-hub` · M3 `solution-mcp` · M4 `panel-worker` · M5 `panel-web` · M6 `agent-plugins`
 
 ---

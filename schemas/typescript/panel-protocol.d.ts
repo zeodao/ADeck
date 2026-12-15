@@ -28,6 +28,9 @@ export const CARD_OPTION_REPLY_UNMANAGED_PI = "reply_unmanaged_pi";
 export const CARD_OPTION_SNOOZE_LONG_TOOL = "snooze_long_tool";
 export const CARD_OPTION_ACK_UNEXPECTED_STOP = "ack_unexpected_stop";
 export const CARD_OPTION_ACK_WORKER_OFFLINE = "ack_worker_offline";
+export const CARD_OPTION_REPLY_GRILL = "reply_grill";
+export const CARD_OPTION_WRAP_UP_GRILL = "wrap_up_grill";
+export const CARD_OPTION_RETURN_TO_GRILL = "return_to_grill";
 
 export interface AbortSessionCommand {
   reason: string;
@@ -270,6 +273,14 @@ export interface DispatchImplementFlowCommand {
   target_branch: string;
 }
 
+export interface DispatchStage2GrillCommand {
+  brief: RequirementBrief;
+  chat_history?: Array<Stage2ChatTurn>;
+  mode: Stage2GrillDispatchMode;
+  proposal_round: number;
+  target_branch: string;
+}
+
 export interface DomainDocDraft {
   adr_drafts?: Array<AdrDraft>;
   glossary_updates?: Array<GlossaryEntryDraft>;
@@ -333,6 +344,7 @@ export interface HeartbeatAcknowledged {
 export type HubCommand =
   | { type: "scan_baseline"; data: ScanBaselineCommand }
   | { type: "dispatch_explore"; data: DispatchExploreCommand }
+  | { type: "dispatch_stage2_grill"; data: DispatchStage2GrillCommand }
   | { type: "dispatch_compare"; data: DispatchCompareCommand }
   | { type: "run_spec_query"; data: RunSpecQueryCommand }
   | { type: "prepare_implement_flow_branch"; data: PrepareImplementFlowBranchCommand }
@@ -674,6 +686,19 @@ export interface SpecQueryResult {
   question: string;
 }
 
+export type Stage2ChatRole =
+  | "assistant"
+  | "commander"
+  | "system";
+
+export interface Stage2ChatTurn {
+  content: string;
+  created_at_ms: number;
+  role: Stage2ChatRole;
+  rolled_back_paths?: Array<string>;
+  turn_index: number;
+}
+
 export interface Stage2CompareAccepted {
   scrubbed_report: ComparisonReport;
   session_id: string;
@@ -730,6 +755,12 @@ export interface Stage2FailedEvent {
   substate: Stage2SubState;
 }
 
+export type Stage2GrillDispatchMode =
+  | { type: "initial" }
+  | { type: "commander_reply"; message: string }
+  | { type: "wrap_up"; note?: string | null }
+  | { type: "revise_from_decision"; feedback: string };
+
 export interface Stage2GrillLedger {
   commander_notes?: Array<string>;
   exposed_files?: Array<string>;
@@ -744,14 +775,51 @@ export interface Stage2GrillQaEntry {
   question_id: string;
 }
 
+export interface Stage2GrillTurnCompletedEvent {
+  assistant_message: string;
+  brief_id: string;
+  proposal_round: number;
+  rolled_back_paths?: Array<string>;
+  turn_index: number;
+}
+
+export interface Stage2SpecSnapshot {
+  brief_id: string;
+  domain_doc_commit_sha?: string | null;
+  domain_doc_diff?: string;
+  head_commit_sha: string;
+  integration_branch: string;
+  proposal_round: number;
+  spec_markdown: string;
+  spec_path: string;
+  tickets: Array<Stage2TicketSummary>;
+}
+
 export type Stage2SubState =
   | "worker_exploring"
   | "wait_grill_answer"
+  | "wrapping_up"
   | "mcp_solving"
   | "worker_comparing"
   | "wait_decision"
   | "spec_frozen"
   | "failed_degraded";
+
+export interface Stage2TicketSummary {
+  blocked_by?: Array<string>;
+  markdown: string;
+  number: string;
+  path: string;
+  slug: string;
+  status: string;
+  title: string;
+}
+
+export interface Stage2WrapUpCompletedEvent {
+  brief_id: string;
+  proposal_round: number;
+  snapshot: Stage2SpecSnapshot;
+}
 
 export interface SubmitSolutionArgs {
   brief: RequirementBrief;
@@ -984,6 +1052,8 @@ export type ViolationSource =
 export type WorkerEvent =
   | { type: "baseline_scanned"; data: BaselineScannedEvent }
   | { type: "stage2_explore_completed"; data: Stage2ExploreCompletedEvent }
+  | { type: "stage2_grill_turn_completed"; data: Stage2GrillTurnCompletedEvent }
+  | { type: "stage2_wrap_up_completed"; data: Stage2WrapUpCompletedEvent }
   | { type: "stage2_compare_completed"; data: Stage2CompareCompletedEvent }
   | { type: "stage2_failed"; data: Stage2FailedEvent }
   | { type: "ticket_status_changed"; data: TicketStatusChangedEvent }

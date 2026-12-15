@@ -189,7 +189,10 @@ describe("BriefWorkspace & Steppers", () => {
       />,
     );
     expect(screen.queryByTestId("stage2-step-mcp_solving")).toBeNull();
-    expect(screen.getByTestId("stage2-step-wait_grill_answer").textContent).toContain("G2");
+    expect(screen.getByTestId("stage2-step-worker_exploring").getAttribute("data-step-state")).toBe(
+      "waiting_human",
+    );
+    expect(screen.getByTestId("stage2-step-wrapping_up")).toBeTruthy();
     expect(screen.getByTestId("stage2-waiting-badge")).toBeTruthy();
 
     rerender(
@@ -197,7 +200,7 @@ describe("BriefWorkspace & Steppers", () => {
         substate="failed_degraded"
         activeRound={2}
         fastTrack={false}
-        hasComparisonReport={false}
+        hasComparisonReport={true}
         isCancelled={false}
         specQueryOpen={false}
         onToggleSpecQuery={() => {}}
@@ -212,6 +215,7 @@ describe("BriefWorkspace & Steppers", () => {
         activeRound={2}
         fastTrack={false}
         hasComparisonReport={false}
+        hasSpecSnapshot={false}
         isCancelled={false}
         specQueryOpen={false}
         onToggleSpecQuery={() => {}}
