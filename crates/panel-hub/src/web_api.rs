@@ -1363,11 +1363,22 @@ impl ImplementFlowScheduler {
             .await?
             .ok_or_else(|| HubError::UnknownBrief(brief_id.to_string()))?;
         if brief.stage != WorkflowStage::Implement {
-            return Err(HubError::InvalidRequest(format!(
-                "stage 3 cold resume requires brief `{}` in `implement` stage (found `{}`)",
-                brief.brief_id,
-                brief.stage.as_str()
-            )));
+            // Ticket 05: the brief already left `Implement` (manual sign-off, completion, or
+            // cancel), so this recovery card is stale: supersede it and report success instead
+            // of a permanent `InvalidRequest` that would leave the Commander stuck with an
+            // un-clickable card. `resolve_card` emits the `AttentionCardSuperseded` frame from
+            // its before/after diff, so this branch returns no events of its own.
+            let superseded = self
+                .db
+                .supersede_open_attention_card(&card.card_id, resolution.resolved_at_ms)
+                .await?;
+            if !superseded {
+                eprintln!(
+                    "panel-hub: cold resume for brief `{}`: card `{}` was already closed",
+                    brief.brief_id, card.card_id
+                );
+            }
+            return Ok(Vec::new());
         }
         let worker_id = self.project_worker(&brief.project_id).await?;
         let target_branch = self.project_target_branch(&brief.project_id).await?;
@@ -9224,6 +9235,63 @@ mod tests {
         assert!(
             inbox_ids.contains(&other_recovery),
             "another brief's recovery card stays open: {inbox_ids:?}"
+        );
+    }
+
+    /// Ticket 05: resolving a cold-resume card after the brief already left `Implement` (here:
+    /// manual sign-off entered `Accept`) supersedes the stale card and reports success instead
+    /// of a permanent `InvalidRequest` — and no cold-resume command is dispatched.
+    #[tokio::test]
+    async fn cold_resume_on_a_brief_that_left_implement_supersedes_the_card_and_succeeds() {
+        let h = harness().await;
+        h.approve_diamond(&h.brief).await;
+        let _ = h.poll().await;
+
+        // Sign-off: the bundle enters `Accept`, closing every Stage 3 card (ticket 04).
+        h.publish(vec![WorkerEvent::AcceptanceBundleReady(
+            AcceptanceBundleReadyEvent {
+                bundle: h.bundle(&h.brief, "land-t4"),
+            },
+        )])
+        .await;
+
+        // A stale recovery card still surfaces afterwards (e.g. a late failure report).
+        h.publish(vec![WorkerEvent::ImplementFlowFailed(
+            ImplementFlowFailedEvent {
+                project_id: h.project_id.clone(),
+                brief_id: h.brief.brief_id.clone(),
+                integration_branch: integration_branch(&h.brief.brief_id),
+                error: "late crash report".to_string(),
+            },
+        )])
+        .await;
+        let card_id = h.open_card(&h.brief.brief_id, "degraded_recovery").await;
+
+        // The Commander clicks the stale card: it must close cleanly, not error.
+        let (status, body) = h
+            .resolve(
+                &card_id,
+                json!({
+                    "chosen_option_id": CARD_OPTION_STAGE3_COLD_RESUME,
+                    "note": "decided",
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        let inbox_ids = inbox_card_ids(&h).await;
+        assert!(
+            !inbox_ids.contains(&card_id),
+            "the stale card left the inbox: {inbox_ids:?}"
+        );
+
+        let commands = h.poll().await;
+        assert!(
+            !commands.iter().any(|command| matches!(
+                command,
+                HubCommand::DispatchImplementFlow(_) | HubCommand::DecisionReply(_)
+            )),
+            "a stale cold-resume card dispatches no command: {commands:?}"
         );
     }
 }

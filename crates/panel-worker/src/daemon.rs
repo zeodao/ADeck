@@ -3170,14 +3170,62 @@ impl Daemon {
     ) {
         let session_id = implement_flow_session_id(&brief_id);
         if self.sessions.is_running(&session_id) {
-            eprintln!(
-                "panel-worker: ImplementFlow session `{session_id}` for brief `{brief_id}` \
-                 is already running; ignoring duplicate directive"
-            );
-            if let Some(id) = ack_cmd_id {
-                self.link.ack_command(id);
+            // Ticket 05: a cold-resume directive arriving while the Stage 3 session is still
+            // alive must wake the session in place (`ADR-0017`): inject the Commander's decision
+            // as a fresh prompt on the kept-alive orchestrator instead of silently acking and
+            // hiding the problem. A failed injection is reported as an `ImplementFlowFailed`
+            // event so the Hub re-opens a recovery card rather than believing the run resumed.
+            match mode {
+                ImplementFlowMode::ColdResume(resolution) => {
+                    let prompt = crate::implement_flow_runner::build_live_commander_prompt(
+                        &brief_id,
+                        &resolution,
+                    );
+                    match self.sessions.send_prompt(&session_id, &prompt).await {
+                        Ok(true) => {
+                            println!(
+                                "panel-worker: woke live ImplementFlow session `{session_id}` \
+                                 with cold-resume decision for card `{}`",
+                                resolution.card_id
+                            );
+                        }
+                        outcome => {
+                            let error = match outcome {
+                                Ok(false) => "no live session is attached for the prompt injection"
+                                    .to_string(),
+                                Err(error) => error.to_string(),
+                                Ok(true) => unreachable!("handled above"),
+                            };
+                            eprintln!(
+                                "panel-worker: cold-resume prompt injection for `{session_id}` \
+                                 failed: {error}"
+                            );
+                            project.implement_flow.emit_implement_flow_failed(
+                                &project.config.project_id,
+                                &brief_id,
+                                &integration_branch,
+                                &format!(
+                                    "cold-resume prompt injection into live session failed: {error}"
+                                ),
+                            );
+                        }
+                    }
+                    if let Some(id) = ack_cmd_id {
+                        self.link.ack_command(id);
+                    }
+                    return;
+                }
+                _ => {
+                    eprintln!(
+                        "panel-worker: ImplementFlow session `{session_id}` for brief `{brief_id}` \
+                         is already running; ignoring duplicate directive"
+                    );
+                    if let Some(id) = ack_cmd_id {
+                        self.link.ack_command(id);
+                    }
+                    return;
+                }
             }
-            return;
         }
 
         let implement_flow = Arc::clone(&project.implement_flow);
@@ -3578,7 +3626,7 @@ pub fn stage2_compare_prompt(
 mod tests {
     use super::*;
 
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use async_trait::async_trait;
     use panel_protocol::{
@@ -5475,5 +5523,206 @@ repo_root = "{}"
             .hub_link()
             .pending_acks()
             .contains(&"cmd-wake".to_string()));
+    }
+
+    // -- Ticket 05: a cold-resume directive must really resume a live Stage 3 session ------
+
+    fn cold_resume_envelope(
+        cmd_id: &str,
+        brief_id: &str,
+        card_id: &str,
+        seq_id: u64,
+    ) -> HubCommandEnvelope {
+        HubCommandEnvelope {
+            cmd_id: cmd_id.to_string(),
+            worker_id: "work-wsl-01".to_string(),
+            seq_id,
+            issued_at_ms: 1_732_000_000_000,
+            command: HubCommand::DispatchImplementFlow(
+                panel_protocol::DispatchImplementFlowCommand {
+                    brief_id: brief_id.to_string(),
+                    spec_path: format!(".scratch/{brief_id}/spec.md"),
+                    integration_branch: format!("panel/{brief_id}/integration"),
+                    target_branch: "main".to_string(),
+                    resume: Some(AttentionResolution {
+                        card_id: card_id.to_string(),
+                        answer_to: None,
+                        tier2_approval: None,
+                        resolution_kind: panel_protocol::AttentionResolutionKind::Resolved,
+                        chosen_option_id: Some("continue".to_string()),
+                        open_question_answers: vec![],
+                        note: "keep going".to_string(),
+                        resolved_by: "commander".to_string(),
+                        resolved_at_ms: 1_732_000_000_000,
+                    }),
+                },
+            ),
+        }
+    }
+
+    fn prompt_recording_session(
+        prompts: Arc<std::sync::Mutex<Vec<String>>>,
+        fail: Arc<AtomicBool>,
+    ) -> LiveSessionHandle {
+        Arc::new(tokio::sync::Mutex::new(
+            Box::new(PromptRecordingSession { prompts, fail }) as Box<dyn ManagedAgentSession>,
+        ))
+    }
+
+    fn queued_worker_events(daemon: &Daemon) -> Vec<panel_protocol::WorkerEventEnvelope> {
+        let worker_id = daemon.hub_link().config().worker_id.clone();
+        daemon
+            .hub_link()
+            .queue()
+            .pending(&worker_id, 128)
+            .expect("the WAL queue is readable")
+    }
+
+    #[tokio::test]
+    async fn cold_resume_dispatch_wakes_a_live_stage3_session_instead_of_acking_silently() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let repo = dir.path().join("repo");
+        init_temp_repo(&repo);
+        let holder = Arc::new(HoldingDriver::new());
+        let daemon = Daemon::start_with_driver(
+            single_project_config(dir.path(), repo),
+            Arc::new(ArcHoldingDriver(Arc::clone(&holder))),
+        )
+        .await
+        .expect("daemon");
+
+        let sid = implement_flow_session_id("brief-live");
+        // The session is "running" (a tracked task) and kept alive (a live handle the runner
+        // left registered after completion): exactly the post-completion Stage 3 state.
+        let (_release, held) = tokio::sync::oneshot::channel::<()>();
+        daemon.sessions.track(
+            sid.clone(),
+            tokio::spawn(async move {
+                let _ = held.await;
+            }),
+        );
+        let prompts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        daemon.sessions.attach_live_session(
+            &sid,
+            prompt_recording_session(Arc::clone(&prompts), Arc::new(AtomicBool::new(false))),
+        );
+
+        daemon
+            .dispatch(cold_resume_envelope(
+                "cmd-live",
+                "brief-live",
+                "card-live",
+                7,
+            ))
+            .await;
+
+        let injected = prompts.lock().unwrap().clone();
+        assert_eq!(
+            injected.len(),
+            1,
+            "the live session must receive exactly one resume prompt: {injected:?}"
+        );
+        let prompt = &injected[0];
+        assert!(
+            prompt.contains("card-live"),
+            "the prompt carries the card id: {prompt}"
+        );
+        assert!(
+            prompt.contains("continue"),
+            "the prompt carries the chosen option: {prompt}"
+        );
+        assert!(
+            prompt.contains("keep going"),
+            "the prompt carries the Commander note: {prompt}"
+        );
+        assert_eq!(
+            holder.spawn_count.load(Ordering::SeqCst),
+            0,
+            "a live session is resumed in place, no competing cold-resume spawn"
+        );
+        assert!(
+            daemon
+                .hub_link()
+                .pending_acks()
+                .contains(&"cmd-live".to_string()),
+            "the directive is still acked"
+        );
+        assert!(
+            !queued_worker_events(&daemon)
+                .iter()
+                .any(|envelope| { matches!(envelope.event, WorkerEvent::ImplementFlowFailed(_)) }),
+            "a successful wake reports no failure"
+        );
+    }
+
+    #[tokio::test]
+    async fn cold_resume_dispatch_reports_failure_when_prompt_write_fails() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let repo = dir.path().join("repo");
+        init_temp_repo(&repo);
+        let holder = Arc::new(HoldingDriver::new());
+        let daemon = Daemon::start_with_driver(
+            single_project_config(dir.path(), repo),
+            Arc::new(ArcHoldingDriver(Arc::clone(&holder))),
+        )
+        .await
+        .expect("daemon");
+
+        let sid = implement_flow_session_id("brief-broken");
+        let (_release, held) = tokio::sync::oneshot::channel::<()>();
+        daemon.sessions.track(
+            sid.clone(),
+            tokio::spawn(async move {
+                let _ = held.await;
+            }),
+        );
+        let prompts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        daemon.sessions.attach_live_session(
+            &sid,
+            prompt_recording_session(Arc::clone(&prompts), Arc::new(AtomicBool::new(true))),
+        );
+
+        daemon
+            .dispatch(cold_resume_envelope(
+                "cmd-broken",
+                "brief-broken",
+                "card-broken",
+                8,
+            ))
+            .await;
+
+        assert!(
+            prompts.lock().unwrap().is_empty(),
+            "the failed write must not record a prompt"
+        );
+        assert_eq!(
+            holder.spawn_count.load(Ordering::SeqCst),
+            0,
+            "a failed injection must not silently spawn a competitor either"
+        );
+        assert!(
+            daemon
+                .hub_link()
+                .pending_acks()
+                .contains(&"cmd-broken".to_string()),
+            "the directive is acked; the failure travels via the event"
+        );
+        let failures: Vec<ImplementFlowFailedEvent> = queued_worker_events(&daemon)
+            .into_iter()
+            .filter_map(|envelope| match envelope.event {
+                WorkerEvent::ImplementFlowFailed(event) => Some(event),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            failures.len(),
+            1,
+            "the failed injection is reported: {failures:?}"
+        );
+        assert_eq!(failures[0].brief_id, "brief-broken");
+        assert!(
+            failures[0].error.contains("prompt injection"),
+            "the error names the failed resume injection: {failures:?}"
+        );
     }
 }
