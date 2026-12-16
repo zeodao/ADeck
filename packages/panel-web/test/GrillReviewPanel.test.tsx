@@ -198,8 +198,10 @@ describe("GrillReviewPanel & SpecifyTab brief peek", () => {
     // Toggle assembled preview
     await user.click(screen.getByTestId("grill-preview-toggle-btn"));
     const preview = screen.getByTestId("grill-assembled-preview");
-    expect(preview).toHaveTextContent("Q1 - Scope Boundary");
-    expect(preview).toHaveTextContent("Q2 - Mobile Layout");
+    expect(preview).toHaveTextContent("Q1");
+    expect(preview).toHaveTextContent("Q2");
+    expect(preview).not.toHaveTextContent("Scope Boundary");
+    expect(preview).not.toHaveTextContent("Mobile Layout");
 
     // Submit reply
     await user.click(sendBtn);
@@ -207,10 +209,10 @@ describe("GrillReviewPanel & SpecifyTab brief peek", () => {
       expect(client.resolveCard).toHaveBeenCalledWith("card-grill-1", {
         chosen_option_id: CARD_OPTION_REPLY_GRILL,
         note: [
-          "### Q1 - Scope Boundary",
+          "### Q1",
           "Yes, keep panel-protocol untouched.",
           "",
-          "### Q2 - Mobile Layout",
+          "### Q2",
           "Position above the 4-tab bar.",
         ].join("\n"),
       });
@@ -282,7 +284,7 @@ describe("GrillReviewPanel & SpecifyTab brief peek", () => {
         "card-grill-1",
         expect.objectContaining({
           chosen_option_id: CARD_OPTION_WRAP_UP_GRILL,
-          note: expect.stringContaining("### Q1 - Scope Boundary"),
+          note: expect.stringContaining("### Q1"),
         }),
       );
     });

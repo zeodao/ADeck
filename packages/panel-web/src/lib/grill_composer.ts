@@ -433,7 +433,7 @@ export function assembleGrillReplyMarkdown(
   for (const q of questions) {
     const answer = (draft.answersByQuestionId[q.id] ?? "").trim();
     if (!answer) continue;
-    const heading = q.title ? `### ${q.label} - ${q.title}` : `### ${q.label}`;
+    const heading = `### ${q.label}`;
     sections.push(`${heading}\n${answer}`);
   }
 

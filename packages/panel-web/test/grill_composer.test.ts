@@ -163,10 +163,10 @@ describe("grill_composer", () => {
 
     expect(assembleGrillReplyMarkdown(parsed.questions, draft)).toBe(
       [
-        "### Q1 - 边界",
+        "### Q1",
         "保持纯前端",
         "",
-        "### Q2 - 样式",
+        "### Q2",
         "使用 tokens.css 变量",
         "",
         "### 补充说明",

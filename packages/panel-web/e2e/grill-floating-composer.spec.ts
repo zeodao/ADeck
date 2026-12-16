@@ -131,10 +131,12 @@ test.describe("Grill reading, per-question reply, and floating dock", () => {
     // 4. Preview assembled markdown
     await page.getByTestId("grill-preview-toggle-btn").click();
     const preview = page.getByTestId("grill-assembled-preview");
-    await expect(preview).toContainText("Q1 - Scope Boundary");
+    await expect(preview).toContainText("Q1");
     await expect(preview).toContainText("Confirmed.");
-    await expect(preview).toContainText("Q2 - Mobile Layout");
+    await expect(preview).toContainText("Q2");
     await expect(preview).toContainText("Need 390px verification.");
+    await expect(preview).not.toContainText("Scope Boundary");
+    await expect(preview).not.toContainText("Mobile Layout");
 
     // 5. Reload page and verify localStorage draft persists
     await page.reload();
@@ -152,8 +154,10 @@ test.describe("Grill reading, per-question reply, and floating dock", () => {
     const req = hub.recorded("POST", "/api/v1/attention-inbox/card-grill-1/resolve")[0]
       ?.body as ResolveCardRequest;
     expect(req.chosen_option_id).toBe(CARD_OPTION_WRAP_UP_GRILL);
-    expect(req.note).toContain("### Q1 - Scope Boundary");
-    expect(req.note).toContain("### Q2 - Mobile Layout");
+    expect(req.note).toContain("### Q1");
+    expect(req.note).toContain("### Q2");
+    expect(req.note).not.toContain("Scope Boundary");
+    expect(req.note).not.toContain("Mobile Layout");
 
     await expect
       .poll(() =>
