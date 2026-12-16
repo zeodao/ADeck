@@ -1,5 +1,6 @@
 @import "tailwindcss";
 @import "./styles/tokens.css";
+@import "./styles/markdown.css";
 
 /* Native <details> disclosure card with inline-start chevron & progressive-enhancement slide. */
 details.panel-disclosure > summary {
