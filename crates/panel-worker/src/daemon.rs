@@ -4128,11 +4128,19 @@ mod tests {
 
         fn end_all(&self) {
             for (session_id, tx) in self.channels.lock().unwrap().drain(..) {
+                // Real pi end-of-run sequence (`agent_end` -> `agent_settled` -> driver-synthesized
+                // process exit), so managed-session supervisors that key on `SessionSettled` and
+                // `ProcessExited` finish their runs.
                 let _ = tx.send(crate::drivers::AgentTelemetryEvent::SessionEnded {
-                    session_id,
+                    session_id: session_id.clone(),
                     will_retry: false,
                     last_assistant_message: None,
                 });
+                let _ = tx.send(crate::drivers::AgentTelemetryEvent::SessionSettled {
+                    session_id: session_id.clone(),
+                    aborted: false,
+                });
+                let _ = tx.send(crate::drivers::AgentTelemetryEvent::ProcessExited { session_id });
             }
         }
     }
