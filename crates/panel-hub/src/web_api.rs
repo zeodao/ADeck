@@ -131,8 +131,8 @@ use panel_protocol::domain::{
     AcceptanceBundle, AgentRuntimeKind, AttentionCard, AttentionKind, AttentionOption,
     AttentionPriorityFactors, AttentionResolution, AttentionResolutionKind, AttentionStatus,
     AttentionTier, ComparisonReport, DomainDocDraft, HumanAskIdentity, ImplementFlowLedgerSnapshot,
-    QuestionAnswer, RepoBaselineFacts, RequirementBrief, SpecQueryRequest, SpecQueryResult,
-    TicketDAGDraft, TicketSpec,
+    ImplementFlowRunState, QuestionAnswer, RepoBaselineFacts, RequirementBrief, SpecQueryRequest,
+    SpecQueryResult, TicketDAGDraft, TicketSpec,
 };
 use panel_protocol::state::{AgentRunState, Stage2SubState, TicketStatus, WorkflowStage};
 use panel_protocol::wire::{
@@ -1219,10 +1219,22 @@ impl ImplementFlowScheduler {
         self.db
             .save_implement_flow_ledger(&event.snapshot.brief_id, &event.snapshot)
             .await?;
-        Ok(vec![HubEvent::ImplementFlowLedgerUpdated {
+        let mut events = vec![HubEvent::ImplementFlowLedgerUpdated {
             project_id: event.project_id.clone(),
             snapshot: event.snapshot.clone(),
-        }])
+        }];
+        // Ticket 04: a sealed ledger proves the brief's stale Stage 3 cards wrong — close them
+        // in the same event sequence as the SSE update (`ADR-0002`).
+        if event.snapshot.state == ImplementFlowRunState::Complete {
+            events.extend(
+                self.supersede_stale_stage3_cards(
+                    &event.snapshot.brief_id,
+                    event.snapshot.updated_at_ms,
+                )
+                .await,
+            );
+        }
+        Ok(events)
     }
 
     /// Persist final `ImplementFlowLedgerSnapshot` on completion and broadcast SSE update.
@@ -1244,13 +1256,20 @@ impl ImplementFlowScheduler {
         self.db
             .save_implement_flow_ledger(&event.brief_id, &event.snapshot)
             .await?;
-        Ok(vec![HubEvent::ImplementFlowCompleted {
+        let mut events = vec![HubEvent::ImplementFlowCompleted {
             project_id: event.project_id.clone(),
             brief_id: event.brief_id.clone(),
             integration_branch: event.integration_branch.clone(),
             head_commit_sha: event.head_commit_sha.clone(),
             snapshot: event.snapshot.clone(),
-        }])
+        }];
+        // Ticket 04: completion closes the brief's stale Stage 3 cards in the same event
+        // sequence as the completion itself (`ADR-0002`).
+        events.extend(
+            self.supersede_stale_stage3_cards(&event.brief_id, event.snapshot.updated_at_ms)
+                .await,
+        );
+        Ok(events)
     }
 
     /// Stage 3 `/pi-matt-implement-flow` exited or crashed unexpectedly: open a recovery
@@ -1696,7 +1715,7 @@ impl ImplementFlowScheduler {
             return Ok(Vec::new());
         }
 
-        Ok(vec![
+        let mut events = vec![
             HubEvent::ProjectStageChanged {
                 project_id: bundle.project_id.clone(),
                 brief_id: Some(bundle.brief_id.clone()),
@@ -1704,7 +1723,48 @@ impl ImplementFlowScheduler {
                 to: WorkflowStage::Accept,
             },
             HubEvent::AttentionCardCreated { card },
-        ])
+        ];
+        // Ticket 04: after the CAS won, `Accept` proves every stale Stage 3 card of this brief
+        // wrong; close them in the same event sequence as the stage change (`ADR-0002`).
+        events.extend(
+            self.supersede_stale_stage3_cards(&bundle.brief_id, now_ms())
+                .await,
+        );
+        Ok(events)
+    }
+
+    /// Ticket 04: supersede every stale Stage 3 card of one brief — the `stage3_cold_resume`
+    /// recovery cards and the fallback Stage 3 pause cards — and emit an
+    /// `AttentionCardSuperseded` event for each card that actually left the inbox. Already
+    /// resolved cards keep their resolution and other briefs are untouched. A failure here must
+    /// not roll back the stage change that made the cards stale, so it is logged, not raised.
+    async fn supersede_stale_stage3_cards(
+        &self,
+        brief_id: &str,
+        superseded_at_ms: i64,
+    ) -> Vec<HubEvent> {
+        let card_ids = match self
+            .db
+            .supersede_brief_stage3_stale_cards(brief_id, superseded_at_ms)
+            .await
+        {
+            Ok(card_ids) => card_ids,
+            Err(err) => {
+                eprintln!(
+                    "panel-hub: failed to supersede the stale Stage 3 cards of {brief_id}: {err}"
+                );
+                return Vec::new();
+            }
+        };
+        card_ids
+            .into_iter()
+            .map(|card_id| HubEvent::AttentionCardSuperseded {
+                card_id,
+                brief_id: Some(brief_id.to_string()),
+                proposal_round: None,
+                superseded_at_ms,
+            })
+            .collect()
     }
 
     /// Stage 4 finalization could not land the integration branch cleanly (e.g. concurrent brief
@@ -8864,5 +8924,247 @@ mod tests {
             HubCommand::DispatchImplementFlow(cmd)
                 if cmd.brief_id == brief.brief_id && cmd.spec_path == format!(".scratch/{}/spec.md", brief.brief_id)
         )));
+    }
+
+    // -- ticket 04: stale Stage 3 cards close with the sealed ledger -------------------
+
+    fn sealed_snapshot(brief_id: &str) -> panel_protocol::domain::ImplementFlowLedgerSnapshot {
+        panel_protocol::domain::ImplementFlowLedgerSnapshot {
+            brief_id: brief_id.to_string(),
+            state: panel_protocol::domain::ImplementFlowRunState::Complete,
+            integration_branch: integration_branch(brief_id),
+            final_review_status: Some("ready".to_string()),
+            tickets: vec![panel_protocol::domain::ImplementFlowTicketRow {
+                ticket_id: "T1".to_string(),
+                title: "state".to_string(),
+                status: "done".to_string(),
+                wave: Some(1),
+                reviewer_verdict: Some("approved".to_string()),
+                note: None,
+            }],
+            active_summary: "All waves complete".to_string(),
+            notes_excerpt: String::new(),
+            updated_at_ms: now_ms(),
+        }
+    }
+
+    /// Open the recovery card + the fallback pause card of `h.brief` the way a degraded
+    /// Stage 3 run does, and return their card ids.
+    async fn open_stale_stage3_cards(h: &Harness) -> (String, String) {
+        h.publish(vec![
+            WorkerEvent::ImplementFlowFailed(ImplementFlowFailedEvent {
+                project_id: h.project_id.clone(),
+                brief_id: h.brief.brief_id.clone(),
+                integration_branch: integration_branch(&h.brief.brief_id),
+                error: "session no longer running".to_string(),
+            }),
+            question(&h.brief.brief_id, "T1", &[]),
+        ])
+        .await;
+        let recovery = h.open_card(&h.brief.brief_id, "degraded_recovery").await;
+        let pause = h
+            .open_card(&h.brief.brief_id, "stage3_blocked_question")
+            .await;
+        (recovery, pause)
+    }
+
+    /// Read SSE frames until every `card_id` in `expected` arrived on an
+    /// `attention_card_superseded` frame; returns the ids in arrival order.
+    async fn collect_superseded(body: &mut Body, expected: &[&str]) -> Vec<String> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let mut ids: Vec<String> = Vec::new();
+        while !expected
+            .iter()
+            .all(|want| ids.iter().any(|got| got == want))
+        {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "timed out waiting for superseded frames {expected:?}; saw {ids:?}"
+            );
+            let frame = tokio::time::timeout(remaining, body.frame())
+                .await
+                .expect("a frame arrives before the deadline");
+            let Some(frame) = frame else {
+                panic!("the event stream closed early: {ids:?}");
+            };
+            let frame = frame.expect("body frame");
+            let Ok(data) = frame.into_data() else {
+                continue;
+            };
+            let text = String::from_utf8(data.to_vec()).expect("utf-8 SSE frame");
+            if let Some((name, event)) = parse_frame(&text) {
+                if name == "attention_card_superseded" && event["data"]["card_id"].is_string() {
+                    ids.push(event["data"]["card_id"].as_str().unwrap().to_string());
+                }
+            }
+        }
+        ids
+    }
+
+    async fn inbox_card_ids(h: &Harness) -> Vec<String> {
+        h.inbox().await["cards"]
+            .as_array()
+            .expect("cards")
+            .iter()
+            .filter_map(|card| card["card_id"].as_str())
+            .map(ToString::to_string)
+            .collect()
+    }
+
+    /// Ticket 04: the stale Stage 3 cards of a brief (the `stage3_cold_resume` recovery card
+    /// and the fallback pause card) supersede — with SSE `AttentionCardSuperseded` frames —
+    /// at all three closure points: a complete ledger snapshot, `ImplementFlowCompleted`,
+    /// and the brief entering `Accept`. A running snapshot supersedes nothing, and a card the
+    /// Commander already resolved keeps its resolution.
+    #[tokio::test]
+    async fn stale_stage3_cards_supersede_at_all_three_completion_points() {
+        let h = harness().await;
+        h.approve_diamond(&h.brief).await;
+        let _ = h.poll().await;
+
+        let (recovery, pause) = open_stale_stage3_cards(&h).await;
+
+        // A still-running ledger snapshot proves nothing: both cards stay open.
+        let running = panel_protocol::domain::ImplementFlowLedgerSnapshot {
+            state: panel_protocol::domain::ImplementFlowRunState::Running,
+            ..sealed_snapshot(&h.brief.brief_id)
+        };
+        h.publish(vec![WorkerEvent::ImplementFlowLedgerUpdated(
+            ImplementFlowLedgerUpdatedEvent {
+                project_id: h.project_id.clone(),
+                snapshot: running,
+            },
+        )])
+        .await;
+        let inbox_ids = inbox_card_ids(&h).await;
+        assert!(inbox_ids.contains(&recovery) && inbox_ids.contains(&pause));
+
+        let response = h
+            .app
+            .clone()
+            .oneshot(with_session(
+                empty_request("GET", "/api/v1/events/stream"),
+                &h.cookie,
+            ))
+            .await
+            .expect("route");
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut stream = response.into_body();
+
+        // -- point 1: a complete ledger snapshot closes both cards over SSE.
+        h.publish(vec![WorkerEvent::ImplementFlowLedgerUpdated(
+            ImplementFlowLedgerUpdatedEvent {
+                project_id: h.project_id.clone(),
+                snapshot: sealed_snapshot(&h.brief.brief_id),
+            },
+        )])
+        .await;
+        let superseded = collect_superseded(&mut stream, &[&recovery, &pause]).await;
+        assert_eq!(superseded.len(), 2, "one gesture, two cards");
+        let inbox_ids = inbox_card_ids(&h).await;
+        assert!(!inbox_ids.contains(&recovery) && !inbox_ids.contains(&pause));
+
+        // A pause card the Commander already resolved is not flipped to superseded.
+        let (recovery, pause) = open_stale_stage3_cards(&h).await;
+        h.resolve_option(&pause, "continue").await;
+
+        // -- point 2: `ImplementFlowCompleted` closes the still-open cards.
+        h.publish(vec![WorkerEvent::ImplementFlowCompleted(
+            ImplementFlowCompletedEvent {
+                project_id: h.project_id.clone(),
+                brief_id: h.brief.brief_id.clone(),
+                integration_branch: integration_branch(&h.brief.brief_id),
+                head_commit_sha: "abc1234".to_string(),
+                snapshot: sealed_snapshot(&h.brief.brief_id),
+            },
+        )])
+        .await;
+        let superseded = collect_superseded(&mut stream, &[&recovery]).await;
+        assert!(
+            !superseded.contains(&pause),
+            "the resolved pause card keeps its resolution"
+        );
+        let inbox_ids = inbox_card_ids(&h).await;
+        assert!(!inbox_ids.contains(&recovery));
+
+        // -- point 3: entering `Accept` closes whatever is still open.
+        let (recovery, pause) = open_stale_stage3_cards(&h).await;
+        h.publish(vec![WorkerEvent::AcceptanceBundleReady(
+            AcceptanceBundleReadyEvent {
+                bundle: h.bundle(&h.brief, "land-t4"),
+            },
+        )])
+        .await;
+        let superseded = collect_superseded(&mut stream, &[&recovery, &pause]).await;
+        assert_eq!(superseded.len(), 2);
+        let inbox_ids = inbox_card_ids(&h).await;
+        assert!(!inbox_ids.contains(&recovery) && !inbox_ids.contains(&pause));
+    }
+
+    /// Ticket 04: two homogeneous stale cards of one brief close in one gesture, and another
+    /// brief's recovery card stays open.
+    #[tokio::test]
+    async fn one_closure_closes_homogeneous_cards_and_spares_other_briefs() {
+        let h = harness().await;
+        h.approve_diamond(&h.brief).await;
+        let _ = h.poll().await;
+
+        // A second brief of the same project, also degraded in Stage 3.
+        let mut other = sample_brief(true);
+        other.brief_id = "brief-other".to_string();
+        other.project_id = h.project_id.clone();
+        h.approve_diamond(&other).await;
+        let _ = h.poll().await;
+        h.publish(vec![WorkerEvent::ImplementFlowFailed(
+            ImplementFlowFailedEvent {
+                project_id: h.project_id.clone(),
+                brief_id: other.brief_id.clone(),
+                integration_branch: integration_branch(&other.brief_id),
+                error: "session no longer running".to_string(),
+            },
+        )])
+        .await;
+        let other_recovery = h.open_card(&other.brief_id, "degraded_recovery").await;
+
+        // The first brief runs two homogeneous stale pause cards.
+        h.publish(vec![
+            question(&h.brief.brief_id, "T1", &[]),
+            question(&h.brief.brief_id, "T2", &[]),
+        ])
+        .await;
+        let pause_a = h
+            .open_card(&h.brief.brief_id, "stage3_blocked_question")
+            .await;
+        let pause_b = h.inbox().await["cards"]
+            .as_array()
+            .expect("cards")
+            .iter()
+            .filter(|card| {
+                card["brief_id"] == json!(h.brief.brief_id)
+                    && card["kind"] == json!("stage3_blocked_question")
+            })
+            .filter_map(|card| card["card_id"].as_str())
+            .find(|id| *id != pause_a)
+            .expect("a second open pause card")
+            .to_string();
+
+        h.publish(vec![WorkerEvent::ImplementFlowCompleted(
+            ImplementFlowCompletedEvent {
+                project_id: h.project_id.clone(),
+                brief_id: h.brief.brief_id.clone(),
+                integration_branch: integration_branch(&h.brief.brief_id),
+                head_commit_sha: "abc1234".to_string(),
+                snapshot: sealed_snapshot(&h.brief.brief_id),
+            },
+        )])
+        .await;
+
+        let inbox_ids = inbox_card_ids(&h).await;
+        assert!(!inbox_ids.contains(&pause_a) && !inbox_ids.contains(&pause_b));
+        assert!(
+            inbox_ids.contains(&other_recovery),
+            "another brief's recovery card stays open: {inbox_ids:?}"
+        );
     }
 }

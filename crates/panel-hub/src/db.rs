@@ -31,6 +31,7 @@ use sha2::{Digest, Sha256};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{Row, SqlitePool};
 
+use panel_protocol::card_options::CARD_OPTION_STAGE3_COLD_RESUME;
 use panel_protocol::domain::{
     anonymous_project_id, AcceptanceBundle, AgentRuntimeKind, AttentionCard, AttentionKind,
     AttentionResolution, AttentionStatus, ComparisonReport, DomainDocDraft,
@@ -3235,6 +3236,77 @@ impl Db {
         Ok(())
     }
 
+    /// Supersede the stale Stage 3 cards of one brief: every `Open` `stage3_cold_resume`
+    /// recovery card (`DegradedRecovery` carrying the cold-resume option) and every fallback
+    /// Stage 3 pause card (`Stage3BlockedQuestion`).
+    ///
+    /// A sealed Stage 3 ledger or a signed-off brief proves these cards stale; ticket 04 closes
+    /// all of them in one gesture so no "Stage 3 needs recovery" card outlives its run.
+    /// Already-`Resolved` cards keep their resolution, other briefs are untouched, and the read
+    /// and the write share one transaction so the caller's `AttentionCardSuperseded` events
+    /// cannot drift from the persisted state. Returns the `card_id`s that actually closed.
+    pub async fn supersede_brief_stage3_stale_cards(
+        &self,
+        brief_id: &str,
+        resolved_at_ms: i64,
+    ) -> Result<Vec<String>> {
+        let open_wire = wire(&AttentionStatus::Open, "attention_cards.status")?;
+        let superseded_wire = wire(&AttentionStatus::Superseded, "attention_cards.status")?;
+        let recovery_wire = wire(&AttentionKind::DegradedRecovery, "attention_cards.kind")?;
+        let question_wire = wire(
+            &AttentionKind::Stage3BlockedQuestion,
+            "attention_cards.kind",
+        )?;
+
+        let mut tx = self.pool.begin().await?;
+        let rows = sqlx::query(
+            "SELECT card_id, payload_json, status, resolved_at_ms, kind FROM attention_cards \
+             WHERE brief_id = ? AND status = ? ORDER BY created_at_ms ASC, card_id ASC",
+        )
+        .bind(brief_id)
+        .bind(&open_wire)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        let stale_ids: Vec<String> = rows
+            .iter()
+            .filter_map(|row| {
+                let kind: String = row.get("kind");
+                if kind == question_wire {
+                    return Some(row.get::<String, _>("card_id"));
+                }
+                if kind == recovery_wire {
+                    // `DegradedRecovery` is shared with solution-mcp recovery cards; only the
+                    // ones the Stage 3 recovery path opened carry the cold-resume option.
+                    let card = card_from_row(row).ok()?;
+                    if card
+                        .options
+                        .iter()
+                        .any(|opt| opt.option_id == CARD_OPTION_STAGE3_COLD_RESUME)
+                    {
+                        return Some(card.card_id);
+                    }
+                }
+                None
+            })
+            .collect();
+
+        for card_id in &stale_ids {
+            sqlx::query(
+                "UPDATE attention_cards SET status = ?, resolved_at_ms = ? \
+                 WHERE card_id = ? AND status = ?",
+            )
+            .bind(&superseded_wire)
+            .bind(resolved_at_ms)
+            .bind(card_id)
+            .bind(&open_wire)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(stale_ids)
+    }
+
     /// Supersede all `Open` cards for `session_id` matching any of `kinds`, returning their `card_id`s.
     pub async fn supersede_session_cards(
         &self,
@@ -4230,10 +4302,12 @@ fn worker_event_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<WorkerEventEnv
 #[cfg(test)]
 mod tests {
     use super::*;
+    use panel_protocol::domain::AttentionOption;
     use panel_protocol::state::AgentRunState;
     use panel_protocol::wire::{
         AgentHeartbeatEvent, SessionEndedEvent, WorkerEvent, WorkerEventEnvelope,
     };
+    use panel_protocol::{CARD_OPTION_CANCEL_BRIEF, CARD_OPTION_STAGE3_COLD_RESUME};
     use std::time::{Duration, Instant};
 
     fn heartbeat(worker_id: &str, seq_id: u64, emitted_at_ms: i64) -> WorkerEventEnvelope {
@@ -5658,5 +5732,133 @@ mod tests {
         );
         assert_eq!(claimed[0].seq_id, None);
         assert_eq!(claimed[0].dispatched_at_ms, Some(9));
+    }
+
+    // -- ticket 04: stale Stage 3 cards close with the sealed ledger --------------------
+
+    fn stage3_recovery_card(brief_id: &str, card_id: &str) -> AttentionCard {
+        let mut card = card_fixture(brief_id, 1, card_id);
+        card.kind = AttentionKind::DegradedRecovery;
+        card.options = vec![
+            AttentionOption {
+                option_id: CARD_OPTION_STAGE3_COLD_RESUME.to_string(),
+                label: "Cold Resume Stage 3".to_string(),
+                description: "resume".to_string(),
+            },
+            AttentionOption {
+                option_id: CARD_OPTION_CANCEL_BRIEF.to_string(),
+                label: "Cancel Brief".to_string(),
+                description: "cancel".to_string(),
+            },
+        ];
+        card
+    }
+
+    fn stage3_pause_card(brief_id: &str, card_id: &str) -> AttentionCard {
+        let mut card = card_fixture(brief_id, 1, card_id);
+        card.kind = AttentionKind::Stage3BlockedQuestion;
+        card.options = vec![AttentionOption {
+            option_id: "continue".to_string(),
+            label: "Acknowledge & Resume".to_string(),
+            description: "resume".to_string(),
+        }];
+        card
+    }
+
+    #[tokio::test]
+    async fn superseding_stale_stage3_cards_closes_recovery_and_pause_cards_together() {
+        let (_dir, db, worker_id) = stage2_db().await;
+        let project_id = db
+            .insert_project("panel", &worker_id)
+            .await
+            .expect("project");
+        let brief = brief_fixture(&project_id);
+        db.insert_brief(&brief, &Stage2SubState::WorkerExploring, "c41031e")
+            .await
+            .expect("freeze");
+
+        // Three homogeneous stale cards of this brief close in one gesture...
+        db.insert_attention_card(&stage3_recovery_card(&brief.brief_id, "card_rec_a"))
+            .await
+            .expect("card");
+        db.insert_attention_card(&stage3_pause_card(&brief.brief_id, "card_pause_a"))
+            .await
+            .expect("card");
+        db.insert_attention_card(&stage3_pause_card(&brief.brief_id, "card_pause_b"))
+            .await
+            .expect("card");
+        // ...while their neighbours survive: a degraded-recovery card without the cold-resume
+        // option (solution-mcp recovery), and a resolved cold-resume card of the same brief.
+        let mut mcp_card = card_fixture(&brief.brief_id, 1, "card_mcp");
+        mcp_card.kind = AttentionKind::DegradedRecovery;
+        mcp_card.options = vec![AttentionOption {
+            option_id: "retry_mcp".to_string(),
+            label: "Retry".to_string(),
+            description: "retry".to_string(),
+        }];
+        db.insert_attention_card(&mcp_card).await.expect("card");
+        let mut resolved = stage3_recovery_card(&brief.brief_id, "card_resolved");
+        resolved.status = AttentionStatus::Resolved;
+        resolved.resolved_at_ms = Some(5);
+        db.insert_attention_card(&resolved).await.expect("card");
+
+        // Another brief's recovery card is out of scope.
+        let mut other_brief = brief_fixture(&project_id);
+        other_brief.brief_id = "brief-2".to_string();
+        db.insert_brief(&other_brief, &Stage2SubState::WorkerExploring, "c41031e")
+            .await
+            .expect("freeze");
+        db.insert_attention_card(&stage3_recovery_card(&other_brief.brief_id, "card_other"))
+            .await
+            .expect("card");
+
+        let superseded = db
+            .supersede_brief_stage3_stale_cards(&brief.brief_id, 99)
+            .await
+            .expect("supersede");
+        assert_eq!(
+            superseded.len(),
+            3,
+            "the recovery card and both pause cards close together: {superseded:?}"
+        );
+
+        let cards = db
+            .brief_attention_cards(&brief.brief_id)
+            .await
+            .expect("cards");
+        let status_of = |id: &str| {
+            cards
+                .iter()
+                .find(|c| c.card_id == id)
+                .map(|c| c.status)
+                .unwrap_or_else(|| panic!("card `{id}` exists"))
+        };
+        assert_eq!(status_of("card_rec_a"), AttentionStatus::Superseded);
+        assert_eq!(status_of("card_pause_a"), AttentionStatus::Superseded);
+        assert_eq!(status_of("card_pause_b"), AttentionStatus::Superseded);
+        let stale = cards
+            .iter()
+            .find(|c| c.card_id == "card_rec_a")
+            .expect("card");
+        assert_eq!(stale.resolved_at_ms, Some(99));
+        assert_eq!(
+            status_of("card_mcp"),
+            AttentionStatus::Open,
+            "a degraded-recovery card without the cold-resume option is not a Stage 3 card"
+        );
+        assert_eq!(
+            status_of("card_resolved"),
+            AttentionStatus::Resolved,
+            "a resolved card keeps its resolution"
+        );
+        let other_cards = db
+            .brief_attention_cards(&other_brief.brief_id)
+            .await
+            .expect("cards");
+        assert_eq!(
+            other_cards[0].status,
+            AttentionStatus::Open,
+            "another brief's recovery card is untouched"
+        );
     }
 }
