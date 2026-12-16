@@ -257,6 +257,53 @@ test("the final completed heartbeat is awaited before stop() returns", async () 
   assert.equal(stopResolved, true);
 });
 
+test("setAgentSessionId carries pi's session identity in every heartbeat, or omits the field when unknown", () => {
+  // The Worker gates idle heartbeats on this identity (ticket 05), so it must ride along on every
+  // report — and must be *absent*, never null or empty, when pi has not given us one, because an
+  // explicitly blank `agent_session_id` is a 422 on the wire.
+  const probe = startProbe({ env: UNMANAGED_ENV, client: { post: async () => ({ kind: "accepted" as const, body: {} }) } });
+
+  const before = probe.snapshot("starting");
+  assert.equal(
+    "agent_session_id" in before,
+    false,
+    "no identity captured yet: the field is omitted, not null",
+  );
+
+  probe.setAgentSessionId("  /home/dev/.pi/agent/sessions/abc.jsonl  ");
+  const withFile = probe.snapshot("running");
+  assert.equal(withFile.agent_session_id, "/home/dev/.pi/agent/sessions/abc.jsonl");
+
+  // A later snapshot keeps the identity: it is session-wide state, not a one-shot.
+  assert.equal(probe.snapshot("idle").agent_session_id, "/home/dev/.pi/agent/sessions/abc.jsonl");
+
+  // Blank or missing ids never overwrite the captured identity with garbage — pi calls the same
+  // hooks with a real ctx every turn, so a ctx that happens to lack a sessionManager must not
+  // erase what an earlier turn captured.
+  probe.setAgentSessionId("   ");
+  assert.equal(probe.snapshot("idle").agent_session_id, "/home/dev/.pi/agent/sessions/abc.jsonl");
+  probe.setAgentSessionId(undefined);
+  assert.equal(probe.snapshot("idle").agent_session_id, "/home/dev/.pi/agent/sessions/abc.jsonl");
+
+  // A probe that never captured an identity stays field-less forever.
+  const anonymous = startProbe({ env: UNMANAGED_ENV, client: { post: async () => ({ kind: "accepted" as const, body: {} }) } });
+  anonymous.setAgentSessionId(undefined);
+  assert.equal("agent_session_id" in anonymous.snapshot("completed"), false);
+});
+
+test("a managed probe still tolerates setAgentSessionId but never sends a heartbeat", () => {
+  // Managed sessions keep the L2 driver as the only telemetry channel; the setter must be safe to
+  // call from the shared lifecycle wiring even though the probe is disabled.
+  const probe = startProbe({ env: MANAGED_ENV, client: new PanelIpcClient({ baseUrl: "http://127.0.0.1:1", token: "tok" }) });
+  assert.equal(probe.enabled, false);
+  probe.setAgentSessionId("/home/dev/.pi/agent/sessions/managed.jsonl");
+  assert.equal(probe.snapshot("starting").agent_session_id, "/home/dev/.pi/agent/sessions/managed.jsonl");
+  probe.start();
+  probe.reportRunning();
+  // No assertions on traffic: the probe has no timer and posts nothing when disabled (covered by
+  // the managed-silence test above); this only proves the wiring cannot throw.
+});
+
 test("the final flush is bounded, so a hung Worker never delays the exit", async () => {
   const client: IpcTransport = {
     post: async () => await new Promise<IpcOutcome>(() => {}),

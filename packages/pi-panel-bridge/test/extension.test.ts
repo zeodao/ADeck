@@ -47,9 +47,9 @@ class FakeExtensionHost {
     return (this.handlers.get(event) ?? []).length > 0;
   }
 
-  async emit(event: string, payload: unknown): Promise<void> {
+  async emit(event: string, payload: unknown, context: unknown = {}): Promise<void> {
     for (const handler of this.handlers.get(event) ?? []) {
-      await (handler as (event: unknown, context: unknown) => unknown)(payload, {});
+      await (handler as (event: unknown, context: unknown) => unknown)(payload, context);
     }
   }
 
@@ -498,6 +498,99 @@ test("unmanaged agent_end extracts full last assistant text and dynamic IPC + po
   } finally {
     await server.stop();
     rmSync(tempHome, { recursive: true, force: true });
+  }
+});
+
+test("unmanaged heartbeats carry pi's session identity from the lifecycle ctx: file first, uuid fallback, absent without one", async () => {
+  // Ticket 06: the Worker gates idle heartbeats on `getSessionFile() ?? getSessionId()` (ticket 05),
+  // so the bridge must capture the identity off the ctx `pi` hands every lifecycle handler and
+  // report it — while an empty ctx (as some harnesses pass) must not crash or fabricate a value.
+  const server = await FakeIpcServer.start(() => ({
+    status: 200,
+    body: { type: "heartbeat_acknowledged", data: { session_id: "unmanaged-x", acknowledged_seq_id: 1 } },
+  }));
+  const sessionFile = "/home/dev/.pi/agent/sessions/brief_fb83796c.jsonl";
+  const idlePayload = (requests: readonly { readonly body: unknown }[]): { state?: string; agent_session_id?: string } => {
+    const idle = (requests as { body?: { data?: { state?: string; agent_session_id?: string } } }[])
+      .map((request) => request.body?.data)
+      .find((data) => data?.state === "idle");
+    assert.ok(idle !== undefined, "expected an idle heartbeat");
+    return idle;
+  };
+
+  try {
+    // Case 1: the ctx exposes a session file — the preferred identity.
+    const hostWithFile = new FakeExtensionHost();
+    piPanelBridge(asHost(hostWithFile), {
+      env: env({ PANEL_IPC_URL: server.baseUrl }),
+      cwd: worktree,
+      client: new PanelIpcClient({ baseUrl: server.baseUrl, token: "tok-abc" }),
+      heartbeatIntervalMs: 60_000,
+    });
+    const ctxWithFile = { sessionManager: { getSessionFile: () => sessionFile, getSessionId: () => "uuid-file" } };
+    await hostWithFile.emit("session_start", { type: "session_start" }, ctxWithFile);
+    await hostWithFile.emit("agent_start", { type: "agent_start" }, ctxWithFile);
+    await hostWithFile.emit("agent_end", { type: "agent_end", messages: [] }, ctxWithFile);
+    await hostWithFile.emit("session_shutdown", { type: "session_shutdown" }, ctxWithFile);
+    assert.equal(
+      idlePayload(server.requestsTo("/ipc/v1/unmanaged/heartbeat")).agent_session_id,
+      sessionFile,
+      "the session file path is preferred over the bare uuid",
+    );
+
+    // Case 2: no session file yet (never saved) — fall back to the uuid.
+    server.requests.length = 0;
+    const hostWithUuid = new FakeExtensionHost();
+    piPanelBridge(asHost(hostWithUuid), {
+      env: env({ PANEL_IPC_URL: server.baseUrl }),
+      cwd: worktree,
+      client: new PanelIpcClient({ baseUrl: server.baseUrl, token: "tok-abc" }),
+      heartbeatIntervalMs: 60_000,
+    });
+    const ctxWithUuid = { sessionManager: { getSessionFile: () => undefined, getSessionId: () => "f81d4fae-7dec-11d0-a765-00a0c91e6bf6" } };
+    await hostWithUuid.emit("session_start", { type: "session_start" }, ctxWithUuid);
+    await hostWithUuid.emit("agent_end", { type: "agent_end", messages: [] }, ctxWithUuid);
+    await hostWithUuid.emit("session_shutdown", { type: "session_shutdown" }, ctxWithUuid);
+    assert.equal(
+      idlePayload(server.requestsTo("/ipc/v1/unmanaged/heartbeat")).agent_session_id,
+      "f81d4fae-7dec-11d0-a765-00a0c91e6bf6",
+      "without a session file the bare session uuid rides along",
+    );
+
+    // Case 3: an empty ctx (no sessionManager at all) must neither crash nor fabricate a value.
+    server.requests.length = 0;
+    const hostAnonymous = new FakeExtensionHost();
+    piPanelBridge(asHost(hostAnonymous), {
+      env: env({ PANEL_IPC_URL: server.baseUrl }),
+      cwd: worktree,
+      client: new PanelIpcClient({ baseUrl: server.baseUrl, token: "tok-abc" }),
+      heartbeatIntervalMs: 60_000,
+    });
+    await hostAnonymous.emit("session_start", { type: "session_start" });
+    await hostAnonymous.emit("agent_end", { type: "agent_end", messages: [] });
+    await hostAnonymous.emit("session_shutdown", { type: "session_shutdown" });
+    assert.equal(
+      "agent_session_id" in idlePayload(server.requestsTo("/ipc/v1/unmanaged/heartbeat")),
+      false,
+      "no ctx identity: the field is omitted so the old worker behaviour applies",
+    );
+
+    // A managed session stays silent even when the ctx carries an identity.
+    server.requests.length = 0;
+    const managedHost = new FakeExtensionHost();
+    piPanelBridge(asHost(managedHost), {
+      env: env({ PANEL_SESSION_ID: "sess-managed", PANEL_PROFILE: "implement_flow_orchestrator", PANEL_IPC_URL: server.baseUrl }),
+      cwd: worktree,
+      client: new PanelIpcClient({ baseUrl: server.baseUrl, token: "tok-abc" }),
+      heartbeatIntervalMs: 30,
+    });
+    await managedHost.emit("session_start", { type: "session_start" }, ctxWithFile);
+    await managedHost.emit("agent_end", { type: "agent_end", messages: [] }, ctxWithFile);
+    await managedHost.emit("session_shutdown", { type: "session_shutdown" }, ctxWithFile);
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    assert.equal(server.requests.length, 0, "managed sessions keep the L2 driver as the only channel");
+  } finally {
+    await server.stop();
   }
 });
 

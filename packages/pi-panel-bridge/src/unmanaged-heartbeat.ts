@@ -57,6 +57,8 @@ export interface UnmanagedHeartbeat {
   readonly tool_started_at_ms?: number | null;
   readonly last_turn_duration_ms?: number | null;
   readonly turn_summary?: string | null;
+  /** Pi's own session identity, `sessionManager.getSessionFile() ?? getSessionId()`; omitted when unknown. */
+  readonly agent_session_id?: string;
   readonly seq_id: number;
   readonly reported_at_ms: number;
 }
@@ -96,6 +98,7 @@ export class UnmanagedHeartbeatProbe {
   private toolStartedAtMs: number | null = null;
   private lastTurnDurationMs: number | null = null;
   private turnSummary: string | null = null;
+  private agentSessionId: string | null = null;
   private timer: NodeJS.Timeout | undefined;
   private stopped = false;
 
@@ -144,6 +147,20 @@ export class UnmanagedHeartbeatProbe {
     this.lastTurnDurationMs = turnDurationMs ?? null;
     this.turnSummary = turnSummary ?? null;
     this.post("idle");
+  }
+
+  /**
+   * Captures pi's session identity (`getSessionFile() ?? getSessionId()`, see `registerLifecycle`).
+   *
+   * Only a trimmed non-empty string is kept: a ctx that happens to lack a session manager must not
+   * erase what an earlier turn captured, and a blank id would be a 422 on the wire anyway. In a
+   * managed session the setter is harmless — the probe is disabled and posts nothing.
+   */
+  setAgentSessionId(id: string | undefined): void {
+    const trimmed = id?.trim();
+    if (trimmed !== undefined && trimmed.length > 0) {
+      this.agentSessionId = trimmed;
+    }
   }
 
   /** The tool now executing, or `undefined` when the tool finished. */
@@ -209,6 +226,7 @@ export class UnmanagedHeartbeatProbe {
       ...(this.toolStartedAtMs === null ? {} : { tool_started_at_ms: this.toolStartedAtMs }),
       ...(this.lastTurnDurationMs === null ? {} : { last_turn_duration_ms: this.lastTurnDurationMs }),
       ...(this.turnSummary === null ? {} : { turn_summary: this.turnSummary }),
+      ...(this.agentSessionId === null ? {} : { agent_session_id: this.agentSessionId }),
       seq_id: this.seqId,
       reported_at_ms: this.now(),
     };
