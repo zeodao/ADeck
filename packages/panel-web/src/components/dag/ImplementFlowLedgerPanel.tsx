@@ -9,6 +9,7 @@ import type {
   PanelClient,
 } from "../../api/client";
 import { messageOf } from "../../lib/format";
+import { MarkdownContent } from "../markdown";
 import {
   AlertBanner,
   Badge,
@@ -143,12 +144,9 @@ export function ImplementFlowLedgerPanel({
       </div>
 
       {ledger?.active_summary != null && ledger.active_summary.trim() !== "" && (
-        <p
-          className="text-sm text-ink-secondary m-0"
-          data-testid="implement-flow-active-summary"
-        >
-          {ledger.active_summary}
-        </p>
+        <div data-testid="implement-flow-active-summary">
+          <MarkdownContent compact content={ledger.active_summary} />
+        </div>
       )}
 
       {ledger?.notes_excerpt != null && ledger.notes_excerpt.trim() !== "" && (
@@ -157,12 +155,12 @@ export function ImplementFlowLedgerPanel({
             <Terminal className="size-3.5 text-warning" strokeWidth={1.75} aria-hidden="true" />
             <span>{t("dag.implementFlow.notesHeading")}</span>
           </div>
-          <pre
+          <div
             data-testid="implement-flow-notes"
-            className="font-mono-tabular max-h-40 overflow-auto rounded-sm border border-border-subtle bg-subtle/60 p-2.5 text-xs text-ink m-0 whitespace-pre-wrap"
+            className="max-h-52 overflow-y-auto rounded-sm border border-border-subtle bg-subtle/60 p-2.5"
           >
-            {ledger.notes_excerpt}
-          </pre>
+            <MarkdownContent compact content={ledger.notes_excerpt} />
+          </div>
         </div>
       )}
 

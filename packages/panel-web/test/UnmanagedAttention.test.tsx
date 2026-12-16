@@ -294,9 +294,9 @@ describe("Unmanaged AttentionInbox, Anonymous Project & FleetMonitor", () => {
     const client = { resolveCard, resolveBatch } as unknown as PanelClient;
     render(<AttentionInbox state={state} client={client} now={() => 1_732_000_010_000} />);
 
-    // Multi-line formatting is preserved.
+    // Markdown formatting is rendered via .panel-md.
     const questionEl = screen.getByTestId("card-question-card-pi");
-    expect(questionEl.className).toContain("whitespace-pre-wrap");
+    expect(questionEl.querySelector(".panel-md")).not.toBeNull();
 
     // pi card has inline reply composer; opencode card does not.
     const input = screen.getByTestId("unmanaged-pi-reply-input-card-pi");

@@ -19,12 +19,14 @@ import {
   X,
   Zap,
 } from "lucide-react";
-import { Fragment, useCallback, useEffect, useRef, useState } from "react";
-import type { ReactElement, ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import type { ReactElement } from "react";
 import { useTranslation } from "react-i18next";
 
 import type { PanelClient } from "../api/client";
 import type { AttentionCard, AttentionKind, AttentionOption } from "../api/client";
+import { ExpandableMarkdown } from "../components/markdown";
+import { countGrillQuestions } from "../lib/grill_composer";
 import {
   CARD_OPTION_ACCEPT_AND_MERGE,
   CARD_OPTION_ACCEPT_AND_TAG,
@@ -276,92 +278,6 @@ function cardAccentStyle(card: AttentionCard): { borderClass: string; stageTone:
     case "unmanaged_interactive_idle":
       return { borderClass: "border-l-[3px] border-l-border-strong", stageTone: "neutral" };
   }
-}
-
-/** Highlight inline `` `code` `` spans in card questions with monospace styling. */
-function renderQuestionWithCode(question: string): ReactNode {
-  const parts = question.split(/(`[^`]+`)/g);
-  return parts.map((part, index) => {
-    if (part.startsWith("`") && part.endsWith("`") && part.length >= 2) {
-      return (
-        <code
-          key={index}
-          className="font-mono-tabular rounded border border-border-subtle bg-subtle px-1.5 py-0.5 text-xs text-ink"
-        >
-          {part.slice(1, -1)}
-        </code>
-      );
-    }
-    return <Fragment key={index}>{part}</Fragment>;
-  });
-}
-
-/** Heuristic fallback for 6-line overflow in non-layout test environments (e.g. jsdom). */
-function isOverflowHeuristic(text: string): boolean {
-  return text.split("\n").length > 6 || text.length > 300;
-}
-
-/** Clamps long text to 6 lines by default with an accessible Show more / Show less toggle. */
-function ExpandableText({
-  text,
-  children,
-  className,
-  testId,
-}: {
-  text: string;
-  children?: ReactNode;
-  className: string;
-  testId?: string;
-}): ReactElement {
-  const { t } = useTranslation();
-  const [expanded, setExpanded] = useState(false);
-  const [canExpand, setCanExpand] = useState(() => isOverflowHeuristic(text));
-  const contentRef = useRef<HTMLParagraphElement | null>(null);
-
-  useEffect(() => {
-    const el = contentRef.current;
-    if (el === null) return;
-
-    const measure = (): void => {
-      if (expanded) return;
-      if (el.clientHeight === 0 && el.scrollHeight === 0) {
-        setCanExpand(isOverflowHeuristic(text));
-      } else {
-        setCanExpand(el.scrollHeight > el.clientHeight + 1);
-      }
-    };
-
-    measure();
-    if (typeof ResizeObserver === "function") {
-      const observer = new ResizeObserver(measure);
-      observer.observe(el);
-      return () => observer.disconnect();
-    }
-    return undefined;
-  }, [text, expanded]);
-
-  return (
-    <div className="space-y-1">
-      <p
-        ref={contentRef}
-        data-testid={testId}
-        className={`${className} ${expanded ? "" : "line-clamp-6"}`}
-      >
-        {children ?? text}
-      </p>
-      {canExpand && (
-        <button
-          type="button"
-          aria-expanded={expanded}
-          data-testid={testId !== undefined ? `${testId}-toggle` : undefined}
-          onClick={() => setExpanded((prev) => !prev)}
-          className="text-xs font-medium text-accent hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent cursor-pointer"
-        >
-          {expanded ? t("inbox.showLess") : t("inbox.showMore")}
-        </button>
-      )}
-    </div>
-  );
 }
 
 /** The Attention Inbox. */
@@ -1219,102 +1135,131 @@ function CardItem({
         {batched && <Badge tone="info">{t("inbox.quickBatchBadge")}</Badge>}
       </div>
 
-      <ExpandableText
-        text={card.question}
-        className="text-sm text-ink-secondary leading-relaxed m-0 whitespace-pre-wrap break-words"
+      <ExpandableMarkdown
+        content={card.question}
+        compact
         testId={`card-question-${card.card_id}`}
-      >
-        {renderQuestionWithCode(card.question)}
-      </ExpandableText>
+      />
 
       {card.kind === "stage2_grill" || card.kind === "stage2_spec_gate" ? (
         <div
           className="space-y-2 rounded-sm border border-border-subtle bg-subtle/70 p-2.5"
           data-testid={`stage2-inbox-guard-${card.card_id}`}
         >
-          {card.kind === "stage2_grill" &&
-          card.options.some((o) => o.option_id === CARD_OPTION_REPLY_GRILL) ? (
-            <>
-              <textarea
-                rows={2}
-                value={grillReplyDraft}
-                disabled={deciding}
-                onChange={(event) => setGrillReplyDraft(event.target.value)}
-                onKeyDown={(event) => {
-                  if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
-                    event.preventDefault();
-                    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
-                    const trimmed = grillReplyDraft.trim();
-                    const replyOption = card.options.find(
-                      (o) => o.option_id === CARD_OPTION_REPLY_GRILL,
-                    );
-                    if (trimmed && replyOption && !deciding) {
-                      onDecide(replyOption, trimmed);
-                    }
-                  }
-                }}
-                placeholder={t("inbox.stage2GrillReplyPlaceholder")}
-                aria-label={t("inbox.stage2GrillReplyPlaceholder")}
-                data-testid={`stage2-grill-reply-input-${card.card_id}`}
-                className="w-full rounded-sm border border-border-subtle bg-panel px-2.5 py-1.5 text-sm text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none"
-              />
-              <div className="flex flex-wrap items-center gap-2">
-                {(() => {
-                  const replyOption = card.options.find(
-                    (o) => o.option_id === CARD_OPTION_REPLY_GRILL,
-                  );
-                  const replyPending = pendingOptionId === CARD_OPTION_REPLY_GRILL;
-                  return (
-                    <>
-                      {replyOption && (
-                        <Button
-                          variant="primary"
-                          size="sm"
-                          disabled={deciding || grillReplyDraft.trim() === ""}
-                          aria-busy={replyPending}
-                          data-testid={`stage2-grill-reply-send-${card.card_id}`}
-                          onClick={() => {
-                            const trimmed = grillReplyDraft.trim();
-                            if (trimmed) {
-                              onDecide(replyOption, trimmed);
-                            }
-                          }}
-                        >
-                          {replyPending
-                            ? t("inbox.stage2GrillSending")
-                            : t("inbox.stage2GrillSendReply")}
-                        </Button>
-                      )}
-                      {onInspectCard && (
-                        <Button
-                          variant="secondary"
-                          size="sm"
-                          data-testid={`stage2-go-specify-${card.card_id}`}
-                          onClick={() => onInspectCard(card.project_id, briefId, targetStage)}
-                        >
-                          {t("inbox.stage2GoToSpecify")}
-                        </Button>
-                      )}
-                    </>
-                  );
-                })()}
+          {(() => {
+            const grillQuestionCount =
+              card.kind === "stage2_grill" ? countGrillQuestions(card.question) : 0;
+            const hasReplyOption =
+              card.kind === "stage2_grill" &&
+              card.options.some((o) => o.option_id === CARD_OPTION_REPLY_GRILL);
+
+            if (hasReplyOption && grillQuestionCount > 0) {
+              return (
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs text-ink-secondary">
+                    {t("inbox.stage2MultiQuestionPrompt", { count: grillQuestionCount })}
+                  </span>
+                  {onInspectCard && (
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      data-testid={`stage2-go-specify-${card.card_id}`}
+                      onClick={() => onInspectCard(card.project_id, briefId, targetStage)}
+                    >
+                      {t("inbox.stage2GoToSpecifyQuestions")}
+                    </Button>
+                  )}
+                </div>
+              );
+            }
+
+            if (hasReplyOption) {
+              return (
+                <>
+                  <textarea
+                    rows={2}
+                    value={grillReplyDraft}
+                    disabled={deciding}
+                    onChange={(event) => setGrillReplyDraft(event.target.value)}
+                    onKeyDown={(event) => {
+                      if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
+                        event.preventDefault();
+                        if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+                        const trimmed = grillReplyDraft.trim();
+                        const replyOption = card.options.find(
+                          (o) => o.option_id === CARD_OPTION_REPLY_GRILL,
+                        );
+                        if (trimmed && replyOption && !deciding) {
+                          onDecide(replyOption, trimmed);
+                        }
+                      }
+                    }}
+                    placeholder={t("inbox.stage2GrillReplyPlaceholder")}
+                    aria-label={t("inbox.stage2GrillReplyPlaceholder")}
+                    data-testid={`stage2-grill-reply-input-${card.card_id}`}
+                    className="w-full rounded-sm border border-border-subtle bg-panel px-2.5 py-1.5 text-sm text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none"
+                  />
+                  <div className="flex flex-wrap items-center gap-2">
+                    {(() => {
+                      const replyOption = card.options.find(
+                        (o) => o.option_id === CARD_OPTION_REPLY_GRILL,
+                      );
+                      const replyPending = pendingOptionId === CARD_OPTION_REPLY_GRILL;
+                      return (
+                        <>
+                          {replyOption && (
+                            <Button
+                              variant="primary"
+                              size="sm"
+                              disabled={deciding || grillReplyDraft.trim() === ""}
+                              aria-busy={replyPending}
+                              data-testid={`stage2-grill-reply-send-${card.card_id}`}
+                              onClick={() => {
+                                const trimmed = grillReplyDraft.trim();
+                                if (trimmed) {
+                                  onDecide(replyOption, trimmed);
+                                }
+                              }}
+                            >
+                              {replyPending
+                                ? t("inbox.stage2GrillSending")
+                                : t("inbox.stage2GrillSendReply")}
+                            </Button>
+                          )}
+                          {onInspectCard && (
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              data-testid={`stage2-go-specify-${card.card_id}`}
+                              onClick={() => onInspectCard(card.project_id, briefId, targetStage)}
+                            >
+                              {t("inbox.stage2GoToSpecify")}
+                            </Button>
+                          )}
+                        </>
+                      );
+                    })()}
+                  </div>
+                </>
+              );
+            }
+
+            return (
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs text-ink-secondary">{t("inbox.stage2InspectPrompt")}</span>
+                {onInspectCard && (
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    data-testid={`stage2-go-specify-${card.card_id}`}
+                    onClick={() => onInspectCard(card.project_id, briefId, targetStage)}
+                  >
+                    {t("inbox.stage2GoToSpecify")}
+                  </Button>
+                )}
               </div>
-            </>
-          ) : (
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="text-xs text-ink-secondary">{t("inbox.stage2InspectPrompt")}</span>
-              {onInspectCard && (
-                <Button
-                  variant="primary"
-                  size="sm"
-                  data-testid={`stage2-go-specify-${card.card_id}`}
-                  onClick={() => onInspectCard(card.project_id, briefId, targetStage)}
-                >
-                  {t("inbox.stage2GoToSpecify")}
-                </Button>
-              )}
-            </div>
-          )}
+            );
+          })()}
         </div>
       ) : card.kind === "unmanaged_interactive_idle" &&
       card.options.some((o) => o.option_id === CARD_OPTION_REPLY_UNMANAGED_PI) ? (
@@ -1440,9 +1385,10 @@ function CardItem({
                   )}
                 </div>
                 {option.description.trim() !== "" && (
-                  <ExpandableText
-                    text={option.description}
-                    className="text-xs text-ink-secondary m-0 whitespace-pre-line"
+                  <ExpandableMarkdown
+                    content={option.description}
+                    compact
+                    maxCollapsedHeightPx={120}
                     testId={`card-option-desc-${card.card_id}-${option.option_id}`}
                   />
                 )}

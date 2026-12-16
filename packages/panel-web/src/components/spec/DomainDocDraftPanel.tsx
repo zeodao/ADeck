@@ -3,7 +3,8 @@ import type { ReactElement } from "react";
 import { useTranslation } from "react-i18next";
 
 import type { DomainDocDraft } from "../../api/client";
-import { Badge, DisclosureCard, ExpandableText } from "../ui";
+import { ExpandableMarkdown, MarkdownContent } from "../markdown";
+import { Badge, DisclosureCard } from "../ui";
 
 export interface DomainDocDraftPanelProps {
   draft: DomainDocDraft | null | undefined;
@@ -71,7 +72,7 @@ export function DomainDocDraftPanel({
                       <Badge tone="neutral">{entry.section}</Badge>
                     )}
                   </div>
-                  <p className="text-ink-secondary m-0 leading-relaxed">{entry.definition}</p>
+                  <MarkdownContent compact content={entry.definition} />
                 </li>
               ))}
             </ul>
@@ -112,19 +113,13 @@ export function DomainDocDraftPanel({
                       <strong className="text-ink">
                         {t("spec.stage2.domainDocs.adrContext")}:
                       </strong>
-                      <ExpandableText
-                        text={adr.context}
-                        className="text-xs text-ink-secondary leading-relaxed whitespace-pre-wrap m-0"
-                      />
+                      <ExpandableMarkdown content={adr.context} compact />
                     </div>
                     <div className="space-y-0.5">
                       <strong className="text-ink">
                         {t("spec.stage2.domainDocs.adrDecision")}:
                       </strong>
-                      <ExpandableText
-                        text={adr.decision}
-                        className="text-xs text-ink-secondary leading-relaxed whitespace-pre-wrap m-0"
-                      />
+                      <ExpandableMarkdown content={adr.decision} compact />
                     </div>
                     {adr.consequences && adr.consequences.length > 0 && (
                       <div>

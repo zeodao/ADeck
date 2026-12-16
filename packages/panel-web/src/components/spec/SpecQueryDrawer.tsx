@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next";
 
 import type { PanelClient, SpecQueryResult } from "../../api/client";
 import { messageOf } from "../../lib/format";
+import { MarkdownContent } from "../markdown";
 import { AlertBanner, Badge, Button, Card, HeadingTooltip } from "../ui";
 
 export interface SpecQueryDrawerProps {
@@ -189,9 +190,7 @@ export function SpecQueryDrawer({
                 </AlertBanner>
               )}
               {entry.answer !== "" && (
-                <p className="text-ink-secondary whitespace-pre-wrap leading-relaxed m-0">
-                  {entry.answer}
-                </p>
+                <MarkdownContent compact content={entry.answer} />
               )}
               {entry.cited_files && entry.cited_files.length > 0 && (
                 <div className="flex flex-wrap items-center gap-1.5 pt-1">

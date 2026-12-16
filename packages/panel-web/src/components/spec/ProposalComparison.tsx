@@ -10,6 +10,7 @@ import type { ReactElement } from "react";
 import { useTranslation } from "react-i18next";
 
 import type { ComparisonReport, ProposalBody } from "../../api/client";
+import { MarkdownContent } from "../markdown";
 import { Badge, Card, DisclosureCard } from "../ui";
 
 /** Structured rendering of a `ProposalBody` (synthesized, Worker, or MCP). */
@@ -23,7 +24,7 @@ export function ProposalView({ body }: { body: ProposalBody }): ReactElement {
           <div className="text-xs font-semibold uppercase tracking-wider text-ink-muted">
             {t("spec.stage2.understandingLabel")}
           </div>
-          <p className="text-ink leading-relaxed m-0">{body.understanding}</p>
+          <MarkdownContent compact content={body.understanding} />
         </div>
 
         <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
@@ -31,17 +32,13 @@ export function ProposalView({ body }: { body: ProposalBody }): ReactElement {
             <div className="text-xs font-semibold uppercase tracking-wider text-ink-muted">
               {t("spec.stage2.interfaceLabel")}
             </div>
-            <p className="text-ink-secondary leading-relaxed m-0">
-              {body.interface_and_data_flow}
-            </p>
+            <MarkdownContent compact content={body.interface_and_data_flow} />
           </div>
           <div className="rounded-sm border border-border-subtle bg-subtle/70 p-3 space-y-1">
             <div className="text-xs font-semibold uppercase tracking-wider text-ink-muted">
               {t("spec.stage2.uxLabel")}
             </div>
-            <p className="text-ink-secondary leading-relaxed m-0">
-              {body.ux_or_interaction_design}
-            </p>
+            <MarkdownContent compact content={body.ux_or_interaction_design} />
           </div>
         </div>
       </div>
@@ -214,7 +211,7 @@ export function SynthesizedSummaryPanel({ body }: { body: ProposalBody }): React
         </div>
       </div>
 
-      <p className="text-sm text-ink leading-relaxed m-0">{body.understanding}</p>
+      <MarkdownContent compact content={body.understanding} />
 
       {body.estimated_scope.modules_touched.length > 0 && (
         <div className="flex flex-wrap items-center gap-1.5 text-xs text-ink-muted font-mono-tabular">

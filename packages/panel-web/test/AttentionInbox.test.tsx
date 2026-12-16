@@ -1231,25 +1231,25 @@ describe("AttentionInbox", () => {
 
       const questionEl = screen.getByTestId("card-question-c-long");
       const questionToggle = screen.getByTestId("card-question-c-long-toggle");
-      expect(questionEl.className).toContain("line-clamp-6");
+      expect(questionEl.className).toContain("panel-md-expandable__body--collapsed");
       expect(questionToggle).toHaveTextContent("Show more");
       expect(questionToggle).toHaveAttribute("aria-expanded", "false");
 
       await user.click(questionToggle);
-      expect(questionEl.className).not.toContain("line-clamp-6");
+      expect(questionEl.className).not.toContain("panel-md-expandable__body--collapsed");
       expect(questionToggle).toHaveTextContent("Show less");
       expect(questionToggle).toHaveAttribute("aria-expanded", "true");
 
       await user.click(questionToggle);
-      expect(questionEl.className).toContain("line-clamp-6");
+      expect(questionEl.className).toContain("panel-md-expandable__body--collapsed");
 
       const descEl = screen.getByTestId("card-option-desc-c-long-opt1");
       const descToggle = screen.getByTestId("card-option-desc-c-long-opt1-toggle");
-      expect(descEl.className).toContain("line-clamp-6");
+      expect(descEl.className).toContain("panel-md-expandable__body--collapsed");
       expect(descToggle).toHaveTextContent("Show more");
 
       await user.click(descToggle);
-      expect(descEl.className).not.toContain("line-clamp-6");
+      expect(descEl.className).not.toContain("panel-md-expandable__body--collapsed");
       expect(descToggle).toHaveTextContent("Show less");
     });
 
@@ -1326,6 +1326,37 @@ describe("AttentionInbox", () => {
 
       expect(screen.getByTestId("stage2-inbox-guard-c-s2-gate")).toBeInTheDocument();
       expect(screen.queryByRole("button", { name: "确认冻结" })).toBeNull();
+    });
+
+    test("stage2_grill with structured Q1..Qn routes to Specify and hides single-box reply", () => {
+      const multiQCard = attentionCard({
+        card_id: "c-s2-multi",
+        kind: "stage2_grill",
+        question: [
+          "❓ **Q1** - **Scope**: Keep in `panel-web`?",
+          "❓ **Q2** - **Layout**: Dock on bottom?",
+        ].join("\n"),
+        options: [
+          { option_id: "reply_grill", label: "Send Reply", description: "Continue" },
+          { option_id: "wrap_up_grill", label: "Wrap Up", description: "Finish" },
+        ],
+      });
+
+      const onInspectCard = vi.fn();
+      render(
+        <AttentionInbox
+          state={stateWith([multiQCard])}
+          client={silentClient()}
+          now={() => NOW}
+          onInspectCard={onInspectCard}
+        />,
+      );
+
+      expect(screen.getByTestId("stage2-inbox-guard-c-s2-multi")).toHaveTextContent("2 questions");
+      expect(screen.queryByTestId("stage2-grill-reply-input-c-s2-multi")).toBeNull();
+      expect(screen.getByTestId("stage2-go-specify-c-s2-multi")).toHaveTextContent(
+        "Answer in Specify",
+      );
     });
   });
 });
