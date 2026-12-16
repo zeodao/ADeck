@@ -3236,6 +3236,30 @@ impl Db {
         Ok(())
     }
 
+    /// Supersede one open card by id (Ticket 05): a stale cold-resume card on a brief that
+    /// already left `Implement` must leave the inbox idempotently instead of erroring.
+    /// Returns `true` if the card was `Open` and is now `Superseded`, `false` if it was
+    /// already closed (its resolution is kept).
+    pub async fn supersede_open_attention_card(
+        &self,
+        card_id: &str,
+        resolved_at_ms: i64,
+    ) -> Result<bool> {
+        let open_wire = wire(&AttentionStatus::Open, "attention_cards.status")?;
+        let superseded_wire = wire(&AttentionStatus::Superseded, "attention_cards.status")?;
+        let result = sqlx::query(
+            "UPDATE attention_cards SET status = ?, resolved_at_ms = ? \
+             WHERE card_id = ? AND status = ?",
+        )
+        .bind(&superseded_wire)
+        .bind(resolved_at_ms)
+        .bind(card_id)
+        .bind(&open_wire)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
     /// Supersede every `Open` `stage3_cold_resume` recovery card of one brief
     /// (`DegradedRecovery` carrying the cold-resume option), leaving fallback Stage 3 pause
     /// cards (`Stage3BlockedQuestion`) alone.
