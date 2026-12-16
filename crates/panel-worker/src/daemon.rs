@@ -56,7 +56,7 @@ use crate::explore_compare_runner::{
 use crate::hub_link::{HubLink, HubLinkConfig, HubLinkError, OutboundEventSink};
 use crate::implement_flow_runner::{
     implement_flow_session_id, AgentSpawnDefaults, ImplementFlowError, ImplementFlowMode,
-    ImplementFlowRunner, PreFlightOutcome,
+    ImplementFlowRunOutcome, ImplementFlowRunner, PreFlightOutcome,
 };
 use crate::local_ipc::{AcceptedStage2Artifact, LocalIpcConfig, LocalIpcError, RunningLocalIpc};
 use crate::sanitizer::{Sanitizer, SanitizerConfig};
@@ -1456,6 +1456,20 @@ impl SessionRegistry {
         self.lock().remove(session_id);
     }
 
+    /// Drop the finished task handle for `session_id` but keep a live session handle registered
+    /// (the Stage 3 completion path keeps the session alive until sign-off drops it). If no live
+    /// handle exists the whole entry is forgotten, matching [`Self::forget`].
+    pub fn forget_task_keep_live(&self, session_id: &str) {
+        let mut running = self.lock();
+        if let Some(entry) = running.get_mut(session_id) {
+            entry.handle = None;
+            entry.ack_cmd_id = None;
+            if entry.live.is_none() {
+                running.remove(session_id);
+            }
+        }
+    }
+
     /// Whether `session_id` was explicitly aborted or cancelled via [`Self::abort`]/[`Self::abort_with_cmd`].
     pub fn was_cancelled(&self, session_id: &str) -> bool {
         self.cancelled
@@ -1550,6 +1564,7 @@ impl SessionRegistry {
 pub struct LiveSessionGuard {
     registry: Arc<SessionRegistry>,
     session_id: String,
+    armed: bool,
 }
 
 impl LiveSessionGuard {
@@ -1558,13 +1573,24 @@ impl LiveSessionGuard {
         Self {
             registry,
             session_id,
+            armed: true,
         }
+    }
+
+    /// Consumes the guard **without** detaching the live session: the registry keeps ownership
+    /// so the session survives the runner returning, and it is dropped only by sign-off
+    /// (`FinalizeAcceptance`), cancel, or abort. Used by the Stage 3 completion path, which
+    /// must keep the session alive for continued questioning (`ADR-0021`).
+    pub fn retain_in_registry(mut self) {
+        self.armed = false;
     }
 }
 
 impl Drop for LiveSessionGuard {
     fn drop(&mut self) {
-        self.registry.detach_live_session(&self.session_id);
+        if self.armed {
+            self.registry.detach_live_session(&self.session_id);
+        }
     }
 }
 
@@ -1577,6 +1603,9 @@ struct SessionCleanupGuard {
     link: Arc<HubLink>,
     heartbeat_emitted: bool,
     final_state: AgentRunState,
+    /// Stage 3 completion keeps the live session handle registered after the runner task ends
+    /// (session retention until sign-off); `false` forgets the whole entry as before.
+    keep_live: bool,
 }
 
 impl SessionCleanupGuard {
@@ -1587,6 +1616,7 @@ impl SessionCleanupGuard {
             link,
             heartbeat_emitted: false,
             final_state: AgentRunState::Aborted,
+            keep_live: false,
         }
     }
 
@@ -1610,7 +1640,11 @@ impl SessionCleanupGuard {
 
 impl Drop for SessionCleanupGuard {
     fn drop(&mut self) {
-        self.sessions.forget(&self.session_id);
+        if self.keep_live {
+            self.sessions.forget_task_keep_live(&self.session_id);
+        } else {
+            self.sessions.forget(&self.session_id);
+        }
         self.link.untrack_session(&self.session_id);
         if self.heartbeat_emitted {
             let _ = self
@@ -3189,8 +3223,13 @@ impl Daemon {
                 )
                 .await
             {
-                Ok(_) => {
+                Ok(outcome) => {
                     cleanup.final_state = AgentRunState::Completed;
+                    // Stage 3 session retention: a completed run keeps the live session handle
+                    // registered so the Commander can keep questioning in place until
+                    // sign-off (`FinalizeAcceptance`) drops it.
+                    cleanup.keep_live =
+                        matches!(outcome, ImplementFlowRunOutcome::Completed { .. });
                 }
                 Err(error) => {
                     cleanup.final_state = AgentRunState::Failed;
