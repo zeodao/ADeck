@@ -86,7 +86,13 @@ export function computeConnectedChain(
   return { upstream, downstream, activeIds, activeEdges };
 }
 
-/** Semantic badge & dot tones for each of the 8 `TicketStatus` states. */
+/**
+ * Semantic badge & dot tones for each of the 8 `TicketStatus` states.
+ *
+ * A `status` the console build does not know (a newer Hub reporting a new lifecycle state)
+ * degrades to the neutral visual instead of returning `undefined` and tearing the render tree
+ * down; the node itself stays on the board.
+ */
 export function ticketStatusVisual(status: TicketResponse["status"]): {
   badgeTone: BadgeTone;
   dotTone: StatusDotTone;
@@ -149,6 +155,13 @@ export function ticketStatusVisual(status: TicketResponse["status"]): {
         dotTone: "danger",
         pulse: false,
         cardBorder: "border-danger-border",
+      };
+    default:
+      return {
+        badgeTone: "neutral",
+        dotTone: "neutral",
+        pulse: false,
+        cardBorder: "border-border-subtle",
       };
   }
 }
