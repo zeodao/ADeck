@@ -9,7 +9,7 @@
 target/
 
 # Node / TypeScript build output
-node_modules/
+node_modules
 dist/
 *.tsbuildinfo
 
