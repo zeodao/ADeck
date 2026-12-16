@@ -4672,6 +4672,7 @@ mod tests {
                     turn_summary: None,
                     cwd: None,
                     session_label: None,
+                    agent_session_id: None,
                     reported_at_ms: 1_732_000_000_000,
                 },
             )

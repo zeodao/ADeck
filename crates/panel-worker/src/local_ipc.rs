@@ -57,8 +57,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
 use panel_protocol::{
-    ActiveSessionReport, AttentionResolution, AttentionResolutionKind, DomainDocDraft,
-    HeartbeatAcknowledged, HumanAskAnswer, HumanAskIdentity, HumanAskRequest,
+    ActiveSessionReport, AgentRunState, AttentionResolution, AttentionResolutionKind,
+    DomainDocDraft, HeartbeatAcknowledged, HumanAskAnswer, HumanAskIdentity, HumanAskRequest,
     HumanDecisionRequestedEvent, IpcValidationErrorResponse, LocalIpcProtocol, LocalIpcRequest,
     LocalIpcResponse, SanitizedRepoFacts, Stage2CompareAccepted, Stage2CompareSubmitRequest,
     Stage2ExploreAccepted, Stage2ExploreSubmitRequest, Tier2Decision, Tier2GateDecision,
@@ -72,6 +72,7 @@ use tokio::sync::{broadcast, oneshot, Notify};
 
 pub use panel_protocol::IPC_TOKEN_HEADER;
 
+use crate::active_subagents::{ActiveSubagentProbe, FileActiveSubagentProbe};
 use crate::daemon::ProjectConfig;
 use crate::hub_link::{HubLinkError, OutboundEventSink};
 use crate::sanitizer::{Sanitizer, SanitizerError};
@@ -567,6 +568,29 @@ pub enum AcceptedStage2Artifact {
 // Configuration
 // ---------------------------------------------------------------------------
 
+/// An injectable [`ActiveSubagentProbe`] for [`LocalIpcConfig`], boxed so the config keeps its
+/// derived `Debug` despite the trait object.
+#[derive(Clone)]
+pub struct ActiveSubagentProbeSlot(Arc<dyn ActiveSubagentProbe>);
+
+impl std::fmt::Debug for ActiveSubagentProbeSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ActiveSubagentProbe(...)")
+    }
+}
+
+impl ActiveSubagentProbeSlot {
+    /// Wraps a probe implementation.
+    pub fn new(probe: Arc<dyn ActiveSubagentProbe>) -> Self {
+        Self(probe)
+    }
+
+    /// The wrapped probe.
+    pub fn probe(&self) -> &Arc<dyn ActiveSubagentProbe> {
+        &self.0
+    }
+}
+
 /// Everything the IPC server needs: where to listen, where the token lives, and the policy.
 #[derive(Debug, Clone)]
 pub struct LocalIpcConfig {
@@ -595,6 +619,12 @@ pub struct LocalIpcConfig {
     pub long_tool_threshold_secs: u64,
     /// Optional durable ledger path (`~/.panel/unmanaged-sessions.json`).
     pub unmanaged_ledger_path: Option<PathBuf>,
+    /// Injectable active-subagent probe for the unmanaged idle-heartbeat gate.
+    ///
+    /// `None` (default) uses [`FileActiveSubagentProbe::from_env`], which reads pi-subagents'
+    /// lifecycle artifacts from disk; tests and alternative hosts inject their own probe via
+    /// [`Self::with_active_subagents`].
+    pub active_subagents: Option<ActiveSubagentProbeSlot>,
 }
 
 impl LocalIpcConfig {
@@ -630,6 +660,7 @@ impl LocalIpcConfig {
             idle_notify_min_turn_secs: DEFAULT_IDLE_NOTIFY_MIN_TURN_SECS,
             long_tool_threshold_secs: DEFAULT_LONG_TOOL_THRESHOLD_SECS,
             unmanaged_ledger_path,
+            active_subagents: None,
         }
     }
 
@@ -703,6 +734,12 @@ impl LocalIpcConfig {
         self.unmanaged_ledger_path = unmanaged_ledger_path;
         self
     }
+
+    /// Replaces the active-subagent probe used by the unmanaged idle-heartbeat gate.
+    pub fn with_active_subagents(mut self, probe: impl ActiveSubagentProbe + 'static) -> Self {
+        self.active_subagents = Some(ActiveSubagentProbeSlot(Arc::new(probe)));
+        self
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -730,6 +767,7 @@ struct IpcState {
     unmanaged_ledger: Arc<Mutex<UnmanagedSessionLedger>>,
     unmanaged_input_queues: Arc<UnmanagedInputQueues>,
     next_notification_id: Arc<AtomicU64>,
+    active_subagents: Arc<dyn ActiveSubagentProbe>,
 }
 
 /// Per-session FIFO input queue + wakeup notifier for unmanaged `pi` remote replies.
@@ -1099,6 +1137,10 @@ impl LocalIpcServer {
             config.unmanaged_ledger_path.clone(),
         )));
         let unmanaged_input_queues = Arc::new(UnmanagedInputQueues::default());
+        let active_subagents = config
+            .active_subagents
+            .map(|slot| Arc::clone(slot.probe()))
+            .unwrap_or_else(|| Arc::new(FileActiveSubagentProbe::from_env()));
         let state = IpcState {
             token: Arc::new(token.clone()),
             sanitizer: config.sanitizer,
@@ -1118,6 +1160,7 @@ impl LocalIpcServer {
             unmanaged_ledger: Arc::clone(&unmanaged_ledger),
             unmanaged_input_queues: Arc::clone(&unmanaged_input_queues),
             next_notification_id: Arc::new(AtomicU64::new(0)),
+            active_subagents,
         };
 
         let router = ipc_router(state);
@@ -2070,6 +2113,17 @@ async fn handle_heartbeat(state: IpcState, request: UnmanagedHeartbeatRequest) -
             "set reported_at_ms to the observation time in Unix milliseconds",
         ));
     }
+    // `agent_session_id` follows the same rule as `cwd` (`docs/adr/0008` §5): a bridge that cannot
+    // resolve its Pi session identity omits the field, but one that sends it must send something.
+    if let Some(agent_session_id) = request.agent_session_id.as_deref() {
+        violations.extend(require_text(&[RequiredText::new(
+            "agent_session_id",
+            agent_session_id,
+            "heartbeat.empty_agent_session_id",
+            "the heartbeat carries an empty Pi session identity",
+            "report pi's getSessionFile() ?? getSessionId() identity, or omit agent_session_id when it is unknown",
+        )]));
+    }
 
     let target = state.resolve_unmanaged(request.cwd.as_deref());
     let mut scrubbed = request.clone();
@@ -2110,27 +2164,68 @@ async fn handle_heartbeat(state: IpcState, request: UnmanagedHeartbeatRequest) -
     let session_cwd = target
         .session_cwd
         .or_else(|| forwarded_cwd(scrubbed.cwd.as_deref()));
+    // Candidate identities for the active-subagent gate: the Pi session identity the bridge sent
+    // (`getSessionFile() ?? getSessionId()`), verbatim, plus whatever the sanitizer left of the
+    // scrubbed copy (a `<HOME>`-rewritten path cannot match a live `status.json`, but passing both
+    // costs nothing and keeps the probe's contract exact-match based).
+    let agent_session_identities: Vec<String> = {
+        let mut identities: Vec<String> = Vec::new();
+        for candidate in [
+            request.agent_session_id.as_deref(),
+            scrubbed.agent_session_id.as_deref(),
+        ] {
+            if let Some(identity) = candidate.map(str::trim).filter(|id| !id.is_empty()) {
+                if !identities.iter().any(|seen| seen == identity) {
+                    identities.push(identity.to_string());
+                }
+            }
+        }
+        identities
+    };
     let events = {
         let mut ledger = state
             .unmanaged_ledger
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut update = UnmanagedHeartbeatUpdate {
+            session_id: scrubbed.session_id.clone(),
+            project_id: target.project_id,
+            agent_kind: scrubbed.agent_kind,
+            pid: scrubbed.pid,
+            session_cwd,
+            session_label: scrubbed.session_label.clone(),
+            state: scrubbed.state,
+            active_tool: scrubbed.active_tool.clone(),
+            tool_call_id: scrubbed.tool_call_id.clone(),
+            tool_started_at_ms: scrubbed.tool_started_at_ms,
+            last_turn_duration_ms: scrubbed.last_turn_duration_ms,
+            turn_summary: scrubbed.turn_summary.clone(),
+            reported_at_ms: scrubbed.reported_at_ms,
+        };
+        // Idle gate (`docs/adr/0021`): a main session whose turn stopped may still own live
+        // detached subagent runs. While the probe says so, an `Idle` heartbeat is pressed back to
+        // the previous active state with its turn summary dropped, so the panel never shows the
+        // session as Idle nor uploads a stale last message; `agent_session_id` itself never enters
+        // any outbound `WorkerEvent`.
+        if update.state == AgentRunState::Idle && !agent_session_identities.is_empty() {
+            let subagents_active = state
+                .active_subagents
+                .has_active_runs(&agent_session_identities);
+            if subagents_active {
+                update.state = match ledger.get(&update.session_id).map(|record| record.state) {
+                    Some(
+                        previous @ (AgentRunState::Running
+                        | AgentRunState::Starting
+                        | AgentRunState::AwaitingHuman),
+                    ) => previous,
+                    _ => AgentRunState::Running,
+                };
+                update.turn_summary = None;
+                update.last_turn_duration_ms = None;
+            }
+        }
         ledger.record_heartbeat(
-            UnmanagedHeartbeatUpdate {
-                session_id: scrubbed.session_id.clone(),
-                project_id: target.project_id,
-                agent_kind: scrubbed.agent_kind,
-                pid: scrubbed.pid,
-                session_cwd,
-                session_label: scrubbed.session_label.clone(),
-                state: scrubbed.state,
-                active_tool: scrubbed.active_tool.clone(),
-                tool_call_id: scrubbed.tool_call_id.clone(),
-                tool_started_at_ms: scrubbed.tool_started_at_ms,
-                last_turn_duration_ms: scrubbed.last_turn_duration_ms,
-                turn_summary: scrubbed.turn_summary.clone(),
-                reported_at_ms: scrubbed.reported_at_ms,
-            },
+            update,
             state.idle_notify_min_turn_secs,
             state.long_tool_threshold_secs,
         )
@@ -2434,6 +2529,7 @@ mod tests {
             pid: None,
             cwd: cwd.map(ToString::to_string),
             session_label: None,
+            agent_session_id: None,
             state: AgentRunState::Running,
             active_tool: Some("edit".to_string()),
             tool_call_id: None,
@@ -3358,6 +3454,267 @@ mod tests {
         );
     }
 
+    /// A fake [`ActiveSubagentProbe`] whose verdict a test flips at runtime; it records every
+    /// identity set it was asked about so tests can assert the candidate identities the gate
+    /// consulted.
+    #[derive(Clone, Default)]
+    struct FakeActiveSubagentProbe {
+        active: Arc<AtomicBool>,
+        queried: Arc<Mutex<Vec<Vec<String>>>>,
+    }
+
+    impl FakeActiveSubagentProbe {
+        fn set_active(&self, active: bool) {
+            self.active.store(active, Ordering::SeqCst);
+        }
+
+        fn queried_identity_sets(&self) -> Vec<Vec<String>> {
+            self.queried.lock().unwrap().clone()
+        }
+    }
+
+    impl ActiveSubagentProbe for FakeActiveSubagentProbe {
+        fn has_active_runs(&self, session_identities: &[String]) -> bool {
+            self.queried
+                .lock()
+                .unwrap()
+                .push(session_identities.to_vec());
+            self.active.load(Ordering::SeqCst)
+        }
+    }
+
+    /// The Pi session identity an (imaginary) bridge reports: `getSessionFile() ?? getSessionId()`.
+    const PI_SESSION_FILE: &str = "/home/dev/.pi/agent/sessions/demo-gate.jsonl";
+
+    fn gated_heartbeat(
+        seq_id: u64,
+        agent_session_id: Option<&str>,
+        state: AgentRunState,
+        turn_summary: Option<&str>,
+    ) -> LocalIpcRequest {
+        LocalIpcRequest::UnmanagedHeartbeat(UnmanagedHeartbeatRequest {
+            session_id: "pi-gate-1".to_string(),
+            agent_kind: Some(panel_protocol::AgentRuntimeKind::Pi),
+            pid: None,
+            cwd: None,
+            session_label: None,
+            agent_session_id: agent_session_id.map(ToString::to_string),
+            state,
+            active_tool: None,
+            tool_call_id: None,
+            tool_started_at_ms: None,
+            last_turn_duration_ms: Some(5_000),
+            turn_summary: turn_summary.map(ToString::to_string),
+            seq_id,
+            reported_at_ms: 1_732_000_000_000 + i64::try_from(seq_id).unwrap_or(0),
+        })
+    }
+
+    /// While the probe reports live detached subagent runs, an `Idle` heartbeat is pressed back to
+    /// the previous active state (no idle notice, no stale `turn_summary`); once the probe says the
+    /// subagents settled, the next idle heartbeat is accepted and carries the last `turn_summary`.
+    #[tokio::test]
+    async fn an_idle_heartbeat_with_live_subagents_is_pressed_back_to_running_until_they_settle() {
+        let probe = FakeActiveSubagentProbe::default();
+        probe.set_active(true);
+        let ipc = TestIpc::start_with(|config| config.with_active_subagents(probe.clone())).await;
+
+        // The session is mid-turn, then stops its turn while a detached subagent still runs.
+        let (status, body) = ipc
+            .post(&gated_heartbeat(
+                1,
+                Some(PI_SESSION_FILE),
+                AgentRunState::Running,
+                Some("mid-turn note"),
+            ))
+            .await;
+        assert_eq!(status, 200, "body: {body}");
+
+        let (idle_status, idle_body) = ipc
+            .post(&gated_heartbeat(
+                2,
+                Some(PI_SESSION_FILE),
+                AgentRunState::Idle,
+                Some("final answer"),
+            ))
+            .await;
+        assert_eq!(idle_status, 200, "idle body: {idle_body}");
+
+        let events = ipc.sink.events();
+        let WorkerEvent::AgentHeartbeat(heartbeat) = events.last().expect("a heartbeat event")
+        else {
+            panic!("expected an AgentHeartbeat, got {:?}", events.last());
+        };
+        assert_eq!(
+            heartbeat.state,
+            AgentRunState::Running,
+            "the idle heartbeat is pressed back to the previous active state"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, WorkerEvent::UnmanagedInteractiveIdleReported(_))),
+            "no idle notice while detached subagents still run"
+        );
+        assert!(
+            probe
+                .queried_identity_sets()
+                .iter()
+                .any(|set| set == &[PI_SESSION_FILE.to_string()]),
+            "the gate probes the raw Pi session identity: {:?}",
+            probe.queried_identity_sets()
+        );
+
+        // The detached subagents settle; the next idle heartbeat is accepted as idle again.
+        probe.set_active(false);
+        let (after_status, after_body) = ipc
+            .post(&gated_heartbeat(
+                3,
+                Some(PI_SESSION_FILE),
+                AgentRunState::Idle,
+                Some("final answer"),
+            ))
+            .await;
+        assert_eq!(after_status, 200, "body: {after_body}");
+
+        let events = ipc.sink.events();
+        let last_heartbeat = events
+            .iter()
+            .filter_map(|event| match event {
+                WorkerEvent::AgentHeartbeat(heartbeat) => Some(heartbeat),
+                _ => None,
+            })
+            .next_back()
+            .expect("an AgentHeartbeat event");
+        assert_eq!(last_heartbeat.state, AgentRunState::Idle);
+        let idle_event = events
+            .iter()
+            .find_map(|event| match event {
+                WorkerEvent::UnmanagedInteractiveIdleReported(ev) => Some(ev),
+                _ => None,
+            })
+            .expect("the idle notice is emitted once subagents settle");
+        assert_eq!(idle_event.turn_summary.as_deref(), Some("final answer"));
+        assert_eq!(idle_event.last_turn_duration_ms, 5_000);
+    }
+
+    /// A bridge that cannot resolve its Pi session identity (or a probe that answers false) leaves
+    /// the idle behaviour untouched: the heartbeat passes through and the idle notice fires.
+    #[tokio::test]
+    async fn an_idle_heartbeat_without_a_pi_session_identity_is_never_gated() {
+        let probe = FakeActiveSubagentProbe::default();
+        probe.set_active(true);
+        let ipc = TestIpc::start_with(|config| config.with_active_subagents(probe.clone())).await;
+
+        let (status, body) = ipc
+            .post(&gated_heartbeat(1, None, AgentRunState::Running, None))
+            .await;
+        assert_eq!(status, 200, "body: {body}");
+
+        let (idle_status, idle_body) = ipc
+            .post(&gated_heartbeat(
+                2,
+                None,
+                AgentRunState::Idle,
+                Some("final answer"),
+            ))
+            .await;
+        assert_eq!(idle_status, 200, "idle body: {idle_body}");
+
+        let events = ipc.sink.events();
+        let last_heartbeat = events
+            .iter()
+            .filter_map(|event| match event {
+                WorkerEvent::AgentHeartbeat(heartbeat) => Some(heartbeat),
+                _ => None,
+            })
+            .next_back()
+            .expect("an AgentHeartbeat event");
+        assert_eq!(
+            last_heartbeat.state,
+            AgentRunState::Idle,
+            "without an identity to match there is nothing to gate on"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, WorkerEvent::UnmanagedInteractiveIdleReported(_))),
+            "the idle notice fires exactly as before the gate existed"
+        );
+        assert!(
+            probe.queried_identity_sets().is_empty(),
+            "no candidate identities means the probe is never consulted"
+        );
+    }
+
+    /// An explicitly blank `agent_session_id` is malformed, exactly like a blank `cwd`.
+    #[tokio::test]
+    async fn a_blank_agent_session_id_is_rejected_like_a_blank_cwd() {
+        let ipc = TestIpc::start().await;
+
+        let (status, body) = ipc
+            .post(&gated_heartbeat(1, Some("   "), AgentRunState::Idle, None))
+            .await;
+        assert_eq!(status, 422, "body: {body}");
+        assert_eq!(codes(&body), vec!["heartbeat.empty_agent_session_id"]);
+        assert_eq!(field_paths(&body), vec!["agent_session_id"]);
+        assert!(ipc.sink.events().is_empty());
+    }
+
+    /// The wire accepts the heartbeat with and without `agent_session_id`: old bridges keep
+    /// working, and a value that is sent is preserved through deserialisation.
+    #[tokio::test]
+    async fn the_heartbeat_wire_accepts_requests_with_and_without_agent_session_id() {
+        let ipc = TestIpc::start().await;
+
+        let heartbeat_with_identity = serde_json::json!({
+            "type": "unmanaged_heartbeat",
+            "data": {
+                "session_id": "pi-wire-1",
+                "agent_session_id": "/home/dev/.pi/agent/sessions/wire.jsonl",
+                "state": "idle",
+                "active_tool": null,
+                "tool_call_id": null,
+                "tool_started_at_ms": null,
+                "last_turn_duration_ms": null,
+                "turn_summary": null,
+                "seq_id": 1,
+                "reported_at_ms": 1_732_000_000_000i64,
+            }
+        });
+        let (with_status, with_body) = ipc
+            .post_body(
+                "/ipc/v1/unmanaged/heartbeat",
+                serde_json::to_vec(&heartbeat_with_identity).unwrap(),
+                Some(ipc.server.token()),
+            )
+            .await;
+        assert_eq!(with_status, 200, "body: {with_body}");
+
+        let mut heartbeat_without_identity = heartbeat_with_identity.clone();
+        heartbeat_without_identity["data"]
+            .as_object_mut()
+            .expect("the payload is an object")
+            .remove("agent_session_id");
+        heartbeat_without_identity["data"]["seq_id"] = serde_json::json!(2);
+        let (without_status, without_body) = ipc
+            .post_body(
+                "/ipc/v1/unmanaged/heartbeat",
+                serde_json::to_vec(&heartbeat_without_identity).unwrap(),
+                Some(ipc.server.token()),
+            )
+            .await;
+        assert_eq!(without_status, 200, "body: {without_body}");
+
+        let heartbeats = ipc
+            .sink
+            .events()
+            .iter()
+            .filter(|event| matches!(event, WorkerEvent::AgentHeartbeat(_)))
+            .count();
+        assert_eq!(heartbeats, 2);
+    }
+
     #[tokio::test]
     async fn the_heartbeat_ledger_stays_bounded_and_evicts_the_oldest_session() {
         let ipc = TestIpc::start().await;
@@ -3863,6 +4220,7 @@ mod tests {
                     pid: None,
                     cwd: None,
                     session_label: None,
+                    agent_session_id: None,
                     state: AgentRunState::Idle,
                     active_tool: None,
                     tool_call_id: None,
@@ -3918,6 +4276,7 @@ mod tests {
                     pid: None,
                     cwd: None,
                     session_label: None,
+                    agent_session_id: None,
                     state: AgentRunState::Idle,
                     active_tool: None,
                     tool_call_id: None,
@@ -3987,6 +4346,7 @@ mod tests {
                     pid: None,
                     cwd: None,
                     session_label: None,
+                    agent_session_id: None,
                     state: AgentRunState::Completed,
                     active_tool: None,
                     tool_call_id: None,

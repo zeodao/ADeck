@@ -991,6 +991,13 @@
           ],
           "description": "Runtime of the unmanaged session (`pi`, `opencode`, `antigravity`)."
         },
+        "agent_session_id": {
+          "description": "The bridge's Pi session identity: `getSessionFile() ?? getSessionId()`.\n\n`panel-worker` matches this against pi-subagents' `status.json.sessionId` to gate the\n`Idle` heartbeat of an interactive session whose detached subagents still run: while any\nrun is live the idle report is pressed back to the previous active state instead of being\nforwarded with its `turn_summary`. Absent from bridges built before the field existed, in\nwhich case the Worker does not gate that session's heartbeats (`docs/adr/0021`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "cwd": {
           "description": "The `<REPO_ROOT>`-normalized working directory it runs in, when the bridge knows it.\n\n`None` means *unknown*, not *invalid*: a bridge that cannot resolve its directory still\nreports the session, and the Fleet Monitor renders it without the `cwd` suffix. A bridge that\ndoes send the field must send something in it — an explicitly empty or blank `cwd` is still\nrejected by the Worker (`heartbeat.empty_cwd`), because an unmanaged session that claims a\ndirectory has to name one. The `panel-hub`-side counterpart is\n[`AgentHeartbeatEvent::cwd`](crate::wire::AgentHeartbeatEvent::cwd), which carries the same\nvalue onward to the Fleet Monitor (`docs/adr/0008` §5).",
           "type": [
