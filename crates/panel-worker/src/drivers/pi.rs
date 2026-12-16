@@ -27,9 +27,12 @@
 //! code; the boundary is `PANEL_OWNED_PATHS`, which the L1 `tool_call` hook enforces before a write
 //! happens, plus Phase A's `git diff --name-only` check afterwards.
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 use tokio::sync::{broadcast, oneshot};
@@ -40,7 +43,7 @@ use super::rpc::RpcCommand;
 use super::telemetry::{self, AgentTelemetryEvent};
 use super::{
     AgentDiagnostic, AgentDriver, AgentSessionProfile, DriverError, ManagedAgentSession,
-    SpawnConfig,
+    PiSessionIdentity, SpawnConfig,
 };
 
 /// The environment variable carrying the managed session's unique id.
@@ -78,6 +81,12 @@ pub const DEFAULT_ABORT_GRACE_PERIOD: Duration = Duration::from_secs(5);
 /// Telemetry fan-out depth. A slow subscriber sees `RecvError::Lagged` rather than stalling the
 /// child's stdout reader, because blocking the pipe would stall the agent itself.
 const EVENT_CHANNEL_CAPACITY: usize = 256;
+
+/// How long `session_identity` waits for the child's `get_state` response before giving up.
+///
+/// Generous because a busy run delays protocol records, but bounded: a caller probing identity
+/// while deciding whether to keep a hosted session alive must not hang on it.
+const GET_STATE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// `stderr` fan-out depth; diagnostics are far rarer than telemetry.
 const DIAGNOSTIC_CHANNEL_CAPACITY: usize = 64;
@@ -157,10 +166,12 @@ impl PiDriver {
 
         let (events, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
         let (exit_signal_tx, exit_signal_rx) = oneshot::channel();
+        let pending_requests: PendingRequests = Arc::new(Mutex::new(HashMap::new()));
         let reader = spawn_event_reader(
             cfg.session_id.clone(),
             stdout,
             events.clone(),
+            pending_requests.clone(),
             exit_signal_tx,
         );
 
@@ -175,6 +186,8 @@ impl PiDriver {
             exit_signal: Some(exit_signal_rx),
             abort_grace_period: self.abort_grace_period,
             next_command_sequence: 0,
+            pending_requests,
+            cached_identity: None,
             reaped: false,
             #[cfg(test)]
             group_signals: 0,
@@ -239,6 +252,9 @@ pub fn panel_environment(cfg: &SpawnConfig) -> Vec<(String, String)> {
     environment
 }
 
+/// Waiters for one outstanding RPC command, keyed by the command's correlation id.
+type PendingRequests = Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>>;
+
 /// One live `pi --mode rpc` session.
 pub struct PiManagedSession {
     session_id: String,
@@ -253,6 +269,12 @@ pub struct PiManagedSession {
     exit_signal: Option<oneshot::Receiver<()>>,
     abort_grace_period: Duration,
     next_command_sequence: u64,
+    /// Outstanding RPC commands awaiting their `response`, shared with the stdout reader so it can
+    /// hand each successful response to the command's waiter.
+    pending_requests: PendingRequests,
+    /// The identity answered by the first successful `get_state`, so repeated probes — e.g. one
+    /// per subagent-liveness check — do not write another command per call.
+    cached_identity: Option<PiSessionIdentity>,
     /// Set once this session has reaped its child. A reaped pid can be reused, so after that point
     /// the driver must never signal "its" process group again.
     reaped: bool,
@@ -355,6 +377,59 @@ impl ManagedAgentSession for PiManagedSession {
     fn subscribe_diagnostics(&self) -> broadcast::Receiver<AgentDiagnostic> {
         self.diagnostics.subscribe()
     }
+
+    async fn session_identity(&mut self) -> Result<Option<PiSessionIdentity>, DriverError> {
+        // The identity is stable for the life of the process: never spend another command on it.
+        if let Some(identity) = &self.cached_identity {
+            return Ok(Some(identity.clone()));
+        }
+
+        let id = self.next_command_id();
+        let (response_tx, response_rx) = oneshot::channel();
+        self.pending_requests
+            .lock()
+            .expect("pending request map poisoned")
+            .insert(id.clone(), response_tx);
+
+        // A failed write means the child is gone; undo the registration so a stale entry cannot
+        // hold the map, and surface the failure the caller can act on.
+        let command = RpcCommand::get_state(&id);
+        if let Err(error) = self.write_command(&command).await {
+            self.pending_requests
+                .lock()
+                .expect("pending request map poisoned")
+                .remove(&id);
+            return Err(error);
+        }
+
+        let response = match tokio::time::timeout(GET_STATE_TIMEOUT, response_rx).await {
+            Ok(Ok(response)) => Some(response),
+            Ok(Err(_)) | Err(_) => None,
+        };
+        // Either the response arrived or the wait failed; in both cases the entry is spent.
+        self.pending_requests
+            .lock()
+            .expect("pending request map poisoned")
+            .remove(&id);
+
+        let identity = response
+            .as_ref()
+            .and_then(PiSessionIdentity::from_get_state_data);
+        match identity {
+            Some(identity) => {
+                self.cached_identity = Some(identity.clone());
+                Ok(Some(identity))
+            }
+            None => {
+                // "Unknown" is not "dead": the caller falls back to other liveness evidence.
+                eprintln!(
+                    "panel-worker: pi[{}] get_state answered without a usable session identity",
+                    self.session_id
+                );
+                Ok(None)
+            }
+        }
+    }
 }
 
 impl Drop for PiManagedSession {
@@ -370,6 +445,7 @@ fn spawn_event_reader(
     session_id: String,
     stdout: ChildStdout,
     events: broadcast::Sender<AgentTelemetryEvent>,
+    pending_requests: PendingRequests,
     exit_signal: oneshot::Sender<()>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
@@ -380,6 +456,18 @@ fn spawn_event_reader(
         let mut ended = false;
         let mut last_turn_message: Option<String> = None;
         while let Ok(Some(line)) = lines.next_line().await {
+            // A successful `response` is command-channel traffic, not run telemetry: hand it to
+            // the command's waiter and keep it off the telemetry broadcast entirely.
+            if let Some((id, data)) = telemetry::parse_success_response(&line) {
+                if let Some(waiter) = pending_requests
+                    .lock()
+                    .expect("pending request map poisoned")
+                    .remove(&id)
+                {
+                    let _ = waiter.send(data);
+                }
+                continue;
+            }
             if let Some(turn_msg) = telemetry::extract_turn_end_assistant_message(&line) {
                 last_turn_message = Some(turn_msg);
             }
@@ -418,6 +506,12 @@ fn spawn_event_reader(
                 last_assistant_message: last_turn_message.take(),
             });
         }
+        // No further run can ever start: say so unconditionally, whether or not the last run was
+        // closed by `agent_end`. A hosted-session supervisor treats this — not `agent_end`, not
+        // `agent_settled` — as the proof the process is gone.
+        let _ = events.send(AgentTelemetryEvent::ProcessExited {
+            session_id: session_id.clone(),
+        });
         // The leader is gone (and, deliberately, still unreaped).
         let _ = exit_signal.send(());
     })
@@ -978,6 +1072,7 @@ mod tests {
             next_event(&mut events).await,
             next_event(&mut events).await,
             next_event(&mut events).await,
+            next_event(&mut events).await,
         ];
         assert_eq!(
             received,
@@ -1006,12 +1101,17 @@ mod tests {
                     will_retry: false,
                     last_assistant_message: None,
                 },
+                // The mock's `agent_settled` is now modelled: it says the agent will not act again
+                // this turn, but not that the process is gone.
+                AgentTelemetryEvent::SessionSettled {
+                    session_id: SESSION_ID.to_owned(),
+                    aborted: false,
+                },
             ]
         );
 
-        // `agent_settled` follows `agent_end` on the wire but models no extra event. Rather than
-        // assert that with a sleep, prompt a second turn: the next event must be that turn's
-        // `SessionStarted`, so a mapped `agent_settled` would show up ahead of it.
+        // A fresh prompt re-opens the run: the next event must be that turn's `SessionStarted`,
+        // proving the settle did not close the session.
         session.send_prompt("explore again").await.expect("prompt");
         assert_eq!(
             next_event(&mut events).await,
@@ -1021,6 +1121,50 @@ mod tests {
         );
 
         session.abort().await.expect("abort");
+    }
+
+    /// `session_identity` must answer from the child's `get_state` without starting a run, and
+    /// cache the answer: a hosted-session supervisor probes once per liveness check, and every
+    /// probe writing a command would be a fresh protocol round-trip for a stable fact.
+    #[tokio::test]
+    async fn session_identity_reads_the_mock_get_state_once_and_caches_it() {
+        let mock = MockPi::install(MockBehavior::default());
+        let mut session = mock.spawn_session(&PiDriver::new(), stage3()).await;
+
+        let identity = session
+            .session_identity()
+            .await
+            .expect("the command was written")
+            .expect("the mock answers get_state with both identity forms");
+        assert_eq!(
+            identity,
+            PiSessionIdentity {
+                session_file: Some(mock.path("mock-session.jsonl").display().to_string()),
+                session_id: Some("mock-session-uuid".to_owned()),
+            }
+        );
+
+        // The second probe is served from cache: still exactly one command on the wire.
+        assert_eq!(
+            session
+                .session_identity()
+                .await
+                .expect("write")
+                .expect("cached"),
+            identity
+        );
+        let records = mock.wait_for_lines("stdin.jsonl", 1).await;
+        assert_eq!(
+            records.len(),
+            1,
+            "the cached identity must not write a second get_state"
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&records[0]).expect("json"),
+            json!({"id": "cmd-1", "type": "get_state"})
+        );
+
+        drop(session);
     }
 
     #[tokio::test]
@@ -1041,13 +1185,20 @@ mod tests {
             }
         );
         // The child died mid-run without `agent_end`; the driver must close the session itself
-        // rather than leave a subscriber unable to tell a crash from a live session.
+        // rather than leave a subscriber unable to tell a crash from a live session…
         assert_eq!(
             next_event(&mut events).await,
             AgentTelemetryEvent::SessionEnded {
                 session_id: SESSION_ID.to_owned(),
                 will_retry: false,
                 last_assistant_message: None,
+            }
+        );
+        // …and then say the process itself is gone: the event a cold-resume path keys on.
+        assert_eq!(
+            next_event(&mut events).await,
+            AgentTelemetryEvent::ProcessExited {
+                session_id: SESSION_ID.to_owned(),
             }
         );
     }

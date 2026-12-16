@@ -9,6 +9,7 @@
 //! prompt  {"id":"cmd-1","type":"prompt","message":"…"}
 //! feedback{"id":"cmd-2","type":"prompt","message":"…","streamingBehavior":"steer"}
 //! abort   {"id":"cmd-3","type":"abort"}
+//! getstate{"id":"cmd-4","type":"get_state"}
 //! ```
 
 use serde::Serialize;
@@ -52,6 +53,15 @@ pub enum RpcCommand {
         /// Correlation id, echoed on the child's `response`.
         id: String,
     },
+    /// Ask the agent for its current state without starting a new run.
+    ///
+    /// `pi` answers with a successful `response` whose payload carries the session identity
+    /// (`sessionFile` / `sessionId`); `PiManagedSession::session_identity` uses it to match
+    /// pi-subagents lifecycle artifacts without waking the agent.
+    GetState {
+        /// Correlation id, echoed on the child's `response`.
+        id: String,
+    },
 }
 
 impl RpcCommand {
@@ -80,6 +90,11 @@ impl RpcCommand {
     /// A graceful abort request.
     pub fn abort(id: impl Into<String>) -> Self {
         RpcCommand::Abort { id: id.into() }
+    }
+
+    /// A state query that must not start a new run.
+    pub fn get_state(id: impl Into<String>) -> Self {
+        RpcCommand::GetState { id: id.into() }
     }
 
     /// This record as one JSONL frame: a single JSON object terminated by `\n`.
@@ -131,6 +146,16 @@ mod tests {
         assert_eq!(
             serde_json::to_value(RpcCommand::abort("cmd-3")).expect("json"),
             json!({"id": "cmd-3", "type": "abort"})
+        );
+    }
+
+    #[test]
+    fn get_state_is_a_bare_state_query_without_a_prompt() {
+        let frame = RpcCommand::get_state("cmd-4").to_jsonl().expect("encode");
+        assert!(frame.ends_with('\n'), "JSONL frames end with a newline");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(frame.trim_end()).expect("json"),
+            json!({"id": "cmd-4", "type": "get_state"})
         );
     }
 }

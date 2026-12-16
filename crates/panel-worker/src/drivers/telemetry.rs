@@ -21,7 +21,7 @@ use serde_json::Value;
 /// One lifecycle event from a managed session.
 ///
 /// Records this driver does not model (`message_start`, `message_update`, `turn_start`,
-/// `agent_settled`, …) produce no event at all.
+/// `turn_end`, …) produce no event at all.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgentTelemetryEvent {
     /// The session started a low-level run (`agent_start`).
@@ -75,8 +75,13 @@ pub enum AgentTelemetryEvent {
         /// `pi`'s own error message, verbatim.
         error: String,
     },
-    /// The session's run ended, either because `pi` said so (`agent_end`) or because the session's
-    /// `stdout` closed without one — a crash that would otherwise look like a live session.
+    /// The session's run ended (`agent_end`).
+    ///
+    /// Under RPC an `agent_end` only closes the **current run**: the `pi` process itself stays
+    /// alive and can open a new run (a native wake, a steered prompt) at any time. It must never be
+    /// read as "the process exited" — that is [`AgentTelemetryEvent::ProcessExited`]'s job, and
+    /// "the agent will not act again this turn" is [`AgentTelemetryEvent::SessionSettled`]'s.
+    /// Stage 2 grill / explore-compare runners still consume this event unchanged.
     SessionEnded {
         /// The session that ended.
         session_id: String,
@@ -84,6 +89,28 @@ pub enum AgentTelemetryEvent {
         will_retry: bool,
         /// Final visible assistant Markdown message extracted from `agent_end` (or `turn_end` fallback).
         last_assistant_message: Option<String>,
+    },
+    /// The run settled (`agent_settled`): `pi` finished the turn's final flush and will not act
+    /// again until something wakes it.
+    ///
+    /// This is the event a "the agent stopped talking" decision should key on. Unlike
+    /// [`AgentTelemetryEvent::SessionEnded`] it says nothing about run bookkeeping, and unlike
+    /// [`AgentTelemetryEvent::ProcessExited`] it does not mean the process is gone — a supervisor
+    /// keeping a hosted session alive must wait for a native wake instead of tearing down here.
+    SessionSettled {
+        /// The session that settled.
+        session_id: String,
+        /// True when the run settled because it was aborted rather than finished normally.
+        aborted: bool,
+    },
+    /// The `pi` process exited: its `stdout` closed, so no further run can ever start.
+    ///
+    /// Emitted by the driver itself (never parsed from a line) after any
+    /// [`AgentTelemetryEvent::SessionEnded`] synthesis, exactly once per session. Only this event
+    /// justifies treating a hosted session as dead and pivoting to a cold-resume path.
+    ProcessExited {
+        /// The session whose process exited.
+        session_id: String,
     },
 }
 
@@ -96,7 +123,9 @@ impl AgentTelemetryEvent {
             | AgentTelemetryEvent::ToolExecutionEnd { session_id, .. }
             | AgentTelemetryEvent::TurnCompleted { session_id, .. }
             | AgentTelemetryEvent::CommandRejected { session_id, .. }
-            | AgentTelemetryEvent::SessionEnded { session_id, .. } => session_id,
+            | AgentTelemetryEvent::SessionEnded { session_id, .. }
+            | AgentTelemetryEvent::SessionSettled { session_id, .. }
+            | AgentTelemetryEvent::ProcessExited { session_id } => session_id,
         }
     }
 }
@@ -157,6 +186,13 @@ pub fn parse_stdout_line(session_id: &str, line: &str) -> Option<AgentTelemetryE
                     .unwrap_or_else(|| "pi rejected the command without a message".to_string()),
             })
         }
+        "agent_settled" => Some(AgentTelemetryEvent::SessionSettled {
+            session_id: session_id.to_owned(),
+            aborted: record
+                .get("aborted")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        }),
         "agent_end" => Some(AgentTelemetryEvent::SessionEnded {
             session_id: session_id.to_owned(),
             will_retry: record
@@ -179,6 +215,29 @@ pub fn extract_turn_end_assistant_message(line: &str) -> Option<String> {
         return None;
     }
     extract_assistant_message_text(record.get("message")?)
+}
+
+/// Parse a **successful** RPC `response` record into its correlation id and payload.
+///
+/// `pi` answers one command record with `{"type":"response","id":…,"success":…}`. A successful
+/// response is channel traffic, not run telemetry: it produces no [`AgentTelemetryEvent`] and
+/// instead is handed to whoever is still waiting on the command, keyed by the echoed `id`.
+/// Rejections stay on the telemetry path as [`AgentTelemetryEvent::CommandRejected`] via
+/// [`parse_stdout_line`].
+pub fn parse_success_response(line: &str) -> Option<(String, Value)> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let record: Value = serde_json::from_str(trimmed).ok()?;
+    if record.get("type")?.as_str()? != "response" {
+        return None;
+    }
+    if record.get("success").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    let id = record.get("id")?.as_str()?.to_owned();
+    Some((id, record.get("data").cloned().unwrap_or(Value::Null)))
 }
 
 fn extract_last_assistant_message_from_messages(messages: &[Value]) -> Option<String> {
@@ -364,10 +423,78 @@ mod tests {
         ));
     }
 
+    /// `agent_settled` closes the run's flush; under RPC it is the "the agent will not act again
+    /// this turn" signal, distinct from `agent_end` (run bookkeeping) and from process exit.
+    #[test]
+    fn agent_settled_becomes_session_settled_with_the_abort_flag() {
+        let settled = parse_stdout_line(SESSION, r#"{"type":"agent_settled"}"#)
+            .expect("a settle is telemetry the caller has to see");
+        assert_eq!(
+            settled,
+            AgentTelemetryEvent::SessionSettled {
+                session_id: SESSION.to_owned(),
+                aborted: false,
+            }
+        );
+        assert_eq!(settled.session_id(), SESSION);
+
+        assert_eq!(
+            parse_stdout_line(SESSION, r#"{"type":"agent_settled","aborted":true}"#),
+            Some(AgentTelemetryEvent::SessionSettled {
+                session_id: SESSION.to_owned(),
+                aborted: true,
+            })
+        );
+
+        // `ProcessExited` is driver-synthesised on stdout close, never parsed from a line.
+        assert_eq!(
+            parse_stdout_line(SESSION, r#"{"type":"process_exited"}"#),
+            None
+        );
+    }
+
+    /// A successful `response` is the command channel's own traffic: it must be deliverable to the
+    /// pending command's waiter (id + payload) without ever becoming run telemetry.
+    #[test]
+    fn successful_responses_parse_into_id_and_payload_but_not_telemetry() {
+        let line = r#"{"type":"response","id":"cmd-3","success":true,"data":{"sessionFile":"/tmp/s.jsonl","sessionId":"uuid"}}"#;
+        assert_eq!(
+            parse_stdout_line(SESSION, line),
+            None,
+            "a successful response is not run telemetry"
+        );
+        assert_eq!(
+            parse_success_response(line),
+            Some((
+                "cmd-3".to_owned(),
+                json!({"sessionFile": "/tmp/s.jsonl", "sessionId": "uuid"})
+            ))
+        );
+
+        // A missing `data` is not a parse failure; the caller sees an explicit null.
+        assert_eq!(
+            parse_success_response(r#"{"type":"response","id":"cmd-4","success":true}"#),
+            Some(("cmd-4".to_owned(), Value::Null))
+        );
+
+        for line in [
+            // Only success parses here: a rejection stays on the telemetry path.
+            r#"{"type":"response","id":"cmd-5","success":false,"error":"no"}"#,
+            // The id has to be a string the caller can correlate with.
+            r#"{"type":"response","id":7,"success":true}"#,
+            r#"{"type":"response","success":true}"#,
+            // Not a response at all.
+            r#"{"type":"agent_end"}"#,
+            "not json",
+            "",
+        ] {
+            assert_eq!(parse_success_response(line), None, "line: {line}");
+        }
+    }
+
     #[test]
     fn unmodelled_and_malformed_records_are_dropped_rather_than_guessed() {
         for line in [
-            r#"{"type":"agent_settled"}"#,
             r#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"hi"}}"#,
             r#"{"type":"turn_start"}"#,
             r#"{"type":"tool_execution_start","toolName":"read"}"#,
