@@ -60,7 +60,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 let root = std::env::current_dir()?;
                 let report = panel_worker::install_bridges(&home, &root)?;
                 println!("Installed unmanaged bridges:");
-                println!("  pi: {}", report.pi_settings_path.display());
+                println!("  pi: {}", report.pi_extension_dir.display());
                 println!("  opencode: {}", report.opencode_plugin_path.display());
                 println!("  antigravity: {}", report.antigravity_plugin_dir.display());
                 return Ok(());

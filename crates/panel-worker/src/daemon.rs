@@ -767,6 +767,13 @@ fn resolve_bridge_extension(explicit: Option<PathBuf>) -> Result<Option<PathBuf>
 }
 
 fn probe_default_bridge_extension() -> Option<PathBuf> {
+    if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+        let installed =
+            PathBuf::from(home).join(".pi/agent/extensions/pi-panel-bridge/src/index.ts");
+        if installed.exists() {
+            return Some(std::fs::canonicalize(&installed).unwrap_or(installed));
+        }
+    }
     let relative = Path::new(DEFAULT_BRIDGE_EXTENSION_REL);
     if relative.exists() {
         return Some(std::fs::canonicalize(relative).unwrap_or_else(|_| relative.to_path_buf()));
