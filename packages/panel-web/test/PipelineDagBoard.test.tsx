@@ -676,6 +676,54 @@ describe("PipelineDagBoard", () => {
     });
   });
 
+  test("the Stage 3 recovery red bar leaves when the Hub supersedes the card (ticket 04)", async () => {
+    const recovery = attentionCard({
+      card_id: "card-s3-rec",
+      kind: "degraded_recovery",
+      tier: "tier_1",
+      title: "Stage 3 session lost",
+      question: "Cold-resume Stage 3 or cancel?",
+      options: [
+        { option_id: CARD_OPTION_STAGE3_COLD_RESUME, label: "Cold Resume", description: "" },
+        { option_id: CARD_OPTION_CANCEL_BRIEF, label: "Cancel Requirement", description: "" },
+      ],
+    });
+    const projectImpl = projectResponse({ current_stage: "implement" });
+    const briefImpl = briefSummary({ stage: "implement" });
+    // The Hub stops returning a superseded card from the inbox projection, so the scripted
+    // inbox goes empty once the frame lands.
+    let superseded = false;
+    const hub = new MockHub()
+      .route("GET", INBOX_PATH, () => ({
+        status: 200,
+        body: { cards: superseded ? [] : [recovery], batches: [], generated_at_ms: 1 },
+      }))
+      .reply("GET", PROJECTS_PATH, [projectImpl])
+      .reply("GET", PROJECT_PATH, { project: projectImpl, briefs: [briefImpl] })
+      .reply("GET", BRIEF_PATH, briefDetail({ brief: briefImpl }));
+
+    const { store, streams } = await live(hub);
+    renderBoard(store);
+    expect(screen.getByTestId("stage3-recovery-card")).toBeInTheDocument();
+
+    // The Hub closes the stale card once the ledger seals / the brief enters Accept; the SSE
+    // frame must retire it so the red bar leaves without any manual refresh.
+    superseded = true;
+    streams.latest?.emit("attention_card_superseded", {
+      type: "attention_card_superseded",
+      data: {
+        card_id: recovery.card_id,
+        brief_id: "brief-1",
+        proposal_round: null,
+        superseded_at_ms: 2,
+      },
+    });
+
+    await eventually(() =>
+      expect(screen.queryByTestId("stage3-recovery-card")).not.toBeInTheDocument(),
+    );
+  });
+
   test("Cancel Requirement in PipelineDagBoard posts /cancel and shows cancelled banner", async () => {
     const user = userEvent.setup();
     const projectImpl = projectResponse({ current_stage: "implement" });
