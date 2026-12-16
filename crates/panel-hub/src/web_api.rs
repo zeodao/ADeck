@@ -1223,11 +1223,13 @@ impl ImplementFlowScheduler {
             project_id: event.project_id.clone(),
             snapshot: event.snapshot.clone(),
         }];
-        // Ticket 04: a sealed ledger proves the brief's stale Stage 3 cards wrong — close them
-        // in the same event sequence as the SSE update (`ADR-0002`).
+        // Ticket 04: a sealed ledger proves the brief's stale `stage3_cold_resume` recovery
+        // cards wrong — close them in the same event sequence as the SSE update (`ADR-0002`).
+        // Fallback pause cards stay open: the Stage 3 session survives the seal and may still
+        // carry a live question (parent spec §2 decision 5).
         if event.snapshot.state == ImplementFlowRunState::Complete {
             events.extend(
-                self.supersede_stale_stage3_cards(
+                self.supersede_stale_stage3_recovery_cards(
                     &event.snapshot.brief_id,
                     event.snapshot.updated_at_ms,
                 )
@@ -1263,11 +1265,15 @@ impl ImplementFlowScheduler {
             head_commit_sha: event.head_commit_sha.clone(),
             snapshot: event.snapshot.clone(),
         }];
-        // Ticket 04: completion closes the brief's stale Stage 3 cards in the same event
-        // sequence as the completion itself (`ADR-0002`).
+        // Ticket 04: completion closes the brief's stale `stage3_cold_resume` recovery cards
+        // in the same event sequence as the completion itself (`ADR-0002`). Fallback pause
+        // cards close only at manual sign-off (parent spec §2 decision 5).
         events.extend(
-            self.supersede_stale_stage3_cards(&event.brief_id, event.snapshot.updated_at_ms)
-                .await,
+            self.supersede_stale_stage3_recovery_cards(
+                &event.brief_id,
+                event.snapshot.updated_at_ms,
+            )
+            .await,
         );
         Ok(events)
     }
@@ -1724,30 +1730,49 @@ impl ImplementFlowScheduler {
             },
             HubEvent::AttentionCardCreated { card },
         ];
-        // Ticket 04: after the CAS won, `Accept` proves every stale Stage 3 card of this brief
-        // wrong; close them in the same event sequence as the stage change (`ADR-0002`).
+        // Ticket 04: after the CAS won, manual sign-off ends Stage 3 for this brief — close
+        // every stale Stage 3 card (recovery + pause, homogeneous cards together) in the same
+        // event sequence as the stage change (`ADR-0002`, parent spec §2 decision 5).
         events.extend(
-            self.supersede_stale_stage3_cards(&bundle.brief_id, now_ms())
+            self.supersede_stale_stage3_cards(&bundle.brief_id, now_ms(), true)
                 .await,
         );
         Ok(events)
     }
 
-    /// Ticket 04: supersede every stale Stage 3 card of one brief — the `stage3_cold_resume`
-    /// recovery cards and the fallback Stage 3 pause cards — and emit an
+    /// Ticket 04: supersede stale Stage 3 cards of one brief and emit an
     /// `AttentionCardSuperseded` event for each card that actually left the inbox. Already
     /// resolved cards keep their resolution and other briefs are untouched. A failure here must
     /// not roll back the stage change that made the cards stale, so it is logged, not raised.
-    async fn supersede_stale_stage3_cards(
+    ///
+    /// `full_closure` picks the scope from the parent spec §2 decision 5: the ledger seal and
+    /// the completion event only retire the `stage3_cold_resume` recovery cards (the session
+    /// stays alive and a pause card may still be a live question), while manual sign-off
+    /// (`Accept`) closes every Stage 3 card at once.
+    async fn supersede_stale_stage3_recovery_cards(
         &self,
         brief_id: &str,
         superseded_at_ms: i64,
     ) -> Vec<HubEvent> {
-        let card_ids = match self
-            .db
-            .supersede_brief_stage3_stale_cards(brief_id, superseded_at_ms)
+        self.supersede_stale_stage3_cards(brief_id, superseded_at_ms, false)
             .await
-        {
+    }
+
+    async fn supersede_stale_stage3_cards(
+        &self,
+        brief_id: &str,
+        superseded_at_ms: i64,
+        full_closure: bool,
+    ) -> Vec<HubEvent> {
+        let card_ids = match if full_closure {
+            self.db
+                .supersede_brief_stage3_stale_cards(brief_id, superseded_at_ms)
+                .await
+        } else {
+            self.db
+                .supersede_brief_stage3_recovery_cards(brief_id, superseded_at_ms)
+                .await
+        } {
             Ok(card_ids) => card_ids,
             Err(err) => {
                 eprintln!(
@@ -6625,18 +6650,19 @@ mod tests {
         assert_eq!(telemetry.1["data"]["heartbeat"]["session_id"], "sess-t1");
     }
 
-    /// Read SSE frames off the response body until every `wanted` event name has arrived.
-    async fn collect_frames(body: &mut Body, wanted: &[&str]) -> Vec<(String, Value)> {
+    /// Read SSE frames off the response body until `done` says the wanted frames all arrived.
+    async fn collect_frames_while(
+        body: &mut Body,
+        what: &str,
+        mut done: impl FnMut(&[(String, Value)]) -> bool,
+    ) -> Vec<(String, Value)> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         let mut frames: Vec<(String, Value)> = Vec::new();
-        while !wanted
-            .iter()
-            .all(|want| frames.iter().any(|(name, _)| name == want))
-        {
+        while !done(&frames) {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             assert!(
                 !remaining.is_zero(),
-                "timed out waiting for {wanted:?}; saw {:?}",
+                "timed out waiting for {what}; saw {:?}",
                 frames.iter().map(|(name, _)| name).collect::<Vec<_>>()
             );
             let frame = tokio::time::timeout(remaining, body.frame())
@@ -6655,6 +6681,16 @@ mod tests {
             }
         }
         frames
+    }
+
+    /// Read SSE frames off the response body until every `wanted` event name has arrived.
+    async fn collect_frames(body: &mut Body, wanted: &[&str]) -> Vec<(String, Value)> {
+        collect_frames_while(body, &format!("{wanted:?}"), |frames| {
+            wanted
+                .iter()
+                .all(|want| frames.iter().any(|(name, _)| name == want))
+        })
+        .await
     }
 
     // -- Stage 1: the console's entry points ---------------------------------
@@ -8969,37 +9005,25 @@ mod tests {
     }
 
     /// Read SSE frames until every `card_id` in `expected` arrived on an
-    /// `attention_card_superseded` frame; returns the ids in arrival order.
+    /// `attention_card_superseded` frame; returns every superseded card id seen, in arrival
+    /// order (delegates to the shared [`collect_frames_while`] loop).
     async fn collect_superseded(body: &mut Body, expected: &[&str]) -> Vec<String> {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        let mut ids: Vec<String> = Vec::new();
-        while !expected
+        let frames =
+            collect_frames_while(body, &format!("superseded frames {expected:?}"), |frames| {
+                expected.iter().all(|want| {
+                    frames.iter().any(|(name, event)| {
+                        name == "attention_card_superseded"
+                            && event["data"]["card_id"] == json!(want)
+                    })
+                })
+            })
+            .await;
+        frames
             .iter()
-            .all(|want| ids.iter().any(|got| got == want))
-        {
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            assert!(
-                !remaining.is_zero(),
-                "timed out waiting for superseded frames {expected:?}; saw {ids:?}"
-            );
-            let frame = tokio::time::timeout(remaining, body.frame())
-                .await
-                .expect("a frame arrives before the deadline");
-            let Some(frame) = frame else {
-                panic!("the event stream closed early: {ids:?}");
-            };
-            let frame = frame.expect("body frame");
-            let Ok(data) = frame.into_data() else {
-                continue;
-            };
-            let text = String::from_utf8(data.to_vec()).expect("utf-8 SSE frame");
-            if let Some((name, event)) = parse_frame(&text) {
-                if name == "attention_card_superseded" && event["data"]["card_id"].is_string() {
-                    ids.push(event["data"]["card_id"].as_str().unwrap().to_string());
-                }
-            }
-        }
-        ids
+            .filter(|(name, _)| name == "attention_card_superseded")
+            .filter_map(|(_, event)| event["data"]["card_id"].as_str())
+            .map(ToString::to_string)
+            .collect()
     }
 
     async fn inbox_card_ids(h: &Harness) -> Vec<String> {
@@ -9012,11 +9036,12 @@ mod tests {
             .collect()
     }
 
-    /// Ticket 04: the stale Stage 3 cards of a brief (the `stage3_cold_resume` recovery card
-    /// and the fallback pause card) supersede — with SSE `AttentionCardSuperseded` frames —
-    /// at all three closure points: a complete ledger snapshot, `ImplementFlowCompleted`,
-    /// and the brief entering `Accept`. A running snapshot supersedes nothing, and a card the
-    /// Commander already resolved keeps its resolution.
+    /// Ticket 04 (r1 adjudication — parent spec §2 decision 5 wins over the ticket text): the
+    /// `stage3_cold_resume` recovery card supersedes — with SSE `AttentionCardSuperseded`
+    /// frames — at all three closure points, but the fallback pause card survives the ledger
+    /// seal and the completion event (the Stage 3 session stays alive and may still carry a
+    /// live question) and only closes when the brief enters `Accept`. A running snapshot
+    /// supersedes nothing, and a card the Commander already resolved keeps its resolution.
     #[tokio::test]
     async fn stale_stage3_cards_supersede_at_all_three_completion_points() {
         let h = harness().await;
@@ -9052,7 +9077,8 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let mut stream = response.into_body();
 
-        // -- point 1: a complete ledger snapshot closes both cards over SSE.
+        // -- point 1: a complete ledger snapshot closes only the recovery card over SSE; the
+        // pause card survives the seal.
         h.publish(vec![WorkerEvent::ImplementFlowLedgerUpdated(
             ImplementFlowLedgerUpdatedEvent {
                 project_id: h.project_id.clone(),
@@ -9060,16 +9086,17 @@ mod tests {
             },
         )])
         .await;
-        let superseded = collect_superseded(&mut stream, &[&recovery, &pause]).await;
-        assert_eq!(superseded.len(), 2, "one gesture, two cards");
+        let superseded = collect_superseded(&mut stream, &[&recovery]).await;
+        assert!(
+            !superseded.contains(&pause),
+            "the pause card survives the seal"
+        );
         let inbox_ids = inbox_card_ids(&h).await;
-        assert!(!inbox_ids.contains(&recovery) && !inbox_ids.contains(&pause));
+        assert!(!inbox_ids.contains(&recovery) && inbox_ids.contains(&pause));
 
-        // A pause card the Commander already resolved is not flipped to superseded.
-        let (recovery, pause) = open_stale_stage3_cards(&h).await;
-        h.resolve_option(&pause, "continue").await;
-
-        // -- point 2: `ImplementFlowCompleted` closes the still-open cards.
+        // -- point 2: `ImplementFlowCompleted` closes the next recovery card, and still not
+        // the pause card.
+        let (recovery, _) = open_stale_stage3_cards(&h).await;
         h.publish(vec![WorkerEvent::ImplementFlowCompleted(
             ImplementFlowCompletedEvent {
                 project_id: h.project_id.clone(),
@@ -9081,29 +9108,49 @@ mod tests {
         )])
         .await;
         let superseded = collect_superseded(&mut stream, &[&recovery]).await;
-        assert!(
-            !superseded.contains(&pause),
-            "the resolved pause card keeps its resolution"
-        );
+        assert!(!superseded.contains(&pause));
         let inbox_ids = inbox_card_ids(&h).await;
-        assert!(!inbox_ids.contains(&recovery));
+        assert!(!inbox_ids.contains(&recovery) && inbox_ids.contains(&pause));
 
-        // -- point 3: entering `Accept` closes whatever is still open.
-        let (recovery, pause) = open_stale_stage3_cards(&h).await;
+        // A pause card the Commander already resolved is not flipped to superseded at the
+        // sign-off closure either; a second pause card is still open and closes.
+        h.publish(vec![question(&h.brief.brief_id, "T2", &[])])
+            .await;
+        let pause_b = h.inbox().await["cards"]
+            .as_array()
+            .expect("cards")
+            .iter()
+            .filter(|card| {
+                card["brief_id"] == json!(h.brief.brief_id)
+                    && card["kind"] == json!("stage3_blocked_question")
+            })
+            .filter_map(|card| card["card_id"].as_str())
+            .find(|id| *id != pause)
+            .expect("a second open pause card")
+            .to_string();
+        h.resolve_option(&pause, "continue").await;
+
+        // -- point 3: entering `Accept` (manual sign-off) closes every still-open Stage 3
+        // card of the brief, recovery and pause alike.
+        let (recovery, _) = open_stale_stage3_cards(&h).await;
         h.publish(vec![WorkerEvent::AcceptanceBundleReady(
             AcceptanceBundleReadyEvent {
                 bundle: h.bundle(&h.brief, "land-t4"),
             },
         )])
         .await;
-        let superseded = collect_superseded(&mut stream, &[&recovery, &pause]).await;
-        assert_eq!(superseded.len(), 2);
+        let superseded = collect_superseded(&mut stream, &[&recovery, &pause_b]).await;
+        assert!(
+            !superseded.contains(&pause),
+            "the resolved pause card keeps its resolution"
+        );
         let inbox_ids = inbox_card_ids(&h).await;
-        assert!(!inbox_ids.contains(&recovery) && !inbox_ids.contains(&pause));
+        assert!(!inbox_ids.contains(&recovery) && !inbox_ids.contains(&pause_b));
     }
 
-    /// Ticket 04: two homogeneous stale cards of one brief close in one gesture, and another
-    /// brief's recovery card stays open.
+    /// Ticket 04: homogeneous stale cards of one brief close together in the sign-off gesture
+    /// (here: two fallback pause cards at `Accept`), while another brief's recovery card stays
+    /// open and the first brief's pause cards survive the earlier completion closure.
     #[tokio::test]
     async fn one_closure_closes_homogeneous_cards_and_spares_other_briefs() {
         let h = harness().await;
@@ -9149,6 +9196,7 @@ mod tests {
             .expect("a second open pause card")
             .to_string();
 
+        // Point 2 (`ImplementFlowCompleted`) leaves both pause cards open.
         h.publish(vec![WorkerEvent::ImplementFlowCompleted(
             ImplementFlowCompletedEvent {
                 project_id: h.project_id.clone(),
@@ -9156,6 +9204,17 @@ mod tests {
                 integration_branch: integration_branch(&h.brief.brief_id),
                 head_commit_sha: "abc1234".to_string(),
                 snapshot: sealed_snapshot(&h.brief.brief_id),
+            },
+        )])
+        .await;
+        let inbox_ids = inbox_card_ids(&h).await;
+        assert!(inbox_ids.contains(&pause_a) && inbox_ids.contains(&pause_b));
+
+        // Point 3 (entering `Accept`) closes both homogeneous pause cards in one gesture, and
+        // still spares the other brief's recovery card.
+        h.publish(vec![WorkerEvent::AcceptanceBundleReady(
+            AcceptanceBundleReadyEvent {
+                bundle: h.bundle(&h.brief, "land-t4"),
             },
         )])
         .await;

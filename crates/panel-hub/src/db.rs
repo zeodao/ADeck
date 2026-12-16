@@ -3236,19 +3236,49 @@ impl Db {
         Ok(())
     }
 
-    /// Supersede the stale Stage 3 cards of one brief: every `Open` `stage3_cold_resume`
-    /// recovery card (`DegradedRecovery` carrying the cold-resume option) and every fallback
-    /// Stage 3 pause card (`Stage3BlockedQuestion`).
+    /// Supersede every `Open` `stage3_cold_resume` recovery card of one brief
+    /// (`DegradedRecovery` carrying the cold-resume option), leaving fallback Stage 3 pause
+    /// cards (`Stage3BlockedQuestion`) alone.
     ///
-    /// A sealed Stage 3 ledger or a signed-off brief proves these cards stale; ticket 04 closes
-    /// all of them in one gesture so no "Stage 3 needs recovery" card outlives its run.
-    /// Already-`Resolved` cards keep their resolution, other briefs are untouched, and the read
-    /// and the write share one transaction so the caller's `AttentionCardSuperseded` events
-    /// cannot drift from the persisted state. Returns the `card_id`s that actually closed.
+    /// A sealed Stage 3 ledger (`state: complete`) proves the recovery cards wrong — Stage 3
+    /// is not lost and will not be cold-resumed — but the run's session stays alive until
+    /// sign-off, so a pause card may still carry a live question (`ADR-0021`, parent spec
+    /// `.scratch` §2 decision 5). Already-`Resolved` cards keep their resolution, other briefs
+    /// are untouched, and the read and the write share one transaction so the caller's
+    /// `AttentionCardSuperseded` events cannot drift from the persisted state. Returns the
+    /// `card_id`s that actually closed.
+    pub async fn supersede_brief_stage3_recovery_cards(
+        &self,
+        brief_id: &str,
+        resolved_at_ms: i64,
+    ) -> Result<Vec<String>> {
+        self.supersede_brief_stage3_cards_tx(brief_id, resolved_at_ms, false)
+            .await
+    }
+
+    /// Supersede all stale Stage 3 cards of one brief in the sign-off gesture: every `Open`
+    /// `stage3_cold_resume` recovery card and every fallback Stage 3 pause card
+    /// (`Stage3BlockedQuestion`) — homogeneous cards close together.
+    ///
+    /// This is the manual-sign-off closure from the parent spec §2 decision 5 / §5: entering
+    /// `Accept` ends Stage 3 for the brief, so every Stage 3 card outlives its purpose at once.
+    /// Same guarantees as [`Db::supersede_brief_stage3_recovery_cards`].
     pub async fn supersede_brief_stage3_stale_cards(
         &self,
         brief_id: &str,
         resolved_at_ms: i64,
+    ) -> Result<Vec<String>> {
+        self.supersede_brief_stage3_cards_tx(brief_id, resolved_at_ms, true)
+            .await
+    }
+
+    /// Shared closure body: read this brief's `Open` cards, pick the stale Stage 3 ones
+    /// (recovery-only unless `include_pause_cards`), and supersede them in one transaction.
+    async fn supersede_brief_stage3_cards_tx(
+        &self,
+        brief_id: &str,
+        resolved_at_ms: i64,
+        include_pause_cards: bool,
     ) -> Result<Vec<String>> {
         let open_wire = wire(&AttentionStatus::Open, "attention_cards.status")?;
         let superseded_wire = wire(&AttentionStatus::Superseded, "attention_cards.status")?;
@@ -3273,19 +3303,33 @@ impl Db {
             .filter_map(|row| {
                 let kind: String = row.get("kind");
                 if kind == question_wire {
-                    return Some(row.get::<String, _>("card_id"));
+                    return include_pause_cards.then(|| row.get::<String, _>("card_id"));
                 }
                 if kind == recovery_wire {
                     // `DegradedRecovery` is shared with solution-mcp recovery cards; only the
-                    // ones the Stage 3 recovery path opened carry the cold-resume option.
-                    let card = card_from_row(row).ok()?;
-                    if card
-                        .options
-                        .iter()
-                        .any(|opt| opt.option_id == CARD_OPTION_STAGE3_COLD_RESUME)
-                    {
-                        return Some(card.card_id);
-                    }
+                    // ones the Stage 3 recovery path opened carry the cold-resume option. A
+                    // payload that no longer parses is skipped loudly rather than silently:
+                    // such a card stays open for a human to look at.
+                    return match card_from_row(row) {
+                        Ok(card) => {
+                            if card
+                                .options
+                                .iter()
+                                .any(|opt| opt.option_id == CARD_OPTION_STAGE3_COLD_RESUME)
+                            {
+                                Some(card.card_id)
+                            } else {
+                                None
+                            }
+                        }
+                        Err(err) => {
+                            eprintln!(
+                                "panel-hub: skipping a `DegradedRecovery` card with an \
+                                 unparseable payload while superseding stale Stage 3 cards: {err}"
+                            );
+                            None
+                        }
+                    };
                 }
                 None
             })
@@ -5766,7 +5810,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn superseding_stale_stage3_cards_closes_recovery_and_pause_cards_together() {
+    async fn stage3_seal_closes_only_recovery_cards_and_signoff_closes_pause_cards_too() {
         let (_dir, db, worker_id) = stage2_db().await;
         let project_id = db
             .insert_project("panel", &worker_id)
@@ -5777,7 +5821,6 @@ mod tests {
             .await
             .expect("freeze");
 
-        // Three homogeneous stale cards of this brief close in one gesture...
         db.insert_attention_card(&stage3_recovery_card(&brief.brief_id, "card_rec_a"))
             .await
             .expect("card");
@@ -5787,8 +5830,8 @@ mod tests {
         db.insert_attention_card(&stage3_pause_card(&brief.brief_id, "card_pause_b"))
             .await
             .expect("card");
-        // ...while their neighbours survive: a degraded-recovery card without the cold-resume
-        // option (solution-mcp recovery), and a resolved cold-resume card of the same brief.
+        // A degraded-recovery card without the cold-resume option (solution-mcp recovery) is
+        // not a Stage 3 card, and a resolved cold-resume card keeps its resolution.
         let mut mcp_card = card_fixture(&brief.brief_id, 1, "card_mcp");
         mcp_card.kind = AttentionKind::DegradedRecovery;
         mcp_card.options = vec![AttentionOption {
@@ -5812,15 +5855,13 @@ mod tests {
             .await
             .expect("card");
 
+        // -- ledger seal (points 1-2): only the cold-resume recovery card closes. The pause
+        // cards stay open: the session survives the seal and may still carry a live question.
         let superseded = db
-            .supersede_brief_stage3_stale_cards(&brief.brief_id, 99)
+            .supersede_brief_stage3_recovery_cards(&brief.brief_id, 99)
             .await
             .expect("supersede");
-        assert_eq!(
-            superseded.len(),
-            3,
-            "the recovery card and both pause cards close together: {superseded:?}"
-        );
+        assert_eq!(superseded, vec!["card_rec_a".to_string()]);
 
         let cards = db
             .brief_attention_cards(&brief.brief_id)
@@ -5834,13 +5875,17 @@ mod tests {
                 .unwrap_or_else(|| panic!("card `{id}` exists"))
         };
         assert_eq!(status_of("card_rec_a"), AttentionStatus::Superseded);
-        assert_eq!(status_of("card_pause_a"), AttentionStatus::Superseded);
-        assert_eq!(status_of("card_pause_b"), AttentionStatus::Superseded);
-        let stale = cards
+        let sealed = cards
             .iter()
             .find(|c| c.card_id == "card_rec_a")
             .expect("card");
-        assert_eq!(stale.resolved_at_ms, Some(99));
+        assert_eq!(sealed.resolved_at_ms, Some(99));
+        assert_eq!(
+            status_of("card_pause_a"),
+            AttentionStatus::Open,
+            "pause cards survive the ledger seal"
+        );
+        assert_eq!(status_of("card_pause_b"), AttentionStatus::Open);
         assert_eq!(
             status_of("card_mcp"),
             AttentionStatus::Open,
@@ -5859,6 +5904,45 @@ mod tests {
             other_cards[0].status,
             AttentionStatus::Open,
             "another brief's recovery card is untouched"
+        );
+
+        // -- manual sign-off (point 3): the same gesture closes both pause cards too.
+        let superseded = db
+            .supersede_brief_stage3_stale_cards(&brief.brief_id, 100)
+            .await
+            .expect("supersede");
+        assert_eq!(
+            superseded.len(),
+            2,
+            "both homogeneous pause cards close together: {superseded:?}"
+        );
+        let cards = db
+            .brief_attention_cards(&brief.brief_id)
+            .await
+            .expect("cards");
+        let status_of = |id: &str| {
+            cards
+                .iter()
+                .find(|c| c.card_id == id)
+                .map(|c| c.status)
+                .unwrap_or_else(|| panic!("card `{id}` exists"))
+        };
+        assert_eq!(status_of("card_pause_a"), AttentionStatus::Superseded);
+        assert_eq!(status_of("card_pause_b"), AttentionStatus::Superseded);
+        let stale = cards
+            .iter()
+            .find(|c| c.card_id == "card_pause_a")
+            .expect("card");
+        assert_eq!(stale.resolved_at_ms, Some(100));
+        assert_eq!(
+            status_of("card_resolved"),
+            AttentionStatus::Resolved,
+            "a resolved card still keeps its resolution"
+        );
+        assert_eq!(
+            status_of("card_mcp"),
+            AttentionStatus::Open,
+            "the solution-mcp card is still not a Stage 3 card"
         );
     }
 }
