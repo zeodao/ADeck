@@ -1430,6 +1430,27 @@ impl SessionRegistry {
         Ok(true)
     }
 
+    /// Deliver a fresh prompt (a new turn) to the live managed session `session_id`.
+    ///
+    /// Unlike [`Self::inject_feedback`] — which steers an in-flight run — this starts a new turn
+    /// on an idle-but-alive orchestrator session (the `DecisionReply` in-place wake for a kept
+    /// alive Stage 3 session). Returns `Ok(true)` if delivered, `Ok(false)` if no live session
+    /// is currently attached (already exited or unknown), or `Err(DriverError)` if writing to
+    /// the child's stdin failed.
+    pub async fn send_prompt(&self, session_id: &str, message: &str) -> Result<bool, DriverError> {
+        let live = {
+            self.lock()
+                .get(session_id)
+                .and_then(|entry| entry.live.as_ref().map(Arc::clone))
+        };
+        let Some(live) = live else {
+            return Ok(false);
+        };
+        let mut session = live.lock().await;
+        session.send_prompt(message).await?;
+        Ok(true)
+    }
+
     /// Forget `session_id` once its task finished on its own.
     pub fn forget(&self, session_id: &str) {
         self.lock().remove(session_id);
@@ -2561,7 +2582,7 @@ impl Daemon {
             }
             HubCommand::DecisionReply(command) => {
                 for resolution in command.resolutions {
-                    self.handle_decision_reply(resolution);
+                    self.handle_decision_reply(resolution).await;
                 }
                 ack_sync(self, ack_cmd_id);
             }
@@ -2809,7 +2830,7 @@ impl Daemon {
     }
 
     /// Deliver one Commander resolution from `HubCommand::DecisionReply`.
-    fn handle_decision_reply(&self, resolution: AttentionResolution) {
+    async fn handle_decision_reply(&self, resolution: AttentionResolution) {
         if resolution.chosen_option_id.as_deref()
             == Some(panel_protocol::CARD_OPTION_SNOOZE_LONG_TOOL)
         {
@@ -2821,6 +2842,40 @@ impl Daemon {
         }
         if self.ipc.resolve_human_ask(resolution.clone()) {
             return;
+        }
+
+        // In-place wake for a kept-alive Stage 3 orchestrator (`ADR-0014`/`ADR-0017`): the hub
+        // sees `session_live = true` and only sends `DecisionReply`, so the worker must inject
+        // the decision as a fresh prompt into the live idle session. Only when no live session
+        // exists (or the write fails) does the hub's Cold Resume path take over.
+        if let Some(identity) = &resolution.answer_to {
+            if let Some(brief_id) = identity.session_id.strip_prefix("implement-flow-") {
+                let prompt = crate::implement_flow_runner::build_live_commander_prompt(
+                    brief_id,
+                    &resolution,
+                );
+                match self
+                    .sessions
+                    .send_prompt(&identity.session_id, &prompt)
+                    .await
+                {
+                    Ok(true) => {
+                        println!(
+                            "panel-worker: woke live implement-flow session `{}` with decision \
+                             for card `{}`",
+                            identity.session_id, resolution.card_id
+                        );
+                        return;
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        eprintln!(
+                            "panel-worker: prompt-wake for session `{}` failed: {error}",
+                            identity.session_id
+                        );
+                    }
+                }
+            }
         }
 
         eprintln!(
@@ -4096,6 +4151,78 @@ mod tests {
         assert!(!registry.is_running("stage3-brief-7-T2"));
         assert_eq!(registry.running(), vec!["stage3-brief-7-T1".to_string()]);
         drop(release);
+    }
+
+    /// Minimal managed session that records `send_prompt` payloads and can be switched to
+    /// fail the stdin write, to cover the live / absent / failing paths of
+    /// [`SessionRegistry::send_prompt`].
+    struct PromptRecordingSession {
+        prompts: Arc<std::sync::Mutex<Vec<String>>>,
+        fail: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait]
+    impl ManagedAgentSession for PromptRecordingSession {
+        async fn send_prompt(&mut self, message: &str) -> Result<(), DriverError> {
+            if self.fail.load(Ordering::SeqCst) {
+                return Err(DriverError::StdinClosed);
+            }
+            self.prompts.lock().unwrap().push(message.to_string());
+            Ok(())
+        }
+
+        async fn inject_feedback(&mut self, _message: &str) -> Result<(), DriverError> {
+            Ok(())
+        }
+
+        async fn abort(&mut self) -> Result<(), DriverError> {
+            Ok(())
+        }
+
+        fn subscribe_events(&self) -> broadcast::Receiver<crate::drivers::AgentTelemetryEvent> {
+            let (_sender, receiver) = broadcast::channel(1);
+            receiver
+        }
+    }
+
+    #[tokio::test]
+    async fn send_prompt_wakes_a_live_session_and_reports_absence_or_write_failure() {
+        let registry = SessionRegistry::default();
+
+        // No live handle: Ok(false), the Cold Resume path takes over.
+        assert!(matches!(
+            registry.send_prompt("implement-flow-brief-x", "wake").await,
+            Ok(false)
+        ));
+
+        let fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let prompts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let session = Arc::new(tokio::sync::Mutex::new(Box::new(PromptRecordingSession {
+            prompts: Arc::clone(&prompts),
+            fail: Arc::clone(&fail),
+        })
+            as Box<dyn ManagedAgentSession>));
+        registry.attach_live_session("implement-flow-brief-x", Arc::clone(&session));
+
+        registry
+            .send_prompt("implement-flow-brief-x", "resume: approved")
+            .await
+            .expect("send_prompt must succeed on a live session");
+        assert_eq!(*prompts.lock().unwrap(), vec!["resume: approved"]);
+
+        // Stdin write failure: Err, registry still reports the live attachment.
+        fail.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            registry.send_prompt("implement-flow-brief-x", "wake").await,
+            Err(DriverError::StdinClosed)
+        ));
+
+        // Detached (session exited): back to Ok(false).
+        registry.detach_live_session("implement-flow-brief-x");
+        assert!(matches!(
+            registry.send_prompt("implement-flow-brief-x", "wake").await,
+            Ok(false)
+        ));
     }
 
     // -- Scripted driver for daemon-level concurrency, steering & dedupe ---
