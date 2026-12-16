@@ -410,6 +410,7 @@ async fn real_local_pi_unmanaged_idle_message_and_remote_reply_e2e() {
         pid: Some(std::process::id()),
         cwd: Some(temp_home.to_string_lossy().to_string()),
         session_label: Some("oc-guard".to_string()),
+        agent_session_id: None,
         state: AgentRunState::Idle,
         active_tool: None,
         tool_call_id: None,

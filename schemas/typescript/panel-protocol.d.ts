@@ -923,6 +923,7 @@ export interface Tier2GateDecision {
 export interface UnmanagedHeartbeatRequest {
   active_tool?: string | null;
   agent_kind?: AgentRuntimeKind | null;
+  agent_session_id?: string | null;
   cwd?: string | null;
   last_turn_duration_ms?: number | null;
   pid?: number | null;
