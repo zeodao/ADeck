@@ -1852,6 +1852,33 @@ pub fn build_implement_flow_prompt(
     }
 }
 
+/// Builds the in-place wake prompt injected into a kept-alive (idle) `/pi-matt-implement-flow`
+/// orchestrator session when a Commander decision arrives via `DecisionReply` while no IPC ask
+/// waiter is registered (the Stage 3 fallback card path). The session keeps its full conversation
+/// context, so unlike [`build_implement_flow_prompt`] this is not a cold start: it tells the
+/// orchestrator to resume from its ledger until the run reaches the terminal state.
+pub fn build_live_commander_prompt(brief_id: &str, resolution: &AttentionResolution) -> String {
+    let zh_rule = crate::stage2_grill_runner::MANDATORY_ZH_CN_PROMPT_RULE;
+    let chosen = resolution.chosen_option_id.as_deref().unwrap_or("continue");
+    let note = resolution.note.trim();
+    let note_section = if note.is_empty() {
+        String::new()
+    } else {
+        format!("\nCommander note: {note}")
+    };
+    format!(
+        "/pi-matt-implement-flow\n\n\
+         {zh_rule}\n\n\
+         Commander decision on your fallback pause card (card `{}`): `{chosen}`{note_section}\n\n\
+         Spec: `.scratch/{brief_id}/spec.md`\n\
+         Ledger directory: `.pi/matt-implement/{brief_id}/`\n\n\
+         Resume `/pi-matt-implement-flow` from `.pi/matt-implement/{brief_id}/ledger.md` in this \
+         session and complete all remaining work until the ledger reaches `state: complete` and \
+         `final: ready`.",
+        resolution.card_id
+    )
+}
+
 fn is_ledger_complete(snapshot: &ImplementFlowLedgerSnapshot) -> bool {
     snapshot.state == ImplementFlowRunState::Complete
         && snapshot
@@ -3728,5 +3755,48 @@ mod tests {
         let prompts = handle.prompts();
         assert_eq!(prompts.len(), 2);
         assert_eq!(prompts[1], "wake: continue to completion");
+    }
+
+    fn wake_resolution(note: &str) -> AttentionResolution {
+        AttentionResolution {
+            card_id: "card-live-wake".to_string(),
+            answer_to: Some(panel_protocol::HumanAskIdentity {
+                session_id: "implement-flow-brief-wake".to_string(),
+                ask_id: None,
+            }),
+            tier2_approval: None,
+            resolution_kind: AttentionResolutionKind::Resolved,
+            chosen_option_id: Some("Acknowledge & Resume".to_string()),
+            open_question_answers: vec![],
+            note: note.to_string(),
+            resolved_by: "commander".to_string(),
+            resolved_at_ms: 1_732_000_000_000,
+        }
+    }
+
+    #[test]
+    fn build_live_commander_prompt_carries_decision_note_and_resume_contract() {
+        let prompt = build_live_commander_prompt("brief-wake", &wake_resolution("Ship wave 2."));
+
+        assert!(prompt.contains("/pi-matt-implement-flow"));
+        assert!(prompt.contains(crate::stage2_grill_runner::MANDATORY_ZH_CN_PROMPT_RULE));
+        assert!(prompt.contains("card-live-wake"), "must name the card id");
+        assert!(prompt.contains("Acknowledge & Resume"));
+        assert!(prompt.contains("Ship wave 2."), "must carry the note");
+        assert!(prompt.contains(".scratch/brief-wake/spec.md"));
+        assert!(prompt.contains(".pi/matt-implement/brief-wake/"));
+        assert!(prompt.contains("ledger.md"));
+        assert!(prompt.contains("state: complete"));
+        assert!(prompt.contains("final: ready"));
+    }
+
+    #[test]
+    fn build_live_commander_prompt_omits_empty_note_and_defaults_missing_choice() {
+        let mut resolution = wake_resolution("   ");
+        resolution.chosen_option_id = None;
+        let prompt = build_live_commander_prompt("brief-wake", &resolution);
+
+        assert!(!prompt.contains("Commander note:"), "empty note is dropped");
+        assert!(prompt.contains("`continue`"));
     }
 }
