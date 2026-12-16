@@ -12,9 +12,15 @@
 //!    unbounded timeout by default (`agent_turn_timeout: None`), tailing
 //!    `.pi/matt-implement/<brief_id>/events.jsonl` and `ledger.md` into sanitized
 //!    [`WorkerEvent::ImplementFlowLedgerUpdated`] events.
-//! 3. **Single-card pause catching**: L1 `ask_human_decision` via `local_ipc`, suppressing any
-//!    duplicate turn-end fallback [`WorkerEvent::HumanDecisionRequested`] while an open L1 ask is
-//!    already parked or when the session was cancelled/aborted.
+//! 3. **Single-card pause catching with settle keep-alive (`ADR-0017`, `ADR-0021`)**: L1
+//!    `ask_human_decision` via `local_ipc`, suppressing any duplicate turn-end fallback
+//!    [`WorkerEvent::HumanDecisionRequested`] while an open L1 ask is already parked or when the
+//!    session was cancelled/aborted. The main loop keys lifecycle decisions on `agent_settled`
+//!    ([`AgentTelemetryEvent::SessionSettled`]) instead of `agent_end`: a settle with live
+//!    detached subagent runs keeps the session alive waiting for pi-subagents' native wake, a
+//!    settle without them emits the fallback card once per pause without killing the session, and
+//!    only [`AgentTelemetryEvent::ProcessExited`] (or a closed channel / rejected command)
+//!    reaches the dead-session pause path.
 //! 4. **Branch-aware Stage 4 acceptance, rework & teardown**: runs `global_acceptance_cmds` on a
 //!    detached checkout, merges safely (`git merge` directly in `repo_root` when cleanly checked out
 //!    on `target_branch`, failing with `AcceptanceFinalizeFailed` if dirty, or detached CAS merge
@@ -41,6 +47,7 @@ use serde_json::Value;
 use tokio::process::Command;
 use tokio::sync::{broadcast, Mutex};
 
+use crate::active_subagents::{ActiveSubagentProbe, FileActiveSubagentProbe};
 use crate::daemon::{LiveSessionGuard, SessionRegistry};
 use crate::drivers::process_group;
 use crate::drivers::{
@@ -331,6 +338,7 @@ pub struct ImplementFlowRunner {
     extension_paths: Vec<PathBuf>,
     sessions: Option<Arc<SessionRegistry>>,
     ipc: Option<Arc<RunningLocalIpc>>,
+    active_subagents: Arc<dyn ActiveSubagentProbe>,
     agent_turn_timeout: Option<Duration>,
     verify_cmd_timeout: Duration,
     log_tail_lines: usize,
@@ -372,6 +380,7 @@ impl ImplementFlowRunner {
             extension_paths: Vec::new(),
             sessions: None,
             ipc: None,
+            active_subagents: Arc::new(FileActiveSubagentProbe::from_env()),
             agent_turn_timeout: None,
             verify_cmd_timeout: DEFAULT_VERIFY_CMD_TIMEOUT,
             log_tail_lines: DEFAULT_LOG_TAIL_LINES,
@@ -400,6 +409,12 @@ impl ImplementFlowRunner {
     /// Attaches [`RunningLocalIpc`] so L1 `ask_human_decision` calls know their `brief_id`.
     pub fn with_local_ipc(mut self, ipc: Arc<RunningLocalIpc>) -> Self {
         self.ipc = Some(ipc);
+        self
+    }
+
+    /// Overrides the active-subagent probe (default: [`FileActiveSubagentProbe::from_env`]).
+    pub fn with_active_subagent_probe(mut self, probe: Arc<dyn ActiveSubagentProbe>) -> Self {
+        self.active_subagents = probe;
         self
     }
 
@@ -653,17 +668,18 @@ impl ImplementFlowRunner {
             .join(".pi")
             .join("matt-implement")
             .join(brief_id);
-        self.drive_and_tail(
-            project_id,
-            brief_id,
-            integration_branch,
-            &flow_dir,
-            &session_sanitizer,
-            &session,
-            &session_id,
-            &prompt,
-        )
-        .await?;
+        let emitted_card = self
+            .drive_and_tail(
+                project_id,
+                brief_id,
+                integration_branch,
+                &flow_dir,
+                &session_sanitizer,
+                &session,
+                &session_id,
+                &prompt,
+            )
+            .await?;
 
         // Inspect `.pi/matt-implement/<brief_id>/ledger.md` and `notes.md` inside the integration worktree.
         let snapshot = read_ledger_snapshot(
@@ -708,8 +724,11 @@ impl ImplementFlowRunner {
                 bundle: acceptance.bundle,
             })
         } else {
-            // If an L1 `/ipc/v1/human/ask` card is already open for this session, or the session
-            // was explicitly cancelled/aborted, suppress any duplicate fallback pause card (`ADR-0017`).
+            // Dead-session / crash path: the process is gone (`ProcessExited` or closed channel)
+            // with an incomplete ledger. If the keep-alive loop already emitted (or suppressed and
+            // marked) a fallback card this run, do not emit a duplicate; otherwise follow the old
+            // rules (`ADR-0017`): notes-based context, suppressed while an L1 ask is open or the
+            // session was cancelled/aborted.
             let has_open_ask = self
                 .ipc
                 .as_ref()
@@ -718,32 +737,27 @@ impl ImplementFlowRunner {
                 .sessions
                 .as_ref()
                 .is_some_and(|registry| registry.was_cancelled(&session_id));
-            let notes_blocker = snapshot
-                .as_ref()
-                .map(|s| s.notes_excerpt.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| {
-                    "Orchestrator paused before ledger.md reached state: complete (final: ready)."
-                        .to_string()
-                });
-            let mut question_event = HumanDecisionRequestedEvent {
-                session_id: session_id.clone(),
-                ask_id: String::new(),
-                project_id: Some(project_id.to_string()),
-                brief_id: Some(brief_id.to_string()),
-                ticket_id: String::new(),
-                agent_kind: None,
-                session_cwd: None,
-                session_label: None,
-                question: format!(
-                    "/pi-matt-implement-flow paused on `{integration_branch}` before completion. How should the orchestrator proceed?"
-                ),
-                options: vec!["Acknowledge & Resume".to_string()],
-                recommended_option: "Acknowledge & Resume".to_string(),
-                context: notes_blocker,
+            let (question_event, already_handled) = match emitted_card {
+                Some(card) => (card, true),
+                None => {
+                    let notes_blocker = snapshot
+                        .as_ref()
+                        .map(|s| s.notes_excerpt.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    let mut card = self.build_pause_card(
+                        &session_id,
+                        project_id,
+                        brief_id,
+                        integration_branch,
+                        None,
+                        notes_blocker,
+                        &session_sanitizer,
+                    );
+                    session_sanitizer.scrub_and_validate(&mut card)?;
+                    (card, false)
+                }
             };
-            session_sanitizer.scrub_and_validate(&mut question_event)?;
-            if !has_open_ask && !was_cancelled {
+            if !already_handled && !has_open_ask && !was_cancelled {
                 self.emit(WorkerEvent::HumanDecisionRequested(question_event.clone()))?;
             }
 
@@ -754,6 +768,24 @@ impl ImplementFlowRunner {
         }
     }
 
+    /// Drives the managed orchestrator session, keeping it alive across settles (`ADR-0021`).
+    ///
+    /// "The main run stopped" is never "the session ended": [`AgentTelemetryEvent::SessionEnded`]
+    /// only records the round's last assistant message, and
+    /// [`AgentTelemetryEvent::SessionSettled`] decides what happens next:
+    ///
+    /// * ledger `state: complete` (`final: ready`) → return so `run_session` enters the
+    ///   completion / Stage 4 acceptance path;
+    /// * still-active detached subagent runs → keep looping (no card, no teardown), waiting for
+    ///   pi-subagents' native wake;
+    /// * no active runs and an incomplete ledger → emit the fallback `HumanDecisionRequested`
+    ///   card **once per pause** (suppressed while an L1 ask is open or the session was
+    ///   cancelled, but still marked handled) and keep looping.
+    ///
+    /// Only [`AgentTelemetryEvent::ProcessExited`] (or a closed event channel / timeout /
+    /// rejected command) leaves the loop with the session still incomplete. Returns the fallback
+    /// card emitted (or suppressed and marked) during the run, if any, so the caller's
+    /// dead-session path never emits a duplicate.
     #[allow(clippy::too_many_arguments)]
     async fn drive_and_tail(
         &self,
@@ -765,10 +797,13 @@ impl ImplementFlowRunner {
         session: &Arc<Mutex<Box<dyn ManagedAgentSession>>>,
         session_id: &str,
         prompt: &str,
-    ) -> Result<(), ImplementFlowError> {
+    ) -> Result<Option<HumanDecisionRequestedEvent>, ImplementFlowError> {
         let mut events_offset: u64 = 0;
         let mut active_summary = String::new();
         let mut last_emitted: Option<ImplementFlowLedgerSnapshot> = None;
+        let mut last_assistant_message: Option<String> = None;
+        let mut pause_card_emitted = false;
+        let mut emitted_card: Option<HumanDecisionRequestedEvent> = None;
 
         let mut events = {
             let mut guard = session.lock().await;
@@ -826,11 +861,13 @@ impl ImplementFlowRunner {
                                 &mut last_emitted,
                             );
                         }
-                        Ok(AgentTelemetryEvent::SessionEnded {
-                            session_id: ended,
-                            will_retry,
-                            ..
-                        }) if ended == session_id && !will_retry => {
+                        Ok(AgentTelemetryEvent::SessionStarted {
+                            session_id: started,
+                        }) if started == session_id => {
+                            // A new run re-opens the session: this pause's card marker resets and
+                            // the previous round's last assistant message is stale.
+                            pause_card_emitted = false;
+                            last_assistant_message = None;
                             self.poll_and_emit_ledger(
                                 project_id,
                                 brief_id,
@@ -841,7 +878,105 @@ impl ImplementFlowRunner {
                                 &mut active_summary,
                                 &mut last_emitted,
                             );
-                            return Ok(());
+                        }
+                        Ok(AgentTelemetryEvent::SessionEnded {
+                            session_id: ended,
+                            will_retry,
+                            last_assistant_message: message,
+                        }) if ended == session_id && !will_retry => {
+                            // `agent_end` only closes the current run; the process stays alive and
+                            // a native wake can start the next round at any time.
+                            last_assistant_message = message;
+                            self.poll_and_emit_ledger(
+                                project_id,
+                                brief_id,
+                                integration_branch,
+                                flow_dir,
+                                sanitizer,
+                                &mut events_offset,
+                                &mut active_summary,
+                                &mut last_emitted,
+                            );
+                        }
+                        Ok(AgentTelemetryEvent::SessionSettled {
+                            session_id: settled,
+                            ..
+                        }) if settled == session_id => {
+                            self.poll_and_emit_ledger(
+                                project_id,
+                                brief_id,
+                                integration_branch,
+                                flow_dir,
+                                sanitizer,
+                                &mut events_offset,
+                                &mut active_summary,
+                                &mut last_emitted,
+                            );
+                            if last_emitted.as_ref().is_some_and(is_ledger_complete) {
+                                return Ok(emitted_card);
+                            }
+                            if !pause_card_emitted {
+                                let identities = {
+                                    let mut guard = session.lock().await;
+                                    guard
+                                        .session_identity()
+                                        .await
+                                        .unwrap_or_default()
+                                        .map(|identity| identity.candidates())
+                                        .unwrap_or_default()
+                                };
+                                if !self.active_subagents.has_active_runs(&identities) {
+                                    let notes_excerpt = last_emitted
+                                        .as_ref()
+                                        .map(|snapshot| snapshot.notes_excerpt.clone());
+                                    let mut card = self.build_pause_card(
+                                        session_id,
+                                        project_id,
+                                        brief_id,
+                                        integration_branch,
+                                        last_assistant_message.clone(),
+                                        notes_excerpt,
+                                        sanitizer,
+                                    );
+                                    sanitizer.scrub_and_validate(&mut card)?;
+                                    // An open L1 `/ipc/v1/human/ask` card or an explicit
+                                    // cancel/abort suppresses the duplicate fallback card, but the
+                                    // pause is still marked handled (`ADR-0017`).
+                                    let suppressed = self
+                                        .ipc
+                                        .as_ref()
+                                        .is_some_and(|ipc| ipc.has_open_human_ask(session_id))
+                                        || self
+                                            .sessions
+                                            .as_ref()
+                                            .is_some_and(|registry| {
+                                                registry.was_cancelled(session_id)
+                                            });
+                                    if !suppressed {
+                                        self.emit(WorkerEvent::HumanDecisionRequested(
+                                            card.clone(),
+                                        ))?;
+                                    }
+                                    pause_card_emitted = true;
+                                    emitted_card = Some(card);
+                                }
+                            }
+                            // Keep the session alive: wait for the native wake or a real exit.
+                        }
+                        Ok(AgentTelemetryEvent::ProcessExited {
+                            session_id: exited,
+                        }) if exited == session_id => {
+                            self.poll_and_emit_ledger(
+                                project_id,
+                                brief_id,
+                                integration_branch,
+                                flow_dir,
+                                sanitizer,
+                                &mut events_offset,
+                                &mut active_summary,
+                                &mut last_emitted,
+                            );
+                            return Ok(emitted_card);
                         }
                         Ok(AgentTelemetryEvent::CommandRejected {
                             session_id: rejected,
@@ -865,11 +1000,63 @@ impl ImplementFlowRunner {
                                 &mut active_summary,
                                 &mut last_emitted,
                             );
-                            return Ok(());
+                            return Ok(emitted_card);
                         }
                     }
                 }
             }
+        }
+    }
+
+    /// Builds the fallback `HumanDecisionRequested` pause card.
+    ///
+    /// Without a recorded last assistant message (the dead-session path) this keeps the old
+    /// `ADR-0017` rules: `context` is the `notes.md` excerpt, or the default blocker text when
+    /// notes are empty. With one (the keep-alive settle path) the sanitized assistant message and
+    /// the `notes.md` excerpt are joined, omitting empty sections.
+    #[allow(clippy::too_many_arguments)]
+    fn build_pause_card(
+        &self,
+        session_id: &str,
+        project_id: &str,
+        brief_id: &str,
+        integration_branch: &str,
+        last_assistant_message: Option<String>,
+        notes_excerpt: Option<String>,
+        sanitizer: &Sanitizer,
+    ) -> HumanDecisionRequestedEvent {
+        const DEFAULT_BLOCKER: &str =
+            "Orchestrator paused before ledger.md reached state: complete (final: ready).";
+        let notes = notes_excerpt
+            .map(|notes| notes.trim().to_string())
+            .filter(|notes| !notes.is_empty());
+        let assistant = last_assistant_message
+            .map(|message| sanitizer.redact_last_assistant_message(&message))
+            .map(|message| message.trim().to_string())
+            .filter(|message| !message.is_empty());
+        let context = match (assistant, notes) {
+            (Some(message), Some(notes)) => {
+                format!("Last assistant message:\n{message}\n\nnotes.md:\n{notes}")
+            }
+            (Some(message), None) => format!("Last assistant message:\n{message}"),
+            (None, Some(notes)) => notes,
+            (None, None) => DEFAULT_BLOCKER.to_string(),
+        };
+        HumanDecisionRequestedEvent {
+            session_id: session_id.to_string(),
+            ask_id: String::new(),
+            project_id: Some(project_id.to_string()),
+            brief_id: Some(brief_id.to_string()),
+            ticket_id: String::new(),
+            agent_kind: None,
+            session_cwd: None,
+            session_label: None,
+            question: format!(
+                "/pi-matt-implement-flow paused on `{integration_branch}` before completion. How should the orchestrator proceed?"
+            ),
+            options: vec!["Acknowledge & Resume".to_string()],
+            recommended_option: "Acknowledge & Resume".to_string(),
+            context,
         }
     }
 
@@ -2295,10 +2482,19 @@ mod tests {
                 session_id: self.session_id.clone(),
                 tool_result_count: 1,
             });
+            // Real pi sequence for one RPC round: `agent_end` closes the run, `agent_settled`
+            // flushes it, and the driver synthesizes `ProcessExited` when stdout closes.
             let _ = self.events.send(AgentTelemetryEvent::SessionEnded {
                 session_id: self.session_id.clone(),
                 will_retry: false,
                 last_assistant_message: None,
+            });
+            let _ = self.events.send(AgentTelemetryEvent::SessionSettled {
+                session_id: self.session_id.clone(),
+                aborted: false,
+            });
+            let _ = self.events.send(AgentTelemetryEvent::ProcessExited {
+                session_id: self.session_id.clone(),
             });
             Ok(())
         }
@@ -2312,6 +2508,13 @@ mod tests {
                 session_id: self.session_id.clone(),
                 will_retry: false,
                 last_assistant_message: None,
+            });
+            let _ = self.events.send(AgentTelemetryEvent::SessionSettled {
+                session_id: self.session_id.clone(),
+                aborted: true,
+            });
+            let _ = self.events.send(AgentTelemetryEvent::ProcessExited {
+                session_id: self.session_id.clone(),
             });
             Ok(())
         }
@@ -3004,5 +3207,526 @@ mod tests {
             .any(|ev| matches!(ev, WorkerEvent::AcceptanceFinalizeFailed(_))));
 
         runner.cancel_brief("proj-1", "brief-conf").await;
+    }
+
+    // -----------------------------------------------------------------------
+    // Settle keep-alive harness: a controllable session + a switchable probe.
+    // -----------------------------------------------------------------------
+
+    use crate::active_subagents::ActiveSubagentProbe;
+    use crate::drivers::PiSessionIdentity;
+
+    /// Fake probe whose answer the test flips between settles.
+    struct SwitchableProbe {
+        active: StdMutex<bool>,
+    }
+
+    impl SwitchableProbe {
+        fn new(active: bool) -> Self {
+            Self {
+                active: StdMutex::new(active),
+            }
+        }
+
+        fn set_active(&self, active: bool) {
+            *self.active.lock().unwrap() = active;
+        }
+    }
+
+    impl ActiveSubagentProbe for SwitchableProbe {
+        fn has_active_runs(&self, _session_identities: &[String]) -> bool {
+            *self.active.lock().unwrap()
+        }
+    }
+
+    /// One scripted round: an optional filesystem action, then telemetry events pushed in order.
+    type ScriptedAction = Box<dyn FnOnce(&Path) + Send>;
+    struct ControlledRound {
+        action: Option<ScriptedAction>,
+        events: Vec<AgentTelemetryEvent>,
+    }
+
+    struct ControlledInner {
+        session_id: StdMutex<String>,
+        cwd: StdMutex<PathBuf>,
+        identity: StdMutex<PiSessionIdentity>,
+        events: broadcast::Sender<AgentTelemetryEvent>,
+        prompts: StdMutex<Vec<String>>,
+        rounds: StdMutex<VecDeque<ControlledRound>>,
+        dropped: StdMutex<bool>,
+    }
+
+    impl ControlledInner {
+        fn send(&self, event: AgentTelemetryEvent) {
+            let _ = self.events.send(event);
+        }
+
+        /// Mirrors the trait method on shared state so the test can wake the session exactly the
+        /// way a native pi wake (`sendUserMessage`) would: a prompt that starts the next round.
+        fn run_prompt(&self, message: &str) {
+            self.prompts.lock().unwrap().push(message.to_string());
+            self.send(AgentTelemetryEvent::SessionStarted {
+                session_id: self.session_id.lock().unwrap().clone(),
+            });
+            let round = self.rounds.lock().unwrap().pop_front();
+            if let Some(round) = round {
+                let cwd = self.cwd.lock().unwrap().clone();
+                if let Some(action) = round.action {
+                    action(&cwd);
+                }
+                for event in round.events {
+                    self.send(event);
+                }
+            }
+        }
+    }
+
+    /// Test-side handle to the controllable session.
+    #[derive(Clone)]
+    struct ControlledHandle {
+        inner: Arc<ControlledInner>,
+    }
+
+    impl ControlledHandle {
+        fn new(session_id: &str) -> Self {
+            let (events, _) = broadcast::channel(64);
+            Self {
+                inner: Arc::new(ControlledInner {
+                    session_id: StdMutex::new(session_id.to_string()),
+                    cwd: StdMutex::new(PathBuf::new()),
+                    identity: StdMutex::new(PiSessionIdentity::default()),
+                    events,
+                    prompts: StdMutex::new(Vec::new()),
+                    rounds: StdMutex::new(VecDeque::new()),
+                    dropped: StdMutex::new(false),
+                }),
+            }
+        }
+
+        fn set_identity(&self, identity: PiSessionIdentity) {
+            *self.inner.identity.lock().unwrap() = identity;
+        }
+
+        fn push_round(&self, round: ControlledRound) {
+            self.inner.rounds.lock().unwrap().push_back(round);
+        }
+
+        async fn send_prompt(&self, message: &str) {
+            self.inner.run_prompt(message);
+        }
+
+        fn prompts(&self) -> Vec<String> {
+            self.inner.prompts.lock().unwrap().clone()
+        }
+
+        fn dropped(&self) -> bool {
+            *self.inner.dropped.lock().unwrap()
+        }
+
+        fn push_event(&self, event: AgentTelemetryEvent) {
+            self.inner.send(event);
+        }
+    }
+
+    struct ControlledSession {
+        inner: Arc<ControlledInner>,
+    }
+
+    impl Drop for ControlledSession {
+        fn drop(&mut self) {
+            *self.inner.dropped.lock().unwrap() = true;
+        }
+    }
+
+    #[async_trait]
+    impl ManagedAgentSession for ControlledSession {
+        async fn send_prompt(&mut self, message: &str) -> Result<(), DriverError> {
+            self.inner.run_prompt(message);
+            Ok(())
+        }
+
+        async fn inject_feedback(&mut self, _message: &str) -> Result<(), DriverError> {
+            Ok(())
+        }
+
+        async fn abort(&mut self) -> Result<(), DriverError> {
+            self.inner.send(AgentTelemetryEvent::ProcessExited {
+                session_id: self.inner.session_id.lock().unwrap().clone(),
+            });
+            Ok(())
+        }
+
+        fn subscribe_events(&self) -> broadcast::Receiver<AgentTelemetryEvent> {
+            self.inner.events.subscribe()
+        }
+
+        async fn session_identity(&mut self) -> Result<Option<PiSessionIdentity>, DriverError> {
+            Ok(Some(self.inner.identity.lock().unwrap().clone()))
+        }
+    }
+
+    /// Driver handing out pre-built controllable handles; `spawn` adopts the spawn config.
+    struct ControlledDriver {
+        pending: StdMutex<VecDeque<ControlledHandle>>,
+    }
+
+    impl ControlledDriver {
+        fn new(handles: Vec<ControlledHandle>) -> Self {
+            Self {
+                pending: StdMutex::new(VecDeque::from(handles)),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl AgentDriver for ControlledDriver {
+        async fn spawn(
+            &self,
+            cfg: SpawnConfig,
+        ) -> Result<Box<dyn ManagedAgentSession>, DriverError> {
+            let handle = self
+                .pending
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| ControlledHandle::new(&cfg.session_id));
+            *handle.inner.cwd.lock().unwrap() = cfg.cwd.clone();
+            *handle.inner.session_id.lock().unwrap() = cfg.session_id.clone();
+            Ok(Box::new(ControlledSession {
+                inner: handle.inner,
+            }))
+        }
+    }
+
+    fn write_running_ledger(cwd: &Path, brief_id: &str, notes: Option<&str>) {
+        let flow_dir = cwd.join(".pi/matt-implement").join(brief_id);
+        std::fs::create_dir_all(&flow_dir).expect("flow dir");
+        std::fs::write(
+            flow_dir.join("ledger.md"),
+            "---\nstate: running\nfinal: pending\n---\n",
+        )
+        .expect("ledger.md");
+        if let Some(notes) = notes {
+            std::fs::write(flow_dir.join("notes.md"), notes).expect("notes.md");
+        }
+    }
+
+    fn write_complete_ledger(cwd: &Path, brief_id: &str) {
+        let flow_dir = cwd.join(".pi/matt-implement").join(brief_id);
+        std::fs::create_dir_all(&flow_dir).expect("flow dir");
+        std::fs::write(
+            flow_dir.join("ledger.md"),
+            "---\nstate: complete\nfinal: ready\n---\n",
+        )
+        .expect("ledger.md");
+    }
+
+    fn settled_round(last_assistant_message: Option<&str>) -> ControlledRound {
+        ControlledRound {
+            action: None,
+            events: vec![
+                AgentTelemetryEvent::SessionEnded {
+                    session_id: String::new(),
+                    will_retry: false,
+                    last_assistant_message: last_assistant_message.map(str::to_string),
+                },
+                AgentTelemetryEvent::SessionSettled {
+                    session_id: String::new(),
+                    aborted: false,
+                },
+            ],
+        }
+    }
+
+    /// Stamp the controllable round events with the live session id (`run_prompt` fixes it up).
+    fn stamp_round(round: &mut ControlledRound, session_id: &str) {
+        for event in &mut round.events {
+            match event {
+                AgentTelemetryEvent::SessionEnded { session_id: id, .. }
+                | AgentTelemetryEvent::SessionSettled { session_id: id, .. }
+                | AgentTelemetryEvent::ProcessExited { session_id: id }
+                | AgentTelemetryEvent::SessionStarted { session_id: id } => {
+                    *id = session_id.to_string();
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn settled_with_active_subagents_keeps_session_alive_without_pause_card() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo = tmp.path().join("repo");
+        init_repo(&repo);
+        let session_id = implement_flow_session_id("brief-keep");
+
+        let probe = Arc::new(SwitchableProbe::new(true));
+        let handle = ControlledHandle::new(&session_id);
+        handle.set_identity(PiSessionIdentity {
+            session_file: Some("/tmp/keep/.pi/sessions/abc.jsonl".to_string()),
+            session_id: Some("3f9d2c1e-0000-4000-8000-000000000001".to_string()),
+        });
+        let mut round = settled_round(None);
+        stamp_round(&mut round, &session_id);
+        let brief_id = "brief-keep".to_string();
+        round.action = Some(Box::new(move |cwd| {
+            write_running_ledger(cwd, &brief_id, None);
+        }));
+        handle.push_round(round);
+
+        let driver = Arc::new(ControlledDriver::new(vec![handle.clone()]));
+        let sink = Arc::new(RecordingSink::default());
+        let runner = Arc::new(
+            make_runner(tmp.path(), &repo, driver, Arc::clone(&sink))
+                .with_active_subagent_probe(probe.clone()),
+        );
+
+        let outcome: Arc<StdMutex<Option<Result<ImplementFlowRunOutcome, ImplementFlowError>>>> =
+            Arc::new(StdMutex::new(None));
+        let task_outcome = Arc::clone(&outcome);
+        let task_runner = Arc::clone(&runner);
+        let task = tokio::spawn(async move {
+            let result = task_runner
+                .run_session(
+                    "proj-1",
+                    "brief-keep",
+                    ".scratch/brief-keep/spec.md",
+                    "panel/brief-keep/integration",
+                    "main",
+                    &[],
+                    ImplementFlowMode::Initial,
+                )
+                .await;
+            *task_outcome.lock().unwrap() = Some(result);
+        });
+
+        // Give the loop time to observe the settle with an active subagent run.
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(
+            outcome.lock().unwrap().is_none(),
+            "settle with active subagents must not return from run_session"
+        );
+        assert!(!handle.dropped(), "the session must stay alive");
+        assert!(
+            !sink
+                .events()
+                .iter()
+                .any(|ev| matches!(ev, WorkerEvent::HumanDecisionRequested(_))),
+            "no fallback card while subagents are active"
+        );
+
+        // End the keep-alive with a real process exit.
+        handle.push_event(AgentTelemetryEvent::ProcessExited {
+            session_id: session_id.clone(),
+        });
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("run_session must finish after ProcessExited")
+            .expect("join");
+        let joined = outcome.lock().unwrap().take();
+        assert!(matches!(
+            joined,
+            Some(Ok(ImplementFlowRunOutcome::PausedForHuman { .. }))
+        ));
+        assert!(handle.dropped());
+    }
+
+    #[tokio::test]
+    async fn settled_without_active_subagents_emits_card_once_and_keeps_session_alive() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo = tmp.path().join("repo");
+        init_repo(&repo);
+        let session_id = implement_flow_session_id("brief-card");
+
+        let probe = Arc::new(SwitchableProbe::new(true));
+        let handle = ControlledHandle::new(&session_id);
+        let mut round1 = settled_round(Some("Wave 1 dispatched; waiting for coders."));
+        stamp_round(&mut round1, &session_id);
+        let brief_id = "brief-card".to_string();
+        round1.action = Some(Box::new(move |cwd| {
+            write_running_ledger(cwd, &brief_id, None);
+        }));
+        handle.push_round(round1);
+
+        let driver = Arc::new(ControlledDriver::new(vec![handle.clone()]));
+        let sink = Arc::new(RecordingSink::default());
+        let runner = Arc::new(
+            make_runner(tmp.path(), &repo, driver, Arc::clone(&sink))
+                .with_active_subagent_probe(probe.clone()),
+        );
+
+        let outcome: Arc<StdMutex<Option<Result<ImplementFlowRunOutcome, ImplementFlowError>>>> =
+            Arc::new(StdMutex::new(None));
+        let task_outcome = Arc::clone(&outcome);
+        let task_runner = Arc::clone(&runner);
+        let task = tokio::spawn(async move {
+            let result = task_runner
+                .run_session(
+                    "proj-1",
+                    "brief-card",
+                    ".scratch/brief-card/spec.md",
+                    "panel/brief-card/integration",
+                    "main",
+                    &[],
+                    ImplementFlowMode::Initial,
+                )
+                .await;
+            *task_outcome.lock().unwrap() = Some(result);
+        });
+
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(outcome.lock().unwrap().is_none());
+        assert!(!handle.dropped());
+        assert!(!sink
+            .events()
+            .iter()
+            .any(|ev| matches!(ev, WorkerEvent::HumanDecisionRequested(_))));
+
+        // Subagents go quiet; the next settle emits exactly one fallback card, with the last
+        // assistant message and the notes.md summary, but still keeps the session alive.
+        probe.set_active(false);
+        let mut round2 = settled_round(Some(
+            "Paused: need a decision on the widget API shape before wave 2.",
+        ));
+        stamp_round(&mut round2, &session_id);
+        let brief_id = "brief-card".to_string();
+        round2.action = Some(Box::new(move |cwd| {
+            write_running_ledger(cwd, &brief_id, Some("Blocker: widget API shape undecided."));
+        }));
+        handle.push_round(round2);
+        handle
+            .send_prompt("wake: subagents finished, still blocked")
+            .await;
+
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let cards: Vec<HumanDecisionRequestedEvent> = sink
+            .events()
+            .iter()
+            .filter_map(|ev| match ev {
+                WorkerEvent::HumanDecisionRequested(card) => Some(card.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(cards.len(), 1, "exactly one fallback card per pause");
+        assert!(
+            cards[0].context.contains("widget API shape"),
+            "context must carry the last assistant message: {:?}",
+            cards[0].context
+        );
+        assert!(
+            cards[0].context.contains("widget API shape undecided"),
+            "context must carry the notes.md summary: {:?}",
+            cards[0].context
+        );
+        assert!(!handle.dropped(), "a pause card must not kill the session");
+        assert!(outcome.lock().unwrap().is_none());
+
+        // A later real exit must not duplicate the card.
+        handle.push_event(AgentTelemetryEvent::ProcessExited {
+            session_id: session_id.clone(),
+        });
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("run_session must finish after ProcessExited")
+            .expect("join");
+        let joined = outcome.lock().unwrap().take();
+        assert!(matches!(
+            joined,
+            Some(Ok(ImplementFlowRunOutcome::PausedForHuman { .. }))
+        ));
+        assert_eq!(
+            sink.events()
+                .iter()
+                .filter(|ev| matches!(ev, WorkerEvent::HumanDecisionRequested(_)))
+                .count(),
+            1,
+            "the dead-session path must not re-emit the card"
+        );
+    }
+
+    #[tokio::test]
+    async fn wake_with_prompt_completing_ledger_returns_completed_and_drops_after_return() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo = tmp.path().join("repo");
+        init_repo(&repo);
+        let session_id = implement_flow_session_id("brief-wake");
+
+        let probe = Arc::new(SwitchableProbe::new(true));
+        let handle = ControlledHandle::new(&session_id);
+        let mut round1 = settled_round(Some("Dispatched wave 1."));
+        stamp_round(&mut round1, &session_id);
+        let brief_id = "brief-wake".to_string();
+        round1.action = Some(Box::new(move |cwd| {
+            write_running_ledger(cwd, &brief_id, None);
+        }));
+        handle.push_round(round1);
+
+        let driver = Arc::new(ControlledDriver::new(vec![handle.clone()]));
+        let sink = Arc::new(RecordingSink::default());
+        let runner = Arc::new(
+            make_runner(tmp.path(), &repo, driver, Arc::clone(&sink))
+                .with_active_subagent_probe(probe.clone()),
+        );
+
+        let outcome: Arc<StdMutex<Option<Result<ImplementFlowRunOutcome, ImplementFlowError>>>> =
+            Arc::new(StdMutex::new(None));
+        let task_outcome = Arc::clone(&outcome);
+        let task_runner = Arc::clone(&runner);
+        let task = tokio::spawn(async move {
+            let result = task_runner
+                .run_session(
+                    "proj-1",
+                    "brief-wake",
+                    ".scratch/brief-wake/spec.md",
+                    "panel/brief-wake/integration",
+                    "main",
+                    &["true".to_string()],
+                    ImplementFlowMode::Initial,
+                )
+                .await;
+            *task_outcome.lock().unwrap() = Some(result);
+        });
+
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(outcome.lock().unwrap().is_none());
+        assert!(!handle.dropped(), "the session must survive the settle");
+
+        // Native wake: a prompt lands in the live session and completes the ledger.
+        let mut round2 = settled_round(Some("All tickets done; ledger complete."));
+        stamp_round(&mut round2, &session_id);
+        let brief_id = "brief-wake".to_string();
+        round2.action = Some(Box::new(move |cwd| {
+            write_complete_ledger(cwd, &brief_id);
+        }));
+        handle.push_round(round2);
+        handle.send_prompt("wake: continue to completion").await;
+
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("run_session must return Completed")
+            .expect("join");
+        let outcome_value = outcome
+            .lock()
+            .unwrap()
+            .take()
+            .expect("run_session stored a result");
+        assert!(
+            matches!(outcome_value, Ok(ImplementFlowRunOutcome::Completed { .. })),
+            "expected Completed, got {outcome_value:?}"
+        );
+        assert!(
+            !sink
+                .events()
+                .iter()
+                .any(|ev| matches!(ev, WorkerEvent::HumanDecisionRequested(_))),
+            "PausedForHuman must not appear on the completion path"
+        );
+        assert!(
+            handle.dropped(),
+            "the session drops only after run_session returned"
+        );
+        let prompts = handle.prompts();
+        assert_eq!(prompts.len(), 2);
+        assert_eq!(prompts[1], "wake: continue to completion");
     }
 }
