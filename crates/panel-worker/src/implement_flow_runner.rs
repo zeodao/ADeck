@@ -1884,7 +1884,24 @@ fn is_ledger_complete(snapshot: &ImplementFlowLedgerSnapshot) -> bool {
         && snapshot
             .final_review_status
             .as_deref()
-            .is_some_and(|s| s.eq_ignore_ascii_case("ready"))
+            .is_some_and(|s| header_token(s).eq_ignore_ascii_case("ready"))
+}
+
+/// The machine fact inside a human-readable ledger header value.
+///
+/// The ledger's only writer (`pi-matt-implement-flow/scripts/ledger-core.js`) decorates header
+/// facts with context a human reads — `state: complete（封账 2026-12-16 19:59:57）`,
+/// `final: ready (d60fcea5)`, `outcome: unknown（旧记录未记录结果）` — so matching the whole
+/// value reads a sealed run as `Running`. The token ends at the first character that cannot
+/// belong to a fact or verdict: CJK text/punctuation, whitespace, parentheses. `_` and `-`
+/// stay inside the token so the real verdicts `ready_with_fixes` / `not_ready` are not
+/// truncated into `ready`.
+fn header_token(val: &str) -> &str {
+    val.trim_matches('`')
+        .trim()
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+        .find(|token| !token.is_empty())
+        .unwrap_or("")
 }
 
 fn snapshots_equivalent(a: &ImplementFlowLedgerSnapshot, b: &ImplementFlowLedgerSnapshot) -> bool {
@@ -1976,6 +1993,7 @@ pub fn read_ledger_snapshot(
     };
 
     let mut state = ImplementFlowRunState::Running;
+    let mut abandoned = false;
     let mut final_review_status: Option<String> = None;
     let mut parsed_branch = integration_branch.to_string();
     let mut tickets = Vec::new();
@@ -1991,7 +2009,13 @@ pub fn read_ledger_snapshot(
             let val_clean = value.trim_matches('`').trim();
             match key_lower.as_str() {
                 "state" => {
-                    state = parse_run_state(val_clean);
+                    state = parse_run_state(header_token(val_clean));
+                }
+                "outcome" => {
+                    // `outcome: completed` is the healthy seal; `abandoned` seals a run that
+                    // was given up on. Anything else (e.g. `unknown（旧记录未记录结果）` from
+                    // re-sealed pre-outcome records) must not disturb state / final.
+                    abandoned = header_token(val_clean).eq_ignore_ascii_case("abandoned");
                 }
                 "final" | "final_review" | "final_review_status" => {
                     if !val_clean.is_empty() {
@@ -2034,6 +2058,13 @@ pub fn read_ledger_snapshot(
                 tickets.push(row);
             }
         }
+    }
+
+    // `outcome: abandoned` seals the event stream (`state: complete`) but the work was given
+    // up on, so the run must never read as delivered — it falls back to the not-complete path
+    // (fallback card / resume decision), never Stage 4.
+    if abandoned {
+        state = ImplementFlowRunState::Running;
     }
 
     Ok(Some(ImplementFlowLedgerSnapshot {
@@ -3798,5 +3829,209 @@ mod tests {
 
         assert!(!prompt.contains("Commander note:"), "empty note is dropped");
         assert!(prompt.contains("`continue`"));
+    }
+
+    // -- Ledger header parsing: the reader must understand the real seal -------------
+
+    /// Verbatim header + ticket table of a sealed ledger produced by the ledger's only
+    /// writer (`pi-matt-implement-flow/scripts/ledger.js build`, fixture run
+    /// `fx`, 2026-12-17): `state: complete（封账 <ts>）` with CJK parens,
+    /// `outcome: completed`, `final: ready (<shortRunId>)` with a runId suffix.
+    /// Exact whole-value matching reads this as Running — which is what kept a finished
+    /// run from ever reaching Stage 4.
+    const REAL_SEALED_LEDGER: &str = "# fx — implement ledger\n\
+        \n\
+        state: complete（封账 2026-12-17 00:32:19）\n\
+        outcome: completed\n\
+        branch: feat/fx\n\
+        branchBase: develop\n\
+        baselineSha: c0544b81cba721b261a76d9c42f38560f5dfa943\n\
+        spec: .scratch/fixturespec/spec.md\n\
+        testCommand: `cargo test`\n\
+        tracker: local\n\
+        flow: reviewer=off, maxConcurrent=3\n\
+        pr: none\n\
+        final: ready (d60fcea5)\n\
+        \n\
+        | ticket | title | status | blockedBy | coderRunId | coderWorktree | branch | headSha | mergedIn | fixes | escalated |\n\
+        |---|---|---|---|---|---|---|---|---|---|---|\n\
+        | 01 | fixture | done | — | — | — | ticket-01(已删) | b71b216 | b71b216 | 0 | — |\n";
+
+    /// Verbatim header of a sealed ledger produced by `ledger.js add close --outcome abandoned`
+    /// followed by `ledger.js build` (fixture run `fx-abandoned`, 2026-12-17). The seal is real —
+    /// `state: complete（封账 …）` — but the run was given up on and must never read as done.
+    const REAL_ABANDONED_SEALED_LEDGER: &str = "# fx-abandoned — implement ledger\n\
+        \n\
+        state: complete（封账 2026-12-17 00:32:21）\n\
+        outcome: abandoned\n\
+        branch: feat/fx2\n\
+        branchBase: develop\n\
+        baselineSha: b71b216c1583d78584fe99434209ed14b8473d23\n\
+        spec: .scratch/fixturespec/spec.md\n\
+        testCommand: `cargo test`\n\
+        tracker: local\n\
+        flow: reviewer=off, maxConcurrent=3\n\
+        pr: none\n\
+        final: none\n\
+        \n\
+        | ticket | title | status | blockedBy | coderRunId | coderWorktree | branch | headSha | mergedIn | fixes | escalated |\n\
+        |---|---|---|---|---|---|---|---|---|---|---|\n\
+        | 01 | fixture | open | — | — | — | — | — | — | 0 | — |\n";
+
+    fn write_ledger(dir: &Path, brief_id: &str, ledger: &str) -> std::path::PathBuf {
+        let flow_dir = dir.join(".pi/matt-implement").join(brief_id);
+        std::fs::create_dir_all(&flow_dir).expect("flow dir");
+        std::fs::write(flow_dir.join("ledger.md"), ledger).expect("ledger.md");
+        flow_dir
+    }
+
+    #[test]
+    fn header_token_stops_at_ledger_decorations() {
+        // The writer decorates facts with human context; the token is the machine fact.
+        assert_eq!(
+            header_token("complete（封账 2026-12-17 00:32:19）"),
+            "complete"
+        );
+        assert_eq!(header_token("ready (d60fcea5)"), "ready");
+        assert_eq!(header_token("Complete（封账 …）"), "Complete");
+        assert_eq!(header_token("`running`"), "running");
+        // Old format without decoration must pass through unchanged.
+        assert_eq!(header_token("complete"), "complete");
+        // Verdicts that merely start with `ready` keep their whole token — the real
+        // verdict set is ready / ready_with_fixes / not_ready (ledger-core.js).
+        assert_eq!(
+            header_token("ready_with_fixes (abc12345)"),
+            "ready_with_fixes"
+        );
+        assert_eq!(header_token("not_ready (abc12345)"), "not_ready");
+        // Empty and missing values degrade to an empty token.
+        assert_eq!(header_token(""), "");
+        assert_eq!(header_token("   "), "");
+    }
+
+    #[test]
+    fn real_sealed_ledger_reads_complete() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let flow_dir = write_ledger(tmp.path(), "brief-real-seal", REAL_SEALED_LEDGER);
+        let sanitizer = Sanitizer::new(SanitizerConfig::new(tmp.path(), tmp.path()));
+
+        let snapshot =
+            read_ledger_snapshot(&flow_dir, "brief-real-seal", "feat/fx", "", &sanitizer)
+                .expect("read ledger")
+                .expect("some snapshot");
+
+        assert_eq!(snapshot.state, ImplementFlowRunState::Complete);
+        assert_eq!(
+            snapshot.final_review_status.as_deref(),
+            Some("ready (d60fcea5)")
+        );
+        assert_eq!(snapshot.tickets.len(), 1, "the ticket table still parses");
+        assert_eq!(snapshot.tickets[0].status, "done");
+        assert!(
+            is_ledger_complete(&snapshot),
+            "a real sealed ledger is a finished run: {snapshot:?}"
+        );
+    }
+
+    #[test]
+    fn real_sealed_ledger_state_is_case_insensitive_on_first_token() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ledger = REAL_SEALED_LEDGER.replace(
+            "state: complete（封账 2026-12-17 00:32:19）",
+            "state: COMPLETE（封账 2026-12-17 00:32:19）",
+        );
+        let flow_dir = write_ledger(tmp.path(), "brief-real-seal-upper", &ledger);
+        let sanitizer = Sanitizer::new(SanitizerConfig::new(tmp.path(), tmp.path()));
+
+        let snapshot = read_ledger_snapshot(
+            &flow_dir,
+            "brief-real-seal-upper",
+            "feat/fx",
+            "",
+            &sanitizer,
+        )
+        .expect("read ledger")
+        .expect("some snapshot");
+
+        assert_eq!(snapshot.state, ImplementFlowRunState::Complete);
+    }
+
+    #[test]
+    fn real_abandoned_seal_never_reads_complete() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let flow_dir = write_ledger(tmp.path(), "brief-abandoned", REAL_ABANDONED_SEALED_LEDGER);
+        let sanitizer = Sanitizer::new(SanitizerConfig::new(tmp.path(), tmp.path()));
+
+        let snapshot =
+            read_ledger_snapshot(&flow_dir, "brief-abandoned", "feat/fx2", "", &sanitizer)
+                .expect("read ledger")
+                .expect("some snapshot");
+
+        assert_ne!(snapshot.state, ImplementFlowRunState::Complete);
+        assert!(
+            !is_ledger_complete(&snapshot),
+            "an abandoned run is not delivered: {snapshot:?}"
+        );
+    }
+
+    #[test]
+    fn outcome_unknown_from_old_records_does_not_affect_parsing() {
+        // Pre-outcome ledgers render `outcome: unknown（旧记录未记录结果）` after re-seal;
+        // anomalous outcome values must not disturb state / final determination.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ledger = REAL_SEALED_LEDGER
+            .replace("outcome: completed", "outcome: unknown（旧记录未记录结果）");
+        let flow_dir = write_ledger(tmp.path(), "brief-unknown-outcome", &ledger);
+        let sanitizer = Sanitizer::new(SanitizerConfig::new(tmp.path(), tmp.path()));
+
+        let snapshot = read_ledger_snapshot(
+            &flow_dir,
+            "brief-unknown-outcome",
+            "feat/fx",
+            "",
+            &sanitizer,
+        )
+        .expect("read ledger")
+        .expect("some snapshot");
+
+        assert_eq!(snapshot.state, ImplementFlowRunState::Complete);
+        assert!(is_ledger_complete(&snapshot));
+    }
+
+    #[test]
+    fn not_ready_verdict_on_sealed_ledger_is_not_complete() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ledger =
+            REAL_SEALED_LEDGER.replace("final: ready (d60fcea5)", "final: not_ready (d60fcea5)");
+        let flow_dir = write_ledger(tmp.path(), "brief-not-ready", &ledger);
+        let sanitizer = Sanitizer::new(SanitizerConfig::new(tmp.path(), tmp.path()));
+
+        let snapshot =
+            read_ledger_snapshot(&flow_dir, "brief-not-ready", "feat/fx", "", &sanitizer)
+                .expect("read ledger")
+                .expect("some snapshot");
+
+        assert!(
+            !is_ledger_complete(&snapshot),
+            "not_ready fails the final gate: {snapshot:?}"
+        );
+    }
+
+    #[test]
+    fn old_format_unsealed_ledger_still_reads_running() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let flow_dir = write_ledger(
+            tmp.path(),
+            "brief-old",
+            "---\nstate: running\nfinal: none\n---\n",
+        );
+        let sanitizer = Sanitizer::new(SanitizerConfig::new(tmp.path(), tmp.path()));
+
+        let snapshot = read_ledger_snapshot(&flow_dir, "brief-old", "feat/fx", "", &sanitizer)
+            .expect("read ledger")
+            .expect("some snapshot");
+
+        assert_eq!(snapshot.state, ImplementFlowRunState::Running);
+        assert!(!is_ledger_complete(&snapshot));
     }
 }
