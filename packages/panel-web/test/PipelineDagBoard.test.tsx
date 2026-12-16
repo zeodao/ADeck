@@ -11,7 +11,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import userEvent from "@testing-library/user-event";
 import type { ReactElement } from "react";
 import { useSyncExternalStore } from "react";
-import { afterEach, describe, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import type { AttentionCard } from "../src/api/client";
 import { PanelClient } from "../src/api/client";
@@ -22,6 +22,7 @@ import {
 } from "../src/api/hub_rest";
 import { SseStore } from "../src/api/sse_store";
 import { computeConnectedChain } from "../src/components/dag";
+import { computeDagLayout } from "../src/components/dag/dag_layout";
 import {
   CARD_OPTION_ACCEPT_AND_MERGE,
   CARD_OPTION_ACCEPT_AND_TAG,
@@ -45,6 +46,36 @@ import {
 } from "./support/mock_transport";
 
 afterEach(cleanup);
+
+// Canvas mode mounts React Flow, which needs these browser globals jsdom lacks, and the view-mode
+// preference persists in localStorage between tests.
+beforeEach(() => {
+  localStorage.clear();
+  if (typeof globalThis.ResizeObserver === "undefined") {
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+      },
+    );
+  }
+  if (typeof globalThis.DOMMatrixReadOnly === "undefined") {
+    vi.stubGlobal(
+      "DOMMatrixReadOnly",
+      class {
+        m22 = 1;
+        constructor() {}
+      },
+    );
+  }
+});
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  localStorage.clear();
+});
 
 const INBOX_PATH = "/api/v1/attention-inbox";
 const PROJECTS_PATH = "/api/v1/projects";
@@ -702,5 +733,54 @@ describe("PipelineDagBoard", () => {
       expect(hub.requestsTo("POST", "/api/v1/briefs/brief-1/cancel")).toHaveLength(1),
     );
     expect(await screen.findByTestId("dag-brief-cancelled-banner")).toBeInTheDocument();
+  });
+
+  test("the real 5/1/1 DAG renders three swimlanes, seven nodes, and a finite canvas", async () => {
+    const user = userEvent.setup();
+    // The frozen DAG of the run this ticket diagnoses: five roots merge into t-02, then t-07.
+    const roots = ["01", "03", "04", "05", "06"].map((id) =>
+      ticket(`t-${id}`, [], "succeeded"),
+    );
+    const merge = ticket("t-02", roots.map((root) => root.ticket_id), "merging_integration");
+    const tail = ticket("t-07", ["t-02"], "pending");
+    const tickets = [...roots, merge, tail];
+    const { store } = await live(scriptedHub(tickets));
+
+    renderBoard(store);
+
+    expect(layerTicketIds(0)).toHaveLength(5);
+    expect(layerTicketIds(1)).toEqual(["t-02"]);
+    expect(layerTicketIds(2)).toEqual(["t-07"]);
+    for (const depth of [0, 1, 2]) {
+      expect(screen.getByTestId(`dag-layer-${depth}`)).toBeInTheDocument();
+    }
+    expect(screen.getAllByTestId(/^ticket-node-/)).toHaveLength(7);
+
+    // Canvas mode: the same seven nodes, at finite coordinates.
+    await user.click(screen.getByRole("button", { name: "Canvas" }));
+    await waitFor(() => expect(screen.getByTestId("ticket-node-t-02")).toBeInTheDocument());
+    expect(screen.getAllByTestId(/^ticket-node-/)).toHaveLength(7);
+    const layout = computeDagLayout(tickets);
+    expect(layout.nodes).toHaveLength(7);
+    for (const node of layout.nodes) {
+      expect(Number.isFinite(node.x)).toBe(true);
+      expect(Number.isFinite(node.y)).toBe(true);
+    }
+  });
+
+  test("an unknown ticket status and a missing dependency degrade instead of crashing", async () => {
+    // A newer Hub may report a status this console build does not know; it must render as a
+    // neutral node, not tear the swimlanes down.
+    const unknownStatus = "quantum" as unknown as TicketResponse["status"];
+    const { store } = await live(
+      scriptedHub([ticket("t-x", [], unknownStatus), ticket("t-y", ["t-missing"], "pending")]),
+    );
+
+    renderBoard(store);
+
+    expect(screen.getByTestId("ticket-node-t-x")).toBeInTheDocument();
+    expect(screen.getByTestId("ticket-status-t-x")).toBeInTheDocument();
+    // A dependency that never froze still renders its dependent, in the first layer.
+    expect(layerTicketIds(0)).toEqual(["t-x", "t-y"]);
   });
 });

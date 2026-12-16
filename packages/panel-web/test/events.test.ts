@@ -7,12 +7,20 @@
  */
 import { describe, expect, test } from "vitest";
 
-import { EVENT_ALIASES, SSE_EVENT_NAMES, parseFrame } from "../src/api/events";
+import {
+  applyEvent,
+  briefIdsToRefresh,
+  emptyPanelData,
+  EVENT_ALIASES,
+  SSE_EVENT_NAMES,
+  parseFrame,
+} from "../src/api/events";
 import {
   attentionCard,
   briefSummary,
   projectResponse,
   repoBaselineFacts,
+  ticketResponse,
   wslMountWarning,
 } from "./support/fixtures";
 
@@ -152,6 +160,55 @@ describe("the Hub's frame table", () => {
         JSON.stringify({ type: "worker_warning", data: { worker_id: "worker-1", warning } }),
       ),
     ).toEqual({ type: "worker_warning", data: { worker_id: "worker-1", warning } });
+  });
+
+  test("a ticket_status_changed for a ticket the console has not loaded schedules that brief's re-read", () => {
+    const frame = {
+      type: "ticket_status_changed",
+      data: {
+        brief_id: "brief-2",
+        ticket_id: "T-late",
+        from: "merging_integration",
+        to: "succeeded",
+      },
+    } as const;
+
+    // No brief, no tickets: the frame must still heal, not be dropped forever.
+    expect(briefIdsToRefresh(frame, emptyPanelData())).toEqual(["brief-2"]);
+
+    // The brief is known but the ticket is not (snapshot older than the freeze, or its own read
+    // failed once): still heal.
+    const briefWithoutTickets = {
+      ...emptyPanelData(),
+      briefsById: { "brief-2": briefSummary({ brief_id: "brief-2", project_id: "proj-2" }) },
+      ticketsByBriefId: { "brief-2": {} },
+    };
+    expect(briefIdsToRefresh(frame, briefWithoutTickets)).toEqual(["brief-2"]);
+
+    // A ticket the console knows is self-contained: no read follows it.
+    const briefWithTicket = {
+      ...briefWithoutTickets,
+      ticketsByBriefId: {
+        "brief-2": { "T-late": ticketResponse({ ticket_id: "T-late" }) },
+      },
+    };
+    expect(briefIdsToRefresh(frame, briefWithTicket)).toEqual([]);
+  });
+
+  test("a ticket status outside the known union is stored without throwing", () => {
+    const data = emptyPanelData();
+    const withTicket = {
+      ...data,
+      ticketsByBriefId: {
+        "brief-2": { T1: ticketResponse({ ticket_id: "T1" }) },
+      },
+    };
+    const unknownStatus = "quantum" as unknown as "running";
+    const next = applyEvent(withTicket, {
+      type: "ticket_status_changed",
+      data: { brief_id: "brief-2", ticket_id: "T1", from: "pending", to: unknownStatus },
+    });
+    expect(next.ticketsByBriefId["brief-2"]?.T1?.status).toBe("quantum");
   });
 
   test("a frame whose payload is not an object is dropped", () => {
