@@ -723,6 +723,10 @@ pub struct HubLink {
     sessions: Mutex<Vec<ActiveSessionReport>>,
     pending_acks: Mutex<Vec<String>>,
     state: Mutex<HubLinkState>,
+    /// Stage 3 briefs the restart reconcile judged ledger-sealed with no live session
+    /// (`ticket 03`); reported in every [`ReconcileSnapshot`] so the Hub suppresses the crash
+    /// recovery card for them while the Worker auto-completes them.
+    sealed_implement_briefs: Mutex<Vec<String>>,
     /// Directives handed to the lifecycle driver by [`HubLink::run`].
     reconcile_taps: Mutex<Vec<mpsc::UnboundedSender<ReconcileDirective>>>,
 }
@@ -750,6 +754,7 @@ impl HubLink {
             sessions: Mutex::new(Vec::new()),
             pending_acks: Mutex::new(Vec::new()),
             state: Mutex::new(HubLinkState::Connecting),
+            sealed_implement_briefs: Mutex::new(Vec::new()),
             reconcile_taps: Mutex::new(Vec::new()),
         })
     }
@@ -868,6 +873,12 @@ impl HubLink {
         self.lock(&self.sessions).clone()
     }
 
+    /// Replaces the Stage 3 briefs whose sealed ledger the restart reconcile will
+    /// auto-complete, reported in every [`ReconcileSnapshot`] (`ticket 03`).
+    pub fn set_implement_flow_sealed_briefs(&self, briefs: Vec<String>) {
+        *self.lock(&self.sealed_implement_briefs) = briefs;
+    }
+
     /// Subscribes to the [`ReconcileDirective`] every successful reconnect produces.
     ///
     /// `POST /api/v1/worker/reconcile` answers with what the Hub wants aborted and re-queued, and
@@ -942,6 +953,7 @@ impl HubLink {
             reported_seq_id,
             last_ack_seq_id,
             active_sessions: self.active_sessions(),
+            implement_flow_sealed_briefs: self.lock(&self.sealed_implement_briefs).clone(),
             reported_at_ms: now_unix_millis(),
         })
     }
@@ -2615,6 +2627,20 @@ mod tests {
         assert_eq!(snapshot.active_sessions.len(), 1);
         assert_eq!(snapshot.active_sessions[0].session_id, "sess-1");
         assert!(snapshot.reported_at_ms > 0);
+
+        // Ticket 03: the restart-reconcile sealed briefs ride in every snapshot.
+        link.set_implement_flow_sealed_briefs(vec!["brief-42".to_string()]);
+        let snapshot = link.snapshot().expect("snapshot");
+        assert_eq!(
+            snapshot.implement_flow_sealed_briefs,
+            vec!["brief-42".to_string()]
+        );
+        link.set_implement_flow_sealed_briefs(Vec::new());
+        assert!(link
+            .snapshot()
+            .expect("snapshot")
+            .implement_flow_sealed_briefs
+            .is_empty());
 
         let directive = link.reconcile().await.expect("reconcile");
         assert_eq!(directive.worker_id, WORKER_ID);

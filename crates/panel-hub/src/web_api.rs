@@ -5316,11 +5316,17 @@ mod tests {
 
         /// `POST /api/v1/worker/reconcile`: the reconnect alignment the Worker runs on boot.
         async fn reconcile(&self) -> (StatusCode, Value) {
+            self.reconcile_with(Vec::new()).await
+        }
+
+        /// [`Self::reconcile`] with the Worker's restart-reconcile sealed-brief report.
+        async fn reconcile_with(&self, sealed: Vec<String>) -> (StatusCode, Value) {
             let snapshot = panel_protocol::wire::ReconcileSnapshot {
                 worker_id: self.worker_id.clone(),
                 reported_seq_id: self.seq.get(),
                 last_ack_seq_id: 0,
                 active_sessions: Vec::new(),
+                implement_flow_sealed_briefs: sealed,
                 reported_at_ms: now_ms(),
             };
             let request = Request::builder()
@@ -6845,6 +6851,7 @@ mod tests {
             reported_seq_id: 2,
             last_ack_seq_id: 0,
             active_sessions: Vec::new(),
+            implement_flow_sealed_briefs: Vec::new(),
             reported_at_ms: now_ms(),
         };
         let resp = app_without_mcp
@@ -7978,6 +7985,83 @@ mod tests {
         .await;
         let failed_card_id = h.open_card(&h.brief.brief_id, "degraded_recovery").await;
         assert_ne!(failed_card_id, recovery_card_id);
+    }
+
+    /// Ticket 03: when the Worker's restart reconcile reports a lost Stage 3 brief's ledger as
+    /// sealed, the Hub must NOT open the `Stage 3 需要故障恢复` recovery card — the Worker
+    /// auto-completes the brief (re-emits `ImplementFlowCompleted` + the Stage 4 offer) without
+    /// a session, and the brief enters `Accept` through the normal event path.
+    #[tokio::test]
+    async fn crash_reconcile_with_sealed_stage3_ledger_suppresses_the_recovery_card() {
+        let h = harness().await;
+        h.approve_diamond(&h.brief).await;
+        let _ = h.poll().await;
+
+        // The Worker reboots with no live sessions and reports this brief's ledger as sealed.
+        let (status, _) = h.reconcile_with(vec![h.brief.brief_id.clone()]).await;
+        assert_eq!(status, StatusCode::OK);
+        let inbox = h.inbox().await;
+        assert!(
+            inbox["cards"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|c| c["kind"] != "degraded_recovery"),
+            "a sealed Stage 3 ledger must never open a recovery card: {inbox}"
+        );
+
+        // The Worker's restart reconcile then auto-completes without any session: the brief
+        // enters `Accept` through the normal completion + bundle events.
+        h.publish(vec![WorkerEvent::ImplementFlowCompleted(
+            ImplementFlowCompletedEvent {
+                project_id: h.project_id.clone(),
+                brief_id: h.brief.brief_id.clone(),
+                integration_branch: integration_branch(&h.brief.brief_id),
+                head_commit_sha: "0d3a11e73f4c".to_string(),
+                snapshot: sealed_ledger_snapshot(&h.brief.brief_id),
+            },
+        )])
+        .await;
+        h.publish(vec![WorkerEvent::AcceptanceBundleReady(
+            AcceptanceBundleReadyEvent {
+                bundle: h.bundle(&h.brief, "0d3a11e73f4c"),
+            },
+        )])
+        .await;
+
+        let (_, detail) = h
+            .get_json(&format!("/api/v1/briefs/{}", h.brief.brief_id))
+            .await;
+        assert_eq!(detail["brief"]["stage"], "accept", "{detail}");
+        let _ = h.open_card(&h.brief.brief_id, "stage4_sign_off").await;
+        let inbox = h.inbox().await;
+        assert!(inbox["cards"].as_array().unwrap().iter().all(|c| {
+            !(c["kind"] == "degraded_recovery" && c["brief_id"] == json!(h.brief.brief_id))
+        }));
+    }
+
+    /// A sanitized snapshot shaped like the real sealed `ledger.md` header
+    /// (`state: complete（封账 …）` / `final: ready (<runId>)`).
+    fn sealed_ledger_snapshot(
+        brief_id: &str,
+    ) -> panel_protocol::domain::ImplementFlowLedgerSnapshot {
+        panel_protocol::domain::ImplementFlowLedgerSnapshot {
+            brief_id: brief_id.to_string(),
+            state: panel_protocol::domain::ImplementFlowRunState::Complete,
+            integration_branch: integration_branch(brief_id),
+            final_review_status: Some("ready (d60fcea5)".to_string()),
+            tickets: vec![panel_protocol::domain::ImplementFlowTicketRow {
+                ticket_id: "01".to_string(),
+                title: "Add widget".to_string(),
+                status: "done".to_string(),
+                wave: Some(1),
+                reviewer_verdict: Some("pass".to_string()),
+                note: None,
+            }],
+            active_summary: String::new(),
+            notes_excerpt: String::new(),
+            updated_at_ms: now_ms(),
+        }
     }
 
     #[tokio::test]

@@ -91,6 +91,10 @@ pub const DEFAULT_LEDGER_POLL_INTERVAL: Duration = Duration::from_millis(500);
 /// Marker written under `~/.panel/state/<project_id>/<brief_id>/stage4-offered`.
 const STAGE4_OFFER_MARKER: &str = "stage4-offered";
 
+/// Directory-name suffix of the requirement-dedicated integration worktree
+/// (`<worktrees_dir>/<project_id>/<brief_id>-integration`).
+const INTEGRATION_WORKTREE_SUFFIX: &str = "-integration";
+
 const ACCEPTANCE_CHECKOUT_SUFFIX: &str = "acceptance";
 const FINALIZE_CHECKOUT_SUFFIX: &str = "finalize";
 
@@ -182,6 +186,20 @@ pub enum ImplementFlowRunOutcome {
         /// Latest sanitized ledger snapshot, if any.
         snapshot: Option<ImplementFlowLedgerSnapshot>,
     },
+}
+
+/// Result of [`ImplementFlowRunner::complete_sealed_run`] (the restart reconcile of one brief
+/// whose orchestrator session is gone but whose on-disk ledger reads sealed).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RestartReconcileOutcome {
+    /// Head commit SHA on `panel/<brief_id>/integration`.
+    pub head_commit_sha: String,
+    /// Sanitized ledger snapshot re-read from disk.
+    pub snapshot: ImplementFlowLedgerSnapshot,
+    /// The Stage 4 bundle uploaded by this pass. `None` when the durable `stage4-offered`
+    /// marker already recorded the offer, so a repeated reconcile never produces a second
+    /// `AcceptanceBundleReady` (ticket 03 idempotence).
+    pub bundle: Option<AcceptanceBundle>,
 }
 
 /// Input to [`ImplementFlowRunner::stage4_accept`].
@@ -635,7 +653,6 @@ impl ImplementFlowRunner {
     ) -> Result<ImplementFlowRunOutcome, ImplementFlowError> {
         spec_materializer::validate_brief_id(brief_id)?;
         let repo_root = self.worktrees.repo_root();
-        let git = self.git();
 
         if matches!(mode, ImplementFlowMode::Stage4Rework { .. }) {
             if let Err(err) = self.clear_stage4_offer(project_id, brief_id) {
@@ -709,22 +726,15 @@ impl ImplementFlowRunner {
                 if let Some(guard) = live_guard {
                     guard.retain_in_registry();
                 }
-                let head_commit_sha = git
-                    .run(&[
-                        "rev-parse",
-                        "--verify",
-                        &format!("refs/heads/{integration_branch}"),
-                    ])
+                let head_commit_sha = self
+                    .emit_implement_flow_completed(
+                        project_id,
+                        brief_id,
+                        integration_branch,
+                        &final_snapshot,
+                        &session_sanitizer,
+                    )
                     .await?;
-                let mut completed_event = ImplementFlowCompletedEvent {
-                    project_id: project_id.to_string(),
-                    brief_id: brief_id.to_string(),
-                    integration_branch: integration_branch.to_string(),
-                    head_commit_sha: head_commit_sha.clone(),
-                    snapshot: final_snapshot.clone(),
-                };
-                session_sanitizer.scrub_and_validate(&mut completed_event)?;
-                self.emit(WorkerEvent::ImplementFlowCompleted(completed_event))?;
 
                 let acceptance = self
                     .stage4_accept(Stage4Request {
@@ -1159,6 +1169,154 @@ impl ImplementFlowRunner {
             .as_ref()
             .filter(|snapshot| is_run_complete(snapshot))
             .cloned()
+    }
+
+    /// Pushes the sanitized `ImplementFlowCompleted` event for a judged-complete run and returns
+    /// the integration branch head SHA. Shared by the live-session completion path
+    /// ([`Self::run_session`]) and the restart reconcile ([`Self::complete_sealed_run`]).
+    async fn emit_implement_flow_completed(
+        &self,
+        project_id: &str,
+        brief_id: &str,
+        integration_branch: &str,
+        final_snapshot: &ImplementFlowLedgerSnapshot,
+        sanitizer: &Sanitizer,
+    ) -> Result<String, ImplementFlowError> {
+        let head_commit_sha = self
+            .git()
+            .run(&[
+                "rev-parse",
+                "--verify",
+                &format!("refs/heads/{integration_branch}"),
+            ])
+            .await?;
+        let mut completed_event = ImplementFlowCompletedEvent {
+            project_id: project_id.to_string(),
+            brief_id: brief_id.to_string(),
+            integration_branch: integration_branch.to_string(),
+            head_commit_sha: head_commit_sha.clone(),
+            snapshot: final_snapshot.clone(),
+        };
+        sanitizer.scrub_and_validate(&mut completed_event)?;
+        self.emit(WorkerEvent::ImplementFlowCompleted(completed_event))?;
+        Ok(head_commit_sha)
+    }
+
+    /// Every brief of `project_id` whose on-disk Stage 3 ledger reads **sealed**
+    /// ([`is_run_complete`]: `state: complete` + every ticket row `done`), discovered by scanning
+    /// `<worktrees_dir>/<project_id>/*-integration` (the deterministic `ADR-0016` layout). This
+    /// is the restart-reconcile auto-completion set the daemon reports in its
+    /// [`ReconcileSnapshot`](panel_protocol::wire::ReconcileSnapshot) so the Hub suppresses the
+    /// `Stage 3 需要故障恢复` recovery card for these briefs (`ticket 03`).
+    pub fn sealed_ledger_briefs(&self, project_id: &str) -> Vec<String> {
+        let project_dir = self.worktrees.worktrees_dir().join(project_id);
+        let Ok(entries) = fs::read_dir(&project_dir) else {
+            return Vec::new();
+        };
+        let mut sealed = Vec::new();
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            let Some(brief_id) = name.strip_suffix(INTEGRATION_WORKTREE_SUFFIX) else {
+                continue;
+            };
+            if brief_id.is_empty() {
+                continue;
+            }
+            let Ok(integration_branch) = self.worktrees.integration_branch(brief_id) else {
+                continue;
+            };
+            let flow_dir = entry
+                .path()
+                .join(".pi")
+                .join("matt-implement")
+                .join(brief_id);
+            let Ok(Some(snapshot)) = read_ledger_snapshot(
+                &flow_dir,
+                brief_id,
+                &integration_branch,
+                "",
+                &self.sanitizer,
+            ) else {
+                continue;
+            };
+            if is_run_complete(&snapshot) {
+                sealed.push(brief_id.to_string());
+            }
+        }
+        sealed
+    }
+
+    /// Restart reconcile for one brief (`ticket 03`): the orchestrator session is gone but the
+    /// on-disk ledger reads sealed — re-emit [`WorkerEvent::ImplementFlowCompleted`] and, unless
+    /// the durable `stage4-offered` marker already records the offer, upload the Stage 4
+    /// acceptance bundle — all **without spawning any session**. Returns `Ok(None)` when the
+    /// ledger no longer judges complete (it changed under us, or it was never sealed).
+    ///
+    /// This is the completion half of the reconcile/startup path check: brief in `Implement` +
+    /// sealed ledger (`final: ready`) + no live session → auto-complete instead of opening a
+    /// recovery card. An unsealed or missing ledger keeps the existing Hub recovery-card path.
+    pub async fn complete_sealed_run(
+        &self,
+        project_id: &str,
+        brief_id: &str,
+        target_branch: &str,
+        global_acceptance_cmds: &[String],
+    ) -> Result<Option<RestartReconcileOutcome>, ImplementFlowError> {
+        spec_materializer::validate_brief_id(brief_id)?;
+        let integration_branch = self.worktrees.integration_branch(brief_id)?;
+        let integration_worktree = self
+            .worktrees
+            .integration_worktree_path(project_id, brief_id)?;
+        let flow_dir = integration_worktree
+            .join(".pi")
+            .join("matt-implement")
+            .join(brief_id);
+        let sanitizer = self.session_sanitizer(&integration_worktree);
+        let Some(snapshot) =
+            read_ledger_snapshot(&flow_dir, brief_id, &integration_branch, "", &sanitizer)?
+        else {
+            return Ok(None);
+        };
+        if !is_run_complete(&snapshot) {
+            return Ok(None);
+        }
+
+        let head_commit_sha = self
+            .emit_implement_flow_completed(
+                project_id,
+                brief_id,
+                &integration_branch,
+                &snapshot,
+                &sanitizer,
+            )
+            .await?;
+
+        // Idempotence (`ticket 03`): `stage4-offered` already recorded the offer before the
+        // restart, so re-offering would produce a second `AcceptanceBundleReady`; re-emit only
+        // the completion event. A fresh completion uploads the bundle and records the marker.
+        if self.stage4_offered(project_id, brief_id) {
+            return Ok(Some(RestartReconcileOutcome {
+                head_commit_sha,
+                snapshot,
+                bundle: None,
+            }));
+        }
+        let acceptance = self
+            .stage4_accept(Stage4Request {
+                project_id: project_id.to_string(),
+                brief_id: brief_id.to_string(),
+                target_branch: target_branch.to_string(),
+                global_acceptance_cmds: global_acceptance_cmds.to_vec(),
+            })
+            .await?;
+        Ok(Some(RestartReconcileOutcome {
+            head_commit_sha,
+            snapshot,
+            bundle: Some(acceptance.bundle),
+        }))
     }
 
     /// Runs `global_acceptance_cmds` on a detached checkout of `panel/<brief_id>/integration`,
@@ -2741,6 +2899,149 @@ mod tests {
             },
         )
         .with_ledger_poll_interval(Duration::from_millis(20))
+    }
+
+    #[tokio::test]
+    async fn restart_reconcile_completes_a_sealed_ledger_without_spawning_a_session() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo = tmp.path().join("repo");
+        init_repo(&repo);
+        std::fs::create_dir_all(repo.join(".scratch/brief-restart")).expect("scratch");
+        std::fs::write(
+            repo.join(".scratch/brief-restart/spec.md"),
+            "# Restart\n\n> **Status:** In Progress\n",
+        )
+        .expect("spec");
+
+        let sink = Arc::new(RecordingSink::default());
+        let driver = Arc::new(ScriptedDriver::new(vec![]));
+        let runner = make_runner(tmp.path(), &repo, driver.clone(), Arc::clone(&sink));
+
+        // Simulate the crash site: the integration worktree survives the reboot with a REAL
+        // sealed ledger header (`ledger-core.js` output, ticket 01's lenient parsing target).
+        let wt = runner
+            .worktrees
+            .ensure_integration_worktree("proj-1", "brief-restart", "main", None)
+            .await
+            .expect("integration worktree");
+        let flow_dir = wt.join(".pi").join("matt-implement").join("brief-restart");
+        std::fs::create_dir_all(&flow_dir).expect("flow dir");
+        std::fs::write(
+            flow_dir.join("ledger.md"),
+            "---\nstate: complete（封账 2026-12-16 19:59:57）\noutcome: completed\nfinal: ready (d60fcea5)\n---\n\n| Ticket | Title | Status | Wave | Reviewer |\n| :--- | :--- | :--- | :--- | :--- |\n| 01 | Add widget | done | 1 | pass |\n",
+        )
+        .expect("sealed ledger.md");
+
+        // The restart reconcile scan finds the brief and reports it for the snapshot.
+        assert_eq!(
+            runner.sealed_ledger_briefs("proj-1"),
+            vec!["brief-restart".to_string()]
+        );
+
+        // Completion happens with zero spawned sessions.
+        let outcome = runner
+            .complete_sealed_run(
+                "proj-1",
+                "brief-restart",
+                "main",
+                &["grep -q base src/lib.rs".to_string()],
+            )
+            .await
+            .expect("restart reconcile")
+            .expect("sealed ledger completes");
+        assert!(outcome.bundle.is_some(), "first pass offers Stage 4");
+        assert!(runner.stage4_offered("proj-1", "brief-restart"));
+        assert!(driver.cfgs().is_empty(), "no session may be spawned");
+        let events = sink.events();
+        assert!(events
+            .iter()
+            .any(|ev| matches!(ev, WorkerEvent::ImplementFlowCompleted(_))));
+        assert!(events
+            .iter()
+            .any(|ev| matches!(ev, WorkerEvent::AcceptanceBundleReady(_))));
+        assert_eq!(
+            outcome.snapshot.final_review_status.as_deref(),
+            Some("ready (d60fcea5)"),
+            "the real sealed header must parse leniently (ticket 01)"
+        );
+    }
+
+    #[tokio::test]
+    async fn repeated_restart_reconcile_never_produces_a_second_bundle() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo = tmp.path().join("repo");
+        init_repo(&repo);
+
+        let sink = Arc::new(RecordingSink::default());
+        let driver = Arc::new(ScriptedDriver::new(vec![]));
+        let runner = make_runner(tmp.path(), &repo, driver.clone(), Arc::clone(&sink));
+        let wt = runner
+            .worktrees
+            .ensure_integration_worktree("proj-1", "brief-restart", "main", None)
+            .await
+            .expect("integration worktree");
+        let flow_dir = wt.join(".pi").join("matt-implement").join("brief-restart");
+        std::fs::create_dir_all(&flow_dir).expect("flow dir");
+        std::fs::write(
+            flow_dir.join("ledger.md"),
+            "---\nstate: complete\nfinal: ready\n---\n\n| Ticket | Status |\n| :--- | :--- |\n| 01 | done |\n",
+        )
+        .expect("sealed ledger.md");
+
+        let request = ("proj-1", "brief-restart", "main");
+        let first = runner
+            .complete_sealed_run(request.0, request.1, request.2, &[])
+            .await
+            .expect("first pass")
+            .expect("completes");
+        assert!(first.bundle.is_some());
+
+        // The same scenario triggering again (another reboot) must not re-offer Stage 4.
+        let second = runner
+            .complete_sealed_run(request.0, request.1, request.2, &[])
+            .await
+            .expect("second pass")
+            .expect("still completes");
+        assert!(second.bundle.is_none(), "stage4-offered gates the bundle");
+        let bundles = sink
+            .events()
+            .iter()
+            .filter(|ev| matches!(ev, WorkerEvent::AcceptanceBundleReady(_)))
+            .count();
+        assert_eq!(bundles, 1, "exactly one AcceptanceBundleReady may exist");
+        assert!(driver.cfgs().is_empty());
+    }
+
+    #[tokio::test]
+    async fn restart_reconcile_leaves_an_unsealed_ledger_to_the_recovery_card_path() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo = tmp.path().join("repo");
+        init_repo(&repo);
+
+        let sink = Arc::new(RecordingSink::default());
+        let driver = Arc::new(ScriptedDriver::new(vec![]));
+        let runner = make_runner(tmp.path(), &repo, driver.clone(), Arc::clone(&sink));
+        let wt = runner
+            .worktrees
+            .ensure_integration_worktree("proj-1", "brief-running", "main", None)
+            .await
+            .expect("integration worktree");
+        let flow_dir = wt.join(".pi").join("matt-implement").join("brief-running");
+        std::fs::create_dir_all(&flow_dir).expect("flow dir");
+        std::fs::write(
+            flow_dir.join("ledger.md"),
+            "---\nstate: running\nfinal: pending\n---\n\n| Ticket | Status |\n| :--- | :--- |\n| 01 | running |\n",
+        )
+        .expect("running ledger.md");
+
+        assert!(runner.sealed_ledger_briefs("proj-1").is_empty());
+        let outcome = runner
+            .complete_sealed_run("proj-1", "brief-running", "main", &[])
+            .await
+            .expect("unsealed ledger is not an error");
+        assert!(outcome.is_none(), "an unsealed ledger never auto-completes");
+        assert!(sink.events().is_empty());
+        assert!(driver.cfgs().is_empty());
     }
 
     #[tokio::test]

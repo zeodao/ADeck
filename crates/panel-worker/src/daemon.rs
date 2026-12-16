@@ -1759,6 +1759,52 @@ impl ProjectRegistry {
     }
 }
 
+/// Background restart reconcile (`ticket 03`): auto-complete every brief whose sealed Stage 3
+/// ledger was found at boot with no live session. Emits `ImplementFlowCompleted` + the Stage 4
+/// offer without respawning a session; a failure falls back to the `ADR-0017` recovery-card path
+/// (`ImplementFlowFailed`) so the Commander can still intervene.
+async fn complete_sealed_implement_runs(runs: Vec<(Arc<ProjectRuntime>, String)>) {
+    for (project, brief_id) in runs {
+        let project_id = project.config.project_id.clone();
+        let target_branch = project.config.target_branch.clone();
+        let acceptance_cmds = project.config.acceptance_cmds.clone();
+        match project
+            .implement_flow
+            .complete_sealed_run(&project_id, &brief_id, &target_branch, &acceptance_cmds)
+            .await
+        {
+            Ok(Some(outcome)) if outcome.bundle.is_some() => {
+                eprintln!(
+                    "panel-worker: restart reconcile completed Stage 3 for `{brief_id}` at {} \
+                     and offered Stage 4 acceptance",
+                    outcome.head_commit_sha
+                );
+            }
+            Ok(Some(outcome)) => {
+                eprintln!(
+                    "panel-worker: restart reconcile re-emitted Stage 3 completion for \
+                     `{brief_id}` at {} (Stage 4 already offered)",
+                    outcome.head_commit_sha
+                );
+            }
+            Ok(None) => {}
+            Err(error) => {
+                eprintln!(
+                    "panel-worker: restart reconcile could not complete `{brief_id}`: {error}"
+                );
+                if let Ok(branch) = project.worktrees.integration_branch(&brief_id) {
+                    project.implement_flow.emit_implement_flow_failed(
+                        &project_id,
+                        &brief_id,
+                        &branch,
+                        &format!("restart reconcile auto-completion failed: {error}"),
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// Convert a local [`WslMountWarning`] into a Hub-bound [`WorkerEvent::WslMountWarning`].
 pub fn wsl_warning_event(warning: &WslMountWarning) -> WorkerEvent {
     WorkerEvent::WslMountWarning(WslMountWarningEvent {
@@ -2954,6 +3000,20 @@ impl Daemon {
             self.link.track_session(unmanaged);
         }
 
+        // Restart reconcile (`ticket 03`): before the initial `ReconcileSnapshot` is reported,
+        // scan every project for Stage 3 briefs whose ledger is sealed with no live orchestrator
+        // session. The snapshot reports them so the Hub suppresses the crash recovery card, and
+        // the background task auto-completes them (re-emits `ImplementFlowCompleted` and offers
+        // Stage 4 unless `stage4-offered` already records it) without respawning a session.
+        let sealed_runs = self.scan_sealed_implement_briefs();
+        self.link.set_implement_flow_sealed_briefs(
+            sealed_runs
+                .iter()
+                .map(|(_, brief_id)| brief_id.clone())
+                .collect(),
+        );
+        tokio::spawn(complete_sealed_implement_runs(sealed_runs));
+
         // Subscribe to `ReconcileDirective` BEFORE starting `link.run` so the initial startup
         // reconcile directive is never missed.
         let mut reconcile_rx = self.link.subscribe_reconcile();
@@ -3036,6 +3096,35 @@ impl Daemon {
         if let Some(ipc) = Arc::into_inner(ipc) {
             ipc.shutdown().await;
         }
+    }
+
+    /// Restart-reconcile scan (`ticket 03`): every configured project's Stage 3 brief whose
+    /// ledger is sealed with no live orchestrator session, as `(project, brief_id)` pairs.
+    /// Called before the initial `ReconcileSnapshot` is reported so the Hub can suppress the
+    /// crash recovery card for these briefs while they are auto-completed in the background.
+    fn scan_sealed_implement_briefs(&self) -> Vec<(Arc<ProjectRuntime>, String)> {
+        let projects = self
+            .projects
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .all_ordered();
+        let mut sealed = Vec::new();
+        for project in projects {
+            for brief_id in project
+                .implement_flow
+                .sealed_ledger_briefs(&project.config.project_id)
+            {
+                if self
+                    .sessions
+                    .is_running(&implement_flow_session_id(&brief_id))
+                {
+                    // A live session completes through the normal drive loop; never race it.
+                    continue;
+                }
+                sealed.push((Arc::clone(&project), brief_id));
+            }
+        }
+        sealed
     }
 
     /// Queue one sanitized event for the Hub using the given sanitizer.

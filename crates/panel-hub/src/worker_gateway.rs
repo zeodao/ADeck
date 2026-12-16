@@ -728,6 +728,18 @@ pub async fn reconcile(
     {
         Ok((mut directive, lost_stage3_brief_ids)) => {
             for brief_id in lost_stage3_brief_ids {
+                if snapshot
+                    .implement_flow_sealed_briefs
+                    .iter()
+                    .any(|sealed| sealed == &brief_id)
+                {
+                    // The Worker reports this brief's Stage 3 ledger as sealed and its
+                    // orchestrator session gone: its restart reconcile auto-completes the brief
+                    // (re-emits `ImplementFlowCompleted` + the Stage 4 offer) without respawning
+                    // a session, so the recovery card would contradict the ledger's ground truth
+                    // (ticket 03; the ledger is the single source of truth).
+                    continue;
+                }
                 if let Err(err) = state.web.on_stage3_session_lost(&brief_id).await {
                     eprintln!(
                         "panel-hub: could not open Stage 3 recovery card for `{brief_id}`: {err}"
@@ -1110,6 +1122,7 @@ mod tests {
             reported_seq_id: 0,
             last_ack_seq_id: 0,
             active_sessions: sessions,
+            implement_flow_sealed_briefs: Vec::new(),
             reported_at_ms: 1_732_000_000_000,
         }
     }
