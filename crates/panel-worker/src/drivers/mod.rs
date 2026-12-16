@@ -29,6 +29,7 @@
 use std::path::PathBuf;
 
 use async_trait::async_trait;
+use serde_json::Value;
 use tokio::sync::broadcast;
 
 pub mod pi;
@@ -42,6 +43,60 @@ pub mod telemetry;
 pub use pi::PiDriver;
 pub use profile::AgentSessionProfile;
 pub use telemetry::AgentTelemetryEvent;
+
+/// The identity a managed `pi` session reports about itself, from `get_state`.
+///
+/// pi-subagents lifecycle artifacts (`<runId>/status.json`) name the owning session either by its
+/// `sessionFile` path or by its bare `sessionId` UUID; a hosted-session supervisor has to match
+/// **both** forms ([`PiSessionIdentity::candidates`]). The `get_state` payload may carry either or
+/// both, so neither field is guaranteed.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PiSessionIdentity {
+    /// The session's `sessionFile` path, when `pi` reported one.
+    pub session_file: Option<String>,
+    /// The session's bare UUID, when `pi` reported one.
+    pub session_id: Option<String>,
+}
+
+impl PiSessionIdentity {
+    /// Parse the payload of a successful `get_state` response.
+    ///
+    /// Returns `None` when the payload names neither form: an identity that could match nothing is
+    /// not an identity.
+    pub fn from_get_state_data(data: &Value) -> Option<Self> {
+        let session_file = non_empty_string_field(data, "sessionFile");
+        let session_id = non_empty_string_field(data, "sessionId");
+        if session_file.is_none() && session_id.is_none() {
+            return None;
+        }
+        Some(Self {
+            session_file,
+            session_id,
+        })
+    }
+
+    /// The distinct, non-empty identity strings lifecycle artifacts may be matched against:
+    /// the `sessionFile` path and the bare `sessionId`, in that order, deduplicated when `pi`
+    /// reports the same string for both.
+    pub fn candidates(&self) -> Vec<String> {
+        let mut candidates = Vec::with_capacity(2);
+        for candidate in [&self.session_file, &self.session_id].into_iter().flatten() {
+            if !candidate.is_empty() && !candidates.contains(candidate) {
+                candidates.push(candidate.clone());
+            }
+        }
+        candidates
+    }
+}
+
+fn non_empty_string_field(record: &Value, field: &str) -> Option<String> {
+    record
+        .get(field)?
+        .as_str()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
 
 /// One `pi` `stderr` line, forwarded instead of discarded.
 ///
@@ -148,5 +203,125 @@ pub trait ManagedAgentSession: Send + Sync {
     fn subscribe_diagnostics(&self) -> broadcast::Receiver<AgentDiagnostic> {
         let (_sender, receiver) = broadcast::channel(1);
         receiver
+    }
+
+    /// Query the agent's session identity (`sessionFile` / `sessionId`) without starting a run.
+    ///
+    /// Returns `None` when the driver cannot answer — the agent does not support the query, the
+    /// answer timed out, or the payload named neither identity form. A caller that gets `None` must
+    /// not treat the session as dead: only [`AgentTelemetryEvent::ProcessExited`] says that. The
+    /// default exists so a future driver without an RPC channel still compiles against the
+    /// hosted-session supervisor.
+    async fn session_identity(&mut self) -> Result<Option<PiSessionIdentity>, DriverError> {
+        Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn identity_candidates_cover_both_artifact_forms_without_duplicates() {
+        let both = PiSessionIdentity {
+            session_file: Some("/tmp/proj/.pi/sessions/abc.jsonl".to_owned()),
+            session_id: Some("9f3a1c2b-7d4e-5f60".to_owned()),
+        };
+        assert_eq!(
+            both.candidates(),
+            vec![
+                "/tmp/proj/.pi/sessions/abc.jsonl".to_owned(),
+                "9f3a1c2b-7d4e-5f60".to_owned(),
+            ]
+        );
+
+        // One form only: the other contributes nothing, and empties are dropped.
+        let only_id = PiSessionIdentity {
+            session_file: None,
+            session_id: Some("9f3a1c2b-7d4e-5f60".to_owned()),
+        };
+        assert_eq!(only_id.candidates(), vec!["9f3a1c2b-7d4e-5f60".to_owned()]);
+
+        // `pi` may report the same string for both fields; a duplicated candidate would make the
+        // caller match one artifact twice.
+        let same = PiSessionIdentity {
+            session_file: Some("abc.jsonl".to_owned()),
+            session_id: Some("abc.jsonl".to_owned()),
+        };
+        assert_eq!(same.candidates(), vec!["abc.jsonl".to_owned()]);
+
+        assert!(PiSessionIdentity::default().candidates().is_empty());
+    }
+
+    #[test]
+    fn get_state_payload_yields_an_identity_only_when_it_names_at_least_one_form() {
+        let both = PiSessionIdentity::from_get_state_data(&json!({
+            "sessionFile": "/tmp/proj/.pi/sessions/abc.jsonl",
+            "sessionId": "9f3a1c2b-7d4e-5f60",
+            "mode": "rpc"
+        }))
+        .expect("both forms present");
+        assert_eq!(
+            both,
+            PiSessionIdentity {
+                session_file: Some("/tmp/proj/.pi/sessions/abc.jsonl".to_owned()),
+                session_id: Some("9f3a1c2b-7d4e-5f60".to_owned()),
+            }
+        );
+
+        // Either form alone is enough; blank strings are not identity.
+        assert_eq!(
+            PiSessionIdentity::from_get_state_data(&json!({"sessionId": "uuid"})),
+            Some(PiSessionIdentity {
+                session_file: None,
+                session_id: Some("uuid".to_owned()),
+            })
+        );
+        assert_eq!(
+            PiSessionIdentity::from_get_state_data(&json!({"sessionFile": "  "})),
+            None
+        );
+
+        for data in [
+            json!({}),
+            json!({"sessionFile": "", "sessionId": null}),
+            json!(null),
+        ] {
+            assert_eq!(
+                PiSessionIdentity::from_get_state_data(&data),
+                None,
+                "data: {data}"
+            );
+        }
+    }
+
+    /// The trait default keeps a non-RPC driver compilable and answers "unknown" rather than
+    /// pretending the session is dead.
+    #[tokio::test]
+    async fn the_default_session_identity_reports_unknown() {
+        struct NoIdentityDriver;
+        #[async_trait]
+        impl ManagedAgentSession for NoIdentityDriver {
+            async fn send_prompt(&mut self, _message: &str) -> Result<(), DriverError> {
+                Ok(())
+            }
+            async fn inject_feedback(&mut self, _message: &str) -> Result<(), DriverError> {
+                Ok(())
+            }
+            async fn abort(&mut self) -> Result<(), DriverError> {
+                Ok(())
+            }
+            fn subscribe_events(&self) -> broadcast::Receiver<AgentTelemetryEvent> {
+                unimplemented!()
+            }
+        }
+
+        let mut session = NoIdentityDriver;
+        assert_eq!(
+            session.session_identity().await.expect("no write error"),
+            None
+        );
     }
 }
