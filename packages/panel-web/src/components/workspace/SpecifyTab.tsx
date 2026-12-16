@@ -14,12 +14,15 @@ import {
 import { messageOf } from "../../lib/format";
 import { navigate } from "../../lib/router";
 import { DomainDocDraftPanel, GrillLedgerPanel, SpecQueryDrawer } from "../spec";
+import { MarkdownContent } from "../markdown";
 import {
   AlertBanner,
+  Badge,
   Button,
   CancelBriefButton,
   CancelBriefDialog,
   CancelBriefFeedback,
+  DisclosureCard,
   LoadingState,
   useCancelBrief,
 } from "../ui";
@@ -160,6 +163,57 @@ export function SpecifyTab({
         briefStage={brief.stage ?? "specify"}
         refreshToken={roundListVersion}
       />
+
+      <DisclosureCard
+        testId="specify-brief-peek"
+        title={t("spec.stage2.briefPeek.title")}
+        meta={
+          brief.requirement.target_modules.length > 0 ? (
+            <Badge tone="neutral">{brief.requirement.target_modules.length}</Badge>
+          ) : undefined
+        }
+      >
+        <div className="space-y-3 text-sm">
+          <div className="space-y-1">
+            <div className="text-xs font-semibold uppercase tracking-wide text-ink-muted">
+              {t("spec.stage2.briefPeek.goalLabel")}
+            </div>
+            <MarkdownContent compact content={brief.requirement.goal} />
+          </div>
+          <div className="space-y-1">
+            <div className="text-xs font-semibold uppercase tracking-wide text-ink-muted">
+              {t("spec.stage2.briefPeek.modulesLabel")}
+            </div>
+            {brief.requirement.target_modules.length === 0 ? (
+              <p className="text-xs text-ink-muted m-0">{t("spec.stage2.briefPeek.noModules")}</p>
+            ) : (
+              <div className="flex flex-wrap gap-1.5">
+                {brief.requirement.target_modules.map((mod) => (
+                  <Badge key={mod} tone="info">
+                    <span className="font-mono">{mod}</span>
+                  </Badge>
+                ))}
+              </div>
+            )}
+          </div>
+          <div className="space-y-1">
+            <div className="text-xs font-semibold uppercase tracking-wide text-ink-muted">
+              {t("spec.stage2.briefPeek.constraintsLabel")}
+            </div>
+            {brief.requirement.constraints.length === 0 ? (
+              <p className="text-xs text-ink-muted m-0">
+                {t("spec.stage2.briefPeek.noConstraints")}
+              </p>
+            ) : (
+              <ul className="m-0 pl-4 list-disc space-y-0.5 text-xs text-ink-secondary">
+                {brief.requirement.constraints.map((c, idx) => (
+                  <li key={idx}>{c}</li>
+                ))}
+              </ul>
+            )}
+          </div>
+        </div>
+      </DisclosureCard>
 
       <SpecQueryDrawer
         open={specQueryOpen}
