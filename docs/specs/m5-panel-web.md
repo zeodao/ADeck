@@ -25,14 +25,15 @@
 2. **导航树与 Attention Inbox 默认首屏（`components/layout/Sidebar.tsx` & `views/AttentionInbox.tsx`）**：
    * 侧栏上区为全局入口（Inbox、Fleet、Tokens），下区为 Project → Brief 两层导航树（展示 `WorkflowStage` 徽章含终态 `cancelled` 与待决卡片数；移动端收起为底部 4-tab + `<dialog>` 抽屉）；
    * 严格按 `priority_score` 降序渲染 `Open` 状态卡片，每张卡片附带可点击的 `project / brief` chip（点击过滤至 `#/inbox?brief={brief_id}`，并在 `QuickBatch` 提交时将隐藏卡片显式加入 `exclude_card_ids`）；
-   * 直观展示**解锁杠杆徽章**（如 `解锁下游 6 张工票`）、阶段标签、等待时长与推荐选项高亮，支持长文本 `line-clamp-6` 展开/收起；
+   * 直观展示**解锁杠杆徽章**（如 `解锁下游 6 张工票`）、阶段标签、等待时长与推荐选项高亮，卡片正文与选项描述通过 `<ExpandableMarkdown />` 渐隐折叠渲染；对含 `Q1..Qn` 结构化问题的 `stage2_grill` 卡片智能分流引导至 `Specify` 逐题作答；
    * 收到 `Superseded` 或 `Resolved` SSE 事件时，卡片毫秒级平滑移除。
 3. **Brief Workspace 四阶段工作台（`views/BriefWorkspace.tsx`）**：
    * 公共头部统一承载活跃 brief 的「取消需求」动作（`cancelled` 或已完成签收的 `Accept` 时隐藏），顶部四阶段 tab（`Discuss` / `Specify` / `Implement` / `Accept`）支持已完成阶段只读回看与 `cancelled` 终态原地停留；
    * **Discuss（`Stage1Form` / `DiscussReadOnlyView`）**：新建 brief 时加载 `RepoBaselineFacts` 并提供刷新基线按钮，已有 brief 只读展示 `RequirementBrief`；
-   * **Specify（`SpecifyTab`、`Stage2Stepper`、`RoundTimeline`、`ReportPanel`、`GrillReviewPanel`）**：
-     1. 顶部 `Stage2Stepper` 实时展示子状态进度与 `SpecQueryDrawer` 入口，下方 `RoundTimeline` 支持只读回看任意历史轮次（`?round=N`）；
-     2. `ReportPanel` 按结论优先顺序排列：待答问题（`Q1…Qn` 编号与进度）→ `RealityCheckBar` → 综合方案摘要 → 默认折叠的 `TicketDagEditor`（有校验错误时自动展开）→ `DomainDocDraftPanel` → 按 `grill_round` 分组的 `GrillLedgerPanel` → MCP 采纳/拒绝证据 → 原始提案 `DisclosureCard` → Sticky 决策栏。
+   * **Specify（`SpecifyTab`、`Stage2Stepper`、`RoundTimeline`、`ReportPanel`、`GrillReviewPanel`、`SpecSnapshotGatePanel`）**：
+     1. 顶部 `Stage2Stepper` 实时展示子状态进度与 `SpecQueryDrawer`（答案接入 `<MarkdownContent />`）入口，下方 `RoundTimeline` 支持只读回看任意历史轮次（`?round=N`），并附带可折叠「原始需求 Brief 速览」`DisclosureCard`；
+     2. `GrillReviewPanel` 全量接入 `<MarkdownContent />`、历史回合自动折叠与分题就地回复 + 底部居中悬浮汇总坞（含全答强门禁、`localStorage` 草稿持久化与 `ConfirmDialog` 收尾确认）；`SpecSnapshotGatePanel` 提供粘性分区跳转导航、`<UnifiedDiffView />` 彩色领域文档 Diff 与可最小化底部悬浮审批坞；
+     3. `ReportPanel` 按结论优先顺序排列：待答问题（`Q1…Qn` 编号与进度）→ `RealityCheckBar` → 综合方案摘要 → 默认折叠的 `TicketDagEditor`（有校验错误时自动展开）→ `DomainDocDraftPanel` → 按 `grill_round` 分组的 `GrillLedgerPanel` → MCP 采纳/拒绝证据 → 原始提案 `DisclosureCard` → Sticky 决策栏。
 4. **Implement & Accept（`views/PipelineDagBoard.tsx` & `components/dag/Stage4Review.tsx`）**：
    * `Implement` tab 通过 `ImplementFlowLedgerPanel` 与 Swimlanes/Canvas DAG 渲染 Stage 3 工票执行、崩溃恢复卡与 `IntegrationMergeLock`；
    * `Accept` tab 通过 `Stage4Review` 展示脱敏 `AcceptanceBundle`（`git diff --stat`、`ContractDiffSummary`、`VerifyReport`）、可复制的本地 `git log` / `git diff` 核验命令，以及 **`Sign-off & Merge`** / **`Accept & Tag`** / **`Reject & Rework`**（已签收或已取消时进入只读模式，无产物时展示 `EmptyState`）。
