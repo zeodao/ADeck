@@ -278,6 +278,15 @@ pub struct UnmanagedHeartbeatRequest {
     /// Human-readable session label.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_label: Option<String>,
+    /// The bridge's Pi session identity: `getSessionFile() ?? getSessionId()`.
+    ///
+    /// `panel-worker` matches this against pi-subagents' `status.json.sessionId` to gate the
+    /// `Idle` heartbeat of an interactive session whose detached subagents still run: while any
+    /// run is live the idle report is pressed back to the previous active state instead of being
+    /// forwarded with its `turn_summary`. Absent from bridges built before the field existed, in
+    /// which case the Worker does not gate that session's heartbeats (`docs/adr/0021`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_session_id: Option<String>,
     /// The session's run state.
     pub state: AgentRunState,
     /// The tool it is currently executing, when it is inside one.
@@ -904,6 +913,7 @@ mod tests {
                     pid: Some(4242),
                     cwd: Some("<REPO_ROOT>".to_string()),
                     session_label: Some("demo".to_string()),
+                    agent_session_id: Some("/home/dev/.pi/agent/sessions/demo.jsonl".to_string()),
                     state: AgentRunState::Running,
                     active_tool: Some("edit".to_string()),
                     tool_call_id: Some("tc-1".to_string()),
@@ -1165,6 +1175,39 @@ mod tests {
         assert!(
             serialized.get("cwd").is_none(),
             "an unknown cwd is omitted rather than serialised as null: {serialized}"
+        );
+    }
+
+    /// The Pi session identity is optional on the wire: older bridges omit it (and the Worker
+    /// then never gates that session), while a bridge that sends it keeps it verbatim.
+    #[test]
+    fn an_unmanaged_heartbeat_may_omit_its_agent_session_id() {
+        let json = round_trip(&sample_requests()[4].1);
+        assert_eq!(
+            json["data"]["agent_session_id"], "/home/dev/.pi/agent/sessions/demo.jsonl",
+            "a bridge that sends its Pi session identity has it preserved"
+        );
+
+        let mut identityless = json["data"].clone();
+        identityless
+            .as_object_mut()
+            .expect("the payload is an object")
+            .remove("agent_session_id");
+        let request: UnmanagedHeartbeatRequest =
+            serde_json::from_value(identityless).expect("a heartbeat without an agent_session_id");
+        assert_eq!(
+            request.agent_session_id, None,
+            "an absent agent_session_id is unknown, not a deserialisation failure"
+        );
+
+        let serialized = serde_json::to_value(UnmanagedHeartbeatRequest {
+            agent_session_id: None,
+            ..request
+        })
+        .expect("serialise the request");
+        assert!(
+            serialized.get("agent_session_id").is_none(),
+            "an unknown agent_session_id is omitted rather than serialised as null: {serialized}"
         );
     }
 

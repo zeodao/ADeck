@@ -57,5 +57,11 @@ while IFS= read -r line; do
         exit 0
       fi
       ;;
+    *'"type":"get_state"'*)
+      # Answer the state query the way a real `pi --mode rpc` does: one successful `response`
+      # echoing the command's `id`, with the session identity in `data`.
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+      emit "{\"type\":\"response\",\"id\":\"$id\",\"success\":true,\"data\":{\"sessionFile\":\"$DIR/mock-session.jsonl\",\"sessionId\":\"mock-session-uuid\"}}"
+      ;;
   esac
 done

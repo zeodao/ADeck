@@ -2,6 +2,13 @@
 //!
 //! The crate is assembled ticket by ticket:
 //!
+//! * [`active_subagents`] — the [`ActiveSubagentProbe`](active_subagents::ActiveSubagentProbe)
+//!   seam answering "does this Pi session still have live detached subagent runs?" per the
+//!   pi-subagents host contract: the default [`FileActiveSubagentProbe`](active_subagents::FileActiveSubagentProbe)
+//!   reads `status.json` lifecycle artifacts under `<temp_root>/async-subagent-runs`, matching
+//!   both `sessionFile` and bare-id identities, preferring recorded runner `pid` liveness over
+//!   file age, and keeping paused workflows with live steps alive. Shared by the managed Stage 3
+//!   runner and the unmanaged heartbeat gate.
 //! * [`sanitizer`] — the three-layer deterministic [`Sanitizer`](sanitizer::Sanitizer) that
 //!   rewrites `<REPO_ROOT>`/`<HOME>` paths in place (L2 normalization), blocks credentials and
 //!   high-entropy tokens (L1), blocks private network fingerprints (L2 blocking), and blocks
@@ -74,6 +81,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub mod active_subagents;
 pub mod baseline_scanner;
 pub mod bridge_installer;
 pub mod daemon;
@@ -88,6 +96,10 @@ pub mod stage2_grill_runner;
 pub mod unmanaged_supervisor;
 pub mod worktree_mgr;
 
+pub use active_subagents::{
+    pi_subagents_async_runs_dir, pi_subagents_temp_root, ActiveSubagentProbe,
+    FileActiveSubagentProbe, NoActiveSubagents, PID_LESS_FRESHNESS_WINDOW,
+};
 pub use baseline_scanner::{BaselineScanError, BaselineScanner};
 pub use bridge_installer::{
     bridges_status, install_bridges, BridgeInstallReport, BridgeStatusReport,

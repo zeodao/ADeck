@@ -187,15 +187,18 @@ function registerLifecycle(
     })();
   };
 
-  host.on("session_start", () => {
+  host.on("session_start", (_event, ctx) => {
+    captureAgentSessionId(probe, ctx);
     probe.start();
     startRemoteReplyPoller();
   });
-  host.on("agent_start", () => {
+  host.on("agent_start", (_event, ctx) => {
+    captureAgentSessionId(probe, ctx);
     turnStartedAtMs = now();
     probe.reportRunning();
   });
-  host.on("agent_end", (event) => {
+  host.on("agent_end", (event, ctx) => {
+    captureAgentSessionId(probe, ctx);
     const durationMs = turnStartedAtMs === undefined ? undefined : Math.max(0, now() - turnStartedAtMs);
     turnStartedAtMs = undefined;
     const lastAssistantMessage = extractLastAssistantMessage(event?.messages);
@@ -215,6 +218,31 @@ function registerLifecycle(
     }
     await probe.stop("completed");
   });
+}
+
+/**
+ * Captures pi's session identity off a lifecycle event's ctx and hands it to the probe, so every
+ * unmanaged heartbeat can carry it (`panel-protocol::UnmanagedHeartbeatRequest::agent_session_id`).
+ *
+ * The Worker gates idle heartbeats on this identity when active pi-subagents runs exist (ticket 05),
+ * which is why the file path is preferred over the bare uuid — `pi-subagents` writes both forms into
+ * `status.json` and the worker matches either. Read defensively with optional chaining: a ctx
+ * without a session manager (some harnesses pass `{}`) must neither crash the hook nor fabricate a
+ * value, in which case the field is simply omitted and the worker keeps its ungated behaviour.
+ */
+function captureAgentSessionId(probe: UnmanagedHeartbeatProbe, context: unknown): void {
+  const sessionManager = asRecord(asRecord(context)?.["sessionManager"]);
+  for (const methodName of ["getSessionFile", "getSessionId"] as const) {
+    const method = sessionManager?.[methodName];
+    if (typeof method !== "function") {
+      continue;
+    }
+    const value = (method as () => unknown).call(sessionManager);
+    if (typeof value === "string" && value.trim().length > 0) {
+      probe.setAgentSessionId(value);
+      return;
+    }
+  }
 }
 
 /** Extracts the final visible assistant text from `AgentEndEvent.messages`. */
