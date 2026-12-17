@@ -1343,7 +1343,7 @@ impl ImplementFlowScheduler {
         if already_open {
             return Ok(Vec::new());
         }
-        let tickets = self.db.tickets(&brief.brief_id).await?;
+        let tickets = tickets_for_brief(&self.db, &brief.brief_id).await?;
         let card =
             stage3_recovery_card(brief, tickets.len() as u32, integration_branch_name, reason);
         self.db.insert_attention_card(&card).await?;
@@ -1499,11 +1499,15 @@ impl ImplementFlowScheduler {
                 .collect()
         };
 
-        let tickets = self.db.tickets(&brief.brief_id).await?;
+        let tickets = tickets_for_brief(&self.db, &brief.brief_id).await?;
         let downstream = if event.ticket_id.is_empty() {
             tickets.len() as u32
         } else {
-            let graph = TicketGraph::from_tickets(&tickets);
+            let graph = TicketGraph::from_dependencies(
+                tickets
+                    .iter()
+                    .map(|t| (t.ticket_id.clone(), t.depends_on.clone())),
+            );
             let d = graph.transitive_downstream(&event.ticket_id);
             if d == 0 && tickets.iter().all(|t| t.ticket_id != event.ticket_id) {
                 tickets.len() as u32
@@ -3620,14 +3624,7 @@ impl WebRuntime {
         } else {
             stored_tickets
                 .into_iter()
-                .map(|ticket| TicketResponse {
-                    ticket_id: ticket.ticket_id,
-                    status: ticket.status,
-                    depends_on: ticket.depends_on,
-                    spec: ticket.spec,
-                    retry_count: ticket.retry_count,
-                    integration_commit_sha: ticket.integration_commit_sha,
-                })
+                .map(TicketResponse::from)
                 .collect()
         };
         let open_cards = self
@@ -4428,11 +4425,18 @@ impl WebRuntime {
             .collect();
         let mut graphs = BTreeMap::new();
         for brief_id in briefs {
-            let tickets = self.db.tickets(brief_id).await?;
+            let tickets = tickets_for_brief(&self.db, brief_id).await?;
             if tickets.is_empty() {
                 continue;
             }
-            graphs.insert(brief_id.to_string(), TicketGraph::from_tickets(&tickets));
+            graphs.insert(
+                brief_id.to_string(),
+                TicketGraph::from_dependencies(
+                    tickets
+                        .iter()
+                        .map(|t| (t.ticket_id.clone(), t.depends_on.clone())),
+                ),
+            );
         }
         Ok(graphs)
     }
@@ -4958,6 +4962,45 @@ impl From<HubError> for WebError {
             | HubError::McpTimeout { .. } => Self::internal(err),
         }
     }
+}
+
+impl From<crate::db::TicketRow> for TicketResponse {
+    fn from(row: crate::db::TicketRow) -> Self {
+        TicketResponse {
+            ticket_id: row.ticket_id,
+            status: row.status,
+            depends_on: row.depends_on,
+            spec: row.spec,
+            retry_count: row.retry_count,
+            integration_commit_sha: row.integration_commit_sha,
+        }
+    }
+}
+
+/// The Stage 3 ticket projection of one brief: its `tickets` rows when the freeze path
+/// instantiated them, else — for grill-frozen briefs (ADR-0020) — the `spec_snapshot` +
+/// implement-flow ledger synthesis. Every read path that needs "the tickets of this brief"
+/// goes through here, so both freeze paths stay indistinguishable downstream.
+async fn tickets_for_brief(
+    db: &crate::db::Db,
+    brief_id: &str,
+) -> Result<Vec<TicketResponse>, HubError> {
+    let stored = db.tickets(brief_id).await?;
+    if !stored.is_empty() {
+        return Ok(stored.into_iter().map(TicketResponse::from).collect());
+    }
+    let active_round = db
+        .brief(brief_id)
+        .await?
+        .map(|brief| brief.active_round)
+        .unwrap_or(1);
+    let round = db.stage2_round(brief_id, active_round).await?;
+    let ledger = db.implement_flow_ledger(brief_id).await?;
+    Ok(tickets_from_spec_snapshot(
+        brief_id,
+        round.as_ref(),
+        ledger.as_ref(),
+    ))
 }
 
 /// Synthesizes the Stage 3 ticket projection for a brief frozen through the conversational
@@ -9184,6 +9227,163 @@ mod tests {
             detail["tickets"][0]["status"],
             json!("succeeded"),
             "the ledger status drives the projected ticket: {detail}"
+        );
+    }
+
+    /// Ticket 06: the attention-inbox ticket graphs read the same "tickets of this brief"
+    /// source as `brief_detail`, so a grill-frozen brief (ADR-0020, no `tickets` rows) still
+    /// scores its cards against the snapshot's DAG: the spec gate is worth every snapshot
+    /// ticket (placeholder `blocked_by` tokens never become phantom nodes) and a Stage 3
+    /// question on a snapshot ticket sees its transitive dependents.
+    #[tokio::test]
+    async fn grill_frozen_brief_attention_cards_project_the_spec_snapshot_ticket_graph() {
+        use panel_protocol::domain::{Stage2SpecSnapshot, Stage2TicketSummary};
+        use panel_protocol::wire::{Stage2GrillTurnCompletedEvent, Stage2WrapUpCompletedEvent};
+        use panel_protocol::{
+            CARD_OPTION_APPROVE_AND_FREEZE, CARD_OPTION_REPLY_GRILL, CARD_OPTION_WRAP_UP_GRILL,
+        };
+
+        let h = harness().await;
+        let mut brief = h.brief.clone();
+        brief.brief_id = "brief_grill_graph".to_string();
+        h.freeze(&brief).await;
+
+        // The conversational freeze flow of `stage2_conversational_grill_...`: two grill turns,
+        // wrap-up, then the Commander approves the spec gate.
+        h.publish(vec![WorkerEvent::Stage2GrillTurnCompleted(
+            Stage2GrillTurnCompletedEvent {
+                brief_id: brief.brief_id.clone(),
+                proposal_round: 1,
+                turn_index: 1,
+                assistant_message: "请问需要支持多分支并发吗？".to_string(),
+                rolled_back_paths: vec![],
+            },
+        )])
+        .await;
+        let (_, inbox1) = h.get_json("/api/v1/attention-inbox").await;
+        let card1_id = inbox1["cards"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["kind"] == "stage2_grill")
+            .unwrap()["card_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let (reply_status, _) = h
+            .post_json(
+                &format!("/api/v1/attention-inbox/{card1_id}/resolve"),
+                &json!({ "chosen_option_id": CARD_OPTION_REPLY_GRILL, "note": "需要支持" }),
+            )
+            .await;
+        assert_eq!(reply_status, StatusCode::OK);
+
+        h.publish(vec![WorkerEvent::Stage2GrillTurnCompleted(
+            Stage2GrillTurnCompletedEvent {
+                brief_id: brief.brief_id.clone(),
+                proposal_round: 1,
+                turn_index: 2,
+                assistant_message: "已明确，可以收尾。".to_string(),
+                rolled_back_paths: vec![],
+            },
+        )])
+        .await;
+        let (_, inbox2) = h.get_json("/api/v1/attention-inbox").await;
+        let card2_id = inbox2["cards"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["kind"] == "stage2_grill")
+            .unwrap()["card_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let (wrap_status, _) = h
+            .post_json(
+                &format!("/api/v1/attention-inbox/{card2_id}/resolve"),
+                &json!({ "chosen_option_id": CARD_OPTION_WRAP_UP_GRILL, "note": "" }),
+            )
+            .await;
+        assert_eq!(wrap_status, StatusCode::OK);
+
+        // Three snapshot tickets: 02 depends on 01, 03 carries the `无` placeholder.
+        let ticket = |number: &str, title: &str, blocked_by: &[&str]| Stage2TicketSummary {
+            number: number.to_string(),
+            slug: title.to_string(),
+            title: title.to_string(),
+            status: "ready-for-agent".to_string(),
+            blocked_by: blocked_by.iter().map(ToString::to_string).collect(),
+            path: format!(".scratch/{}/issues/{number}.md", brief.brief_id),
+            markdown: format!("# {number}: {title}\n"),
+        };
+        let snapshot = Stage2SpecSnapshot {
+            brief_id: brief.brief_id.clone(),
+            proposal_round: 1,
+            integration_branch: format!("panel/{}/integration", brief.brief_id),
+            head_commit_sha: "deadbeef".to_string(),
+            spec_path: format!(".scratch/{}/spec.md", brief.brief_id),
+            spec_markdown: "# Spec\n".to_string(),
+            tickets: vec![
+                ticket("01", "核心实现", &[]),
+                ticket("02", "依赖边", &["01"]),
+                ticket("03", "占位依赖", &["无"]),
+            ],
+            domain_doc_commit_sha: None,
+            domain_doc_diff: String::new(),
+        };
+        h.publish(vec![WorkerEvent::Stage2WrapUpCompleted(
+            Stage2WrapUpCompletedEvent {
+                brief_id: brief.brief_id.clone(),
+                proposal_round: 1,
+                snapshot,
+            },
+        )])
+        .await;
+
+        // The spec gate gates the whole DAG: with the snapshot projected through
+        // `ticket_graphs` it is worth all three tickets — and the `无` placeholder never
+        // becomes a phantom fourth node.
+        let (_, inbox3) = h.get_json("/api/v1/attention-inbox").await;
+        let gate = inbox3["cards"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["kind"] == "stage2_spec_gate")
+            .unwrap();
+        assert_eq!(
+            gate["priority"]["downstream_blocked_count"],
+            json!(3),
+            "the spec gate scores against the snapshot DAG: {inbox3}"
+        );
+
+        let gate_id = gate["card_id"].as_str().unwrap().to_string();
+        let (freeze_status, _) = h
+            .post_json(
+                &format!("/api/v1/attention-inbox/{gate_id}/resolve"),
+                &json!({ "chosen_option_id": CARD_OPTION_APPROVE_AND_FREEZE }),
+            )
+            .await;
+        assert_eq!(freeze_status, StatusCode::OK);
+        let impl_cmds = h.poll().await;
+        assert!(impl_cmds.iter().any(|c| matches!(
+            c,
+            HubCommand::DispatchImplementFlow(cmd) if cmd.brief_id == brief.brief_id
+        )));
+
+        // A ticket-scoped Stage 3 question sees its transitive dependents through the
+        // snapshot edge 01 -> 02.
+        h.publish(vec![question(&brief.brief_id, "01", &[])]).await;
+        let (_, inbox4) = h.get_json("/api/v1/attention-inbox").await;
+        let question_card = inbox4["cards"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["kind"] == "stage3_blocked_question" && c["ticket_id"] == "01")
+            .unwrap();
+        assert_eq!(
+            question_card["priority"]["downstream_blocked_count"],
+            json!(1),
+            "the question card scores against the snapshot DAG: {inbox4}"
         );
     }
 
