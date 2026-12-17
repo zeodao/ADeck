@@ -3776,6 +3776,60 @@ impl Db {
         )
     }
 
+    /// One ticket-02 re-sign-off to apply as a single transaction: the re-offered bundle with a
+    /// changed head replaces `briefs.acceptance_bundle_json`, every `Open` `Stage4SignOff` card
+    /// of the brief is superseded, and the new sign-off card opens in the same commit. Returns
+    /// the `card_id`s that actually left the inbox.
+    pub async fn replace_acceptance_bundle(
+        &self,
+        bundle: &AcceptanceBundle,
+        card: &AttentionCard,
+        superseded_at_ms: i64,
+    ) -> Result<Vec<String>> {
+        let bundle_json = serde_json::to_string(bundle).map_err(|source| DbError::Json {
+            column: "briefs.acceptance_bundle_json",
+            source,
+        })?;
+        let open_wire = wire(&AttentionStatus::Open, "attention_cards.status")?;
+        let superseded_wire = wire(&AttentionStatus::Superseded, "attention_cards.status")?;
+        let signoff_wire = wire(&AttentionKind::Stage4SignOff, "attention_cards.kind")?;
+
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("UPDATE briefs SET acceptance_bundle_json = ? WHERE brief_id = ?")
+            .bind(bundle_json)
+            .bind(&bundle.brief_id)
+            .execute(&mut *tx)
+            .await?;
+        let rows = sqlx::query(
+            "SELECT card_id FROM attention_cards \
+             WHERE brief_id = ? AND status = ? AND kind = ?",
+        )
+        .bind(&bundle.brief_id)
+        .bind(&open_wire)
+        .bind(&signoff_wire)
+        .fetch_all(&mut *tx)
+        .await?;
+        let superseded_ids: Vec<String> = rows
+            .iter()
+            .map(|row| row.get::<String, _>("card_id"))
+            .collect();
+        for card_id in &superseded_ids {
+            sqlx::query(
+                "UPDATE attention_cards SET status = ?, resolved_at_ms = ? \
+                 WHERE card_id = ? AND status = ?",
+            )
+            .bind(&superseded_wire)
+            .bind(superseded_at_ms)
+            .bind(card_id)
+            .bind(&open_wire)
+            .execute(&mut *tx)
+            .await?;
+        }
+        insert_attention_card_tx(&mut tx, card).await?;
+        tx.commit().await?;
+        Ok(superseded_ids)
+    }
+
     /// The frozen `TicketDAGDraft` persisted on `briefs.frozen_spec_json`, if any.
     pub async fn frozen_spec(&self, brief_id: &str) -> Result<Option<TicketDAGDraft>> {
         let row = sqlx::query("SELECT frozen_spec_json FROM briefs WHERE brief_id = ?")

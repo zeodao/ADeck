@@ -2660,6 +2660,72 @@ impl Daemon {
                 )
                 .await;
             }
+            HubCommand::ReconcileIntegration(command) => {
+                // Ticket 02 re-sign-off: merge the current target into the integration branch,
+                // re-run acceptance, and re-offer the bundle when the head changed. Like
+                // `FinalizeAcceptance`, this runs inline: the Worker long poll blocks until the
+                // merge and the acceptance commands finish.
+                let Some(project) = self.project_runtime(&command.project_id) else {
+                    eprintln!(
+                        "panel-worker: ignoring ReconcileIntegration for unconfigured project `{}`",
+                        command.project_id
+                    );
+                    let mut failed = ImplementFlowFailedEvent {
+                        project_id: command.project_id.clone(),
+                        brief_id: command.brief_id.clone(),
+                        integration_branch: command.integration_branch.clone(),
+                        error: format!(
+                            "project is not configured on worker `{}`",
+                            self.config.worker_id
+                        ),
+                    };
+                    let sanitizer = self.config.sanitizer();
+                    if sanitizer.scrub_and_validate(&mut failed).is_ok() {
+                        let _ = self.link.enqueue(WorkerEvent::ImplementFlowFailed(failed));
+                    }
+                    ack_sync(self, ack_cmd_id);
+                    return;
+                };
+                self.remember_brief_project(&command.brief_id, &command.project_id);
+                match project
+                    .implement_flow
+                    .reconcile_integration(command.clone())
+                    .await
+                {
+                    Ok(outcome) => {
+                        println!(
+                            "panel-worker: reconciled `{}` at {} (merged target: {}, bundle \
+                             re-offered: {})",
+                            command.brief_id,
+                            outcome.integration_head_sha,
+                            outcome.merged,
+                            outcome.bundle.is_some(),
+                        );
+                    }
+                    Err(error) => {
+                        eprintln!(
+                            "panel-worker: reconciling `{}` failed: {error}",
+                            command.brief_id
+                        );
+                        if !error.already_emitted_finalize_failed() {
+                            self.emit_with_sanitizer(
+                                &project.sanitizer,
+                                WorkerEvent::AcceptanceFinalizeFailed(
+                                    AcceptanceFinalizeFailedEvent {
+                                        brief_id: command.brief_id.clone(),
+                                        target_branch: command.target_branch.clone(),
+                                        // The failure happened before a head could be read, so
+                                        // no signed-off head applies here.
+                                        head_commit_sha: String::new(),
+                                        reason: error.to_string(),
+                                    },
+                                ),
+                            );
+                        }
+                    }
+                }
+                ack_sync(self, ack_cmd_id);
+            }
             HubCommand::DecisionReply(command) => {
                 for resolution in command.resolutions {
                     self.handle_decision_reply(resolution).await;

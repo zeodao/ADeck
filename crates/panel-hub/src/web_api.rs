@@ -1665,13 +1665,15 @@ impl ImplementFlowScheduler {
         // concurrent briefs on the same project can both enter Stage 4 independently.
         if brief.stage == WorkflowStage::Accept {
             if let Some(accepted) = self.db.acceptance_bundle(&bundle.brief_id).await? {
-                if accepted.head_commit_sha != bundle.head_commit_sha {
-                    eprintln!(
-                        "panel-hub: absorbed a re-offered acceptance bundle for {} naming {}; the \
-                         signed-off head is {}",
-                        bundle.brief_id, bundle.head_commit_sha, accepted.head_commit_sha
-                    );
+                if accepted.head_commit_sha == bundle.head_commit_sha {
+                    // Same head: a re-delivered batch or restart replay stays idempotent.
+                    return Ok(Vec::new());
                 }
+                // Ticket 02 re-sign-off: the integration head moved after a sign-off was already
+                // offered, so the new bundle replaces the stored one and the Commander signs a
+                // fresh card instead of the head the Worker's `SignedOffCommitMismatch` would
+                // otherwise reject.
+                return self.replace_resign_bundle(&accepted, bundle).await;
             }
             return Ok(Vec::new());
         }
@@ -1801,6 +1803,41 @@ impl ImplementFlowScheduler {
                 superseded_at_ms,
             })
             .collect()
+    }
+
+    /// Ticket 02 re-sign-off: the Worker re-offered a bundle whose head differs from the
+    /// signed-off one. In one transaction the stored bundle is replaced, every `Open`
+    /// `Stage4SignOff` card of the brief is superseded, and a new sign-off card opens showing
+    /// `old head → new head`. A same-head re-offer never reaches this path.
+    async fn replace_resign_bundle(
+        &self,
+        accepted: &AcceptanceBundle,
+        bundle: &AcceptanceBundle,
+    ) -> Result<Vec<HubEvent>, HubError> {
+        let superseded_at_ms = now_ms();
+        let card = stage4_resign_off_card(accepted, bundle);
+        let superseded = self
+            .db
+            .replace_acceptance_bundle(bundle, &card, superseded_at_ms)
+            .await?;
+        eprintln!(
+            "panel-hub: {} re-offered acceptance at {} (was {}); {} sign-off card(s) superseded",
+            bundle.brief_id,
+            bundle.head_commit_sha,
+            accepted.head_commit_sha,
+            superseded.len(),
+        );
+        let mut events: Vec<HubEvent> = superseded
+            .into_iter()
+            .map(|card_id| HubEvent::AttentionCardSuperseded {
+                card_id,
+                brief_id: Some(bundle.brief_id.clone()),
+                proposal_round: None,
+                superseded_at_ms,
+            })
+            .collect();
+        events.push(HubEvent::AttentionCardCreated { card });
+        Ok(events)
     }
 
     /// Stage 4 finalization could not land the integration branch cleanly (e.g. concurrent brief
@@ -2242,6 +2279,58 @@ fn stage4_sign_off_card(bundle: &AcceptanceBundle) -> AttentionCard {
         created_at_ms: now_ms(),
         resolved_at_ms: None,
     }
+}
+
+/// The ticket-02 re-sign-off `Stage4SignOff` card: the integration head moved after a sign-off
+/// was already offered, so the Commander signs the new head — the card names both heads, the
+/// files that changed between them (annotated when the change is documentation-only), and the
+/// fresh global acceptance verdict.
+fn stage4_resign_off_card(previous: &AcceptanceBundle, bundle: &AcceptanceBundle) -> AttentionCard {
+    let mut card = stage4_sign_off_card(bundle);
+    let changed_files: Vec<&str> = bundle
+        .head_change_files
+        .iter()
+        .map(|file| file.path.as_str())
+        .collect();
+    let change = if changed_files.is_empty() {
+        "no file-level diff between the two heads".to_string()
+    } else if changed_files.iter().all(|path| is_documentation_path(path)) {
+        format!("documentation-only change(s): {}", changed_files.join(", "))
+    } else {
+        format!(
+            "{} changed file(s): {}",
+            changed_files.len(),
+            changed_files.join(", ")
+        )
+    };
+    card.title = format!(
+        "Stage 4 re-sign-off: {} ({} → {})",
+        bundle.integration_branch, previous.head_commit_sha, bundle.head_commit_sha
+    );
+    card.question = format!(
+        "The integration head moved from {} to {}: {}. Global acceptance: {}. Re-sign to merge \
+         the updated integration branch locally, archive it as a tag, or reject and rework?",
+        previous.head_commit_sha,
+        bundle.head_commit_sha,
+        change,
+        if bundle.global_verify_report.passed {
+            "passed"
+        } else {
+            "failed"
+        },
+    );
+    card
+}
+
+/// Whether a sanitized bundle path is documentation: the ticket-02 re-sign-off card annotates
+/// an old→new head diff made only of such paths as documentation-only.
+fn is_documentation_path(path: &str) -> bool {
+    const REPO_ROOT_PLACEHOLDER: &str = "<REPO_ROOT>";
+    let file = path.rsplit('/').next().unwrap_or(path);
+    file.ends_with(".md")
+        || file == "GLOSSARY.md"
+        || file == "AGENTS.md"
+        || path.starts_with(&format!("{REPO_ROOT_PLACEHOLDER}/docs/"))
 }
 
 /// High-priority Stage 4 recovery card opened when `FinalizeAcceptance` fails to merge cleanly
@@ -5598,6 +5687,25 @@ mod tests {
                 .to_string()
         }
 
+        /// A second connection to the harness's database, for asserting persisted state the
+        /// API surface hides (e.g. a superseded card's status).
+        async fn db(&self) -> Db {
+            Db::open(self._dir.path().join("panel-hub.sqlite3"))
+                .await
+                .expect("open database")
+        }
+
+        /// Every open `stage4_sign_off` card id of `brief_id`, as the inbox shows them.
+        async fn open_sign_offs(&self, brief_id: &str) -> Vec<String> {
+            self.inbox().await["cards"]
+                .as_array()
+                .expect("cards")
+                .iter()
+                .filter(|card| card["kind"] == "stage4_sign_off" && card["brief_id"] == brief_id)
+                .filter_map(|card| card["card_id"].as_str().map(str::to_string))
+                .collect()
+        }
+
         /// The sanitized sign-off package a Worker uploads for `brief`.
         fn bundle(&self, brief: &RequirementBrief, head_commit_sha: &str) -> AcceptanceBundle {
             AcceptanceBundle {
@@ -5605,6 +5713,8 @@ mod tests {
                 brief_id: brief.brief_id.clone(),
                 head_commit_sha: head_commit_sha.to_string(),
                 integration_branch: integration_branch(&brief.brief_id),
+                previous_head_commit_sha: None,
+                head_change_files: Vec::new(),
                 file_diffs: vec![FileDiffSummary {
                     path: "<REPO_ROOT>/crates/panel-hub/src/db.rs".to_string(),
                     additions: 320,
@@ -6020,6 +6130,153 @@ mod tests {
                 .iter()
                 .any(|card| card["kind"] == "stage4_sign_off"),
             "a signed-off brief never returns to the inbox"
+        );
+    }
+
+    /// Ticket 02: while the brief is in `Accept`, a re-offered bundle with a changed head
+    /// replaces the stored bundle, supersedes the old sign-off card, and opens a fresh one
+    /// showing `old head → new head`. A same-head replay stays idempotent (no new card).
+    #[tokio::test]
+    async fn a_new_head_bundle_in_accept_supersedes_the_old_sign_off_and_opens_a_new_one() {
+        let h = harness().await;
+        h.approve_diamond(&h.brief).await;
+        let _ = h.poll().await;
+        h.publish(vec![WorkerEvent::AcceptanceBundleReady(
+            AcceptanceBundleReadyEvent {
+                bundle: h.bundle(&h.brief, "old-head"),
+            },
+        )])
+        .await;
+        let old_card = h.open_card(&h.brief.brief_id, "stage4_sign_off").await;
+
+        let mut new_bundle = h.bundle(&h.brief, "new-head");
+        new_bundle.previous_head_commit_sha = Some("old-head".to_string());
+        new_bundle.head_change_files = vec![
+            FileDiffSummary {
+                path: "<REPO_ROOT>/crates/panel-worker/src/daemon.rs".to_string(),
+                additions: 40,
+                deletions: 6,
+            },
+            FileDiffSummary {
+                path: "<REPO_ROOT>/docs/STATUS.md".to_string(),
+                additions: 12,
+                deletions: 2,
+            },
+        ];
+
+        let re_offered = h
+            .publish(vec![WorkerEvent::AcceptanceBundleReady(
+                AcceptanceBundleReadyEvent {
+                    bundle: new_bundle.clone(),
+                },
+            )])
+            .await;
+        assert_eq!(
+            re_offered.applied_seq_ids.len(),
+            1,
+            "the re-offer is ingested like any other event: {re_offered:?}"
+        );
+
+        // The stored bundle is the new one.
+        let (status, body) = h
+            .get_json(&format!(
+                "/api/v1/briefs/{}/acceptance-bundle",
+                h.brief.brief_id
+            ))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["bundle"]["head_commit_sha"], "new-head", "{body}");
+
+        // The old card is superseded — not resolved — so it left the inbox as stale evidence.
+        let db = h.db().await;
+        let old = db
+            .attention_card(&old_card)
+            .await
+            .expect("read the old card")
+            .expect("the old card still exists");
+        assert_eq!(old.status, AttentionStatus::Superseded);
+
+        let open = h.open_sign_offs(&h.brief.brief_id).await;
+        assert_eq!(open.len(), 1, "exactly one sign-off card stays open");
+        assert_ne!(open[0], old_card, "a new card replaced the old one");
+        let db = h.db().await;
+        let fresh = db
+            .attention_card(&open[0])
+            .await
+            .expect("read the new card")
+            .expect("the new card exists");
+        assert!(
+            fresh.question.contains("old-head") && fresh.question.contains("new-head"),
+            "the card names both heads: {}",
+            fresh.question
+        );
+        assert!(
+            fresh.question.contains("2 changed file(s)"),
+            "the card lists the old→new diff: {}",
+            fresh.question
+        );
+        assert!(
+            fresh.question.contains("daemon.rs") && fresh.question.contains("STATUS.md"),
+            "the card lists the changed files: {}",
+            fresh.question
+        );
+        assert!(
+            fresh.question.contains("passed"),
+            "the card carries the fresh acceptance verdict: {}",
+            fresh.question
+        );
+
+        // The same head again: idempotent — no new card, bundle unchanged.
+        h.publish(vec![WorkerEvent::AcceptanceBundleReady(
+            AcceptanceBundleReadyEvent { bundle: new_bundle },
+        )])
+        .await;
+        let still_open = h.open_sign_offs(&h.brief.brief_id).await;
+        assert_eq!(
+            still_open, open,
+            "a same-head replay never opens a second sign-off card"
+        );
+    }
+
+    /// Ticket 02: when everything that moved between the two heads is documentation, the
+    /// re-sign-off card says so instead of listing a scary diff.
+    #[tokio::test]
+    async fn a_documentation_only_head_change_is_annotated_on_the_re_sign_off_card() {
+        let h = harness().await;
+        h.approve_diamond(&h.brief).await;
+        let _ = h.poll().await;
+        h.publish(vec![WorkerEvent::AcceptanceBundleReady(
+            AcceptanceBundleReadyEvent {
+                bundle: h.bundle(&h.brief, "old-head"),
+            },
+        )])
+        .await;
+        let _ = h.open_card(&h.brief.brief_id, "stage4_sign_off").await;
+
+        let mut new_bundle = h.bundle(&h.brief, "new-head");
+        new_bundle.previous_head_commit_sha = Some("old-head".to_string());
+        new_bundle.head_change_files = vec![FileDiffSummary {
+            path: "<REPO_ROOT>/GLOSSARY.md".to_string(),
+            additions: 5,
+            deletions: 0,
+        }];
+        h.publish(vec![WorkerEvent::AcceptanceBundleReady(
+            AcceptanceBundleReadyEvent { bundle: new_bundle },
+        )])
+        .await;
+
+        let open = h.open_sign_offs(&h.brief.brief_id).await;
+        assert_eq!(open.len(), 1);
+        let db = h.db().await;
+        let card = db
+            .attention_card(&open[0])
+            .await
+            .expect("read the card")
+            .expect("the card exists");
+        assert!(
+            card.question.contains("documentation-only"),
+            "a docs-only diff is annotated: {}",
+            card.question
         );
     }
 
