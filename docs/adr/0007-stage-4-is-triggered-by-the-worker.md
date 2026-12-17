@@ -129,3 +129,34 @@ Commander signs the new head instead of `finalize_acceptance` failing on the pin
 is always a human gesture: the head moving never auto-accepts (parent spec §2, decision on
 re-sign-off). Conflicts surfaced by `ReconcileIntegration` abort the merge and go through the Stage 4
 conflict path (ticket 03); nothing is forced onto disk.
+
+## Addendum (stage4-reconcile-resign, ticket 01): the offer preflights the target
+
+The accident that produced the stage4-reconcile-resign round exposed one more gap upstream of the
+re-sign-off loop: a bundle is generated at the Stage 3 completion head, but `target_branch` may have
+advanced since (another brief's `LocalMerge`), and the conflict only surfaced at sign-off time inside
+`finalize_acceptance`'s `git merge` — after the Commander had already inspected and accepted a bundle
+that described a head that could no longer be landed.
+
+The Worker therefore preflights `target_branch` before generating any bundle, inside
+`stage4_accept` — the single funnel every bundle-producing path shares (Stage 3 completion, the
+restart reconcile of a sealed ledger, and `ReconcileIntegration`). The preflight is a side-effect-free
+`git merge-tree --write-tree --name-only <integration head> <target head>` run in the Integration
+Worktree:
+
+1. **Clean and the target advanced** → the target is merged into the integration branch (a real
+   merge, in the Integration Worktree) before the `global_acceptance_cmds` re-run, so the offered
+   bundle's `head_commit_sha` names the synced head and its `global_verify_report` was produced
+   there. This composes with the ticket-02 marker semantics: the sync moves the head, so the offer is
+   never swallowed by the same-head idempotence. An already-merged target (ancestor or equal head)
+   produces no extra merge commit — the pre-upfront behavior is preserved byte for byte.
+2. **Conflicts** → no bundle is generated and nothing is touched: the conflicted file list (from
+   `merge-tree`'s `--name-only` output) plus both heads are reported to the Hub through
+   `WorkerEvent::AcceptanceFinalizeFailed`, the same Stage 4 conflict path ticket 03 turns into
+   actionable cards, and `stage4_accept` fails (`Stage4PreflightConflict`).
+3. **Any other failure** (unwritable worktree, unexpected git state, a real merge that fails even
+   though the simulation was clean) → also reported through `AcceptanceFinalizeFailed`
+   (`Stage4PreflightSyncFailed`); the preflight result is never faked into a bundle.
+
+Stage 3 in-session merging and review are untouched: the preflight runs only on the Stage 4
+bundle-generation path, after the ledger is sealed.
