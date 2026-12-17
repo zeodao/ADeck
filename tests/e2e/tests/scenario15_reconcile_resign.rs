@@ -513,6 +513,9 @@ async fn reconcile_after_head_change_reoffers_the_bundle_and_re_signs() {
         integration_branch: integration_branch.clone(),
         target_branch: "main".to_string(),
         global_acceptance_cmds: vec!["true".to_string()],
+        // Ticket 02 path: no signed-off-head check — the same-head reconcile stays a lenient
+        // idempotent no-op (ticket 03's `conflict_resolved_retry` sets the field).
+        expected_previous_head: None,
     });
     stack
         .hub

@@ -21,6 +21,8 @@ export const CARD_OPTION_PREFLIGHT_COMMIT_ALL = "commit_all";
 export const CARD_OPTION_PREFLIGHT_STASH_UNRELATED_AND_COMMIT_DOCS = "stash_unrelated_and_commit_docs";
 export const CARD_OPTION_PREFLIGHT_RETRY_AFTER_MANUAL_CLEANUP = "retry_after_manual_cleanup";
 export const CARD_OPTION_STAGE4_REJECT_AND_REWORK = "stage4_reject_and_rework";
+export const CARD_OPTION_RESOLVE_CONFLICT_WITH_AGENT = "resolve_conflict_with_agent";
+export const CARD_OPTION_CONFLICT_RESOLVED_RETRY = "conflict_resolved_retry";
 export const CARD_OPTION_STAGE3_COLD_RESUME = "stage3_cold_resume";
 export const CARD_OPTION_CANCEL_BRIEF = "cancel_brief";
 export const CARD_OPTION_DISMISS_NOTICE = "dismiss_notice";
@@ -57,6 +59,7 @@ export interface AcceptanceBundleReadyEvent {
 
 export interface AcceptanceFinalizeFailedEvent {
   brief_id: string;
+  conflict_files?: Array<string>;
   head_commit_sha: string;
   reason: string;
   target_branch: string;
@@ -353,6 +356,7 @@ export type HubCommand =
   | { type: "dispatch_implement_flow"; data: DispatchImplementFlowCommand }
   | { type: "rework_stage4"; data: ReworkStage4Command }
   | { type: "reconcile_integration"; data: ReconcileIntegrationCommand }
+  | { type: "resolve_conflict_with_agent"; data: ResolveConflictWithAgentCommand }
   | { type: "decision_reply"; data: DecisionReplyCommand }
   | { type: "abort_session"; data: AbortSessionCommand }
   | { type: "finalize_acceptance"; data: FinalizeAcceptanceCommand }
@@ -577,6 +581,7 @@ export interface ReconcileDirective {
 
 export interface ReconcileIntegrationCommand {
   brief_id: string;
+  expected_previous_head?: string | null;
   global_acceptance_cmds?: Array<string>;
   integration_branch: string;
   project_id: string;
@@ -627,6 +632,14 @@ export interface RequirementBrief {
   project_id: string;
   target_modules: Array<string>;
   title: string;
+}
+
+export interface ResolveConflictWithAgentCommand {
+  brief_id: string;
+  global_acceptance_cmds?: Array<string>;
+  integration_branch: string;
+  project_id: string;
+  target_branch: string;
 }
 
 export interface ReworkStage4Command {

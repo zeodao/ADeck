@@ -160,3 +160,51 @@ Worktree:
 
 Stage 3 in-session merging and review are untouched: the preflight runs only on the Stage 4
 bundle-generation path, after the ledger is sealed.
+
+## Addendum (stage4-reconcile-resign, ticket 03): the conflict card has three resolution paths, and a resolution re-offer must pass acceptance
+
+Tickets 01 and 02 made conflicts surface early and re-offers possible; ticket 03 closes the loop the
+2026-12-17 accident exposed at the card level: the `AcceptanceFinalizeFailed` conflict card offered
+only `Accept & Tag` and an unconditional `Retry Accept & Merge` that re-failed identically on an
+unchanged branch (the user clicked it three times in the incident). Three decisions:
+
+1. **The conflict card names the conflict and offers the paths.**
+   `WorkerEvent::AcceptanceFinalizeFailed` carries a structured, sanitized
+   `<REPO_ROOT>`-relative `conflict_files` list (`#[serde(default)]` for deploy order — an older
+   Worker's prose-only event still deserialises), and the Hub's conflict card shows
+   `target_branch`, the integration head, the branch name, and the file list. Its options are the
+   three paths from the parent spec §2 decision 3: `resolve_conflict_with_agent` (option a),
+   `conflict_resolved_retry` (option b), and `accept_and_tag` (unchanged). The unconditional
+   `Retry Accept & Merge` is removed: retrying a head that has not moved is the failure mode the
+   round exists to eliminate, and both resolution options already re-run acceptance on a changed
+   head before anything is re-offered.
+2. **Option (a) — the conflict-resolution agent.** `HubCommand::ResolveConflictWithAgent` runs a
+   managed agent session inside the Integration Worktree, prompted with
+   `docs/merge-conflict-policy.md`'s whitelist (`.gitignore`, `GLOSSARY.md`, `docs/STATUS.md`) and
+   union rules plus both provenances (heads, commit subjects, conflict-hunk summaries, and where
+   both sides' documents live). The worktree is the source of truth, not the agent's word: the
+   Worker starts the real merge, lets the agent resolve and commit, and then verifies no unmerged
+   paths remain and the head advanced. A conflict that touches anything outside the whitelist is
+   never auto-resolved: the agent does not even run; a `Stage3BlockedQuestion` card (via
+   `HumanDecisionRequested`) opens with both provenances and 2–3 trade-off options, and the
+   conflict is reported so a conflict card stays actionable. The Commander's answer returns to the
+   Worker as a `DecisionReply` for the `conflict-resolution-<brief_id>` session (the Hub skips the
+   Stage 3 cold-resume for that identity): `keep_integration_side` / `keep_target_side` apply the
+   chosen side to every conflicted file, conclude the merge, and continue into the gated
+   re-offer; `resolve_manually_and_retry` changes nothing and leaves the continuation to the
+   conflict card's manual path. An agent that gives up is reported honestly: the merge is
+   aborted, the branch stays at its head, and `AcceptanceFinalizeFailed` is emitted — no faked
+   success.
+3. **Option (b) — manual resolution is head-checked.** `conflict_resolved_retry` dispatches
+   `ReconcileIntegration` with a new optional `expected_previous_head` naming the signed-off SHA.
+   A merge that leaves the head at that SHA means nothing was resolved; the Worker reports a
+   failure instead of silently offering nothing (other callers — ticket 02's restart reconcile and
+   the e2e outbox path — leave the field `None` and keep the lenient idempotent behaviour).
+
+One gate binds both options and was missing from every re-offer path: **any commit produced by
+conflict resolution changes the integration tree, so the `global_acceptance_cmds` must pass on the
+new head before a bundle is re-offered.** A red verdict offers no bundle; the failure (failing
+commands, exit codes, output tails) is emitted through `AcceptanceFinalizeFailed` and the conflict
+card path stays actionable. Stage 3 completion and the ticket-02 restart reconcile are untouched:
+they still offer the bundle with its (possibly red) report attached, as ADR-0007 originally
+specified.

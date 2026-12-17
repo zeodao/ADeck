@@ -80,6 +80,8 @@ pub enum HubCommand {
     /// Stage 4: merge the current `target_branch` into the integration branch, re-run
     /// acceptance, and re-offer the bundle when the head changed (re-sign-off).
     ReconcileIntegration(ReconcileIntegrationCommand),
+    /// Stage 4: run the conflict-resolution agent on the integration branch (ticket 03).
+    ResolveConflictWithAgent(ResolveConflictWithAgentCommand),
     /// Hand one or more Commander decisions to the Worker.
     DecisionReply(DecisionReplyCommand),
     /// Abort a managed agent session, including reconcile-discovered orphans.
@@ -105,6 +107,7 @@ impl HubCommand {
             HubCommand::DispatchImplementFlow(_) => "dispatch_implement_flow",
             HubCommand::ReworkStage4(_) => "rework_stage4",
             HubCommand::ReconcileIntegration(_) => "reconcile_integration",
+            HubCommand::ResolveConflictWithAgent(_) => "resolve_conflict_with_agent",
             HubCommand::DecisionReply(_) => "decision_reply",
             HubCommand::AbortSession(_) => "abort_session",
             HubCommand::FinalizeAcceptance(_) => "finalize_acceptance",
@@ -306,6 +309,34 @@ pub struct ReconcileIntegrationCommand {
     /// Target branch to merge into the integration branch.
     pub target_branch: String,
     /// Commands re-run on the merged head before a new bundle is offered.
+    #[serde(default)]
+    pub global_acceptance_cmds: Vec<String>,
+    /// The signed-off head the re-reconcile must move past, when the Hub dispatched it from the
+    /// ticket-03 `conflict_resolved_retry` option: a merge that leaves the head at this SHA
+    /// means nothing was resolved, so the Worker reports a failure instead of silently
+    /// re-offering nothing. `#[serde(default)]`/`None` for every other caller (ticket 02's
+    /// restart reconcile and the e2e outbox path keep the lenient idempotent behaviour).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_previous_head: Option<String>,
+}
+
+/// Stage 4 conflict resolution (ticket 03): run the conflict-resolution agent inside the
+/// integration worktree. The agent follows `docs/merge-conflict-policy.md`: whitelist
+/// documentation conflicts (`.gitignore`, `GLOSSARY.md`, `docs/STATUS.md`) are unioned and
+/// committed; anything else opens a Commander question instead of being auto-resolved. After a
+/// resolution the `global_acceptance_cmds` are re-run and the bundle re-offered only when they
+/// pass.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ResolveConflictWithAgentCommand {
+    /// Owning project identifier.
+    pub project_id: String,
+    /// The requirement whose merge conflict is being resolved.
+    pub brief_id: String,
+    /// `panel/<brief_id>/integration`, the conflicted branch.
+    pub integration_branch: String,
+    /// Target branch that conflicts with the integration branch.
+    pub target_branch: String,
+    /// Commands re-run on the resolved head before a new bundle is offered.
     #[serde(default)]
     pub global_acceptance_cmds: Vec<String>,
 }
@@ -988,7 +1019,7 @@ pub struct ProjectSyncEvent {
 /// The Worker fails closed when landing the integration commit would conflict with the target
 /// branch: an already-signed-off branch is never rewritten or silently overwritten
 /// (`docs/adr/0011-…`). The Hub opens a recovery card from this diagnostic and lets the Commander
-/// choose `accept_and_tag` or resolve locally and retry.
+/// resolve with the conflict agent, retry after a manual resolution, or `accept_and_tag`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AcceptanceFinalizeFailedEvent {
     /// The requirement that could not be finished.
@@ -999,6 +1030,11 @@ pub struct AcceptanceFinalizeFailedEvent {
     pub head_commit_sha: String,
     /// Sanitized conflict diagnostic, naming the paths that conflicted.
     pub reason: String,
+    /// Sanitized `<REPO_ROOT>`-relative conflicted paths, when the failure was a Git merge
+    /// conflict (ticket 03). Empty for non-conflict failures; `#[serde(default)]` keeps the
+    /// deploy order — an older Worker that embeds the list only in `reason` still deserialises.
+    #[serde(default)]
+    pub conflict_files: Vec<String>,
 }
 
 /// The Worker's repository sits on a WSL `/mnt/<drive>` 9p mount, where Git cannot lock reliably.
@@ -1609,6 +1645,17 @@ mod tests {
                     integration_branch: "panel/brief-42/integration".to_string(),
                     target_branch: "main".to_string(),
                     global_acceptance_cmds: vec!["cargo test".to_string()],
+                    expected_previous_head: None,
+                }),
+            ),
+            (
+                "resolve_conflict_with_agent",
+                HubCommand::ResolveConflictWithAgent(ResolveConflictWithAgentCommand {
+                    project_id: "project-7".to_string(),
+                    brief_id: "brief-42".to_string(),
+                    integration_branch: "panel/brief-42/integration".to_string(),
+                    target_branch: "main".to_string(),
+                    global_acceptance_cmds: vec!["cargo test".to_string()],
                 }),
             ),
             (
@@ -1839,6 +1886,7 @@ mod tests {
                     head_commit_sha: "c41031e".to_string(),
                     reason: "merge conflict in <REPO_ROOT>/crates/panel-protocol/src/wire.rs"
                         .to_string(),
+                    conflict_files: vec!["crates/panel-protocol/src/wire.rs".to_string()],
                 }),
             ),
             (
@@ -1881,8 +1929,8 @@ mod tests {
         let commands = sample_commands();
         assert_eq!(
             commands.len(),
-            13,
-            "the control plane has thirteen directives"
+            14,
+            "the control plane has fourteen directives"
         );
 
         let mut seen = Vec::new();
@@ -1920,6 +1968,7 @@ mod tests {
             "dispatch_implement_flow",
             "rework_stage4",
             "reconcile_integration",
+            "resolve_conflict_with_agent",
             "decision_reply",
             "abort_session",
             "finalize_acceptance",
@@ -2164,6 +2213,7 @@ mod tests {
                 head_commit_sha: "c41031e".to_string(),
                 reason: "merge conflict in <REPO_ROOT>/crates/panel-protocol/src/wire.rs"
                     .to_string(),
+                conflict_files: vec!["crates/panel-protocol/src/wire.rs".to_string()],
             }),
         ));
 
@@ -2179,6 +2229,26 @@ mod tests {
             .as_str()
             .expect("a reason")
             .contains("merge conflict"));
+        assert_eq!(
+            tagged["data"]["conflict_files"],
+            serde_json::json!(["crates/panel-protocol/src/wire.rs"]),
+            "the conflict card shows the conflicted file list without parsing prose"
+        );
+    }
+
+    /// A Worker built before ticket 03 omits `conflict_files`; the missing field must
+    /// deserialise as empty instead of poisoning the whole event batch.
+    #[test]
+    fn acceptance_finalize_failed_without_conflict_files_is_backward_compatible() {
+        let legacy = r#"{
+            "brief_id": "brief-42",
+            "target_branch": "main",
+            "head_commit_sha": "c41031e",
+            "reason": "merge conflict in <REPO_ROOT>/GLOSSARY.md"
+        }"#;
+        let event: AcceptanceFinalizeFailedEvent =
+            serde_json::from_str(legacy).expect("a legacy event deserialises");
+        assert!(event.conflict_files.is_empty());
     }
 
     /// The console's WSL banner has a producer once this frame exists (`docs/adr/0008` §3).

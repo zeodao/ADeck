@@ -87,6 +87,12 @@ card_options! {
     CARD_OPTION_PREFLIGHT_RETRY_AFTER_MANUAL_CLEANUP => "retry_after_manual_cleanup",
     /// Stage 4: reject the acceptance bundle and rework on `panel/<brief_id>/integration`.
     CARD_OPTION_STAGE4_REJECT_AND_REWORK => "stage4_reject_and_rework",
+    /// Stage 4 conflict card: run the conflict-resolution agent on the integration branch
+    /// (`docs/merge-conflict-policy.md`: whitelist docs are unioned, everything else asks).
+    CARD_OPTION_RESOLVE_CONFLICT_WITH_AGENT => "resolve_conflict_with_agent",
+    /// Stage 4 conflict card: the Commander resolved the conflict on the integration branch by
+    /// hand, so the Worker re-runs acceptance on the new head and re-offers the bundle.
+    CARD_OPTION_CONFLICT_RESOLVED_RETRY => "conflict_resolved_retry",
     /// Stage 3 recovery: resume an interrupted `/pi-matt-implement-flow` run from disk state.
     CARD_OPTION_STAGE3_COLD_RESUME => "stage3_cold_resume",
     /// Requirement cancellation: abort sessions and clean up worktrees/branches for the brief.
@@ -155,6 +161,14 @@ mod tests {
                     "CARD_OPTION_STAGE4_REJECT_AND_REWORK",
                     "stage4_reject_and_rework"
                 ),
+                (
+                    "CARD_OPTION_RESOLVE_CONFLICT_WITH_AGENT",
+                    "resolve_conflict_with_agent"
+                ),
+                (
+                    "CARD_OPTION_CONFLICT_RESOLVED_RETRY",
+                    "conflict_resolved_retry"
+                ),
                 ("CARD_OPTION_STAGE3_COLD_RESUME", "stage3_cold_resume"),
                 ("CARD_OPTION_CANCEL_BRIEF", "cancel_brief"),
                 ("CARD_OPTION_DISMISS_NOTICE", "dismiss_notice"),
@@ -204,7 +218,7 @@ mod tests {
             ids.push(option.option_id);
         }
 
-        assert_eq!(names.len(), 26, "the Hub routes twenty-six card options");
+        assert_eq!(names.len(), 28, "the Hub routes twenty-eight card options");
     }
 
     /// The exported name is the constant's own identifier, so the generated TypeScript cannot drift
@@ -228,6 +242,8 @@ mod tests {
             CARD_OPTION_PREFLIGHT_STASH_UNRELATED_AND_COMMIT_DOCS,
             CARD_OPTION_PREFLIGHT_RETRY_AFTER_MANUAL_CLEANUP,
             CARD_OPTION_STAGE4_REJECT_AND_REWORK,
+            CARD_OPTION_RESOLVE_CONFLICT_WITH_AGENT,
+            CARD_OPTION_CONFLICT_RESOLVED_RETRY,
             CARD_OPTION_STAGE3_COLD_RESUME,
             CARD_OPTION_CANCEL_BRIEF,
             CARD_OPTION_DISMISS_NOTICE,
@@ -247,7 +263,7 @@ mod tests {
             "the exported identifier is stringified from the constant itself"
         );
         assert_eq!(
-            CARD_OPTION_CONSTANTS[25].name, "CARD_OPTION_RETURN_TO_GRILL",
+            CARD_OPTION_CONSTANTS[27].name, "CARD_OPTION_RETURN_TO_GRILL",
             "the list ends where the declaration ends"
         );
     }
