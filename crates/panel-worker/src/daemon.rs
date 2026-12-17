@@ -3066,6 +3066,20 @@ impl Daemon {
             return;
         }
 
+        // Ticket 03: a `conflict-resolution-` ask has no live session — the question card was a
+        // one-shot Worker event. The Commander's answer continues through the worker itself
+        // (apply the chosen side to the conflict), not through a prompt wake.
+        if let Some(identity) = &resolution.answer_to {
+            if let Some(brief_id) = identity
+                .session_id
+                .strip_prefix(crate::implement_flow_runner::CONFLICT_RESOLUTION_SESSION_PREFIX)
+            {
+                self.handle_conflict_resolution_reply(brief_id, &resolution)
+                    .await;
+                return;
+            }
+        }
+
         // In-place wake for a kept-alive Stage 3 orchestrator (`ADR-0014`/`ADR-0017`): the hub
         // sees `session_live = true` and only sends `DecisionReply`, so the worker must inject
         // the decision as a fresh prompt into the live idle session. Only when no live session
@@ -3112,6 +3126,78 @@ impl Daemon {
                 None => "the card carried no agent ask".to_string(),
             }
         );
+    }
+
+    /// Ticket 03: the Commander answered the code-conflict question card
+    /// (`Stage3BlockedQuestion` for a `conflict-resolution-` session). `keep_integration_side` /
+    /// `keep_target_side` apply the chosen side to the conflict and continue into the gated
+    /// re-offer; `resolve_manually_and_retry` (or any other answer) changes nothing — its
+    /// continuation is the manual conflict-card path (`conflict_resolved_retry`).
+    async fn handle_conflict_resolution_reply(
+        &self,
+        brief_id: &str,
+        resolution: &AttentionResolution,
+    ) {
+        let Some(decision) = crate::implement_flow_runner::ConflictSideDecision::from_option_id(
+            resolution.chosen_option_id.as_deref(),
+        ) else {
+            // `resolve_manually_and_retry` (or any other answer) changes nothing here: the
+            // manual path continues on the conflict card (`conflict_resolved_retry`), which is
+            // already open and actionable for this brief.
+            println!(
+                "panel-worker: conflict answer for `{brief_id}` is `{}`; the manual conflict-card \
+                 path continues it",
+                resolution.chosen_option_id.as_deref().unwrap_or("<none>")
+            );
+            return;
+        };
+        let Some(project) = self.resolve_project_for_brief(brief_id).await else {
+            eprintln!(
+                "panel-worker: conflict answer for `{brief_id}` arrived but no project owns it"
+            );
+            return;
+        };
+        let target_branch = project.config.target_branch.clone();
+        let cmds = project.config.acceptance_cmds.clone();
+        match project
+            .implement_flow
+            .continue_conflict_resolution(
+                &project.config.project_id,
+                brief_id,
+                &target_branch,
+                &cmds,
+                decision,
+            )
+            .await
+        {
+            Ok(outcome) => {
+                println!(
+                    "panel-worker: conflict answer ({}) resolved `{}` at {} (bundle \
+                     re-offered: {})",
+                    decision.label(),
+                    brief_id,
+                    outcome.integration_head_sha,
+                    outcome.bundle.is_some(),
+                );
+            }
+            Err(error) => {
+                eprintln!(
+                    "panel-worker: applying the conflict answer for `{brief_id}` failed: {error}"
+                );
+                if !error.already_emitted_finalize_failed() {
+                    self.emit_with_sanitizer(
+                        &project.sanitizer,
+                        WorkerEvent::AcceptanceFinalizeFailed(AcceptanceFinalizeFailedEvent {
+                            brief_id: brief_id.to_string(),
+                            target_branch,
+                            head_commit_sha: String::new(),
+                            reason: error.to_string(),
+                            conflict_files: Vec::new(),
+                        }),
+                    );
+                }
+            }
+        }
     }
 
     /// Run one accepted requirement's Stage 4 sign-off against its project repository.

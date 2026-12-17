@@ -2077,6 +2077,12 @@ impl ImplementFlowScheduler {
     /// `resume: Some(resolution)` (Cold Resume). When the asking session is still live in
     /// `agent_sessions` (`ended_at_ms == None`), `DecisionReply` wakes it in place without a
     /// duplicate `DispatchImplementFlow` (`ADR-0017`).
+    ///
+    /// Exception (ticket 03): a conflict question's session id starts with
+    /// `conflict-resolution-` and has no live Stage 3 flow behind it — cold-resuming the sealed
+    /// brief's implement flow would ignore the Commander's choice and respawn a Stage 3 session.
+    /// The Worker owns the continuation: `DecisionReply` reaches its conflict-answer handler,
+    /// which applies the chosen side (or defers to the manual conflict-card path).
     async fn record_resolutions(
         &self,
         gesture: &[(&AttentionCard, &AttentionResolution)],
@@ -2084,6 +2090,14 @@ impl ImplementFlowScheduler {
     ) -> Result<RecordedResolutions, HubError> {
         for (card, resolution) in gesture {
             if card.kind == AttentionKind::Stage3BlockedQuestion {
+                let is_conflict_question = card
+                    .answer_to
+                    .as_ref()
+                    .is_some_and(|ask| ask.session_id.starts_with("conflict-resolution-"));
+                if is_conflict_question {
+                    // The Worker's DecisionReply handler applies the choice (ticket 03).
+                    continue;
+                }
                 let session_live = match card.answer_to.as_ref() {
                     Some(ask) if !ask.session_id.is_empty() => self
                         .db
@@ -7660,6 +7674,83 @@ mod tests {
             )),
             "the agent option dispatches the conflict-resolution command: {polled:?}"
         );
+    }
+
+    /// Ticket 03 (review round 1, P1): the code-conflict `Stage3BlockedQuestion` card's answer
+    /// must reach the Worker as a `DecisionReply` for the `conflict-resolution-` session — and
+    /// must NOT cold-resume `DispatchImplementFlow`, which would ignore the choice and respawn a
+    /// Stage 3 session for a sealed brief. Every conflict option routes the same way: the Worker
+    /// applies `keep_integration_side` / `keep_target_side`, while `resolve_manually_and_retry`
+    /// defers to the actionable conflict card's manual path.
+    #[tokio::test]
+    async fn conflict_question_resolution_replies_to_the_worker_without_cold_resume() {
+        let h = harness().await;
+        h.approve_diamond(&h.brief).await;
+        let _ = h.poll().await;
+
+        for (chosen, note) in [
+            ("keep_integration_side", "keep ours"),
+            ("keep_target_side", "keep theirs"),
+            ("resolve_manually_and_retry", "I will resolve by hand"),
+        ] {
+            h.publish(vec![WorkerEvent::HumanDecisionRequested(
+                HumanDecisionRequestedEvent {
+                    session_id: "conflict-resolution-brief-x".to_string(),
+                    ask_id: String::new(),
+                    project_id: Some(h.brief.project_id.clone()),
+                    brief_id: Some(h.brief.brief_id.clone()),
+                    ticket_id: String::new(),
+                    agent_kind: None,
+                    session_cwd: None,
+                    session_label: None,
+                    question: "code conflict needs a decision".to_string(),
+                    options: vec![
+                        "keep_integration_side".to_string(),
+                        "keep_target_side".to_string(),
+                        "resolve_manually_and_retry".to_string(),
+                    ],
+                    recommended_option: "resolve_manually_and_retry".to_string(),
+                    context: "provenance".to_string(),
+                },
+            )])
+            .await;
+            let card_id = h
+                .open_card(&h.brief.brief_id, "stage3_blocked_question")
+                .await;
+
+            let (status, _) = h
+                .resolve(
+                    &card_id,
+                    json!({ "chosen_option_id": chosen, "note": note }),
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "resolving with {chosen}");
+            let polled = h.poll().await;
+            assert!(
+                polled.iter().any(|cmd| matches!(
+                    cmd,
+                    HubCommand::DecisionReply(reply)
+                        if reply.resolutions.iter().any(|resolution| {
+                            resolution.chosen_option_id.as_deref() == Some(chosen)
+                                && resolution
+                                    .answer_to
+                                    .as_ref()
+                                    .is_some_and(|ask| {
+                                        ask.session_id == "conflict-resolution-brief-x"
+                                    })
+                        })
+                )),
+                "the {chosen} answer is echoed back to the Worker with the conflict ask identity: \
+                 {polled:?}"
+            );
+            assert!(
+                !polled
+                    .iter()
+                    .any(|cmd| matches!(cmd, HubCommand::DispatchImplementFlow(_))),
+                "a conflict question never cold-resumes the sealed brief's implement flow \
+                 ({chosen}): {polled:?}"
+            );
+        }
     }
 
     /// Ticket 03: `PreFlightDirtyTree` opens an `AttentionKind::PreFlightDirtyTree` card with the 3
