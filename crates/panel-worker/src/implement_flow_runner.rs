@@ -371,6 +371,33 @@ pub enum ImplementFlowError {
         /// Sanitized diagnostic explaining what files blocked the merge.
         reason: String,
     },
+    /// Ticket 01: the Stage 4 pre-offer preflight (`git merge-tree`) found that
+    /// `target_branch` cannot merge cleanly into the integration branch; no bundle was
+    /// generated and the integration branch is untouched.
+    #[error("merging {target_branch} into {integration_branch} would conflict: {reason}")]
+    Stage4PreflightConflict {
+        /// Integration branch, untouched.
+        integration_branch: String,
+        /// Target branch that cannot be merged in cleanly.
+        target_branch: String,
+        /// Conflicted files.
+        files: Vec<String>,
+        /// Sanitized conflict diagnostic, naming both heads.
+        reason: String,
+    },
+    /// Ticket 01: the Stage 4 pre-offer sync (merging the preflight-clean `target_branch` into
+    /// the integration branch) failed in the integration worktree; no bundle was generated.
+    #[error(
+        "syncing {target_branch} into {integration_branch} before the Stage 4 offer failed: {reason}"
+    )]
+    Stage4PreflightSyncFailed {
+        /// Integration branch the merge into failed in.
+        integration_branch: String,
+        /// Target branch that was being merged in.
+        target_branch: String,
+        /// Sanitized diagnostic.
+        reason: String,
+    },
 }
 
 impl ImplementFlowError {
@@ -381,15 +408,17 @@ impl ImplementFlowError {
         }
     }
 
-    /// Whether [`ImplementFlowRunner::finalize_acceptance`] or
-    /// [`ImplementFlowRunner::reconcile_integration`] has already emitted a
-    /// [`WorkerEvent::AcceptanceFinalizeFailed`] for this error.
+    /// Whether [`ImplementFlowRunner::finalize_acceptance`],
+    /// [`ImplementFlowRunner::reconcile_integration`], or the ticket-01 Stage 4 preflight has
+    /// already emitted a [`WorkerEvent::AcceptanceFinalizeFailed`] for this error.
     pub fn already_emitted_finalize_failed(&self) -> bool {
         matches!(
             self,
             Self::MergeConflict { .. }
                 | Self::ReconcileMergeConflict { .. }
                 | Self::DirtyTargetCheckout { .. }
+                | Self::Stage4PreflightConflict { .. }
+                | Self::Stage4PreflightSyncFailed { .. }
         )
     }
 }
@@ -1376,6 +1405,17 @@ impl ImplementFlowRunner {
         }
         let integration_branch = self.worktrees.integration_branch(&request.brief_id)?;
         let git = self.git();
+        // Ticket 01: preflight `target_branch` before any bundle is generated — when it can
+        // merge cleanly and it advanced past the integration head, sync it in first so the
+        // acceptance run and the bundle below describe the merged head.
+        self.sync_target_before_offer(
+            &git,
+            &request.project_id,
+            &request.brief_id,
+            &integration_branch,
+            &request.target_branch,
+        )
+        .await?;
         let integration_head_sha = git
             .run(&[
                 "rev-parse",
@@ -1443,6 +1483,199 @@ impl ImplementFlowRunner {
             );
         }
         Ok(Some(Stage4Acceptance { bundle, envelope }))
+    }
+
+    /// Ticket 01: the Stage 4 pre-offer target preflight. A **side-effect-free** `git
+    /// merge-tree` decides whether the current `target_branch` can merge cleanly into the
+    /// integration branch:
+    ///
+    /// - clean **and** the target advanced → the target is merged in (inside the integration
+    ///   worktree) so the offered bundle, and the acceptance run behind it, describe the
+    ///   synced head. A target that is already an ancestor of the integration head (or the
+    ///   same head) is left alone: no extra merge commit.
+    /// - conflicts → nothing is generated or touched; the conflict (files + both heads) is
+    ///   reported to the Hub through [`WorkerEvent::AcceptanceFinalizeFailed`] (the Stage 4
+    ///   conflict path ticket 03 reworks) and the error stops the offer.
+    /// - any other failure → reported the same way; never faked into success.
+    async fn sync_target_before_offer(
+        &self,
+        git: &Git,
+        project_id: &str,
+        brief_id: &str,
+        integration_branch: &str,
+        target_branch: &str,
+    ) -> Result<(), ImplementFlowError> {
+        let integration_worktree = self
+            .worktrees
+            .integration_worktree_path(project_id, brief_id)?;
+        if !integration_worktree.is_dir() {
+            // Every caller of `stage4_accept` guarantees the integration worktree exists
+            // (Stage 3 completion, restart reconcile, `ReconcileIntegration`); the guard keeps
+            // the preflight honest instead of merging from an arbitrary checkout.
+            return Ok(());
+        }
+        let integration_head = git
+            .run(&[
+                "rev-parse",
+                "--verify",
+                &format!("refs/heads/{integration_branch}"),
+            ])
+            .await?;
+        let target_head = git
+            .run(&[
+                "rev-parse",
+                "--verify",
+                &format!("refs/heads/{target_branch}"),
+            ])
+            .await?;
+        if integration_head == target_head
+            || is_ancestor(git, &git.repo_root, &target_head, &integration_head).await?
+        {
+            return Ok(());
+        }
+        let target_ref = format!("refs/heads/{target_branch}");
+
+        // Pure in-memory merge simulation: exit 0 clean, exit 1 conflicts, anything else is a
+        // preflight failure. Nothing on disk changes either way.
+        let preflight = git
+            .execute(
+                &integration_worktree,
+                &[
+                    "merge-tree",
+                    "--write-tree",
+                    "--name-only",
+                    &integration_head,
+                    &target_head,
+                ],
+            )
+            .await?;
+        match preflight.status.code() {
+            Some(0) => {}
+            Some(1) => {
+                return Err(self
+                    .report_preflight_conflict(
+                        brief_id,
+                        integration_branch,
+                        target_branch,
+                        &integration_head,
+                        &target_head,
+                        &preflight,
+                    )
+                    .await);
+            }
+            _ => {
+                let raw_reason = format!(
+                    "Stage 4 target preflight ({} → {}) failed: {}",
+                    target_branch,
+                    integration_branch,
+                    String::from_utf8_lossy(&preflight.stderr).trim(),
+                );
+                let reason = self.scrubbed_text(&raw_reason);
+                let _ = self.emit(WorkerEvent::AcceptanceFinalizeFailed(
+                    AcceptanceFinalizeFailedEvent {
+                        brief_id: brief_id.to_string(),
+                        target_branch: target_branch.to_string(),
+                        head_commit_sha: integration_head,
+                        reason: reason.clone(),
+                    },
+                ));
+                return Err(ImplementFlowError::Stage4PreflightSyncFailed {
+                    integration_branch: integration_branch.to_string(),
+                    target_branch: target_branch.to_string(),
+                    reason,
+                });
+            }
+        }
+
+        // The preflight was clean: sync for real, in the integration worktree.
+        let merge_message = format!("merge {target_branch} into {integration_branch}");
+        let merge_output = git
+            .execute(
+                &integration_worktree,
+                &["merge", "--no-edit", "-m", &merge_message, &target_ref],
+            )
+            .await?;
+        if !merge_output.status.success() {
+            let stderr = String::from_utf8_lossy(&merge_output.stderr)
+                .trim()
+                .to_string();
+            let stdout = String::from_utf8_lossy(&merge_output.stdout)
+                .trim()
+                .to_string();
+            let detail = if stderr.is_empty() { stdout } else { stderr };
+            let raw_reason = format!(
+                "syncing `{target_branch}` into `{integration_branch}` at {integration_head} failed after a clean preflight: {detail}",
+            );
+            let reason = self.scrubbed_text(&raw_reason);
+            let _ = self.emit(WorkerEvent::AcceptanceFinalizeFailed(
+                AcceptanceFinalizeFailedEvent {
+                    brief_id: brief_id.to_string(),
+                    target_branch: target_branch.to_string(),
+                    head_commit_sha: integration_head,
+                    reason: reason.clone(),
+                },
+            ));
+            return Err(ImplementFlowError::Stage4PreflightSyncFailed {
+                integration_branch: integration_branch.to_string(),
+                target_branch: target_branch.to_string(),
+                reason,
+            });
+        }
+        Ok(())
+    }
+
+    /// Emits the Stage 4 conflict event for a failed preflight and builds its error. The
+    /// conflicted-file list comes from `git merge-tree --name-only` (first line: the partial
+    /// tree, then the conflicted paths); both heads are named so the conflict card (ticket 03)
+    /// can show both sides.
+    #[allow(clippy::too_many_arguments)]
+    async fn report_preflight_conflict(
+        &self,
+        brief_id: &str,
+        integration_branch: &str,
+        target_branch: &str,
+        integration_head: &str,
+        target_head: &str,
+        preflight: &std::process::Output,
+    ) -> ImplementFlowError {
+        let stdout = String::from_utf8_lossy(&preflight.stdout);
+        let mut lines = stdout.lines();
+        let _tree = lines.next();
+        let files: Vec<String> = lines
+            .take_while(|line| !line.trim().is_empty())
+            .map(|line| line.trim().to_string())
+            .filter(|line| !line.is_empty())
+            .collect();
+        let rendered_files: Vec<String> = files
+            .iter()
+            .map(|file| format!("{REPO_ROOT_PLACEHOLDER}/{file}"))
+            .collect();
+        let detail = String::from_utf8_lossy(&preflight.stderr)
+            .trim()
+            .to_string();
+        let raw_reason = format!(
+            "Stage 4 target preflight: merging `{target_branch}` (head {target_head}) into `{integration_branch}` (head {integration_head}) would conflict in {}: {detail}",
+            if rendered_files.is_empty() {
+                "unknown files".to_string()
+            } else {
+                rendered_files.join(", ")
+            },
+        );
+        let reason = self.scrubbed_text(&raw_reason);
+        let _ = self.emit(WorkerEvent::AcceptanceFinalizeFailed(
+            AcceptanceFinalizeFailedEvent {
+                brief_id: brief_id.to_string(),
+                target_branch: target_branch.to_string(),
+                head_commit_sha: integration_head.to_string(),
+                reason: reason.clone(),
+            },
+        ));
+        ImplementFlowError::Stage4PreflightConflict {
+            integration_branch: integration_branch.to_string(),
+            target_branch: target_branch.to_string(),
+            files,
+            reason,
+        }
     }
 
     /// Per-file summaries of everything that changed between two integration heads, for the
@@ -3459,6 +3692,276 @@ mod tests {
             "the marker keeps the old head"
         );
         assert!(ready_bundles(&sink).is_empty(), "no bundle is re-offered");
+    }
+
+    /// Ticket 01: before a bundle is generated, an advanced but cleanly-mergeable
+    /// `target_branch` is merged into the integration branch (inside the integration worktree),
+    /// the acceptance commands are re-run on the merged head, and the bundle names that head.
+    #[tokio::test]
+    async fn stage4_accept_syncs_an_advanced_clean_target_before_offering() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo = tmp.path().join("repo");
+        init_repo(&repo);
+
+        let sink = Arc::new(RecordingSink::default());
+        let driver = Arc::new(ScriptedDriver::new(vec![]));
+        let runner = make_runner(tmp.path(), &repo, driver.clone(), Arc::clone(&sink));
+        let wt = runner
+            .worktrees
+            .ensure_integration_worktree("proj-1", "brief-sync", "main", None)
+            .await
+            .expect("integration worktree");
+        std::fs::write(wt.join("src/feature.rs"), "pub fn feature() -> u32 { 1 }\n")
+            .expect("feature");
+        git_out(&wt, &["add", "-A"]);
+        git_out(&wt, &["commit", "-m", "brief work"]);
+        let preflight_head = git_out(
+            &repo,
+            &["rev-parse", "refs/heads/panel/brief-sync/integration"],
+        );
+
+        // `main` moved on while Stage 3 ran, in a non-conflicting file.
+        std::fs::write(repo.join("src/growth.rs"), "pub fn grown() -> u32 { 1 }\n")
+            .expect("growth");
+        git_out(&repo, &["add", "-A"]);
+        git_out(&repo, &["commit", "-m", "target moves"]);
+        let target_head = git_out(&repo, &["rev-parse", "refs/heads/main"]);
+
+        // The acceptance command only passes on the merged head — it must run there.
+        let acceptance = runner
+            .stage4_accept(Stage4Request {
+                project_id: "proj-1".to_string(),
+                brief_id: "brief-sync".to_string(),
+                target_branch: "main".to_string(),
+                global_acceptance_cmds: vec!["test -f src/growth.rs".to_string()],
+            })
+            .await
+            .expect("stage4 accept")
+            .expect("the synced head offers a bundle");
+
+        let synced_head = git_out(
+            &repo,
+            &["rev-parse", "refs/heads/panel/brief-sync/integration"],
+        );
+        assert_eq!(
+            acceptance.bundle.head_commit_sha, synced_head,
+            "the bundle names the synced head"
+        );
+        assert_ne!(synced_head, preflight_head, "the target merge landed");
+        let parents = git_out(&repo, &["rev-list", "--parents", "-n", "1", &synced_head]);
+        let parents: Vec<&str> = parents.split_whitespace().collect();
+        assert_eq!(
+            parents[1..],
+            vec![preflight_head.as_str(), target_head.as_str()],
+            "the sync is a merge commit of the target into the integration branch"
+        );
+        assert!(
+            acceptance.bundle.global_verify_report.passed,
+            "acceptance ran on the merged head, where src/growth.rs exists"
+        );
+        assert_eq!(
+            runner
+                .stage4_offered_head("proj-1", "brief-sync")
+                .as_deref(),
+            Some(synced_head.as_str()),
+            "the marker records the synced head"
+        );
+        assert_eq!(ready_bundles(&sink).len(), 1);
+    }
+
+    /// Ticket 01: a conflicting `target_branch` never produces a bundle — the preflight is
+    /// side-effect free, the integration branch stays put, and the conflict (files + both
+    /// heads) reaches the Hub through the Stage 4 conflict path.
+    #[tokio::test]
+    async fn stage4_accept_reports_target_conflicts_without_generating_a_bundle() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo = tmp.path().join("repo");
+        init_repo(&repo);
+
+        let sink = Arc::new(RecordingSink::default());
+        let driver = Arc::new(ScriptedDriver::new(vec![]));
+        let runner = make_runner(tmp.path(), &repo, driver.clone(), Arc::clone(&sink));
+        let wt = runner
+            .worktrees
+            .ensure_integration_worktree("proj-1", "brief-conf", "main", None)
+            .await
+            .expect("integration worktree");
+        std::fs::write(wt.join("src/lib.rs"), "pub fn base() -> u32 { 42 }\n").expect("edit");
+        git_out(&wt, &["add", "-A"]);
+        git_out(&wt, &["commit", "-m", "brief work"]);
+        let integration_head = git_out(
+            &repo,
+            &["rev-parse", "refs/heads/panel/brief-conf/integration"],
+        );
+        runner
+            .record_stage4_offer("proj-1", "brief-conf", &integration_head)
+            .expect("record offer");
+
+        // `main` edits the same line: the preflight must see the conflict before any bundle.
+        std::fs::write(repo.join("src/lib.rs"), "pub fn base() -> u32 { 7 }\n").expect("edit");
+        git_out(&repo, &["add", "-A"]);
+        git_out(&repo, &["commit", "-m", "target moves"]);
+        let target_head = git_out(&repo, &["rev-parse", "refs/heads/main"]);
+
+        let error = runner
+            .stage4_accept(Stage4Request {
+                project_id: "proj-1".to_string(),
+                brief_id: "brief-conf".to_string(),
+                target_branch: "main".to_string(),
+                global_acceptance_cmds: vec!["true".to_string()],
+            })
+            .await
+            .expect_err("a conflicted target is an error");
+        assert!(
+            error.already_emitted_finalize_failed(),
+            "the conflict is reported to the Hub: {error}"
+        );
+        let failures: Vec<AcceptanceFinalizeFailedEvent> = sink
+            .events()
+            .iter()
+            .filter_map(|event| match event {
+                WorkerEvent::AcceptanceFinalizeFailed(event) => Some(event.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(failures.len(), 1, "one Stage 4 conflict event: {:?}", error);
+        assert_eq!(failures[0].head_commit_sha, integration_head);
+        assert!(
+            failures[0].reason.contains("src/lib.rs"),
+            "conflict file list is visible: {}",
+            failures[0].reason
+        );
+        assert!(
+            failures[0].reason.contains(&integration_head),
+            "both commits are visible: {}",
+            failures[0].reason
+        );
+        assert!(
+            failures[0].reason.contains(&target_head),
+            "both commits are visible: {}",
+            failures[0].reason
+        );
+        assert!(
+            ready_bundles(&sink).is_empty(),
+            "no bundle may be generated from a conflicted target"
+        );
+        assert_eq!(
+            git_out(
+                &repo,
+                &["rev-parse", "refs/heads/panel/brief-conf/integration"]
+            ),
+            integration_head,
+            "the preflight touched nothing"
+        );
+        assert_eq!(
+            runner
+                .stage4_offered_head("proj-1", "brief-conf")
+                .as_deref(),
+            Some(integration_head.as_str()),
+            "the marker keeps the old head"
+        );
+    }
+
+    /// Ticket 01: an unchanged (ancestor) `target_branch` keeps the current behavior — no
+    /// extra merge commit, the bundle still names the integration head.
+    #[tokio::test]
+    async fn stage4_accept_does_not_merge_an_already_up_to_date_target() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo = tmp.path().join("repo");
+        init_repo(&repo);
+
+        let sink = Arc::new(RecordingSink::default());
+        let driver = Arc::new(ScriptedDriver::new(vec![]));
+        let runner = make_runner(tmp.path(), &repo, driver.clone(), Arc::clone(&sink));
+        let wt = runner
+            .worktrees
+            .ensure_integration_worktree("proj-1", "brief-uptodate", "main", None)
+            .await
+            .expect("integration worktree");
+        std::fs::write(wt.join("src/feature.rs"), "pub fn feature() -> u32 { 1 }\n")
+            .expect("feature");
+        git_out(&wt, &["add", "-A"]);
+        git_out(&wt, &["commit", "-m", "brief work"]);
+        let head = git_out(
+            &repo,
+            &["rev-parse", "refs/heads/panel/brief-uptodate/integration"],
+        );
+
+        let acceptance = runner
+            .stage4_accept(Stage4Request {
+                project_id: "proj-1".to_string(),
+                brief_id: "brief-uptodate".to_string(),
+                target_branch: "main".to_string(),
+                global_acceptance_cmds: vec!["true".to_string()],
+            })
+            .await
+            .expect("stage4 accept")
+            .expect("the unchanged target still offers a bundle");
+        assert_eq!(acceptance.bundle.head_commit_sha, head);
+        assert_eq!(
+            git_out(
+                &repo,
+                &["rev-parse", "refs/heads/panel/brief-uptodate/integration"]
+            ),
+            head,
+            "no merge commit may be created"
+        );
+        assert_eq!(ready_bundles(&sink).len(), 1);
+    }
+
+    /// Ticket 01: the restart reconcile path (sealed ledger, no session) also syncs an
+    /// advanced, cleanly-mergeable target before offering the bundle.
+    #[tokio::test]
+    async fn restart_reconcile_syncs_an_advanced_clean_target_before_offering() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo = tmp.path().join("repo");
+        init_repo(&repo);
+
+        let sink = Arc::new(RecordingSink::default());
+        let driver = Arc::new(ScriptedDriver::new(vec![]));
+        let runner = make_runner(tmp.path(), &repo, driver.clone(), Arc::clone(&sink));
+        let wt = runner
+            .worktrees
+            .ensure_integration_worktree("proj-1", "brief-restart", "main", None)
+            .await
+            .expect("integration worktree");
+        let flow_dir = wt.join(".pi").join("matt-implement").join("brief-restart");
+        std::fs::create_dir_all(&flow_dir).expect("flow dir");
+        std::fs::write(
+            flow_dir.join("ledger.md"),
+            "---\nstate: complete\nfinal: ready\n---\n\n| Ticket | Status |\n| :--- | :--- |\n| 01 | done |\n",
+        )
+        .expect("sealed ledger.md");
+        std::fs::write(wt.join("src/feature.rs"), "pub fn feature() -> u32 { 1 }\n")
+            .expect("feature");
+        git_out(&wt, &["add", "-A"]);
+        git_out(&wt, &["commit", "-m", "brief work"]);
+
+        // `main` advanced while the process was down, in a non-conflicting file.
+        std::fs::write(repo.join("src/growth.rs"), "pub fn grown() -> u32 { 1 }\n")
+            .expect("growth");
+        git_out(&repo, &["add", "-A"]);
+        git_out(&repo, &["commit", "-m", "target moves"]);
+
+        // The acceptance command only passes on the merged head.
+        let outcome = runner
+            .complete_sealed_run(
+                "proj-1",
+                "brief-restart",
+                "main",
+                &["test -f src/growth.rs".to_string()],
+            )
+            .await
+            .expect("restart reconcile")
+            .expect("sealed ledger completes");
+        let bundle = outcome.bundle.expect("a bundle is offered after the sync");
+        let synced_head = git_out(
+            &repo,
+            &["rev-parse", "refs/heads/panel/brief-restart/integration"],
+        );
+        assert_eq!(bundle.head_commit_sha, synced_head);
+        assert!(bundle.global_verify_report.passed);
+        assert_eq!(ready_bundles(&sink).len(), 1);
     }
 
     #[tokio::test]
