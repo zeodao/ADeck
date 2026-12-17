@@ -1974,6 +1974,7 @@ fn stage2_spec_gate_card(brief: &BriefRow, round: u32, report: &ComparisonReport
     };
 
     AttentionCard {
+        integration_head_commit_sha: None,
         card_id: format!("card_{}", random_hex(8)),
         answer_to: None,
         tier2_approval: None,
@@ -2101,6 +2102,7 @@ fn stage2_grill_card(
         )
     };
     AttentionCard {
+        integration_head_commit_sha: None,
         card_id: format!("card_{}", random_hex(8)),
         answer_to: None,
         tier2_approval: None,
@@ -2191,6 +2193,7 @@ fn stage2_session_failure_card(
         )
     };
     AttentionCard {
+        integration_head_commit_sha: None,
         card_id: format!("card_{}", random_hex(8)),
         answer_to: None,
         tier2_approval: None,
@@ -2232,6 +2235,7 @@ fn stage2_session_failure_card(
 /// The `FailedDegraded` recovery card: retry the external proposal, or go single-proposal.
 fn degraded_recovery_card(brief: &BriefRow, round: u32, detail: &str) -> AttentionCard {
     AttentionCard {
+        integration_head_commit_sha: None,
         card_id: format!("card_{}", random_hex(8)),
         answer_to: None,
         tier2_approval: None,
@@ -2286,6 +2290,7 @@ fn stage2_conversational_grill_card(
     assistant_message: &str,
 ) -> AttentionCard {
     AttentionCard {
+        integration_head_commit_sha: None,
         card_id: format!("card_{}", random_hex(8)),
         answer_to: None,
         tier2_approval: None,
@@ -2338,6 +2343,7 @@ fn stage2_snapshot_gate_card(
     snapshot: &Stage2SpecSnapshot,
 ) -> AttentionCard {
     AttentionCard {
+        integration_head_commit_sha: None,
         card_id: format!("card_{}", random_hex(8)),
         answer_to: None,
         tier2_approval: None,

@@ -284,6 +284,13 @@
       "format": "int64",
       "type": "integer"
     },
+    "integration_head_commit_sha": {
+      "description": "The integration head a Stage 4 conflict card was opened for before any `AcceptanceBundle`\nexisted (a preflight conflict): the Hub tags this head on `Accept & Tag` and derives the\nintegration branch from the brief id for the conflict-resolution paths.\n\n`None` for every other card, and for cards stored before this field existed.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "kind": {
       "$ref": "#/$defs/AttentionKind",
       "description": "What kind of decision is requested."

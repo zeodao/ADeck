@@ -51,7 +51,7 @@ use panel_protocol::{
     ImplementFlowLedgerUpdatedEvent, ImplementFlowRunState, ImplementFlowTicketRow,
     PreFlightDirtyTreeEvent, PrepareImplementFlowBranchCommand, ReconcileIntegrationCommand,
     ResolveConflictWithAgentCommand, VerifyCmdResult, VerifyPhase, VerifyReport, WorkerEvent,
-    WorkerEventEnvelope,
+    WorkerEventEnvelope, CONFLICT_RESOLUTION_SESSION_PREFIX,
 };
 use serde_json::Value;
 use tokio::process::Command;
@@ -1610,9 +1610,9 @@ impl ImplementFlowRunner {
             .worktrees
             .integration_worktree_path(project_id, brief_id)?;
         if !integration_worktree.is_dir() {
-            // Every caller of `stage4_accept` guarantees the integration worktree exists
-            // (Stage 3 completion, restart reconcile, `ReconcileIntegration`); the guard keeps
-            // the preflight honest instead of merging from an arbitrary checkout.
+            // A missing integration worktree has no checkout to preflight or merge into; skip
+            // the sync rather than merging from an arbitrary checkout. (Stage 3 completion,
+            // restart reconcile, and `ReconcileIntegration` normally guarantee it exists.)
             return Ok(());
         }
         let integration_head = git
@@ -1698,6 +1698,9 @@ impl ImplementFlowRunner {
             )
             .await?;
         if !merge_output.status.success() {
+            // A failed real merge can leave the integration worktree mid-merge (MERGE_HEAD set);
+            // abort it before reporting so the branch really stays at `integration_head`.
+            self.abort_conflict_merge(git, &integration_worktree).await;
             let stderr = String::from_utf8_lossy(&merge_output.stderr)
                 .trim()
                 .to_string();
@@ -1879,9 +1882,7 @@ impl ImplementFlowRunner {
                 .map(|line| line.trim().to_string())
                 .filter(|line| !line.is_empty())
                 .collect();
-            let _ = git
-                .execute(&integration_worktree, &["merge", "--abort"])
-                .await;
+            self.abort_conflict_merge(&git, &integration_worktree).await;
 
             let conflict_detail = if !stderr.is_empty() { stderr } else { stdout };
             let raw_reason = if files.is_empty() {
@@ -4037,13 +4038,11 @@ fn acceptance_failure_reason(report: &VerifyReport) -> String {
     }
 }
 
-/// The deterministic `PANEL_SESSION_ID` for a brief's ticket-03 conflict-resolution agent.
+/// The deterministic `PANEL_SESSION_ID` for a brief's ticket-03 conflict-resolution agent, built
+/// on the shared `panel-protocol` prefix the Hub keys its `DecisionReply` pass-through on.
 fn conflict_resolution_session_id(brief_id: &str) -> String {
-    format!("conflict-resolution-{brief_id}")
+    format!("{CONFLICT_RESOLUTION_SESSION_PREFIX}{brief_id}")
 }
-
-/// The session-id prefix the Hub's `DecisionReply` (and cold-resume skip) keys on.
-pub const CONFLICT_RESOLUTION_SESSION_PREFIX: &str = "conflict-resolution-";
 
 /// The ticket-03 question card's option ids. They are Worker vocabulary (not routed
 /// `CARD_OPTION_*`s): the Hub records the answer and echoes it back verbatim through

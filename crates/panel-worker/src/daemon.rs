@@ -3072,7 +3072,7 @@ impl Daemon {
         if let Some(identity) = &resolution.answer_to {
             if let Some(brief_id) = identity
                 .session_id
-                .strip_prefix(crate::implement_flow_runner::CONFLICT_RESOLUTION_SESSION_PREFIX)
+                .strip_prefix(panel_protocol::CONFLICT_RESOLUTION_SESSION_PREFIX)
             {
                 self.handle_conflict_resolution_reply(brief_id, &resolution)
                     .await;

@@ -841,6 +841,11 @@ pub struct AttentionOption {
     pub description: String,
 }
 
+/// The `PANEL_SESSION_ID` prefix of a brief's Stage 4 conflict-resolution agent session
+/// (ticket 03): the Hub keys its `DecisionReply` pass-through and the Worker builds/parses the
+/// session id from this one shared prefix.
+pub const CONFLICT_RESOLUTION_SESSION_PREFIX: &str = "conflict-resolution-";
+
 /// The waiting agent ask an [`AttentionCard`] answers.
 ///
 /// A Stage 3 agent blocks inside `POST /ipc/v1/human/ask` until the Commander decides, and the
@@ -925,6 +930,13 @@ pub struct AttentionCard {
     /// `None` for every other kind, and for cards stored before this field existed.
     #[serde(default)]
     pub tier2_approval: Option<Tier2ApprovalTarget>,
+    /// The integration head a Stage 4 conflict card was opened for before any `AcceptanceBundle`
+    /// existed (a preflight conflict): the Hub tags this head on `Accept & Tag` and derives the
+    /// integration branch from the brief id for the conflict-resolution paths.
+    ///
+    /// `None` for every other card, and for cards stored before this field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integration_head_commit_sha: Option<String>,
     /// What kind of decision is requested.
     pub kind: AttentionKind,
     /// The card's urgency tier.
@@ -1165,6 +1177,7 @@ mod tests {
 
     fn sample_attention_card() -> AttentionCard {
         AttentionCard {
+            integration_head_commit_sha: None,
             card_id: "card-9".to_string(),
             answer_to: None,
             tier2_approval: None,
@@ -1434,6 +1447,7 @@ mod tests {
     #[test]
     fn a_tier2_gate_card_carries_the_operation_it_gates() {
         let card = AttentionCard {
+            integration_head_commit_sha: None,
             card_id: "card-t2".to_string(),
             kind: AttentionKind::Stage3BlockedQuestion,
             tier: AttentionTier::TierTwo,

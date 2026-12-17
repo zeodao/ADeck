@@ -359,7 +359,8 @@ fn batch_group_id(card: &AttentionCard) -> String {
 
 /// The dependency graph of one frozen `TicketDAGDraft`, indexed both ways.
 ///
-/// Built from `tickets` rows: `(ticket_id, depends_on)`. Everything else — transitive dependents,
+/// Built from a brief's ticket projection as `(ticket_id, depends_on)` pairs (stored rows or
+/// `spec_snapshot` + implement-flow ledger). Everything else — transitive dependents,
 /// dispatchability — is derived from those two directions.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TicketGraph {
@@ -396,18 +397,6 @@ impl TicketGraph {
             }
         }
         graph
-    }
-
-    /// Build the graph of a brief from its `tickets` rows.
-    ///
-    /// The scheduler and the inbox both need this exact mapping, so it lives beside the graph rather
-    /// than being rebuilt at every call site.
-    pub fn from_tickets(tickets: &[crate::db::TicketRow]) -> Self {
-        Self::from_dependencies(
-            tickets
-                .iter()
-                .map(|row| (row.ticket_id.clone(), row.depends_on.clone())),
-        )
     }
 
     /// How many tickets the graph holds.
@@ -485,6 +474,7 @@ mod tests {
 
     fn card(card_id: &str, brief_id: &str, factors: AttentionPriorityFactors) -> AttentionCard {
         AttentionCard {
+            integration_head_commit_sha: None,
             card_id: card_id.to_string(),
             answer_to: None,
             tier2_approval: None,
@@ -840,6 +830,7 @@ mod tests {
                 // Two Tier 2 cards of the same shape: still never batched.
                 tier_two.clone(),
                 AttentionCard {
+                    integration_head_commit_sha: None,
                     card_id: "gate-2".to_string(),
                     answer_to: None,
                     tier2_approval: None,

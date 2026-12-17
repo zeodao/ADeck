@@ -126,6 +126,7 @@ export interface AttentionCard {
   brief_id?: string | null;
   card_id: string;
   created_at_ms: number;
+  integration_head_commit_sha?: string | null;
   kind: AttentionKind;
   options: Array<AttentionOption>;
   priority: AttentionPriorityFactors;

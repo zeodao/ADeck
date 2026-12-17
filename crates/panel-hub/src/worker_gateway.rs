@@ -531,8 +531,8 @@ fn envelope_from_row(row: &OutboxCommandRow) -> Result<HubCommandEnvelope, Gatew
 /// The dispatch scope of a directive: which `(brief_id, round)` or `ticket_id` session it starts.
 ///
 /// Directives that start no session (`ScanBaseline`, `DecisionReply`, `AbortSession`,
-/// `FinalizeAcceptance`, `ReconcileIntegration`) have no scope, so reconciliation never waits on
-/// a session for them.
+/// `FinalizeAcceptance`, `ReconcileIntegration`, `ResolveConflictWithAgent`) have no scope, so
+/// reconciliation never waits on a session for them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionBinding {
     /// A Stage 2 round: `DispatchExplore` / `DispatchCompare`.
