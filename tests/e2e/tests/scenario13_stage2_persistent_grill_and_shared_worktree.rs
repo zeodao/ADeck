@@ -12,6 +12,7 @@ use axum::response::IntoResponse;
 use axum::routing::post;
 use axum::{Json, Router};
 use panel_e2e::support::fixtures::mcp_proposal;
+use panel_e2e::support::pi_env::scrub_process_host_pi_env;
 use panel_e2e::support::stack::{wait_for, Stack, STEP_TIMEOUT};
 use panel_protocol::{
     CARD_OPTION_APPROVE_AND_FREEZE, CARD_OPTION_REPLY_GRILL, CARD_OPTION_RETURN_TO_GRILL,
@@ -319,6 +320,10 @@ async fn inbox_cards_of_kind(stack: &Stack, kind: &str) -> Vec<Value> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn real_pi_stage2_persistent_grill_to_stage3_shared_worktree_e2e() {
+    // The real `pi` is spawned by the in-process Worker's `PiDriver`, which inherits this test
+    // process's environment: scrub the host's `PI_*` variables so the spawned `pi`'s bridge never
+    // classifies itself as a subagent child, even under a `pi`-nested gate shell.
+    scrub_process_host_pi_env();
     let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
