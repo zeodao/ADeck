@@ -3608,20 +3608,28 @@ impl WebRuntime {
             return Err(HubError::UnknownBrief(brief_id.to_string()));
         }
         let round = self.db.stage2_round(brief_id, row.active_round).await?;
-        let tickets = self
-            .db
-            .tickets(brief_id)
-            .await?
-            .into_iter()
-            .map(|ticket| TicketResponse {
-                ticket_id: ticket.ticket_id,
-                status: ticket.status,
-                depends_on: ticket.depends_on,
-                spec: ticket.spec,
-                retry_count: ticket.retry_count,
-                integration_commit_sha: ticket.integration_commit_sha,
-            })
-            .collect();
+        let implement_flow_ledger = self.db.implement_flow_ledger(brief_id).await?;
+        let stored_tickets = self.db.tickets(brief_id).await?;
+        // Briefs frozen through the conversational Stage 2 (`ADR-0020`) persist the parsed issue
+        // list in `stage2_rounds.spec_snapshot_json` but never instantiated rows in `tickets`
+        // (that insert only exists on the legacy `execution_plan` freeze path). Project them from
+        // the persisted snapshot + the implement-flow ledger so the console's DAG is not empty for
+        // those briefs and the history stays visible after the run ends.
+        let tickets: Vec<TicketResponse> = if stored_tickets.is_empty() {
+            tickets_from_spec_snapshot(brief_id, round.as_ref(), implement_flow_ledger.as_ref())
+        } else {
+            stored_tickets
+                .into_iter()
+                .map(|ticket| TicketResponse {
+                    ticket_id: ticket.ticket_id,
+                    status: ticket.status,
+                    depends_on: ticket.depends_on,
+                    spec: ticket.spec,
+                    retry_count: ticket.retry_count,
+                    integration_commit_sha: ticket.integration_commit_sha,
+                })
+                .collect()
+        };
         let open_cards = self
             .db
             .brief_attention_cards(brief_id)
@@ -3629,7 +3637,6 @@ impl WebRuntime {
             .into_iter()
             .filter(|card| card.status == AttentionStatus::Open)
             .collect();
-        let implement_flow_ledger = self.db.implement_flow_ledger(brief_id).await?;
         let spec_queries = self.db.spec_queries(brief_id).await?;
         Ok(BriefDetailResponse {
             brief: BriefSummary::from(&row),
@@ -4950,6 +4957,82 @@ impl From<HubError> for WebError {
             | HubError::McpJobFailed { .. }
             | HubError::McpTimeout { .. } => Self::internal(err),
         }
+    }
+}
+
+/// Synthesizes the Stage 3 ticket projection for a brief frozen through the conversational
+/// Stage 2 (`ADR-0020`): the snapshot carries the parsed issue summaries (titles, `blocked_by`)
+/// and the implement-flow ledger carries live status per ticket id.
+fn tickets_from_spec_snapshot(
+    brief_id: &str,
+    round: Option<&Stage2RoundRow>,
+    ledger: Option<&ImplementFlowLedgerSnapshot>,
+) -> Vec<TicketResponse> {
+    let Some(snapshot) = round.and_then(|row| row.spec_snapshot.as_ref()) else {
+        return Vec::new();
+    };
+    let ledger_statuses: BTreeMap<&str, &str> = ledger
+        .map(|ledger| {
+            ledger
+                .tickets
+                .iter()
+                .map(|ticket| (ticket.ticket_id.as_str(), ticket.status.as_str()))
+                .collect()
+        })
+        .unwrap_or_default();
+    snapshot
+        .tickets
+        .iter()
+        .map(|ticket| {
+            let depends_on: Vec<String> = ticket
+                .blocked_by
+                .iter()
+                .map(|token| token.trim().trim_start_matches('#').to_string())
+                .filter(|token| {
+                    !token.is_empty()
+                        && token != "无"
+                        && token != "—"
+                        && token != "-"
+                        && !token.eq_ignore_ascii_case("none")
+                })
+                .collect();
+            let status = ledger_statuses
+                .get(ticket.number.as_str())
+                .copied()
+                .map(ticket_status_from_ledger)
+                .unwrap_or(TicketStatus::Pending);
+            TicketResponse {
+                ticket_id: ticket.number.clone(),
+                status,
+                depends_on: depends_on.clone(),
+                spec: TicketSpec {
+                    brief_id: brief_id.to_string(),
+                    ticket_id: ticket.number.clone(),
+                    title: ticket.title.clone(),
+                    objective: ticket.title.clone(),
+                    depends_on,
+                    owned_paths: Vec::new(),
+                    shared_readonly_paths: Vec::new(),
+                    verify_cmds: Vec::new(),
+                    acceptance_criteria: Vec::new(),
+                    integration_branch: snapshot.integration_branch.clone(),
+                    max_verify_retries: 0,
+                },
+                retry_count: 0,
+                integration_commit_sha: None,
+            }
+        })
+        .collect()
+}
+
+/// Maps an implement-flow ledger ticket status string onto the Stage 3 ticket lifecycle.
+fn ticket_status_from_ledger(status: &str) -> TicketStatus {
+    match status.trim().to_ascii_lowercase().as_str() {
+        "done" | "resolved" | "succeeded" => TicketStatus::Succeeded,
+        "running" | "claimed" | "in_progress" => TicketStatus::Running,
+        "blocked" | "paused" | "escalated" => TicketStatus::Blocked,
+        "failed" | "cancelled" => TicketStatus::Failed,
+        _ => TicketStatus::Pending,
     }
 }
 
@@ -9055,6 +9138,68 @@ mod tests {
             HubCommand::DispatchImplementFlow(cmd)
                 if cmd.brief_id == brief.brief_id && cmd.spec_path == format!(".scratch/{}/spec.md", brief.brief_id)
         )));
+
+        // A brief frozen through the conversational Stage 2 never instantiates `tickets` rows, so
+        // `brief_detail` projects them from the persisted `spec_snapshot` and (when present) the
+        // implement-flow ledger — the console's DAG is not empty for those briefs.
+        let (detail_status, detail) = h
+            .get_json(&format!("/api/v1/briefs/{}", brief.brief_id))
+            .await;
+        assert_eq!(detail_status, StatusCode::OK, "{detail}");
+        let projected = detail["tickets"].as_array().expect("tickets");
+        assert_eq!(projected.len(), 1, "{detail}");
+        assert_eq!(projected[0]["ticket_id"], json!("01"));
+        assert_eq!(projected[0]["spec"]["title"], json!("核心实现"));
+        assert_eq!(projected[0]["depends_on"], json!([]));
+        assert_eq!(projected[0]["status"], json!("pending"));
+
+        h.publish(vec![WorkerEvent::ImplementFlowLedgerUpdated(
+            ImplementFlowLedgerUpdatedEvent {
+                project_id: brief.project_id.clone(),
+                snapshot: panel_protocol::domain::ImplementFlowLedgerSnapshot {
+                    brief_id: brief.brief_id.clone(),
+                    state: panel_protocol::domain::ImplementFlowRunState::Running,
+                    integration_branch: format!("panel/{}/integration", brief.brief_id),
+                    final_review_status: None,
+                    tickets: vec![panel_protocol::domain::ImplementFlowTicketRow {
+                        ticket_id: "01".to_string(),
+                        title: "核心实现".to_string(),
+                        status: "done".to_string(),
+                        wave: Some(1),
+                        reviewer_verdict: None,
+                        note: None,
+                    }],
+                    active_summary: String::new(),
+                    notes_excerpt: String::new(),
+                    updated_at_ms: now_ms(),
+                },
+            },
+        )])
+        .await;
+        let (detail_status, detail) = h
+            .get_json(&format!("/api/v1/briefs/{}", brief.brief_id))
+            .await;
+        assert_eq!(detail_status, StatusCode::OK, "{detail}");
+        assert_eq!(
+            detail["tickets"][0]["status"],
+            json!("succeeded"),
+            "the ledger status drives the projected ticket: {detail}"
+        );
+    }
+
+    #[test]
+    fn ledger_ticket_status_maps_onto_the_stage3_lifecycle() {
+        assert_eq!(ticket_status_from_ledger("done"), TicketStatus::Succeeded);
+        assert_eq!(
+            ticket_status_from_ledger("resolved"),
+            TicketStatus::Succeeded
+        );
+        assert_eq!(ticket_status_from_ledger("running"), TicketStatus::Running);
+        assert_eq!(ticket_status_from_ledger("claimed"), TicketStatus::Running);
+        assert_eq!(ticket_status_from_ledger("blocked"), TicketStatus::Blocked);
+        assert_eq!(ticket_status_from_ledger("failed"), TicketStatus::Failed);
+        assert_eq!(ticket_status_from_ledger("pending"), TicketStatus::Pending);
+        assert_eq!(ticket_status_from_ledger("whatever"), TicketStatus::Pending);
     }
 
     // -- ticket 04: stale Stage 3 cards close with the sealed ledger -------------------
