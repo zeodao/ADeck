@@ -50,7 +50,8 @@ use panel_protocol::{
     ImplementFlowCompletedEvent, ImplementFlowFailedEvent, ImplementFlowLedgerSnapshot,
     ImplementFlowLedgerUpdatedEvent, ImplementFlowRunState, ImplementFlowTicketRow,
     PreFlightDirtyTreeEvent, PrepareImplementFlowBranchCommand, ReconcileIntegrationCommand,
-    VerifyCmdResult, VerifyPhase, VerifyReport, WorkerEvent, WorkerEventEnvelope,
+    ResolveConflictWithAgentCommand, VerifyCmdResult, VerifyPhase, VerifyReport, WorkerEvent,
+    WorkerEventEnvelope,
 };
 use serde_json::Value;
 use tokio::process::Command;
@@ -398,6 +399,55 @@ pub enum ImplementFlowError {
         /// Sanitized diagnostic.
         reason: String,
     },
+    /// Ticket 03: a conflict-resolution path (agent or manual retry) landed a resolution commit,
+    /// but the re-run `global_acceptance_cmds` failed, so no new bundle was offered (the old
+    /// offer stays in force and the failure is reported to the Hub).
+    #[error("acceptance failed on the resolved {integration_branch} head; no bundle was offered: {reason}")]
+    Stage4AcceptanceFailed {
+        /// Integration branch the acceptance ran on.
+        integration_branch: String,
+        /// Sanitized acceptance failure summary (failing commands + output tails).
+        reason: String,
+    },
+    /// Ticket 03: the `conflict_resolved_retry` reconcile was dispatched with a signed-off head,
+    /// but the integration branch still points at it — nothing was resolved, so no bundle is
+    /// re-offered and the Hub gets a failure it can reopen a conflict card from.
+    #[error(
+        "{integration_branch} is still at {head}; resolve the conflict on the integration branch and commit before retrying"
+    )]
+    ReconcileHeadUnchanged {
+        /// Integration branch that has not moved.
+        integration_branch: String,
+        /// The head it still points at (the signed-off head the dispatch named).
+        head: String,
+    },
+    /// Ticket 03: the conflict contains files outside the `docs/merge-conflict-policy.md`
+    /// whitelist, so nothing was auto-resolved; a Commander question was opened instead.
+    #[error(
+        "conflict in {integration_branch} needs a Commander decision (non-whitelist files): {reason}"
+    )]
+    ConflictResolutionBlocked {
+        /// Integration branch left untouched.
+        integration_branch: String,
+        /// Target branch that conflicts with it.
+        target_branch: String,
+        /// Conflicted files (whitelist + non-whitelist).
+        files: Vec<String>,
+        /// Sanitized diagnostic naming both heads and the non-whitelist files.
+        reason: String,
+    },
+    /// Ticket 03: the conflict-resolution agent could not complete the whitelisted merge (it
+    /// gave up, left unmerged paths, or never committed); the merge was aborted and the
+    /// conflict reported honestly instead of being faked into success.
+    #[error(
+        "the conflict-resolution agent did not complete the merge on {integration_branch}: {reason}"
+    )]
+    ConflictResolutionAgentFailed {
+        /// Integration branch, reset to its pre-merge head.
+        integration_branch: String,
+        /// Sanitized diagnostic describing what the agent left behind.
+        reason: String,
+    },
 }
 
 impl ImplementFlowError {
@@ -409,8 +459,9 @@ impl ImplementFlowError {
     }
 
     /// Whether [`ImplementFlowRunner::finalize_acceptance`],
-    /// [`ImplementFlowRunner::reconcile_integration`], or the ticket-01 Stage 4 preflight has
-    /// already emitted a [`WorkerEvent::AcceptanceFinalizeFailed`] for this error.
+    /// [`ImplementFlowRunner::reconcile_integration`], [`ImplementFlowRunner::
+    /// resolve_conflict_with_agent`], or the ticket-01 Stage 4 preflight has already emitted a
+    /// [`WorkerEvent::AcceptanceFinalizeFailed`] for this error.
     pub fn already_emitted_finalize_failed(&self) -> bool {
         matches!(
             self,
@@ -419,6 +470,10 @@ impl ImplementFlowError {
                 | Self::DirtyTargetCheckout { .. }
                 | Self::Stage4PreflightConflict { .. }
                 | Self::Stage4PreflightSyncFailed { .. }
+                | Self::Stage4AcceptanceFailed { .. }
+                | Self::ReconcileHeadUnchanged { .. }
+                | Self::ConflictResolutionBlocked { .. }
+                | Self::ConflictResolutionAgentFailed { .. }
         )
     }
 }
@@ -1394,9 +1449,30 @@ impl ImplementFlowRunner {
     /// Ticket 02: the durable `stage4-offered` marker records the offered head, so the same head
     /// returns `None` (existing idempotence) while a changed head re-offers a bundle naming the
     /// superseded head and what changed between the two heads.
+    /// Stage 4 acceptance offer (Stage 3 completion, restart reconcile): build the bundle at the
+    /// current head and re-offer it when the head moved, keeping the existing behaviour of
+    /// offering the bundle even when the acceptance verdict is red (the Hub shows the report).
     pub async fn stage4_accept(
         &self,
         request: Stage4Request,
+    ) -> Result<Option<Stage4Acceptance>, ImplementFlowError> {
+        self.stage4_accept_inner(request, true).await
+    }
+
+    /// Ticket 03: the same offer with the conflict-resolution gate — a red acceptance verdict
+    /// never produces a bundle (`docs/merge-conflict-policy.md` §"解决后的必做步骤"): the
+    /// failure is reported to the Hub and the error stops the re-offer.
+    async fn gated_stage4_accept(
+        &self,
+        request: Stage4Request,
+    ) -> Result<Option<Stage4Acceptance>, ImplementFlowError> {
+        self.stage4_accept_inner(request, false).await
+    }
+
+    async fn stage4_accept_inner(
+        &self,
+        request: Stage4Request,
+        offer_on_failed_acceptance: bool,
     ) -> Result<Option<Stage4Acceptance>, ImplementFlowError> {
         if request.project_id.trim().is_empty() || request.brief_id.trim().is_empty() {
             return Err(ImplementFlowError::InvalidRequest(
@@ -1442,6 +1518,22 @@ impl ImplementFlowRunner {
                 &request.global_acceptance_cmds,
             )
             .await?;
+        if !offer_on_failed_acceptance && !global_verify_report.passed {
+            let reason = self.scrubbed_text(&acceptance_failure_reason(&global_verify_report));
+            let _ = self.emit(WorkerEvent::AcceptanceFinalizeFailed(
+                AcceptanceFinalizeFailedEvent {
+                    brief_id: request.brief_id.clone(),
+                    target_branch: request.target_branch.clone(),
+                    head_commit_sha: integration_head_sha.clone(),
+                    reason: reason.clone(),
+                    conflict_files: Vec::new(),
+                },
+            ));
+            return Err(ImplementFlowError::Stage4AcceptanceFailed {
+                integration_branch,
+                reason,
+            });
+        }
 
         let base = self
             .merge_base_with(&git, &request.target_branch, &integration_head_sha)
@@ -1577,6 +1669,7 @@ impl ImplementFlowRunner {
                         target_branch: target_branch.to_string(),
                         head_commit_sha: integration_head,
                         reason: reason.clone(),
+                        conflict_files: Vec::new(),
                     },
                 ));
                 return Err(ImplementFlowError::Stage4PreflightSyncFailed {
@@ -1613,6 +1706,7 @@ impl ImplementFlowRunner {
                     target_branch: target_branch.to_string(),
                     head_commit_sha: integration_head,
                     reason: reason.clone(),
+                    conflict_files: Vec::new(),
                 },
             ));
             return Err(ImplementFlowError::Stage4PreflightSyncFailed {
@@ -1638,14 +1732,7 @@ impl ImplementFlowRunner {
         target_head: &str,
         preflight: &std::process::Output,
     ) -> ImplementFlowError {
-        let stdout = String::from_utf8_lossy(&preflight.stdout);
-        let mut lines = stdout.lines();
-        let _tree = lines.next();
-        let files: Vec<String> = lines
-            .take_while(|line| !line.trim().is_empty())
-            .map(|line| line.trim().to_string())
-            .filter(|line| !line.is_empty())
-            .collect();
+        let files = parse_merge_tree_files(preflight);
         let rendered_files: Vec<String> = files
             .iter()
             .map(|file| format!("{REPO_ROOT_PLACEHOLDER}/{file}"))
@@ -1668,6 +1755,7 @@ impl ImplementFlowRunner {
                 target_branch: target_branch.to_string(),
                 head_commit_sha: integration_head.to_string(),
                 reason: reason.clone(),
+                conflict_files: files.clone(),
             },
         ));
         ImplementFlowError::Stage4PreflightConflict {
@@ -1800,6 +1888,7 @@ impl ImplementFlowRunner {
                     target_branch: command.target_branch.clone(),
                     head_commit_sha: before_head.clone(),
                     reason: reason.clone(),
+                    conflict_files: files.clone(),
                 },
             ));
             return Err(ImplementFlowError::ReconcileMergeConflict {
@@ -1817,9 +1906,36 @@ impl ImplementFlowRunner {
                 &format!("refs/heads/{}", command.integration_branch),
             ])
             .await?;
+        // Ticket 03 manual-resolution path: when the Hub dispatches the reconcile from the
+        // `conflict_resolved_retry` option it names the signed-off head. A head that has not
+        // moved past it means nothing was resolved — report that honestly instead of
+        // silently offering nothing and leaving the Commander without a card.
+        if let Some(expected) = &command.expected_previous_head {
+            if &after_head == expected {
+                let raw_reason = format!(
+                    "conflict_resolved_retry: `{}` is still at {after_head}; resolve the conflict \
+                     on the integration branch and commit before retrying",
+                    command.integration_branch,
+                );
+                let reason = self.scrubbed_text(&raw_reason);
+                let _ = self.emit(WorkerEvent::AcceptanceFinalizeFailed(
+                    AcceptanceFinalizeFailedEvent {
+                        brief_id: command.brief_id.clone(),
+                        target_branch: command.target_branch.clone(),
+                        head_commit_sha: after_head.clone(),
+                        reason: reason.clone(),
+                        conflict_files: Vec::new(),
+                    },
+                ));
+                return Err(ImplementFlowError::ReconcileHeadUnchanged {
+                    integration_branch: command.integration_branch.clone(),
+                    head: after_head,
+                });
+            }
+        }
         let merged = after_head != before_head;
         let acceptance = self
-            .stage4_accept(Stage4Request {
+            .gated_stage4_accept(Stage4Request {
                 project_id: command.project_id,
                 brief_id: command.brief_id,
                 target_branch: command.target_branch,
@@ -1831,6 +1947,425 @@ impl ImplementFlowRunner {
             merged,
             bundle: acceptance.map(|acceptance| acceptance.bundle),
         })
+    }
+
+    /// Ticket 03, option (a): run the conflict-resolution agent inside the integration worktree.
+    ///
+    /// The agent follows `docs/merge-conflict-policy.md`:
+    ///
+    /// 1. a conflict made only of whitelist documents (`.gitignore`, `GLOSSARY.md`,
+    ///    `docs/STATUS.md`) is unioned by the agent and committed, completing the in-progress
+    ///    merge;
+    /// 2. any other conflicted file is **never** auto-resolved: a `Stage3BlockedQuestion` card
+    ///    (via [`WorkerEvent::HumanDecisionRequested`]) is opened with both provenances and
+    ///    trade-off options, and the conflict is reported to the Hub so the conflict card stays
+    ///    actionable;
+    /// 3. after a resolution the `global_acceptance_cmds` are re-run on the new head — a red
+    ///    verdict offers no bundle (`docs/merge-conflict-policy.md` §"解决后的必做步骤");
+    /// 4. an agent that gives up (unmerged paths left behind, no resolution commit) is reported
+    ///    honestly: the merge is aborted, the branch stays where it was, and the failure is
+    ///    emitted.
+    pub async fn resolve_conflict_with_agent(
+        &self,
+        command: ResolveConflictWithAgentCommand,
+    ) -> Result<ReconcileOutcome, ImplementFlowError> {
+        if command.project_id.trim().is_empty() || command.brief_id.trim().is_empty() {
+            return Err(ImplementFlowError::InvalidRequest(
+                "resolve_conflict_with_agent needs a project_id and a brief_id".to_string(),
+            ));
+        }
+        spec_materializer::validate_brief_id(&command.brief_id)?;
+        let integration_worktree = self
+            .worktrees
+            .integration_worktree_path(&command.project_id, &command.brief_id)?;
+        if !integration_worktree.is_dir() {
+            return Err(ImplementFlowError::InvalidRequest(format!(
+                "integration worktree for {} does not exist at {}; Stage 3 must have run first",
+                command.brief_id, REPO_ROOT_PLACEHOLDER
+            )));
+        }
+        let git = self.git();
+        let integration_head = git
+            .run(&[
+                "rev-parse",
+                "--verify",
+                &format!("refs/heads/{}", command.integration_branch),
+            ])
+            .await?;
+        let target_head = git
+            .run(&[
+                "rev-parse",
+                "--verify",
+                &format!("refs/heads/{}", command.target_branch),
+            ])
+            .await?;
+        if integration_head == target_head
+            || is_ancestor(&git, &git.repo_root, &target_head, &integration_head).await?
+        {
+            // Nothing to resolve: fall through to the plain reconcile (clean merge is a no-op,
+            // the gated acceptance re-offers when the head moved).
+            return self
+                .reconcile_integration(ReconcileIntegrationCommand {
+                    project_id: command.project_id,
+                    brief_id: command.brief_id,
+                    integration_branch: command.integration_branch,
+                    target_branch: command.target_branch,
+                    global_acceptance_cmds: command.global_acceptance_cmds,
+                    expected_previous_head: None,
+                })
+                .await;
+        }
+        let preflight = git
+            .execute(
+                &integration_worktree,
+                &[
+                    "merge-tree",
+                    "--write-tree",
+                    "--name-only",
+                    &integration_head,
+                    &target_head,
+                ],
+            )
+            .await?;
+        if preflight.status.code() == Some(0) {
+            // The target now merges cleanly (the conflict moved elsewhere): reconcile instead.
+            return self
+                .reconcile_integration(ReconcileIntegrationCommand {
+                    project_id: command.project_id,
+                    brief_id: command.brief_id,
+                    integration_branch: command.integration_branch,
+                    target_branch: command.target_branch,
+                    global_acceptance_cmds: command.global_acceptance_cmds,
+                    expected_previous_head: None,
+                })
+                .await;
+        }
+        let files = parse_merge_tree_files(&preflight);
+        let non_whitelist: Vec<String> = files
+            .iter()
+            .filter(|file| !is_policy_whitelist_path(file))
+            .cloned()
+            .collect();
+        if !non_whitelist.is_empty() {
+            return Err(self
+                .report_conflict_resolution_blocked(
+                    &command,
+                    &integration_head,
+                    &target_head,
+                    &files,
+                    &non_whitelist,
+                )
+                .await);
+        }
+
+        // Whitelist-only conflict: start the real merge in the integration worktree (it stops on
+        // the conflicts) and hand the in-progress merge to the agent.
+        let merge_message = format!(
+            "merge {} into {} (conflict resolution agent)",
+            command.target_branch, command.integration_branch
+        );
+        let merge_output = git
+            .execute(
+                &integration_worktree,
+                &[
+                    "merge",
+                    "--no-edit",
+                    "-m",
+                    &merge_message,
+                    &format!("refs/heads/{}", command.target_branch),
+                ],
+            )
+            .await?;
+        if merge_output.status.success() {
+            // The merge landed after all (a race resolved the conflict): skip the agent and go
+            // straight to the gated re-offer.
+            return self
+                .finish_conflict_resolution(command, &integration_head)
+                .await;
+        }
+        let unmerged = self.unmerged_paths(&git, &integration_worktree).await?;
+        if unmerged.is_empty() {
+            // The merge failed for a non-conflict reason: abort (no-op when clean) and report.
+            let _ = git
+                .execute(&integration_worktree, &["merge", "--abort"])
+                .await;
+            let detail = String::from_utf8_lossy(&merge_output.stderr)
+                .trim()
+                .to_string();
+            return Err(self
+                .report_agent_failure(
+                    &command,
+                    &integration_head,
+                    &format!(
+                        "the merge itself failed before the agent could run: {}",
+                        if detail.is_empty() {
+                            String::from_utf8_lossy(&merge_output.stdout)
+                                .trim()
+                                .to_string()
+                        } else {
+                            detail
+                        }
+                    ),
+                )
+                .await);
+        }
+
+        // Run the agent session in the integration worktree: one prompt carrying the policy, the
+        // conflict inventory, and both provenances.
+        let session_id = conflict_resolution_session_id(&command.brief_id);
+        let session_sanitizer = self.session_sanitizer(&integration_worktree);
+        let mut boxed_session = self
+            .driver
+            .spawn(SpawnConfig {
+                session_id: session_id.clone(),
+                cwd: integration_worktree.clone(),
+                profile: AgentSessionProfile::ImplementFlowOrchestrator,
+                ipc_url: self.agent.ipc_url.clone(),
+                ipc_token: self.agent.ipc_token.clone(),
+                pi_binary_path: self.agent.pi_binary_path.clone(),
+                extension_paths: self.extension_paths.clone(),
+                brief_id: Some(command.brief_id.clone()),
+            })
+            .await?;
+        let prompt = build_conflict_resolution_prompt(
+            &command,
+            &integration_head,
+            &target_head,
+            &unmerged,
+            &session_sanitizer,
+        );
+        let mut events = boxed_session.subscribe_events();
+        let prompt_result = boxed_session.send_prompt(&prompt).await;
+        let agent_completed = match prompt_result {
+            Ok(()) => self.wait_for_conflict_agent(&mut events, &session_id).await,
+            Err(_) => false,
+        };
+        let _ = boxed_session.abort().await;
+
+        // The worktree is the source of truth: the agent finished only if the merge was
+        // concluded by a resolution commit (no unmerged paths, head advanced).
+        let after_head = git
+            .run(&[
+                "rev-parse",
+                "--verify",
+                &format!("refs/heads/{}", command.integration_branch),
+            ])
+            .await?;
+        let leftover = self.unmerged_paths(&git, &integration_worktree).await?;
+        if !agent_completed || !leftover.is_empty() || after_head == integration_head {
+            let _ = git
+                .execute(&integration_worktree, &["merge", "--abort"])
+                .await;
+            let reason = if !leftover.is_empty() {
+                format!("the agent left unmerged paths: {}", leftover.join(", "))
+            } else if after_head == integration_head {
+                "the agent never committed a resolution".to_string()
+            } else {
+                "the agent session ended abnormally".to_string()
+            };
+            return Err(self
+                .report_agent_failure(&command, &integration_head, &reason)
+                .await);
+        }
+        self.finish_conflict_resolution(command, &after_head).await
+    }
+
+    /// The tail of [`Self::resolve_conflict_with_agent`]: the integration head moved, so the
+    /// gated acceptance re-runs and the bundle is re-offered only on a passing verdict.
+    async fn finish_conflict_resolution(
+        &self,
+        command: ResolveConflictWithAgentCommand,
+        resolved_head: &str,
+    ) -> Result<ReconcileOutcome, ImplementFlowError> {
+        let acceptance = self
+            .gated_stage4_accept(Stage4Request {
+                project_id: command.project_id,
+                brief_id: command.brief_id,
+                target_branch: command.target_branch,
+                global_acceptance_cmds: command.global_acceptance_cmds,
+            })
+            .await?;
+        Ok(ReconcileOutcome {
+            integration_head_sha: resolved_head.to_string(),
+            merged: true,
+            bundle: acceptance.map(|acceptance| acceptance.bundle),
+        })
+    }
+
+    /// Waits for the conflict-resolution agent's one-shot turn to end, mirroring the drive loop's
+    /// exit triggers (`TurnCompleted` / `SessionEnded` / `Settled` / `ProcessExited`) and the
+    /// configured turn timeout. Returns `false` when the session died abnormally.
+    async fn wait_for_conflict_agent(
+        &self,
+        events: &mut broadcast::Receiver<AgentTelemetryEvent>,
+        session_id: &str,
+    ) -> bool {
+        let deadline = self
+            .agent_turn_timeout
+            .map(|budget| tokio::time::Instant::now() + budget);
+        loop {
+            let recv = async {
+                match deadline {
+                    Some(dl) => tokio::time::timeout_at(dl, events.recv()).await,
+                    None => Ok(events.recv().await),
+                }
+            };
+            match recv.await {
+                Err(_) | Ok(Err(_)) => return false,
+                Ok(Ok(event)) => match event {
+                    AgentTelemetryEvent::TurnCompleted {
+                        session_id: ended, ..
+                    }
+                    | AgentTelemetryEvent::SessionSettled {
+                        session_id: ended, ..
+                    }
+                    | AgentTelemetryEvent::SessionEnded {
+                        session_id: ended, ..
+                    } if ended == session_id => {
+                        return true;
+                    }
+                    AgentTelemetryEvent::ProcessExited { session_id: ended }
+                        if ended == session_id =>
+                    {
+                        return true;
+                    }
+                    _ => {}
+                },
+            }
+        }
+    }
+
+    /// Unmerged paths in `worktree`, as sanitized `<REPO_ROOT>`-relative paths.
+    async fn unmerged_paths(
+        &self,
+        git: &Git,
+        worktree: &Path,
+    ) -> Result<Vec<String>, ImplementFlowError> {
+        let out = git
+            .run_in(worktree, &["diff", "--name-only", "--diff-filter=U"])
+            .await?;
+        Ok(out
+            .lines()
+            .map(|line| line.trim().to_string())
+            .filter(|line| !line.is_empty())
+            .collect())
+    }
+
+    /// Emits the ticket-03 `HumanDecisionRequested` question card (both provenances, trade-off
+    /// options) plus the honest [`WorkerEvent::AcceptanceFinalizeFailed`] that keeps the Stage 4
+    /// conflict card actionable, and returns the error for [`Self::resolve_conflict_with_agent`].
+    async fn report_conflict_resolution_blocked(
+        &self,
+        command: &ResolveConflictWithAgentCommand,
+        integration_head: &str,
+        target_head: &str,
+        files: &[String],
+        non_whitelist: &[String],
+    ) -> ImplementFlowError {
+        let rendered_files: Vec<String> = files
+            .iter()
+            .map(|file| format!("{REPO_ROOT_PLACEHOLDER}/{file}"))
+            .collect();
+        let rendered_non_whitelist: Vec<String> = non_whitelist
+            .iter()
+            .map(|file| format!("{REPO_ROOT_PLACEHOLDER}/{file}"))
+            .collect();
+        let raw_question = format!(
+            "Merging `{target_head}` into `{integration_branch}` (head {integration_head}) \
+             conflicts in {}: the conflict-resolution agent does not auto-resolve files outside \
+             the `docs/merge-conflict-policy.md` whitelist ({}). Choose a direction for the \
+             non-documentation conflict.",
+            rendered_files.join(", "),
+            rendered_non_whitelist.join(", "),
+            integration_branch = command.integration_branch,
+        );
+        let raw_context = format!(
+            "Integration side: `{integration_branch}` at {integration_head}; target side: `{target_branch}` at {target_head}. \
+             Conflict files: {}. Policy: docs/merge-conflict-policy.md — code, protocol, and \
+             behavioural conflicts are never auto-resolved.",
+            rendered_files.join(", "),
+            integration_branch = command.integration_branch,
+            target_branch = command.target_branch,
+        );
+        let session_id = conflict_resolution_session_id(&command.brief_id);
+        let mut question = HumanDecisionRequestedEvent {
+            session_id: session_id.clone(),
+            ask_id: String::new(),
+            project_id: Some(command.project_id.clone()),
+            brief_id: Some(command.brief_id.clone()),
+            ticket_id: String::new(),
+            agent_kind: None,
+            session_cwd: None,
+            session_label: None,
+            question: self.scrubbed_text(&raw_question),
+            options: vec![
+                "keep_integration_side".to_string(),
+                "keep_target_side".to_string(),
+                "resolve_manually_and_retry".to_string(),
+            ],
+            recommended_option: "resolve_manually_and_retry".to_string(),
+            context: self.scrubbed_text(&raw_context),
+        };
+        if let Err(error) = self.sanitizer.scrub_and_validate(&mut question) {
+            eprintln!(
+                "panel-worker: dropping the conflict question card for {}: {error}",
+                command.brief_id
+            );
+        } else {
+            let _ = self.emit(WorkerEvent::HumanDecisionRequested(question));
+        }
+        let raw_reason = format!(
+            "conflict resolution blocked: {} outside the documentation whitelist must be decided \
+             by the Commander (conflict in {} against `{}` at {target_head}, head {integration_head})",
+            rendered_non_whitelist.join(", "),
+            command.integration_branch,
+            command.target_branch,
+        );
+        let reason = self.scrubbed_text(&raw_reason);
+        let _ = self.emit(WorkerEvent::AcceptanceFinalizeFailed(
+            AcceptanceFinalizeFailedEvent {
+                brief_id: command.brief_id.clone(),
+                target_branch: command.target_branch.clone(),
+                head_commit_sha: integration_head.to_string(),
+                reason: reason.clone(),
+                conflict_files: files.to_vec(),
+            },
+        ));
+        ImplementFlowError::ConflictResolutionBlocked {
+            integration_branch: command.integration_branch.clone(),
+            target_branch: command.target_branch.clone(),
+            files: files.to_vec(),
+            reason,
+        }
+    }
+
+    /// Emits the honest [`WorkerEvent::AcceptanceFinalizeFailed`] for an agent that gave up and
+    /// returns the error for [`Self::resolve_conflict_with_agent`].
+    async fn report_agent_failure(
+        &self,
+        command: &ResolveConflictWithAgentCommand,
+        integration_head: &str,
+        detail: &str,
+    ) -> ImplementFlowError {
+        let raw_reason = format!(
+            "conflict resolution agent failed on `{}` against `{}`: {}. The merge was aborted; \
+             the integration branch is still at {integration_head}.",
+            command.integration_branch, command.target_branch, detail,
+        );
+        let reason = self.scrubbed_text(&raw_reason);
+        let _ = self.emit(WorkerEvent::AcceptanceFinalizeFailed(
+            AcceptanceFinalizeFailedEvent {
+                brief_id: command.brief_id.clone(),
+                target_branch: command.target_branch.clone(),
+                head_commit_sha: integration_head.to_string(),
+                reason: reason.clone(),
+                conflict_files: Vec::new(),
+            },
+        ));
+        ImplementFlowError::ConflictResolutionAgentFailed {
+            integration_branch: command.integration_branch.clone(),
+            reason,
+        }
     }
 
     /// Finishes the accepted requirement locally (`LocalMerge` or `TagArchive`), then archives
@@ -1907,6 +2442,7 @@ impl ImplementFlowRunner {
                                 target_branch: command.target_branch.clone(),
                                 head_commit_sha: command.integration_commit_sha.clone(),
                                 reason: reason.clone(),
+                                conflict_files: Vec::new(),
                             },
                         ));
                         return Err(ImplementFlowError::DirtyTargetCheckout {
@@ -2084,6 +2620,7 @@ impl ImplementFlowRunner {
                     target_branch: command.target_branch.clone(),
                     head_commit_sha: command.integration_commit_sha.clone(),
                     reason: reason.clone(),
+                    conflict_files: files.clone(),
                 },
             ));
             return Err(ImplementFlowError::MergeConflict {
@@ -3041,6 +3578,119 @@ fn utf8_path(path: &Path) -> Result<&str, ImplementFlowError> {
     })
 }
 
+/// The whitelist of `docs/merge-conflict-policy.md`: the only paths the conflict-resolution
+/// agent may auto-resolve, by union. Everything else is a Commander decision.
+const CONFLICT_POLICY_WHITELIST: &[&str] = &[".gitignore", "GLOSSARY.md", "docs/STATUS.md"];
+
+/// Whether a repo-relative conflicted path may be auto-resolved under
+/// `docs/merge-conflict-policy.md`.
+fn is_policy_whitelist_path(path: &str) -> bool {
+    CONFLICT_POLICY_WHITELIST.contains(&path)
+}
+
+/// The conflicted paths of a `git merge-tree --write-tree --name-only` output (first line is the
+/// partial tree, then the conflicted paths). Shared by the ticket-01 preflight and the ticket-03
+/// conflict agent.
+fn parse_merge_tree_files(preflight: &std::process::Output) -> Vec<String> {
+    let stdout = String::from_utf8_lossy(&preflight.stdout);
+    let mut lines = stdout.lines();
+    let _tree = lines.next();
+    lines
+        .take_while(|line| !line.trim().is_empty())
+        .map(|line| line.trim().to_string())
+        .filter(|line| !line.is_empty())
+        .collect()
+}
+
+/// A sanitized summary of a red acceptance run: every failing command with its exit code and the
+/// tail of its output, so the Hub can show the Commander why no bundle was offered.
+fn acceptance_failure_reason(report: &VerifyReport) -> String {
+    let failures: Vec<String> = report
+        .results
+        .iter()
+        .filter(|result| result.exit_code != 0)
+        .map(|result| {
+            format!(
+                "`{}` exited {} in {}ms: {}",
+                result.command, result.exit_code, result.duration_ms, result.log_tail
+            )
+        })
+        .collect();
+    if failures.is_empty() {
+        "acceptance failed with no per-command detail".to_string()
+    } else {
+        format!("acceptance failed: {}", failures.join("; "))
+    }
+}
+
+/// The deterministic `PANEL_SESSION_ID` for a brief's ticket-03 conflict-resolution agent.
+fn conflict_resolution_session_id(brief_id: &str) -> String {
+    format!("conflict-resolution-{brief_id}")
+}
+
+/// The one-shot prompt for the conflict-resolution agent. It carries the policy (whitelist +
+/// union rules, from `docs/merge-conflict-policy.md`), the conflict inventory, and both
+/// provenances, and ends at the resolution commit that completes the in-progress merge.
+fn build_conflict_resolution_prompt(
+    command: &ResolveConflictWithAgentCommand,
+    integration_head: &str,
+    target_head: &str,
+    conflicted_files: &[String],
+    sanitizer: &Sanitizer,
+) -> String {
+    let scrub = |raw: String| sanitizer.scrub_str(&raw);
+    let files: Vec<String> = conflicted_files
+        .iter()
+        .map(|file| format!("{REPO_ROOT_PLACEHOLDER}/{file}"))
+        .collect();
+    let whitelist = CONFLICT_POLICY_WHITELIST
+        .iter()
+        .map(|path| format!("{REPO_ROOT_PLACEHOLDER}/{path}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let worktree_note = scrub(format!(
+        "You are running inside the integration worktree for `{}`; resolve the conflict there.",
+        command.integration_branch
+    ));
+    format!(
+        "You are resolving a Git merge conflict so a Stage 4 acceptance can be re-offered.\n\
+         {worktree_note}\n\
+         \n\
+         Context:\n\
+         - Integration branch `{integration_branch}` at {integration_head} (this brief's work).\n\
+         - Target branch `{target_branch}` at {target_head} (the other side; its head and the \
+         commits between the merge base and it are its provenance).\n\
+         - Conflicted files: {files}.\n\
+         \n\
+         Policy (`docs/merge-conflict-policy.md`, binding): only the whitelist documents \
+         ({whitelist}) may be auto-resolved, and only by union:\n\
+         - `.gitignore`: union both sides' entries; semantically duplicate entries appear once; \
+         keep both sides' comment groups; never delete the other side's entries.\n\
+         - `GLOSSARY.md`: union both sides' terms; for the same term keep the fuller/newer \
+         definition; keep every term only one side has, filed in the semantically right section.\n\
+         - `docs/STATUS.md`: union both sides' to-do and conclusion entries; append \
+         phase/timeline records in chronological order; never delete the other side's entries.\n\
+         - If even a whitelist file cannot be unioned (contradictory definitions, deletions, \
+         renames, encoding problems), do NOT resolve it: stop and leave it unmerged.\n\
+         - Files outside the whitelist are NEVER auto-resolved. If you find one, stop and leave \
+         it unmerged.\n\
+         \n\
+         Steps:\n\
+         1. Read each conflicted whitelist file and the conflict markers inside it.\n\
+         2. Rewrite the file to the union of both sides per the rules above (no conflict \
+         markers left).\n\
+         3. `git add` only the files you resolved.\n\
+         4. Run `git commit --no-edit` to conclude the in-progress merge. Do not amend, rebase, \
+         or rewrite anything else.\n\
+         5. Do NOT run acceptance commands; the Worker re-runs them on the new head.\n\
+         \n\
+         If you cannot complete the merge per the policy, stop without committing and say why.",
+        integration_branch = command.integration_branch,
+        target_branch = command.target_branch,
+        files = files.join(", "),
+    )
+}
+
 fn rust_module_path(path: &str) -> String {
     let segments = module_segments(path);
     if segments.is_empty() {
@@ -3155,7 +3805,7 @@ mod tests {
 
     struct ScriptedDriver {
         actions: StdMutex<VecDeque<ScriptAction>>,
-        captured_prompts: StdMutex<Vec<String>>,
+        captured_prompts: Arc<StdMutex<Vec<String>>>,
         captured_cfgs: StdMutex<Vec<SpawnConfig>>,
     }
 
@@ -3163,7 +3813,7 @@ mod tests {
         fn new(actions: Vec<ScriptAction>) -> Self {
             Self {
                 actions: StdMutex::new(VecDeque::from(actions)),
-                captured_prompts: StdMutex::new(Vec::new()),
+                captured_prompts: Arc::new(StdMutex::new(Vec::new())),
                 captured_cfgs: StdMutex::new(Vec::new()),
             }
         }
@@ -3199,7 +3849,8 @@ mod tests {
                 cwd: cfg.cwd,
                 action: StdMutex::new(action),
                 events,
-                prompts: StdMutex::new(Vec::new()).into(),
+                // Share the driver's capture so `driver.prompts()` sees every session's prompts.
+                prompts: Arc::clone(&self.captured_prompts),
             }))
         }
     }
@@ -3597,6 +4248,7 @@ mod tests {
                 integration_branch: "panel/brief-rec/integration".to_string(),
                 target_branch: "main".to_string(),
                 global_acceptance_cmds: vec!["true".to_string()],
+                expected_previous_head: None,
             })
             .await
             .expect("reconcile");
@@ -3663,6 +4315,7 @@ mod tests {
                 integration_branch: "panel/brief-conflict/integration".to_string(),
                 target_branch: "main".to_string(),
                 global_acceptance_cmds: vec!["true".to_string()],
+                expected_previous_head: None,
             })
             .await
             .expect_err("a conflict is an error");
@@ -3692,6 +4345,447 @@ mod tests {
             "the marker keeps the old head"
         );
         assert!(ready_bundles(&sink).is_empty(), "no bundle is re-offered");
+    }
+
+    /// Ticket 03: a conflicted whitelist document (`.gitignore`, `GLOSSARY.md`,
+    /// `docs/STATUS.md`) is unioned by the conflict-resolution agent inside the integration
+    /// worktree; the merge is completed, acceptance is re-run on the new head, and the bundle is
+    /// re-offered for the re-sign-off card.
+    #[tokio::test]
+    async fn conflict_agent_resolves_a_whitelist_document_and_reoffers_the_bundle() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo = tmp.path().join("repo");
+        init_repo(&repo);
+
+        let sink = Arc::new(RecordingSink::default());
+        let driver = Arc::new(ScriptedDriver::new(vec![Box::new(|cwd: &Path, _| {
+            // The agent: union both sides' GLOSSARY entries and conclude the merge.
+            std::fs::write(
+                cwd.join("GLOSSARY.md"),
+                "# Glossary\n\n- integration term\n- target term\n",
+            )
+            .expect("union glossary");
+            git_out(cwd, &["add", "GLOSSARY.md"]);
+            git_out(cwd, &["commit", "--no-edit"]);
+        })]));
+        let runner = make_runner(tmp.path(), &repo, driver.clone(), Arc::clone(&sink));
+        let (offered_head, _wt) = stage4_conflict_setup(&runner, &repo, "brief-agent").await;
+
+        let outcome = runner
+            .resolve_conflict_with_agent(ResolveConflictWithAgentCommand {
+                project_id: "proj-1".to_string(),
+                brief_id: "brief-agent".to_string(),
+                integration_branch: "panel/brief-agent/integration".to_string(),
+                target_branch: "main".to_string(),
+                global_acceptance_cmds: vec!["true".to_string()],
+            })
+            .await
+            .expect("the whitelist conflict is resolved");
+        assert!(outcome.merged, "the agent's resolution commit landed");
+        let resolved_head = git_out(
+            &repo,
+            &["rev-parse", "refs/heads/panel/brief-agent/integration"],
+        );
+        assert_eq!(outcome.integration_head_sha, resolved_head);
+        let bundle = outcome.bundle.expect("the resolved head re-offers");
+        assert_eq!(bundle.head_commit_sha, resolved_head);
+        assert_eq!(
+            bundle.previous_head_commit_sha.as_deref(),
+            Some(offered_head.as_str()),
+            "the re-offered bundle names the superseded (conflicted) head"
+        );
+        assert_eq!(ready_bundles(&sink).len(), 1);
+        assert_eq!(
+            runner
+                .stage4_offered_head("proj-1", "brief-agent")
+                .as_deref(),
+            Some(resolved_head.as_str())
+        );
+        // The prompt carried the policy and both provenances.
+        let prompts = driver.prompts();
+        assert_eq!(prompts.len(), 1);
+        assert!(prompts[0].contains("docs/merge-conflict-policy.md"));
+        assert!(prompts[0].contains("GLOSSARY.md"));
+    }
+
+    /// Ticket 03: a conflicted file outside the whitelist is never auto-resolved — the agent
+    /// does not even run; a Commander question card carries both provenances and trade-off
+    /// options, the conflict is reported so the Stage 4 card stays actionable, and the branch
+    /// (and marker) stay untouched.
+    #[tokio::test]
+    async fn conflict_agent_opens_a_question_card_for_code_conflicts() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo = tmp.path().join("repo");
+        init_repo(&repo);
+
+        let sink = Arc::new(RecordingSink::default());
+        let driver = Arc::new(ScriptedDriver::new(vec![]));
+        let runner = make_runner(tmp.path(), &repo, driver.clone(), Arc::clone(&sink));
+        let (offered_head_before_code, wt) =
+            stage4_conflict_setup(&runner, &repo, "brief-code").await;
+        let _ = offered_head_before_code;
+        // Both sides edit `src/lib.rs`: a code conflict outside the whitelist.
+        std::fs::write(wt.join("src/lib.rs"), "pub fn base() -> u32 { 2 }\n")
+            .expect("integration edit");
+        git_out(&wt, &["add", "-A"]);
+        git_out(&wt, &["commit", "-m", "integration code change"]);
+        let offered_head = git_out(
+            &repo,
+            &["rev-parse", "refs/heads/panel/brief-code/integration"],
+        );
+        std::fs::write(repo.join("src/lib.rs"), "pub fn base() -> u32 { 7 }\n")
+            .expect("target edit");
+        git_out(&repo, &["add", "-A"]);
+        git_out(&repo, &["commit", "-m", "target code change"]);
+
+        let error = runner
+            .resolve_conflict_with_agent(ResolveConflictWithAgentCommand {
+                project_id: "proj-1".to_string(),
+                brief_id: "brief-code".to_string(),
+                integration_branch: "panel/brief-code/integration".to_string(),
+                target_branch: "main".to_string(),
+                global_acceptance_cmds: vec!["true".to_string()],
+            })
+            .await
+            .expect_err("a code conflict blocks the agent");
+        assert!(
+            matches!(error, ImplementFlowError::ConflictResolutionBlocked { .. }),
+            "unexpected error: {error}"
+        );
+        assert!(
+            driver.prompts().is_empty(),
+            "the agent never runs for code conflicts"
+        );
+        let events = sink.events();
+        let questions: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                WorkerEvent::HumanDecisionRequested(question) => Some(question.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            questions.len(),
+            1,
+            "one Stage3BlockedQuestion ask is emitted"
+        );
+        assert_eq!(
+            questions[0].options.len(),
+            3,
+            "the ask offers 2-3 trade-offs"
+        );
+        assert!(questions[0].context.contains("Integration side"));
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, WorkerEvent::AcceptanceFinalizeFailed(_))),
+            "the conflict is reported so the Stage 4 card stays actionable"
+        );
+        assert!(ready_bundles(&sink).is_empty(), "no bundle is offered");
+        assert_eq!(
+            git_out(
+                &repo,
+                &["rev-parse", "refs/heads/panel/brief-code/integration"]
+            ),
+            offered_head,
+            "nothing was resolved on the branch"
+        );
+    }
+
+    /// Ticket 03: an agent that gives up (no resolution commit) is reported honestly — the merge
+    /// is aborted, the branch stays at its head, and no bundle is offered.
+    #[tokio::test]
+    async fn a_conflict_agent_that_gives_up_is_reported_honestly() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo = tmp.path().join("repo");
+        init_repo(&repo);
+
+        let sink = Arc::new(RecordingSink::default());
+        // The scripted session does nothing: the agent "gave up".
+        let driver = Arc::new(ScriptedDriver::new(vec![]));
+        let runner = make_runner(tmp.path(), &repo, driver, Arc::clone(&sink));
+        let (offered_head, wt) = stage4_conflict_setup(&runner, &repo, "brief-giveup").await;
+
+        let error = runner
+            .resolve_conflict_with_agent(ResolveConflictWithAgentCommand {
+                project_id: "proj-1".to_string(),
+                brief_id: "brief-giveup".to_string(),
+                integration_branch: "panel/brief-giveup/integration".to_string(),
+                target_branch: "main".to_string(),
+                global_acceptance_cmds: vec!["true".to_string()],
+            })
+            .await
+            .expect_err("an agent without a resolution is a failure");
+        assert!(matches!(
+            error,
+            ImplementFlowError::ConflictResolutionAgentFailed { .. }
+        ));
+        assert!(
+            sink.events()
+                .iter()
+                .any(|event| matches!(event, WorkerEvent::AcceptanceFinalizeFailed(_))),
+            "the failure is reported to the Hub"
+        );
+        assert_eq!(
+            git_out(
+                &repo,
+                &["rev-parse", "refs/heads/panel/brief-giveup/integration"]
+            ),
+            offered_head,
+            "the aborted merge left the branch untouched"
+        );
+        assert!(
+            !wt.join("GLOSSARY.md").exists()
+                || !std::fs::read_to_string(wt.join("GLOSSARY.md"))
+                    .expect("read")
+                    .contains("<<<<<<<"),
+            "no conflict markers are left in the worktree"
+        );
+        assert!(ready_bundles(&sink).is_empty(), "no bundle is offered");
+    }
+
+    /// Ticket 03, requirement 4: a resolution that changes the integration tree must pass the
+    /// re-run `global_acceptance_cmds` before any bundle is offered — red offers nothing and
+    /// reports the failure.
+    #[tokio::test]
+    async fn a_red_acceptance_after_conflict_resolution_offers_no_bundle() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo = tmp.path().join("repo");
+        init_repo(&repo);
+
+        let sink = Arc::new(RecordingSink::default());
+        let driver = Arc::new(ScriptedDriver::new(vec![Box::new(|cwd: &Path, _| {
+            std::fs::write(
+                cwd.join("GLOSSARY.md"),
+                "# Glossary\n\n- integration term\n- target term\n",
+            )
+            .expect("union glossary");
+            git_out(cwd, &["add", "GLOSSARY.md"]);
+            git_out(cwd, &["commit", "--no-edit"]);
+        })]));
+        let runner = make_runner(tmp.path(), &repo, driver, Arc::clone(&sink));
+        let (offered_head, _wt) = stage4_conflict_setup(&runner, &repo, "brief-red").await;
+
+        let error = runner
+            .resolve_conflict_with_agent(ResolveConflictWithAgentCommand {
+                project_id: "proj-1".to_string(),
+                brief_id: "brief-red".to_string(),
+                integration_branch: "panel/brief-red/integration".to_string(),
+                target_branch: "main".to_string(),
+                global_acceptance_cmds: vec!["false".to_string()],
+            })
+            .await
+            .expect_err("a red acceptance is an error");
+        assert!(matches!(
+            error,
+            ImplementFlowError::Stage4AcceptanceFailed { .. }
+        ));
+        assert!(
+            ready_bundles(&sink).is_empty(),
+            "a red verdict never offers a bundle"
+        );
+        assert_eq!(
+            runner.stage4_offered_head("proj-1", "brief-red").as_deref(),
+            Some(offered_head.as_str()),
+            "the marker keeps the old head"
+        );
+        assert!(
+            sink.events()
+                .iter()
+                .any(|event| matches!(event, WorkerEvent::AcceptanceFinalizeFailed(_))),
+            "the acceptance failure is reported so the conflict card stays actionable"
+        );
+    }
+
+    /// Ticket 03, option (b): a `conflict_resolved_retry` reconcile names the signed-off head. A
+    /// head that moved past it (manual resolution commit) re-runs acceptance and re-offers.
+    #[tokio::test]
+    async fn conflict_resolved_retry_reconciles_after_a_manual_resolution() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo = tmp.path().join("repo");
+        init_repo(&repo);
+
+        let sink = Arc::new(RecordingSink::default());
+        let driver = Arc::new(ScriptedDriver::new(vec![]));
+        let runner = make_runner(tmp.path(), &repo, driver, Arc::clone(&sink));
+        let (offered_head, wt) = stage4_conflict_setup(&runner, &repo, "brief-manual").await;
+
+        // The Commander resolves by hand: run the conflicting merge in the worktree, union the
+        // glossary, and conclude the merge commit.
+        let _ = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&wt)
+            .args(["merge", "--no-edit", "main"])
+            .output()
+            .expect("conflicting merge attempt");
+        std::fs::write(
+            wt.join("GLOSSARY.md"),
+            "# Glossary\n\n- integration term\n- target term\n",
+        )
+        .expect("union glossary");
+        git_out(&wt, &["add", "GLOSSARY.md"]);
+        git_out(&wt, &["commit", "--no-edit"]);
+        let manual_head = git_out(
+            &repo,
+            &["rev-parse", "refs/heads/panel/brief-manual/integration"],
+        );
+        assert_ne!(manual_head, offered_head);
+
+        let outcome = runner
+            .reconcile_integration(ReconcileIntegrationCommand {
+                project_id: "proj-1".to_string(),
+                brief_id: "brief-manual".to_string(),
+                integration_branch: "panel/brief-manual/integration".to_string(),
+                target_branch: "main".to_string(),
+                global_acceptance_cmds: vec!["true".to_string()],
+                expected_previous_head: Some(offered_head.clone()),
+            })
+            .await
+            .expect("the manual resolution re-offers");
+        assert!(!outcome.merged, "the target was already merged in by hand");
+        let bundle = outcome.bundle.expect("the manual head re-offers");
+        assert_eq!(bundle.head_commit_sha, manual_head);
+        assert_eq!(ready_bundles(&sink).len(), 1);
+    }
+
+    /// Ticket 03, option (b): clicking `conflict_resolved_retry` without resolving anything
+    /// leaves the integration head at the signed-off SHA — the Worker reports a failure instead
+    /// of silently offering nothing.
+    #[tokio::test]
+    async fn conflict_resolved_retry_without_a_resolution_reports_a_failure() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo = tmp.path().join("repo");
+        init_repo(&repo);
+
+        let sink = Arc::new(RecordingSink::default());
+        let driver = Arc::new(ScriptedDriver::new(vec![]));
+        let runner = make_runner(tmp.path(), &repo, driver, Arc::clone(&sink));
+        let (offered_head, _wt) = stage4_conflict_setup(&runner, &repo, "brief-noop").await;
+
+        // No manual resolution: the reconcile merge itself conflicts; the Worker must report the
+        // conflict (never a bundle) with the branch untouched.
+        let error = runner
+            .reconcile_integration(ReconcileIntegrationCommand {
+                project_id: "proj-1".to_string(),
+                brief_id: "brief-noop".to_string(),
+                integration_branch: "panel/brief-noop/integration".to_string(),
+                target_branch: "main".to_string(),
+                global_acceptance_cmds: vec!["true".to_string()],
+                expected_previous_head: Some(offered_head.clone()),
+            })
+            .await
+            .expect_err("the unresolved conflict is a failure");
+        assert!(matches!(
+            error,
+            ImplementFlowError::ReconcileMergeConflict { .. }
+        ));
+        assert!(ready_bundles(&sink).is_empty(), "no bundle is offered");
+        assert_eq!(
+            git_out(
+                &repo,
+                &["rev-parse", "refs/heads/panel/brief-noop/integration"]
+            ),
+            offered_head,
+        );
+
+        // Shape 2: the target is already an ancestor (nothing to merge) and the head has not
+        // moved past the signed-off SHA → the head-unchanged check fires instead of a silent
+        // no-op.
+        let runner2_sink = Arc::new(RecordingSink::default());
+        let runner2 = make_runner(
+            tmp.path(),
+            &repo,
+            Arc::new(ScriptedDriver::new(vec![])),
+            Arc::clone(&runner2_sink),
+        );
+        let (uptodate_head, _wt2) =
+            stage4_up_to_date_setup(&runner2, &repo, "brief-uptodate").await;
+        let error = runner2
+            .reconcile_integration(ReconcileIntegrationCommand {
+                project_id: "proj-1".to_string(),
+                brief_id: "brief-uptodate".to_string(),
+                integration_branch: "panel/brief-uptodate/integration".to_string(),
+                target_branch: "main".to_string(),
+                global_acceptance_cmds: vec!["true".to_string()],
+                expected_previous_head: Some(uptodate_head.clone()),
+            })
+            .await
+            .expect_err("an unchanged head is a failure, not a silent no-op");
+        assert!(matches!(
+            error,
+            ImplementFlowError::ReconcileHeadUnchanged { .. }
+        ));
+        assert!(
+            runner2_sink
+                .events()
+                .iter()
+                .any(|event| matches!(event, WorkerEvent::AcceptanceFinalizeFailed(_))),
+            "the failure is reported so the conflict card stays actionable"
+        );
+    }
+
+    /// Setup variant for the head-unchanged check: the integration branch is a descendant of
+    /// `main` (nothing to merge), with the offer marker at the current head.
+    async fn stage4_up_to_date_setup(
+        runner: &ImplementFlowRunner,
+        repo: &Path,
+        brief_id: &str,
+    ) -> (String, PathBuf) {
+        let wt = runner
+            .worktrees
+            .ensure_integration_worktree("proj-1", brief_id, "main", None)
+            .await
+            .expect("integration worktree");
+        std::fs::write(wt.join("src/feature.rs"), "pub fn feature() -> u32 { 1 }\n")
+            .expect("feature");
+        git_out(&wt, &["add", "-A"]);
+        git_out(&wt, &["commit", "-m", "brief work"]);
+        let head = git_out(
+            repo,
+            &[
+                "rev-parse",
+                &format!("refs/heads/panel/{brief_id}/integration"),
+            ],
+        );
+        runner
+            .record_stage4_offer("proj-1", brief_id, &head)
+            .expect("record offer");
+        (head, wt)
+    }
+
+    /// Shared ticket-03 setup: an integration branch with an offered head whose `GLOSSARY.md`
+    /// edit conflicts with a later `main` edit. Returns the offered head and the worktree path.
+    async fn stage4_conflict_setup(
+        runner: &ImplementFlowRunner,
+        repo: &Path,
+        brief_id: &str,
+    ) -> (String, PathBuf) {
+        let wt = runner
+            .worktrees
+            .ensure_integration_worktree("proj-1", brief_id, "main", None)
+            .await
+            .expect("integration worktree");
+        std::fs::write(wt.join("GLOSSARY.md"), "# Glossary\n\n- integration term\n")
+            .expect("integration glossary");
+        git_out(&wt, &["add", "-A"]);
+        git_out(&wt, &["commit", "-m", "brief glossary"]);
+        let offered_head = git_out(
+            repo,
+            &[
+                "rev-parse",
+                &format!("refs/heads/panel/{brief_id}/integration"),
+            ],
+        );
+        runner
+            .record_stage4_offer("proj-1", brief_id, &offered_head)
+            .expect("record offer");
+
+        // `main` edits the same glossary line: a real whitelist conflict.
+        std::fs::write(repo.join("GLOSSARY.md"), "# Glossary\n\n- target term\n")
+            .expect("target glossary");
+        git_out(repo, &["add", "-A"]);
+        git_out(repo, &["commit", "-m", "target glossary"]);
+        (offered_head, wt)
     }
 
     /// Ticket 01: before a bundle is generated, an advanced but cleanly-mergeable

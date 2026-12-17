@@ -2687,6 +2687,12 @@ impl Daemon {
                     return;
                 };
                 self.remember_brief_project(&command.brief_id, &command.project_id);
+                // Ticket 03: the Hub does not carry the acceptance commands on the directive;
+                // when they are absent the Worker falls back to its own project configuration.
+                let mut command = command;
+                if command.global_acceptance_cmds.is_empty() {
+                    command.global_acceptance_cmds = project.config.acceptance_cmds.clone();
+                }
                 match project
                     .implement_flow
                     .reconcile_integration(command.clone())
@@ -2718,6 +2724,75 @@ impl Daemon {
                                         // no signed-off head applies here.
                                         head_commit_sha: String::new(),
                                         reason: error.to_string(),
+                                        conflict_files: Vec::new(),
+                                    },
+                                ),
+                            );
+                        }
+                    }
+                }
+                ack_sync(self, ack_cmd_id);
+            }
+            HubCommand::ResolveConflictWithAgent(command) => {
+                // Ticket 03 conflict resolution: run the policy-driven agent inside the
+                // integration worktree, re-run acceptance, and re-offer the bundle only on a
+                // passing verdict. Like `FinalizeAcceptance`, this runs inline: the Worker long
+                // poll blocks until the agent, the merge, and the acceptance commands finish.
+                let Some(project) = self.project_runtime(&command.project_id) else {
+                    eprintln!(
+                        "panel-worker: ignoring ResolveConflictWithAgent for unconfigured project `{}`",
+                        command.project_id
+                    );
+                    let mut failed = ImplementFlowFailedEvent {
+                        project_id: command.project_id.clone(),
+                        brief_id: command.brief_id.clone(),
+                        integration_branch: command.integration_branch.clone(),
+                        error: format!(
+                            "project is not configured on worker `{}`",
+                            self.config.worker_id
+                        ),
+                    };
+                    let sanitizer = self.config.sanitizer();
+                    if sanitizer.scrub_and_validate(&mut failed).is_ok() {
+                        let _ = self.link.enqueue(WorkerEvent::ImplementFlowFailed(failed));
+                    }
+                    ack_sync(self, ack_cmd_id);
+                    return;
+                };
+                self.remember_brief_project(&command.brief_id, &command.project_id);
+                let mut command = command;
+                if command.global_acceptance_cmds.is_empty() {
+                    command.global_acceptance_cmds = project.config.acceptance_cmds.clone();
+                }
+                match project
+                    .implement_flow
+                    .resolve_conflict_with_agent(command.clone())
+                    .await
+                {
+                    Ok(outcome) => {
+                        println!(
+                            "panel-worker: conflict agent resolved `{}` at {} (bundle \
+                             re-offered: {})",
+                            command.brief_id,
+                            outcome.integration_head_sha,
+                            outcome.bundle.is_some(),
+                        );
+                    }
+                    Err(error) => {
+                        eprintln!(
+                            "panel-worker: conflict resolution for `{}` failed: {error}",
+                            command.brief_id
+                        );
+                        if !error.already_emitted_finalize_failed() {
+                            self.emit_with_sanitizer(
+                                &project.sanitizer,
+                                WorkerEvent::AcceptanceFinalizeFailed(
+                                    AcceptanceFinalizeFailedEvent {
+                                        brief_id: command.brief_id.clone(),
+                                        target_branch: command.target_branch.clone(),
+                                        head_commit_sha: String::new(),
+                                        reason: error.to_string(),
+                                        conflict_files: Vec::new(),
                                     },
                                 ),
                             );
@@ -2800,6 +2875,7 @@ impl Daemon {
                                         target_branch: command.target_branch,
                                         head_commit_sha: command.integration_commit_sha,
                                         reason: error.to_string(),
+                                        conflict_files: Vec::new(),
                                     },
                                 ),
                             );
