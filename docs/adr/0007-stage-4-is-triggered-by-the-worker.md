@@ -94,3 +94,38 @@ Until one lands, `tests/e2e` records the diamond's expected ticket set up front
 (`Stack::expect_tickets`, the same durable record a dispatch writes) so the one offer it makes is
 complete, and this note is where an operator reading ADR-0007 learns that the marker can be armed
 prematurely.
+
+## Addendum (stage4-reconcile-resign, ticket 02): the marker records the offered head, and a changed head re-offers
+
+The decision above said the Worker "does not re-bundle a completed requirement at all" and that the
+`stage4-offered` marker is "cleared only by `restart_stage3`". Both statements are superseded by the
+stage4-reconcile-resign decision (`Commander`, 2026-12-17): signing off pins the bundle's
+`head_commit_sha`, but the integration branch must stay mutable — resolving a merge conflict or
+merging a moved `target_branch` adds commits, and re-running `finalize_acceptance` against the old
+head fails with `SignedOffCommitMismatch` with no recovery path. A completed requirement therefore
+sometimes *must* re-bundle.
+
+The marker semantics change as follows:
+
+1. **The marker records the offered head.** `~/.panel/state/<project_id>/<brief_id>/stage4-offered`
+   (the ADR-0016 state location, not the worktrees path above) contains the integration head the
+   queued `AcceptanceBundle` described.
+2. **The same head keeps the offer idempotent.** Re-delivered batches, restart reconciles of a
+   sealed ledger, and re-runs against an unchanged branch never produce a second
+   `AcceptanceBundleReady` — the property ADR-0007 originally bought, now keyed on the head instead
+   of the marker's mere existence.
+3. **A changed head re-offers.** When the integration head differs from the recorded one, the
+   Worker builds and queues a fresh bundle naming `previous_head_commit_sha` and the
+   `head_change_files` between the two heads, and updates the marker. This runs on the normal
+   completion paths and on the new `HubCommand::ReconcileIntegration` (merge the current
+   `target_branch` into the integration branch, re-run the acceptance commands, re-offer).
+4. **Clearing semantics stay explicit.** `Stage4Rework` (reject & rework) and brief teardown clear
+   the marker; nothing else does.
+
+The Hub side changes with it: for a brief already in `Accept`, a same-head bundle is still absorbed
+silently, but a changed-head bundle now replaces `briefs.acceptance_bundle_json`, supersedes every
+open `Stage4SignOff` card, and opens a fresh sign-off card showing `old head → new head` — so the
+Commander signs the new head instead of `finalize_acceptance` failing on the pinned one. Re-signing
+is always a human gesture: the head moving never auto-accepts (parent spec §2, decision on
+re-sign-off). Conflicts surfaced by `ReconcileIntegration` abort the merge and go through the Stage 4
+conflict path (ticket 03); nothing is forced onto disk.

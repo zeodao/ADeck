@@ -745,6 +745,14 @@ pub struct AcceptanceBundle {
     pub ticket_reports: Vec<VerifyReport>,
     /// The Stage 4 `global_acceptance_cmds` evidence.
     pub global_verify_report: VerifyReport,
+    /// The previously offered integration head this bundle supersedes, when the branch moved
+    /// after a sign-off was already offered (ticket 02 re-sign-off). `None` on a first offer.
+    #[serde(default)]
+    pub previous_head_commit_sha: Option<String>,
+    /// Files changed between [`Self::previous_head_commit_sha`] and
+    /// [`Self::head_commit_sha`], empty when this is a first offer.
+    #[serde(default)]
+    pub head_change_files: Vec<FileDiffSummary>,
     /// Generation timestamp in Unix milliseconds.
     pub generated_at_ms: i64,
 }
@@ -1399,6 +1407,8 @@ mod tests {
             }],
             ticket_reports: vec![sample_verify_report(VerifyPhase::PhaseB, Some("T1"))],
             global_verify_report: sample_verify_report(VerifyPhase::GlobalAcceptance, None),
+            previous_head_commit_sha: None,
+            head_change_files: Vec::new(),
             generated_at_ms: 1_732_000_000_000,
         };
 

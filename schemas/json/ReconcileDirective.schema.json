@@ -655,6 +655,23 @@
           "type": "object"
         },
         {
+          "description": "Stage 4: merge the current `target_branch` into the integration branch, re-run\nacceptance, and re-offer the bundle when the head changed (re-sign-off).",
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/ReconcileIntegrationCommand"
+            },
+            "type": {
+              "const": "reconcile_integration",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
           "description": "Hand one or more Commander decisions to the Worker.",
           "properties": {
             "data": {
@@ -966,6 +983,42 @@
       "required": [
         "question_id",
         "answer"
+      ],
+      "type": "object"
+    },
+    "ReconcileIntegrationCommand": {
+      "description": "Stage 4 re-reconcile: merge the current `target_branch` into `panel/<brief_id>/integration`,\nre-run acceptance on the merged head, and re-offer the `AcceptanceBundle` when the head\nchanged (ticket 02 re-sign-off). Conflicts are never forced: the Worker reports them through\nthe Stage 4 conflict path instead of leaving the integration branch dirty.",
+      "properties": {
+        "brief_id": {
+          "description": "The requirement being re-reconciled.",
+          "type": "string"
+        },
+        "global_acceptance_cmds": {
+          "default": [],
+          "description": "Commands re-run on the merged head before a new bundle is offered.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "integration_branch": {
+          "description": "`panel/<brief_id>/integration`, the branch the target is merged into.",
+          "type": "string"
+        },
+        "project_id": {
+          "description": "Owning project identifier.",
+          "type": "string"
+        },
+        "target_branch": {
+          "description": "Target branch to merge into the integration branch.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "project_id",
+        "brief_id",
+        "integration_branch",
+        "target_branch"
       ],
       "type": "object"
     },

@@ -49,8 +49,8 @@ use panel_protocol::{
     FinalizeAcceptanceCommand, FinalizeAcceptanceMode, HumanDecisionRequestedEvent,
     ImplementFlowCompletedEvent, ImplementFlowFailedEvent, ImplementFlowLedgerSnapshot,
     ImplementFlowLedgerUpdatedEvent, ImplementFlowRunState, ImplementFlowTicketRow,
-    PreFlightDirtyTreeEvent, PrepareImplementFlowBranchCommand, VerifyCmdResult, VerifyPhase,
-    VerifyReport, WorkerEvent, WorkerEventEnvelope,
+    PreFlightDirtyTreeEvent, PrepareImplementFlowBranchCommand, ReconcileIntegrationCommand,
+    VerifyCmdResult, VerifyPhase, VerifyReport, WorkerEvent, WorkerEventEnvelope,
 };
 use serde_json::Value;
 use tokio::process::Command;
@@ -176,8 +176,10 @@ pub enum ImplementFlowRunOutcome {
         head_commit_sha: String,
         /// Final sanitized ledger snapshot.
         snapshot: ImplementFlowLedgerSnapshot,
-        /// Sanitized Stage 4 acceptance bundle.
-        bundle: AcceptanceBundle,
+        /// Sanitized Stage 4 acceptance bundle. `None` when the durable `stage4-offered` marker
+        /// already recorded this head, so the completion never produces a second
+        /// `AcceptanceBundleReady` (ticket 02 idempotence).
+        bundle: Option<AcceptanceBundle>,
     },
     /// Orchestrator paused/exited with `state != complete`; `HumanDecisionRequested` was emitted.
     PausedForHuman {
@@ -222,6 +224,18 @@ pub struct Stage4Acceptance {
     pub bundle: AcceptanceBundle,
     /// Enqueued `AcceptanceBundleReady` event envelope.
     pub envelope: WorkerEventEnvelope,
+}
+
+/// Return value of [`ImplementFlowRunner::reconcile_integration`] (ticket 02 re-sign-off).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReconcileOutcome {
+    /// Head commit SHA on `panel/<brief_id>/integration` after the reconcile.
+    pub integration_head_sha: String,
+    /// Whether merging `target_branch` created a new commit on the integration branch.
+    pub merged: bool,
+    /// The Stage 4 bundle re-offered by this reconcile. `None` when the head did not change,
+    /// so the `stage4-offered` marker keeps the existing idempotence.
+    pub bundle: Option<AcceptanceBundle>,
 }
 
 /// Return value of [`ImplementFlowRunner::finalize_acceptance`].
@@ -327,6 +341,19 @@ pub enum ImplementFlowError {
         /// Sanitized conflict diagnostic.
         reason: String,
     },
+    /// `ReconcileIntegration` hit a conflict merging `target_branch` into the integration branch.
+    /// The integration branch was reset to its pre-merge head, so nothing was forced onto disk.
+    #[error("merging {target_branch} into {integration_branch} conflicted: {reason}")]
+    ReconcileMergeConflict {
+        /// Integration branch left untouched.
+        integration_branch: String,
+        /// Target branch that could not be merged in.
+        target_branch: String,
+        /// Conflicted files.
+        files: Vec<String>,
+        /// Sanitized conflict diagnostic, including the unchanged integration head.
+        reason: String,
+    },
     /// `TagArchive` would overwrite an existing tag.
     #[error("tag {tag} already exists; refusing to move it")]
     TagExists {
@@ -354,12 +381,15 @@ impl ImplementFlowError {
         }
     }
 
-    /// Whether [`ImplementFlowRunner::finalize_acceptance`] has already emitted a
+    /// Whether [`ImplementFlowRunner::finalize_acceptance`] or
+    /// [`ImplementFlowRunner::reconcile_integration`] has already emitted a
     /// [`WorkerEvent::AcceptanceFinalizeFailed`] for this error.
     pub fn already_emitted_finalize_failed(&self) -> bool {
         matches!(
             self,
-            Self::MergeConflict { .. } | Self::DirtyTargetCheckout { .. }
+            Self::MergeConflict { .. }
+                | Self::ReconcileMergeConflict { .. }
+                | Self::DirtyTargetCheckout { .. }
         )
     }
 }
@@ -537,7 +567,17 @@ impl ImplementFlowRunner {
 
     /// True if Stage 4 acceptance has already been offered for `(project_id, brief_id)`.
     pub fn stage4_offered(&self, project_id: &str, brief_id: &str) -> bool {
-        self.stage4_offer_path(project_id, brief_id).is_file()
+        self.stage4_offered_head(project_id, brief_id).is_some()
+    }
+
+    /// The integration head recorded in the durable `stage4-offered` marker, if any.
+    ///
+    /// Ticket 02: the marker records the head the offered bundle described, so the same head
+    /// keeps the existing idempotence while a changed head is allowed to re-offer.
+    pub fn stage4_offered_head(&self, project_id: &str, brief_id: &str) -> Option<String> {
+        let raw = fs::read_to_string(self.stage4_offer_path(project_id, brief_id)).ok()?;
+        let head = raw.trim();
+        (!head.is_empty()).then(|| head.to_string())
     }
 
     /// Clears the Stage 4 offer marker (used by `HubCommand::ReworkStage4`).
@@ -748,7 +788,7 @@ impl ImplementFlowRunner {
                 Ok(ImplementFlowRunOutcome::Completed {
                     head_commit_sha,
                     snapshot: final_snapshot,
-                    bundle: acceptance.bundle,
+                    bundle: acceptance.map(|acceptance| acceptance.bundle),
                 })
             }
             DriveOutcome::Exited(emitted_card) => {
@@ -1315,16 +1355,20 @@ impl ImplementFlowRunner {
         Ok(Some(RestartReconcileOutcome {
             head_commit_sha,
             snapshot,
-            bundle: Some(acceptance.bundle),
+            bundle: acceptance.map(|acceptance| acceptance.bundle),
         }))
     }
 
     /// Runs `global_acceptance_cmds` on a detached checkout of `panel/<brief_id>/integration`,
     /// builds a sanitized [`AcceptanceBundle`], and emits [`WorkerEvent::AcceptanceBundleReady`].
+    ///
+    /// Ticket 02: the durable `stage4-offered` marker records the offered head, so the same head
+    /// returns `None` (existing idempotence) while a changed head re-offers a bundle naming the
+    /// superseded head and what changed between the two heads.
     pub async fn stage4_accept(
         &self,
         request: Stage4Request,
-    ) -> Result<Stage4Acceptance, ImplementFlowError> {
+    ) -> Result<Option<Stage4Acceptance>, ImplementFlowError> {
         if request.project_id.trim().is_empty() || request.brief_id.trim().is_empty() {
             return Err(ImplementFlowError::InvalidRequest(
                 "stage4_accept needs a project_id and a brief_id".to_string(),
@@ -1339,6 +1383,17 @@ impl ImplementFlowRunner {
                 &format!("refs/heads/{integration_branch}"),
             ])
             .await?;
+        let previous_head = self.stage4_offered_head(&request.project_id, &request.brief_id);
+        if previous_head.as_deref() == Some(integration_head_sha.as_str()) {
+            return Ok(None);
+        }
+        let head_change_files = match &previous_head {
+            Some(previous_head) => {
+                self.head_change_file_summaries(&git, previous_head, &integration_head_sha)
+                    .await?
+            }
+            None => Vec::new(),
+        };
         let global_verify_report = self
             .run_global_acceptance(
                 &request.project_id,
@@ -1367,6 +1422,8 @@ impl ImplementFlowRunner {
             contract_diffs,
             ticket_reports: Vec::new(),
             global_verify_report,
+            previous_head_commit_sha: previous_head,
+            head_change_files,
             generated_at_ms: now_unix_millis(),
         };
         self.sanitizer.scrub_and_validate(&mut bundle)?;
@@ -1385,7 +1442,162 @@ impl ImplementFlowRunner {
                 request.brief_id
             );
         }
-        Ok(Stage4Acceptance { bundle, envelope })
+        Ok(Some(Stage4Acceptance { bundle, envelope }))
+    }
+
+    /// Per-file summaries of everything that changed between two integration heads, for the
+    /// re-sign-off card's `old head → new head` change summary (ticket 02).
+    async fn head_change_file_summaries(
+        &self,
+        git: &Git,
+        previous_head: &str,
+        head_sha: &str,
+    ) -> Result<Vec<FileDiffSummary>, ImplementFlowError> {
+        let numstat = git
+            .run(&["diff", "--numstat", previous_head, head_sha])
+            .await?;
+        Ok(numstat
+            .lines()
+            .filter_map(|line| {
+                let mut columns = line.split('\t');
+                let additions = columns.next()?;
+                let deletions = columns.next()?;
+                let path = columns.next()?;
+                Some(FileDiffSummary {
+                    path: format!("{REPO_ROOT_PLACEHOLDER}/{path}"),
+                    additions: additions.parse().unwrap_or(0),
+                    deletions: deletions.parse().unwrap_or(0),
+                })
+            })
+            .collect())
+    }
+
+    /// Ticket 02 re-reconcile: merge the current `target_branch` into
+    /// `panel/<brief_id>/integration`, re-run acceptance on the merged head, and re-offer the
+    /// bundle through the [`Self::stage4_accept`] head comparison.
+    ///
+    /// A conflict never forces anything onto disk: the merge is aborted, the integration branch
+    /// stays at its pre-merge head, the `stage4-offered` marker keeps the old head, and the
+    /// conflict is reported to the Hub through [`WorkerEvent::AcceptanceFinalizeFailed`] (the
+    /// Stage 4 conflict path ticket 03 reworks).
+    pub async fn reconcile_integration(
+        &self,
+        command: ReconcileIntegrationCommand,
+    ) -> Result<ReconcileOutcome, ImplementFlowError> {
+        if command.project_id.trim().is_empty() || command.brief_id.trim().is_empty() {
+            return Err(ImplementFlowError::InvalidRequest(
+                "reconcile_integration needs a project_id and a brief_id".to_string(),
+            ));
+        }
+        spec_materializer::validate_brief_id(&command.brief_id)?;
+        let integration_worktree = self
+            .worktrees
+            .integration_worktree_path(&command.project_id, &command.brief_id)?;
+        if !integration_worktree.is_dir() {
+            return Err(ImplementFlowError::InvalidRequest(format!(
+                "integration worktree for {} does not exist at {}; Stage 3 must have run first",
+                command.brief_id, REPO_ROOT_PLACEHOLDER
+            )));
+        }
+        let git = self.git();
+        let before_head = git
+            .run(&[
+                "rev-parse",
+                "--verify",
+                &format!("refs/heads/{}", command.integration_branch),
+            ])
+            .await?;
+        let target_ref = format!("refs/heads/{}", command.target_branch);
+        let merge_message = format!(
+            "merge {} into {}",
+            command.target_branch, command.integration_branch
+        );
+        let merge_output = git
+            .execute(
+                &integration_worktree,
+                &["merge", "--no-edit", "-m", &merge_message, &target_ref],
+            )
+            .await?;
+        if !merge_output.status.success() {
+            let stderr = String::from_utf8_lossy(&merge_output.stderr)
+                .trim()
+                .to_string();
+            let stdout = String::from_utf8_lossy(&merge_output.stdout)
+                .trim()
+                .to_string();
+            let files: Vec<String> = git
+                .run_in(
+                    &integration_worktree,
+                    &["diff", "--name-only", "--diff-filter=U"],
+                )
+                .await
+                .unwrap_or_default()
+                .lines()
+                .map(|line| line.trim().to_string())
+                .filter(|line| !line.is_empty())
+                .collect();
+            let _ = git
+                .execute(&integration_worktree, &["merge", "--abort"])
+                .await;
+
+            let conflict_detail = if !stderr.is_empty() { stderr } else { stdout };
+            let raw_reason = if files.is_empty() {
+                format!(
+                    "merging `{}` into `{}` at {} failed: {}",
+                    command.target_branch, command.integration_branch, before_head, conflict_detail
+                )
+            } else {
+                let rendered_files: Vec<String> = files
+                    .iter()
+                    .map(|file| format!("{REPO_ROOT_PLACEHOLDER}/{file}"))
+                    .collect();
+                format!(
+                    "merging `{}` into `{}` at {} conflicted in {}: {}",
+                    command.target_branch,
+                    command.integration_branch,
+                    before_head,
+                    rendered_files.join(", "),
+                    conflict_detail
+                )
+            };
+            let reason = self.scrubbed_text(&raw_reason);
+            let _ = self.emit(WorkerEvent::AcceptanceFinalizeFailed(
+                AcceptanceFinalizeFailedEvent {
+                    brief_id: command.brief_id.clone(),
+                    target_branch: command.target_branch.clone(),
+                    head_commit_sha: before_head.clone(),
+                    reason: reason.clone(),
+                },
+            ));
+            return Err(ImplementFlowError::ReconcileMergeConflict {
+                integration_branch: command.integration_branch.clone(),
+                target_branch: command.target_branch.clone(),
+                files,
+                reason,
+            });
+        }
+
+        let after_head = git
+            .run(&[
+                "rev-parse",
+                "--verify",
+                &format!("refs/heads/{}", command.integration_branch),
+            ])
+            .await?;
+        let merged = after_head != before_head;
+        let acceptance = self
+            .stage4_accept(Stage4Request {
+                project_id: command.project_id,
+                brief_id: command.brief_id,
+                target_branch: command.target_branch,
+                global_acceptance_cmds: command.global_acceptance_cmds,
+            })
+            .await?;
+        Ok(ReconcileOutcome {
+            integration_head_sha: after_head,
+            merged,
+            bundle: acceptance.map(|acceptance| acceptance.bundle),
+        })
     }
 
     /// Finishes the accepted requirement locally (`LocalMerge` or `TagArchive`), then archives
@@ -3012,6 +3224,243 @@ mod tests {
         assert!(driver.cfgs().is_empty());
     }
 
+    fn ready_bundles(sink: &RecordingSink) -> Vec<AcceptanceBundle> {
+        sink.events()
+            .iter()
+            .filter_map(|event| match event {
+                WorkerEvent::AcceptanceBundleReady(event) => Some(event.bundle.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Ticket 02: the durable `stage4-offered` marker records the offered head — the same head
+    /// never re-offers, a changed head re-offers once and updates the marker.
+    #[tokio::test]
+    async fn stage4_accept_same_head_is_idempotent_and_a_new_head_reoffers() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo = tmp.path().join("repo");
+        init_repo(&repo);
+
+        let sink = Arc::new(RecordingSink::default());
+        let driver = Arc::new(ScriptedDriver::new(vec![]));
+        let runner = make_runner(tmp.path(), &repo, driver.clone(), Arc::clone(&sink));
+        let wt = runner
+            .worktrees
+            .ensure_integration_worktree("proj-1", "brief-flow", "main", None)
+            .await
+            .expect("integration worktree");
+        std::fs::write(wt.join("src/lib.rs"), "pub fn base() -> u32 { 2 }\n").expect("edit");
+        git_out(&wt, &["add", "-A"]);
+        git_out(&wt, &["commit", "-m", "land"]);
+        let head1 = git_out(
+            &repo,
+            &["rev-parse", "refs/heads/panel/brief-flow/integration"],
+        );
+
+        let request = Stage4Request {
+            project_id: "proj-1".to_string(),
+            brief_id: "brief-flow".to_string(),
+            target_branch: "main".to_string(),
+            global_acceptance_cmds: vec!["true".to_string()],
+        };
+
+        let first = runner
+            .stage4_accept(request.clone())
+            .await
+            .expect("first offer")
+            .expect("the first offer emits a bundle");
+        assert_eq!(first.bundle.head_commit_sha, head1);
+        assert_eq!(ready_bundles(&sink).len(), 1);
+        assert_eq!(
+            runner
+                .stage4_offered_head("proj-1", "brief-flow")
+                .as_deref(),
+            Some(head1.as_str()),
+            "the marker records the offered head"
+        );
+
+        // The same head a second time: existing idempotence, no second bundle.
+        let second = runner.stage4_accept(request.clone()).await.expect("replay");
+        assert!(second.is_none(), "the same head never re-offers");
+        assert_eq!(ready_bundles(&sink).len(), 1);
+
+        // The head moves (rework/reconcile landed new commits): re-offer once, marker updates,
+        // and the bundle names the superseded head plus what changed between the two heads.
+        std::fs::create_dir_all(wt.join("docs")).expect("docs dir");
+        std::fs::write(wt.join("docs/NOTE.md"), "# note\n").expect("doc");
+        git_out(&wt, &["add", "-A"]);
+        git_out(&wt, &["commit", "-m", "docs"]);
+        let head2 = git_out(
+            &repo,
+            &["rev-parse", "refs/heads/panel/brief-flow/integration"],
+        );
+        assert_ne!(head1, head2);
+
+        let third = runner
+            .stage4_accept(request)
+            .await
+            .expect("re-offer")
+            .expect("a changed head re-offers");
+        assert_eq!(third.bundle.head_commit_sha, head2);
+        assert_eq!(
+            third.bundle.previous_head_commit_sha.as_deref(),
+            Some(head1.as_str()),
+            "the re-offered bundle names the superseded head"
+        );
+        assert!(third
+            .bundle
+            .head_change_files
+            .iter()
+            .any(|file| file.path.ends_with("docs/NOTE.md")));
+        assert_eq!(ready_bundles(&sink).len(), 2);
+        assert_eq!(
+            runner
+                .stage4_offered_head("proj-1", "brief-flow")
+                .as_deref(),
+            Some(head2.as_str()),
+            "the marker records the new head"
+        );
+    }
+
+    /// Ticket 02: `ReconcileIntegration` merges the current `target_branch` into the integration
+    /// branch, re-runs acceptance, and re-offers the bundle because the head changed.
+    #[tokio::test]
+    async fn reconcile_integration_merges_target_and_reoffers_the_bundle() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo = tmp.path().join("repo");
+        init_repo(&repo);
+
+        let sink = Arc::new(RecordingSink::default());
+        let driver = Arc::new(ScriptedDriver::new(vec![]));
+        let runner = make_runner(tmp.path(), &repo, driver.clone(), Arc::clone(&sink));
+        let wt = runner
+            .worktrees
+            .ensure_integration_worktree("proj-1", "brief-rec", "main", None)
+            .await
+            .expect("integration worktree");
+        std::fs::write(wt.join("src/feature.rs"), "pub fn feature() -> u32 { 1 }\n")
+            .expect("feature");
+        git_out(&wt, &["add", "-A"]);
+        git_out(&wt, &["commit", "-m", "brief work"]);
+        let offered_head = git_out(
+            &repo,
+            &["rev-parse", "refs/heads/panel/brief-rec/integration"],
+        );
+        runner
+            .record_stage4_offer("proj-1", "brief-rec", &offered_head)
+            .expect("record offer");
+
+        // `main` moved on after the offer.
+        std::fs::write(repo.join("src/growth.rs"), "pub fn grown() -> u32 { 1 }\n")
+            .expect("growth");
+        git_out(&repo, &["add", "-A"]);
+        git_out(&repo, &["commit", "-m", "target moves"]);
+
+        let outcome = runner
+            .reconcile_integration(ReconcileIntegrationCommand {
+                project_id: "proj-1".to_string(),
+                brief_id: "brief-rec".to_string(),
+                integration_branch: "panel/brief-rec/integration".to_string(),
+                target_branch: "main".to_string(),
+                global_acceptance_cmds: vec!["true".to_string()],
+            })
+            .await
+            .expect("reconcile");
+        assert!(outcome.merged, "the target merge advanced the branch");
+        let new_head = git_out(
+            &repo,
+            &["rev-parse", "refs/heads/panel/brief-rec/integration"],
+        );
+        assert_ne!(new_head, offered_head);
+        let bundle = outcome.bundle.expect("the new head re-offers");
+        assert_eq!(bundle.head_commit_sha, new_head);
+        assert_eq!(
+            bundle.previous_head_commit_sha.as_deref(),
+            Some(offered_head.as_str())
+        );
+        assert!(bundle
+            .head_change_files
+            .iter()
+            .any(|file| file.path.ends_with("src/growth.rs")));
+        assert_eq!(
+            runner.stage4_offered_head("proj-1", "brief-rec").as_deref(),
+            Some(new_head.as_str()),
+            "the marker records the reconciled head"
+        );
+        assert_eq!(ready_bundles(&sink).len(), 1);
+    }
+
+    /// Ticket 02: a reconcile conflict never forces the merge onto disk — the branch stays where
+    /// it was, the marker keeps the old head, and the conflict is reported to the Hub.
+    #[tokio::test]
+    async fn reconcile_integration_reports_conflicts_without_forcing_the_merge() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo = tmp.path().join("repo");
+        init_repo(&repo);
+
+        let sink = Arc::new(RecordingSink::default());
+        let driver = Arc::new(ScriptedDriver::new(vec![]));
+        let runner = make_runner(tmp.path(), &repo, driver.clone(), Arc::clone(&sink));
+        let wt = runner
+            .worktrees
+            .ensure_integration_worktree("proj-1", "brief-conflict", "main", None)
+            .await
+            .expect("integration worktree");
+        std::fs::write(wt.join("src/lib.rs"), "pub fn base() -> u32 { 42 }\n").expect("edit");
+        git_out(&wt, &["add", "-A"]);
+        git_out(&wt, &["commit", "-m", "brief work"]);
+        let offered_head = git_out(
+            &repo,
+            &["rev-parse", "refs/heads/panel/brief-conflict/integration"],
+        );
+        runner
+            .record_stage4_offer("proj-1", "brief-conflict", &offered_head)
+            .expect("record offer");
+
+        // `main` edits the same line the integration branch edited: a real conflict.
+        std::fs::write(repo.join("src/lib.rs"), "pub fn base() -> u32 { 7 }\n").expect("edit");
+        git_out(&repo, &["add", "-A"]);
+        git_out(&repo, &["commit", "-m", "target moves"]);
+
+        let error = runner
+            .reconcile_integration(ReconcileIntegrationCommand {
+                project_id: "proj-1".to_string(),
+                brief_id: "brief-conflict".to_string(),
+                integration_branch: "panel/brief-conflict/integration".to_string(),
+                target_branch: "main".to_string(),
+                global_acceptance_cmds: vec!["true".to_string()],
+            })
+            .await
+            .expect_err("a conflict is an error");
+        assert!(
+            error.already_emitted_finalize_failed(),
+            "the conflict is reported to the Hub: {error}"
+        );
+        assert!(
+            sink.events()
+                .iter()
+                .any(|event| matches!(event, WorkerEvent::AcceptanceFinalizeFailed(_))),
+            "the conflict reaches the Hub as a Stage 4 failure event"
+        );
+        assert_eq!(
+            git_out(
+                &repo,
+                &["rev-parse", "refs/heads/panel/brief-conflict/integration"]
+            ),
+            offered_head,
+            "the conflicted merge left the branch untouched"
+        );
+        assert_eq!(
+            runner
+                .stage4_offered_head("proj-1", "brief-conflict")
+                .as_deref(),
+            Some(offered_head.as_str()),
+            "the marker keeps the old head"
+        );
+        assert!(ready_bundles(&sink).is_empty(), "no bundle is re-offered");
+    }
+
     #[tokio::test]
     async fn restart_reconcile_leaves_an_unsealed_ledger_to_the_recovery_card_path() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -3296,7 +3745,13 @@ mod tests {
             } => (head_commit_sha, bundle),
             other => panic!("expected Completed, got {other:?}"),
         };
-        assert!(bundle1.global_verify_report.passed);
+        assert!(
+            bundle1
+                .as_ref()
+                .expect("the first completion offers a bundle")
+                .global_verify_report
+                .passed
+        );
         assert!(runner.stage4_offered("proj-1", "brief-flow"));
         assert!(
             runner
@@ -3305,6 +3760,8 @@ mod tests {
             "stage4-offered must live under state/, not worktrees_dir"
         );
         assert!(bundle1
+            .as_ref()
+            .expect("the first completion offers a bundle")
             .contract_diffs
             .iter()
             .any(|c| c.item_path.contains("widget") && c.change == ContractChange::Added));
@@ -3330,7 +3787,13 @@ mod tests {
                 bundle,
                 ..
             } => {
-                assert!(bundle.global_verify_report.passed);
+                assert!(
+                    bundle
+                        .as_ref()
+                        .expect("the rework completion offers a bundle")
+                        .global_verify_report
+                        .passed
+                );
                 head_commit_sha
             }
             other => panic!("expected Completed after rework, got {other:?}"),

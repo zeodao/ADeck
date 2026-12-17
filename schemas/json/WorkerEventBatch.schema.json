@@ -30,6 +30,14 @@
           "$ref": "#/$defs/VerifyReport",
           "description": "The Stage 4 `global_acceptance_cmds` evidence."
         },
+        "head_change_files": {
+          "default": [],
+          "description": "Files changed between [`Self::previous_head_commit_sha`] and\n[`Self::head_commit_sha`], empty when this is a first offer.",
+          "items": {
+            "$ref": "#/$defs/FileDiffSummary"
+          },
+          "type": "array"
+        },
         "head_commit_sha": {
           "description": "The commit the integration branch reached.",
           "type": "string"
@@ -37,6 +45,14 @@
         "integration_branch": {
           "description": "`panel/<brief_id>/integration`.",
           "type": "string"
+        },
+        "previous_head_commit_sha": {
+          "default": null,
+          "description": "The previously offered integration head this bundle supersedes, when the branch moved\nafter a sign-off was already offered (ticket 02 re-sign-off). `None` on a first offer.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "project_id": {
           "description": "Owning project identifier.",

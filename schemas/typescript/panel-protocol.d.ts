@@ -43,8 +43,10 @@ export interface AcceptanceBundle {
   file_diffs: Array<FileDiffSummary>;
   generated_at_ms: number;
   global_verify_report: VerifyReport;
+  head_change_files?: Array<FileDiffSummary>;
   head_commit_sha: string;
   integration_branch: string;
+  previous_head_commit_sha?: string | null;
   project_id: string;
   ticket_reports: Array<VerifyReport>;
 }
@@ -350,6 +352,7 @@ export type HubCommand =
   | { type: "prepare_implement_flow_branch"; data: PrepareImplementFlowBranchCommand }
   | { type: "dispatch_implement_flow"; data: DispatchImplementFlowCommand }
   | { type: "rework_stage4"; data: ReworkStage4Command }
+  | { type: "reconcile_integration"; data: ReconcileIntegrationCommand }
   | { type: "decision_reply"; data: DecisionReplyCommand }
   | { type: "abort_session"; data: AbortSessionCommand }
   | { type: "finalize_acceptance"; data: FinalizeAcceptanceCommand }
@@ -570,6 +573,14 @@ export interface ReconcileDirective {
   reenqueue_commands: Array<HubCommandEnvelope>;
   replayed_seq_ids?: Array<number>;
   worker_id: string;
+}
+
+export interface ReconcileIntegrationCommand {
+  brief_id: string;
+  global_acceptance_cmds?: Array<string>;
+  integration_branch: string;
+  project_id: string;
+  target_branch: string;
 }
 
 export interface ReconcileSnapshot {

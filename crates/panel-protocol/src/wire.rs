@@ -77,6 +77,9 @@ pub enum HubCommand {
     DispatchImplementFlow(DispatchImplementFlowCommand),
     /// Stage 4: reject acceptance and resume `/pi-matt-implement-flow` with Commander feedback.
     ReworkStage4(ReworkStage4Command),
+    /// Stage 4: merge the current `target_branch` into the integration branch, re-run
+    /// acceptance, and re-offer the bundle when the head changed (re-sign-off).
+    ReconcileIntegration(ReconcileIntegrationCommand),
     /// Hand one or more Commander decisions to the Worker.
     DecisionReply(DecisionReplyCommand),
     /// Abort a managed agent session, including reconcile-discovered orphans.
@@ -101,6 +104,7 @@ impl HubCommand {
             HubCommand::PrepareImplementFlowBranch(_) => "prepare_implement_flow_branch",
             HubCommand::DispatchImplementFlow(_) => "dispatch_implement_flow",
             HubCommand::ReworkStage4(_) => "rework_stage4",
+            HubCommand::ReconcileIntegration(_) => "reconcile_integration",
             HubCommand::DecisionReply(_) => "decision_reply",
             HubCommand::AbortSession(_) => "abort_session",
             HubCommand::FinalizeAcceptance(_) => "finalize_acceptance",
@@ -285,6 +289,25 @@ pub struct ReworkStage4Command {
     pub target_branch: String,
     /// Commander's Git-inspection feedback explaining what must be fixed.
     pub feedback: String,
+}
+
+/// Stage 4 re-reconcile: merge the current `target_branch` into `panel/<brief_id>/integration`,
+/// re-run acceptance on the merged head, and re-offer the `AcceptanceBundle` when the head
+/// changed (ticket 02 re-sign-off). Conflicts are never forced: the Worker reports them through
+/// the Stage 4 conflict path instead of leaving the integration branch dirty.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ReconcileIntegrationCommand {
+    /// Owning project identifier.
+    pub project_id: String,
+    /// The requirement being re-reconciled.
+    pub brief_id: String,
+    /// `panel/<brief_id>/integration`, the branch the target is merged into.
+    pub integration_branch: String,
+    /// Target branch to merge into the integration branch.
+    pub target_branch: String,
+    /// Commands re-run on the merged head before a new bundle is offered.
+    #[serde(default)]
+    pub global_acceptance_cmds: Vec<String>,
 }
 
 /// Hand Commander decisions to the Worker so it can unblock waiting sessions.
@@ -1443,6 +1466,8 @@ mod tests {
                 ticket_id: None,
                 ..sample_verify_report(VerifyPhase::GlobalAcceptance)
             },
+            previous_head_commit_sha: None,
+            head_change_files: Vec::new(),
             generated_at_ms: 1_732_000_000_000,
         }
     }
@@ -1574,6 +1599,16 @@ mod tests {
                     integration_branch: "panel/brief-42/integration".to_string(),
                     target_branch: "main".to_string(),
                     feedback: "Fix edge case".to_string(),
+                }),
+            ),
+            (
+                "reconcile_integration",
+                HubCommand::ReconcileIntegration(ReconcileIntegrationCommand {
+                    project_id: "project-7".to_string(),
+                    brief_id: "brief-42".to_string(),
+                    integration_branch: "panel/brief-42/integration".to_string(),
+                    target_branch: "main".to_string(),
+                    global_acceptance_cmds: vec!["cargo test".to_string()],
                 }),
             ),
             (
@@ -1846,8 +1881,8 @@ mod tests {
         let commands = sample_commands();
         assert_eq!(
             commands.len(),
-            12,
-            "the control plane has twelve directives"
+            13,
+            "the control plane has thirteen directives"
         );
 
         let mut seen = Vec::new();
@@ -1884,6 +1919,7 @@ mod tests {
             "prepare_implement_flow_branch",
             "dispatch_implement_flow",
             "rework_stage4",
+            "reconcile_integration",
             "decision_reply",
             "abort_session",
             "finalize_acceptance",
