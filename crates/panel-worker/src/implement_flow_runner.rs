@@ -12,16 +12,25 @@
 //!    unbounded timeout by default (`agent_turn_timeout: None`), tailing
 //!    `.pi/matt-implement/<brief_id>/events.jsonl` and `ledger.md` into sanitized
 //!    [`WorkerEvent::ImplementFlowLedgerUpdated`] events.
-//! 3. **Single-card pause catching with settle keep-alive (`ADR-0017`, `ADR-0021`)**: L1
-//!    `ask_human_decision` via `local_ipc`, suppressing any duplicate turn-end fallback
-//!    [`WorkerEvent::HumanDecisionRequested`] while an open L1 ask is already parked or when the
-//!    session was cancelled/aborted. The main loop keys lifecycle decisions on `agent_settled`
-//!    ([`AgentTelemetryEvent::SessionSettled`]) instead of `agent_end`: a settle with live
-//!    detached subagent runs keeps the session alive waiting for pi-subagents' native wake, a
-//!    settle without them emits the fallback card once per pause without killing the session, and
-//!    only [`AgentTelemetryEvent::ProcessExited`] (or a closed channel / rejected command)
-//!    reaches the dead-session pause path.
-//! 4. **Branch-aware Stage 4 acceptance, rework & teardown**: runs `global_acceptance_cmds` on a
+//! 3. **Single-card pause catching with settle keep-alive and poll-driven completion
+//!    (`ADR-0017`, `ADR-0021`)**: L1 `ask_human_decision` via `local_ipc`, suppressing any
+//!    duplicate turn-end fallback [`WorkerEvent::HumanDecisionRequested`] while an open L1 ask is
+//!    already parked or when the session was cancelled/aborted. The main loop keys lifecycle
+//!    decisions on [`AgentTelemetryEvent::SessionSettled`] instead of `agent_end`, but completion
+//!    is **decoupled from settle**: the shared
+//!    [`ImplementFlowRunner::poll_ledger_and_judge`] step runs on every trigger (`tick`,
+//!    `TurnCompleted`, `SessionSettled`, and the exit paths) and the first observation of a sealed
+//!    ledger with all ticket rows `done` enters the completion path — a lost or reordered settle
+//!    can never hang the run. A settle without completion keeps the `ADR-0021` semantics: live
+//!    detached subagent runs keep the session alive waiting for pi-subagents' native wake, no
+//!    active runs emit the fallback card once per pause without killing the session, and only
+//!    [`AgentTelemetryEvent::ProcessExited`] (or a closed channel / rejected command) reaches the
+//!    dead-session pause path.
+//! 4. **Session retention until sign-off**: the completion path only pushes
+//!    [`WorkerEvent::ImplementFlowCompleted`] and the Stage 4 acceptance bundle — the
+//!    `PiManagedSession` stays registered in the [`SessionRegistry`] for continued questioning
+//!    and is dropped only by sign-off (`FinalizeAcceptance`), cancel, or abort.
+//! 5. **Branch-aware Stage 4 acceptance, rework & teardown**: runs `global_acceptance_cmds` on a
 //!    detached checkout, merges safely (`git merge` directly in `repo_root` when cleanly checked out
 //!    on `target_branch`, failing with `AcceptanceFinalizeFailed` if dirty, or detached CAS merge
 //!    when on another branch), archives `.pi/matt-implement/<brief_id>/`, marks `.scratch/<brief_id>/spec.md`,
@@ -81,6 +90,10 @@ pub const DEFAULT_LEDGER_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Marker written under `~/.panel/state/<project_id>/<brief_id>/stage4-offered`.
 const STAGE4_OFFER_MARKER: &str = "stage4-offered";
+
+/// Directory-name suffix of the requirement-dedicated integration worktree
+/// (`<worktrees_dir>/<project_id>/<brief_id>-integration`).
+const INTEGRATION_WORKTREE_SUFFIX: &str = "-integration";
 
 const ACCEPTANCE_CHECKOUT_SUFFIX: &str = "acceptance";
 const FINALIZE_CHECKOUT_SUFFIX: &str = "finalize";
@@ -144,6 +157,16 @@ pub enum PreFlightOutcome {
     },
 }
 
+/// Outcome of the [`ImplementFlowRunner::drive_and_tail`] keep-alive loop.
+enum DriveOutcome {
+    /// The shared completion judgment (run on every trigger: `tick`, `TurnCompleted`,
+    /// `SessionSettled`, and the exit paths) saw a sealed ledger with every ticket row `done`.
+    Complete(ImplementFlowLedgerSnapshot),
+    /// The session process really ended (or the event channel closed) with the run incomplete;
+    /// carries the fallback card emitted (or suppressed and marked) during the run, if any.
+    Exited(Option<HumanDecisionRequestedEvent>),
+}
+
 /// Result of [`ImplementFlowRunner::run_session`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ImplementFlowRunOutcome {
@@ -163,6 +186,20 @@ pub enum ImplementFlowRunOutcome {
         /// Latest sanitized ledger snapshot, if any.
         snapshot: Option<ImplementFlowLedgerSnapshot>,
     },
+}
+
+/// Result of [`ImplementFlowRunner::complete_sealed_run`] (the restart reconcile of one brief
+/// whose orchestrator session is gone but whose on-disk ledger reads sealed).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RestartReconcileOutcome {
+    /// Head commit SHA on `panel/<brief_id>/integration`.
+    pub head_commit_sha: String,
+    /// Sanitized ledger snapshot re-read from disk.
+    pub snapshot: ImplementFlowLedgerSnapshot,
+    /// The Stage 4 bundle uploaded by this pass. `None` when the durable `stage4-offered`
+    /// marker already recorded the offer, so a repeated reconcile never produces a second
+    /// `AcceptanceBundleReady` (ticket 03 idempotence).
+    pub bundle: Option<AcceptanceBundle>,
 }
 
 /// Input to [`ImplementFlowRunner::stage4_accept`].
@@ -616,7 +653,6 @@ impl ImplementFlowRunner {
     ) -> Result<ImplementFlowRunOutcome, ImplementFlowError> {
         spec_materializer::validate_brief_id(brief_id)?;
         let repo_root = self.worktrees.repo_root();
-        let git = self.git();
 
         if matches!(mode, ImplementFlowMode::Stage4Rework { .. }) {
             if let Err(err) = self.clear_stage4_offer(project_id, brief_id) {
@@ -658,7 +694,7 @@ impl ImplementFlowRunner {
             .await?;
 
         let session = Arc::new(Mutex::new(boxed_session));
-        let _live_guard = self.sessions.as_ref().map(|registry| {
+        let live_guard: Option<LiveSessionGuard> = self.sessions.as_ref().map(|registry| {
             registry.attach_live_session(&session_id, Arc::clone(&session));
             LiveSessionGuard::new(Arc::clone(registry), session_id.clone())
         });
@@ -668,7 +704,7 @@ impl ImplementFlowRunner {
             .join(".pi")
             .join("matt-implement")
             .join(brief_id);
-        let emitted_card = self
+        let drive = self
             .drive_and_tail(
                 project_id,
                 brief_id,
@@ -681,90 +717,92 @@ impl ImplementFlowRunner {
             )
             .await?;
 
-        // Inspect `.pi/matt-implement/<brief_id>/ledger.md` and `notes.md` inside the integration worktree.
-        let snapshot = read_ledger_snapshot(
-            &flow_dir,
-            brief_id,
-            integration_branch,
-            "",
-            &session_sanitizer,
-        )?;
-
-        if snapshot.as_ref().is_some_and(is_ledger_complete) {
-            let final_snapshot = snapshot.expect("checked is_some_and");
-            let head_commit_sha = git
-                .run(&[
-                    "rev-parse",
-                    "--verify",
-                    &format!("refs/heads/{integration_branch}"),
-                ])
-                .await?;
-            let mut completed_event = ImplementFlowCompletedEvent {
-                project_id: project_id.to_string(),
-                brief_id: brief_id.to_string(),
-                integration_branch: integration_branch.to_string(),
-                head_commit_sha: head_commit_sha.clone(),
-                snapshot: final_snapshot.clone(),
-            };
-            session_sanitizer.scrub_and_validate(&mut completed_event)?;
-            self.emit(WorkerEvent::ImplementFlowCompleted(completed_event))?;
-
-            let acceptance = self
-                .stage4_accept(Stage4Request {
-                    project_id: project_id.to_string(),
-                    brief_id: brief_id.to_string(),
-                    target_branch: target_branch.to_string(),
-                    global_acceptance_cmds: global_acceptance_cmds.to_vec(),
-                })
-                .await?;
-
-            Ok(ImplementFlowRunOutcome::Completed {
-                head_commit_sha,
-                snapshot: final_snapshot,
-                bundle: acceptance.bundle,
-            })
-        } else {
-            // Dead-session / crash path: the process is gone (`ProcessExited` or closed channel)
-            // with an incomplete ledger. If the keep-alive loop already emitted (or suppressed and
-            // marked) a fallback card this run, do not emit a duplicate; otherwise follow the old
-            // rules (`ADR-0017`): notes-based context, suppressed while an L1 ask is open or the
-            // session was cancelled/aborted.
-            let has_open_ask = self
-                .ipc
-                .as_ref()
-                .is_some_and(|ipc| ipc.has_open_human_ask(&session_id));
-            let was_cancelled = self
-                .sessions
-                .as_ref()
-                .is_some_and(|registry| registry.was_cancelled(&session_id));
-            let (question_event, already_handled) = match emitted_card {
-                Some(card) => (card, true),
-                None => {
-                    let notes_blocker = snapshot
-                        .as_ref()
-                        .map(|s| s.notes_excerpt.trim().to_string())
-                        .filter(|s| !s.is_empty());
-                    let mut card = self.build_pause_card(
-                        &session_id,
+        match drive {
+            DriveOutcome::Complete(final_snapshot) => {
+                // Completion path: only push `ImplementFlowCompleted` and upload the Stage 4
+                // acceptance bundle. The session is NOT dropped here — the registry keeps it
+                // alive for continued questioning (`ADR-0021`): it ends only at sign-off
+                // (`FinalizeAcceptance`), cancel, or abort, which drop the live handle.
+                if let Some(guard) = live_guard {
+                    guard.retain_in_registry();
+                }
+                let head_commit_sha = self
+                    .emit_implement_flow_completed(
                         project_id,
                         brief_id,
                         integration_branch,
-                        None,
-                        notes_blocker,
+                        &final_snapshot,
                         &session_sanitizer,
-                    );
-                    session_sanitizer.scrub_and_validate(&mut card)?;
-                    (card, false)
-                }
-            };
-            if !already_handled && !has_open_ask && !was_cancelled {
-                self.emit(WorkerEvent::HumanDecisionRequested(question_event.clone()))?;
-            }
+                    )
+                    .await?;
 
-            Ok(ImplementFlowRunOutcome::PausedForHuman {
-                question: question_event,
-                snapshot,
-            })
+                let acceptance = self
+                    .stage4_accept(Stage4Request {
+                        project_id: project_id.to_string(),
+                        brief_id: brief_id.to_string(),
+                        target_branch: target_branch.to_string(),
+                        global_acceptance_cmds: global_acceptance_cmds.to_vec(),
+                    })
+                    .await?;
+
+                Ok(ImplementFlowRunOutcome::Completed {
+                    head_commit_sha,
+                    snapshot: final_snapshot,
+                    bundle: acceptance.bundle,
+                })
+            }
+            DriveOutcome::Exited(emitted_card) => {
+                // Dead-session / crash path: the process is gone (`ProcessExited` or closed
+                // channel) with an incomplete ledger — the drive loop already judged the latest
+                // ledger before exiting, so this path never completes. If the keep-alive loop
+                // already emitted (or suppressed and marked) a fallback card this run, do not
+                // emit a duplicate; otherwise follow the old rules (`ADR-0017`): notes-based
+                // context, suppressed while an L1 ask is open or the session was
+                // cancelled/aborted.
+                let snapshot = read_ledger_snapshot(
+                    &flow_dir,
+                    brief_id,
+                    integration_branch,
+                    "",
+                    &session_sanitizer,
+                )?;
+                let has_open_ask = self
+                    .ipc
+                    .as_ref()
+                    .is_some_and(|ipc| ipc.has_open_human_ask(&session_id));
+                let was_cancelled = self
+                    .sessions
+                    .as_ref()
+                    .is_some_and(|registry| registry.was_cancelled(&session_id));
+                let (question_event, already_handled) = match emitted_card {
+                    Some(card) => (card, true),
+                    None => {
+                        let notes_blocker = snapshot
+                            .as_ref()
+                            .map(|s| s.notes_excerpt.trim().to_string())
+                            .filter(|s| !s.is_empty());
+                        let mut card = self.build_pause_card(
+                            &session_id,
+                            project_id,
+                            brief_id,
+                            integration_branch,
+                            None,
+                            notes_blocker,
+                            &session_sanitizer,
+                        );
+                        session_sanitizer.scrub_and_validate(&mut card)?;
+                        (card, false)
+                    }
+                };
+                if !already_handled && !has_open_ask && !was_cancelled {
+                    self.emit(WorkerEvent::HumanDecisionRequested(question_event.clone()))?;
+                }
+
+                Ok(ImplementFlowRunOutcome::PausedForHuman {
+                    question: question_event,
+                    snapshot,
+                })
+            }
         }
     }
 
@@ -782,10 +820,19 @@ impl ImplementFlowRunner {
     ///   card **once per pause** (suppressed while an L1 ask is open or the session was
     ///   cancelled, but still marked handled) and keep looping.
     ///
+    /// Completion is decided by the shared [`Self::poll_ledger_and_judge`] step on **every**
+    /// trigger — `tick`, `TurnCompleted`, `SessionStarted`, `SessionEnded`, `SessionSettled`,
+    /// and the exit paths — so a lost or reordered settle can never hang the run: the first
+    /// poll that sees a sealed ledger with all tickets `done` returns
+    /// [`DriveOutcome::Complete`].
+    ///
+    /// On a settle without completion the `ADR-0021` semantics are unchanged: still-active
+    /// detached subagent runs keep the loop going with no card; no active runs emit the fallback
+    /// card **once per pause** (suppressed while an L1 ask is open or the session was
+    /// cancelled, but still marked handled) and keep looping.
+    ///
     /// Only [`AgentTelemetryEvent::ProcessExited`] (or a closed event channel / timeout /
-    /// rejected command) leaves the loop with the session still incomplete. Returns the fallback
-    /// card emitted (or suppressed and marked) during the run, if any, so the caller's
-    /// dead-session path never emits a duplicate.
+    /// rejected command) leaves the loop with the session still incomplete.
     #[allow(clippy::too_many_arguments)]
     async fn drive_and_tail(
         &self,
@@ -797,7 +844,7 @@ impl ImplementFlowRunner {
         session: &Arc<Mutex<Box<dyn ManagedAgentSession>>>,
         session_id: &str,
         prompt: &str,
-    ) -> Result<Option<HumanDecisionRequestedEvent>, ImplementFlowError> {
+    ) -> Result<DriveOutcome, ImplementFlowError> {
         let mut events_offset: u64 = 0;
         let mut active_summary = String::new();
         let mut last_emitted: Option<ImplementFlowLedgerSnapshot> = None;
@@ -828,7 +875,7 @@ impl ImplementFlowRunner {
 
             tokio::select! {
                 _ = tick.tick() => {
-                    self.poll_and_emit_ledger(
+                    if let Some(snapshot) = self.poll_ledger_and_judge(
                         project_id,
                         brief_id,
                         integration_branch,
@@ -837,7 +884,9 @@ impl ImplementFlowRunner {
                         &mut events_offset,
                         &mut active_summary,
                         &mut last_emitted,
-                    );
+                    ) {
+                        return Ok(DriveOutcome::Complete(snapshot));
+                    }
                 }
                 _ = sleep_until_deadline => {
                     return Err(ImplementFlowError::AgentTurnTimedOut {
@@ -850,7 +899,7 @@ impl ImplementFlowRunner {
                         Ok(AgentTelemetryEvent::TurnCompleted { session_id: turned, .. })
                             if turned == session_id =>
                         {
-                            self.poll_and_emit_ledger(
+                            if let Some(snapshot) = self.poll_ledger_and_judge(
                                 project_id,
                                 brief_id,
                                 integration_branch,
@@ -859,7 +908,9 @@ impl ImplementFlowRunner {
                                 &mut events_offset,
                                 &mut active_summary,
                                 &mut last_emitted,
-                            );
+                            ) {
+                                return Ok(DriveOutcome::Complete(snapshot));
+                            }
                         }
                         Ok(AgentTelemetryEvent::SessionStarted {
                             session_id: started,
@@ -868,7 +919,7 @@ impl ImplementFlowRunner {
                             // the previous round's last assistant message is stale.
                             pause_card_emitted = false;
                             last_assistant_message = None;
-                            self.poll_and_emit_ledger(
+                            if let Some(snapshot) = self.poll_ledger_and_judge(
                                 project_id,
                                 brief_id,
                                 integration_branch,
@@ -877,7 +928,9 @@ impl ImplementFlowRunner {
                                 &mut events_offset,
                                 &mut active_summary,
                                 &mut last_emitted,
-                            );
+                            ) {
+                                return Ok(DriveOutcome::Complete(snapshot));
+                            }
                         }
                         Ok(AgentTelemetryEvent::SessionEnded {
                             session_id: ended,
@@ -887,7 +940,7 @@ impl ImplementFlowRunner {
                             // `agent_end` only closes the current run; the process stays alive and
                             // a native wake can start the next round at any time.
                             last_assistant_message = message;
-                            self.poll_and_emit_ledger(
+                            if let Some(snapshot) = self.poll_ledger_and_judge(
                                 project_id,
                                 brief_id,
                                 integration_branch,
@@ -896,13 +949,15 @@ impl ImplementFlowRunner {
                                 &mut events_offset,
                                 &mut active_summary,
                                 &mut last_emitted,
-                            );
+                            ) {
+                                return Ok(DriveOutcome::Complete(snapshot));
+                            }
                         }
                         Ok(AgentTelemetryEvent::SessionSettled {
                             session_id: settled,
                             ..
                         }) if settled == session_id => {
-                            self.poll_and_emit_ledger(
+                            if let Some(snapshot) = self.poll_ledger_and_judge(
                                 project_id,
                                 brief_id,
                                 integration_branch,
@@ -911,9 +966,8 @@ impl ImplementFlowRunner {
                                 &mut events_offset,
                                 &mut active_summary,
                                 &mut last_emitted,
-                            );
-                            if last_emitted.as_ref().is_some_and(is_ledger_complete) {
-                                return Ok(emitted_card);
+                            ) {
+                                return Ok(DriveOutcome::Complete(snapshot));
                             }
                             if !pause_card_emitted {
                                 let identities = {
@@ -966,7 +1020,7 @@ impl ImplementFlowRunner {
                         Ok(AgentTelemetryEvent::ProcessExited {
                             session_id: exited,
                         }) if exited == session_id => {
-                            self.poll_and_emit_ledger(
+                            if let Some(snapshot) = self.poll_ledger_and_judge(
                                 project_id,
                                 brief_id,
                                 integration_branch,
@@ -975,8 +1029,10 @@ impl ImplementFlowRunner {
                                 &mut events_offset,
                                 &mut active_summary,
                                 &mut last_emitted,
-                            );
-                            return Ok(emitted_card);
+                            ) {
+                                return Ok(DriveOutcome::Complete(snapshot));
+                            }
+                            return Ok(DriveOutcome::Exited(emitted_card));
                         }
                         Ok(AgentTelemetryEvent::CommandRejected {
                             session_id: rejected,
@@ -990,7 +1046,7 @@ impl ImplementFlowRunner {
                         }
                         Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
                         Err(broadcast::error::RecvError::Closed) => {
-                            self.poll_and_emit_ledger(
+                            if let Some(snapshot) = self.poll_ledger_and_judge(
                                 project_id,
                                 brief_id,
                                 integration_branch,
@@ -999,8 +1055,10 @@ impl ImplementFlowRunner {
                                 &mut events_offset,
                                 &mut active_summary,
                                 &mut last_emitted,
-                            );
-                            return Ok(emitted_card);
+                            ) {
+                                return Ok(DriveOutcome::Complete(snapshot));
+                            }
+                            return Ok(DriveOutcome::Exited(emitted_card));
                         }
                     }
                 }
@@ -1060,8 +1118,15 @@ impl ImplementFlowRunner {
         }
     }
 
+    /// The single "read ledger → judge completion → emit" step shared by every completion
+    /// trigger: tails `events.jsonl`, re-reads `ledger.md`, emits
+    /// [`WorkerEvent::ImplementFlowLedgerUpdated`] on change, then judges the shared completion
+    /// criterion ([`is_run_complete`]: ledger sealed **and** every ticket row `done`).
+    ///
+    /// Returns `Some(snapshot)` when the run is complete — the caller decides the destination
+    /// (completion path) — and `None` while the run stays open.
     #[allow(clippy::too_many_arguments)]
-    fn poll_and_emit_ledger(
+    fn poll_ledger_and_judge(
         &self,
         project_id: &str,
         brief_id: &str,
@@ -1071,7 +1136,7 @@ impl ImplementFlowRunner {
         events_offset: &mut u64,
         active_summary: &mut String,
         last_emitted: &mut Option<ImplementFlowLedgerSnapshot>,
-    ) {
+    ) -> Option<ImplementFlowLedgerSnapshot> {
         if let Some(summary) = tail_events_jsonl(&flow_dir.join("events.jsonl"), events_offset) {
             *active_summary = summary;
         }
@@ -1082,25 +1147,176 @@ impl ImplementFlowRunner {
             active_summary,
             sanitizer,
         ) else {
-            return;
+            return None;
         };
         let changed = match last_emitted {
             Some(prev) => !snapshots_equivalent(prev, &snapshot),
             None => true,
         };
-        if !changed {
-            return;
+        if changed {
+            if sanitizer.scrub_and_validate(&mut snapshot).is_err() {
+                return None;
+            }
+            let _ = self.emit(WorkerEvent::ImplementFlowLedgerUpdated(
+                ImplementFlowLedgerUpdatedEvent {
+                    project_id: project_id.to_string(),
+                    snapshot: snapshot.clone(),
+                },
+            ));
+            *last_emitted = Some(snapshot);
         }
-        if sanitizer.scrub_and_validate(&mut snapshot).is_err() {
-            return;
+        last_emitted
+            .as_ref()
+            .filter(|snapshot| is_run_complete(snapshot))
+            .cloned()
+    }
+
+    /// Pushes the sanitized `ImplementFlowCompleted` event for a judged-complete run and returns
+    /// the integration branch head SHA. Shared by the live-session completion path
+    /// ([`Self::run_session`]) and the restart reconcile ([`Self::complete_sealed_run`]).
+    async fn emit_implement_flow_completed(
+        &self,
+        project_id: &str,
+        brief_id: &str,
+        integration_branch: &str,
+        final_snapshot: &ImplementFlowLedgerSnapshot,
+        sanitizer: &Sanitizer,
+    ) -> Result<String, ImplementFlowError> {
+        let head_commit_sha = self
+            .git()
+            .run(&[
+                "rev-parse",
+                "--verify",
+                &format!("refs/heads/{integration_branch}"),
+            ])
+            .await?;
+        let mut completed_event = ImplementFlowCompletedEvent {
+            project_id: project_id.to_string(),
+            brief_id: brief_id.to_string(),
+            integration_branch: integration_branch.to_string(),
+            head_commit_sha: head_commit_sha.clone(),
+            snapshot: final_snapshot.clone(),
+        };
+        sanitizer.scrub_and_validate(&mut completed_event)?;
+        self.emit(WorkerEvent::ImplementFlowCompleted(completed_event))?;
+        Ok(head_commit_sha)
+    }
+
+    /// Every brief of `project_id` whose on-disk Stage 3 ledger reads **sealed**
+    /// ([`is_run_complete`]: `state: complete` + every ticket row `done`), discovered by scanning
+    /// `<worktrees_dir>/<project_id>/*-integration` (the deterministic `ADR-0016` layout). This
+    /// is the restart-reconcile auto-completion set the daemon reports in its
+    /// [`ReconcileSnapshot`](panel_protocol::wire::ReconcileSnapshot) so the Hub suppresses the
+    /// `Stage 3 需要故障恢复` recovery card for these briefs (`ticket 03`).
+    pub fn sealed_ledger_briefs(&self, project_id: &str) -> Vec<String> {
+        let project_dir = self.worktrees.worktrees_dir().join(project_id);
+        let Ok(entries) = fs::read_dir(&project_dir) else {
+            return Vec::new();
+        };
+        let mut sealed = Vec::new();
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            let Some(brief_id) = name.strip_suffix(INTEGRATION_WORKTREE_SUFFIX) else {
+                continue;
+            };
+            if brief_id.is_empty() {
+                continue;
+            }
+            let Ok(integration_branch) = self.worktrees.integration_branch(brief_id) else {
+                continue;
+            };
+            let flow_dir = entry
+                .path()
+                .join(".pi")
+                .join("matt-implement")
+                .join(brief_id);
+            let Ok(Some(snapshot)) = read_ledger_snapshot(
+                &flow_dir,
+                brief_id,
+                &integration_branch,
+                "",
+                &self.sanitizer,
+            ) else {
+                continue;
+            };
+            if is_run_complete(&snapshot) {
+                sealed.push(brief_id.to_string());
+            }
         }
-        let _ = self.emit(WorkerEvent::ImplementFlowLedgerUpdated(
-            ImplementFlowLedgerUpdatedEvent {
+        sealed
+    }
+
+    /// Restart reconcile for one brief (`ticket 03`): the orchestrator session is gone but the
+    /// on-disk ledger reads sealed — re-emit [`WorkerEvent::ImplementFlowCompleted`] and, unless
+    /// the durable `stage4-offered` marker already records the offer, upload the Stage 4
+    /// acceptance bundle — all **without spawning any session**. Returns `Ok(None)` when the
+    /// ledger no longer judges complete (it changed under us, or it was never sealed).
+    ///
+    /// This is the completion half of the reconcile/startup path check: brief in `Implement` +
+    /// sealed ledger (`final: ready`) + no live session → auto-complete instead of opening a
+    /// recovery card. An unsealed or missing ledger keeps the existing Hub recovery-card path.
+    pub async fn complete_sealed_run(
+        &self,
+        project_id: &str,
+        brief_id: &str,
+        target_branch: &str,
+        global_acceptance_cmds: &[String],
+    ) -> Result<Option<RestartReconcileOutcome>, ImplementFlowError> {
+        spec_materializer::validate_brief_id(brief_id)?;
+        let integration_branch = self.worktrees.integration_branch(brief_id)?;
+        let integration_worktree = self
+            .worktrees
+            .integration_worktree_path(project_id, brief_id)?;
+        let flow_dir = integration_worktree
+            .join(".pi")
+            .join("matt-implement")
+            .join(brief_id);
+        let sanitizer = self.session_sanitizer(&integration_worktree);
+        let Some(snapshot) =
+            read_ledger_snapshot(&flow_dir, brief_id, &integration_branch, "", &sanitizer)?
+        else {
+            return Ok(None);
+        };
+        if !is_run_complete(&snapshot) {
+            return Ok(None);
+        }
+
+        let head_commit_sha = self
+            .emit_implement_flow_completed(
+                project_id,
+                brief_id,
+                &integration_branch,
+                &snapshot,
+                &sanitizer,
+            )
+            .await?;
+
+        // Idempotence (`ticket 03`): `stage4-offered` already recorded the offer before the
+        // restart, so re-offering would produce a second `AcceptanceBundleReady`; re-emit only
+        // the completion event. A fresh completion uploads the bundle and records the marker.
+        if self.stage4_offered(project_id, brief_id) {
+            return Ok(Some(RestartReconcileOutcome {
+                head_commit_sha,
+                snapshot,
+                bundle: None,
+            }));
+        }
+        let acceptance = self
+            .stage4_accept(Stage4Request {
                 project_id: project_id.to_string(),
-                snapshot: snapshot.clone(),
-            },
-        ));
-        *last_emitted = Some(snapshot);
+                brief_id: brief_id.to_string(),
+                target_branch: target_branch.to_string(),
+                global_acceptance_cmds: global_acceptance_cmds.to_vec(),
+            })
+            .await?;
+        Ok(Some(RestartReconcileOutcome {
+            head_commit_sha,
+            snapshot,
+            bundle: Some(acceptance.bundle),
+        }))
     }
 
     /// Runs `global_acceptance_cmds` on a detached checkout of `panel/<brief_id>/integration`,
@@ -1444,6 +1660,11 @@ impl ImplementFlowRunner {
         spec_status: &str,
         delete_branch: bool,
     ) {
+        // Sign-off (`FinalizeAcceptance`) and cancellation end the kept-alive Stage 3 session:
+        // drop the registry's live handle so the managed session terminates (`ADR-0021`).
+        if let Some(registry) = &self.sessions {
+            registry.detach_live_session(&implement_flow_session_id(brief_id));
+        }
         let repo_root = self.worktrees.repo_root();
         let extra_paths = self.archive_and_collect_subagent_worktrees(project_id, brief_id);
         if let Err(err) =
@@ -1884,7 +2105,36 @@ fn is_ledger_complete(snapshot: &ImplementFlowLedgerSnapshot) -> bool {
         && snapshot
             .final_review_status
             .as_deref()
-            .is_some_and(|s| s.eq_ignore_ascii_case("ready"))
+            .is_some_and(|s| header_token(s).eq_ignore_ascii_case("ready"))
+}
+
+/// The machine fact inside a human-readable ledger header value.
+///
+/// The ledger's only writer (`pi-matt-implement-flow/scripts/ledger-core.js`) decorates header
+/// facts with context a human reads — `state: complete（封账 2026-12-16 19:59:57）`,
+/// `final: ready (d60fcea5)`, `outcome: unknown（旧记录未记录结果）` — so matching the whole
+/// value reads a sealed run as `Running`. The token ends at the first character that cannot
+/// belong to a fact or verdict: CJK text/punctuation, whitespace, parentheses. `_` and `-`
+/// stay inside the token so the real verdicts `ready_with_fixes` / `not_ready` are not
+/// truncated into `ready`.
+fn header_token(val: &str) -> &str {
+    val.trim_matches('`')
+        .trim()
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+        .find(|token| !token.is_empty())
+        .unwrap_or("")
+}
+
+/// The shared completion criterion: the ledger is sealed ([`is_ledger_complete`]) **and** every
+/// ticket row in the ledger table is `done`. A sealed ledger with unfinished ticket rows keeps
+/// the run open (no completion, fallback card per `ADR-0021`); an empty ticket table is vacuously
+/// done so minimal ledgers keep completing.
+fn is_run_complete(snapshot: &ImplementFlowLedgerSnapshot) -> bool {
+    is_ledger_complete(snapshot)
+        && snapshot
+            .tickets
+            .iter()
+            .all(|ticket| ticket.status.trim().eq_ignore_ascii_case("done"))
 }
 
 fn snapshots_equivalent(a: &ImplementFlowLedgerSnapshot, b: &ImplementFlowLedgerSnapshot) -> bool {
@@ -1976,6 +2226,7 @@ pub fn read_ledger_snapshot(
     };
 
     let mut state = ImplementFlowRunState::Running;
+    let mut abandoned = false;
     let mut final_review_status: Option<String> = None;
     let mut parsed_branch = integration_branch.to_string();
     let mut tickets = Vec::new();
@@ -1991,7 +2242,13 @@ pub fn read_ledger_snapshot(
             let val_clean = value.trim_matches('`').trim();
             match key_lower.as_str() {
                 "state" => {
-                    state = parse_run_state(val_clean);
+                    state = parse_run_state(header_token(val_clean));
+                }
+                "outcome" => {
+                    // `outcome: completed` is the healthy seal; `abandoned` seals a run that
+                    // was given up on. Anything else (e.g. `unknown（旧记录未记录结果）` from
+                    // re-sealed pre-outcome records) must not disturb state / final.
+                    abandoned = header_token(val_clean).eq_ignore_ascii_case("abandoned");
                 }
                 "final" | "final_review" | "final_review_status" => {
                     if !val_clean.is_empty() {
@@ -2034,6 +2291,13 @@ pub fn read_ledger_snapshot(
                 tickets.push(row);
             }
         }
+    }
+
+    // `outcome: abandoned` seals the event stream (`state: complete`) but the work was given
+    // up on, so the run must never read as delivered — it falls back to the not-complete path
+    // (fallback card / resume decision), never Stage 4.
+    if abandoned {
+        state = ImplementFlowRunState::Running;
     }
 
     Ok(Some(ImplementFlowLedgerSnapshot {
@@ -2635,6 +2899,149 @@ mod tests {
             },
         )
         .with_ledger_poll_interval(Duration::from_millis(20))
+    }
+
+    #[tokio::test]
+    async fn restart_reconcile_completes_a_sealed_ledger_without_spawning_a_session() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo = tmp.path().join("repo");
+        init_repo(&repo);
+        std::fs::create_dir_all(repo.join(".scratch/brief-restart")).expect("scratch");
+        std::fs::write(
+            repo.join(".scratch/brief-restart/spec.md"),
+            "# Restart\n\n> **Status:** In Progress\n",
+        )
+        .expect("spec");
+
+        let sink = Arc::new(RecordingSink::default());
+        let driver = Arc::new(ScriptedDriver::new(vec![]));
+        let runner = make_runner(tmp.path(), &repo, driver.clone(), Arc::clone(&sink));
+
+        // Simulate the crash site: the integration worktree survives the reboot with a REAL
+        // sealed ledger header (`ledger-core.js` output, ticket 01's lenient parsing target).
+        let wt = runner
+            .worktrees
+            .ensure_integration_worktree("proj-1", "brief-restart", "main", None)
+            .await
+            .expect("integration worktree");
+        let flow_dir = wt.join(".pi").join("matt-implement").join("brief-restart");
+        std::fs::create_dir_all(&flow_dir).expect("flow dir");
+        std::fs::write(
+            flow_dir.join("ledger.md"),
+            "---\nstate: complete（封账 2026-12-16 19:59:57）\noutcome: completed\nfinal: ready (d60fcea5)\n---\n\n| Ticket | Title | Status | Wave | Reviewer |\n| :--- | :--- | :--- | :--- | :--- |\n| 01 | Add widget | done | 1 | pass |\n",
+        )
+        .expect("sealed ledger.md");
+
+        // The restart reconcile scan finds the brief and reports it for the snapshot.
+        assert_eq!(
+            runner.sealed_ledger_briefs("proj-1"),
+            vec!["brief-restart".to_string()]
+        );
+
+        // Completion happens with zero spawned sessions.
+        let outcome = runner
+            .complete_sealed_run(
+                "proj-1",
+                "brief-restart",
+                "main",
+                &["grep -q base src/lib.rs".to_string()],
+            )
+            .await
+            .expect("restart reconcile")
+            .expect("sealed ledger completes");
+        assert!(outcome.bundle.is_some(), "first pass offers Stage 4");
+        assert!(runner.stage4_offered("proj-1", "brief-restart"));
+        assert!(driver.cfgs().is_empty(), "no session may be spawned");
+        let events = sink.events();
+        assert!(events
+            .iter()
+            .any(|ev| matches!(ev, WorkerEvent::ImplementFlowCompleted(_))));
+        assert!(events
+            .iter()
+            .any(|ev| matches!(ev, WorkerEvent::AcceptanceBundleReady(_))));
+        assert_eq!(
+            outcome.snapshot.final_review_status.as_deref(),
+            Some("ready (d60fcea5)"),
+            "the real sealed header must parse leniently (ticket 01)"
+        );
+    }
+
+    #[tokio::test]
+    async fn repeated_restart_reconcile_never_produces_a_second_bundle() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo = tmp.path().join("repo");
+        init_repo(&repo);
+
+        let sink = Arc::new(RecordingSink::default());
+        let driver = Arc::new(ScriptedDriver::new(vec![]));
+        let runner = make_runner(tmp.path(), &repo, driver.clone(), Arc::clone(&sink));
+        let wt = runner
+            .worktrees
+            .ensure_integration_worktree("proj-1", "brief-restart", "main", None)
+            .await
+            .expect("integration worktree");
+        let flow_dir = wt.join(".pi").join("matt-implement").join("brief-restart");
+        std::fs::create_dir_all(&flow_dir).expect("flow dir");
+        std::fs::write(
+            flow_dir.join("ledger.md"),
+            "---\nstate: complete\nfinal: ready\n---\n\n| Ticket | Status |\n| :--- | :--- |\n| 01 | done |\n",
+        )
+        .expect("sealed ledger.md");
+
+        let request = ("proj-1", "brief-restart", "main");
+        let first = runner
+            .complete_sealed_run(request.0, request.1, request.2, &[])
+            .await
+            .expect("first pass")
+            .expect("completes");
+        assert!(first.bundle.is_some());
+
+        // The same scenario triggering again (another reboot) must not re-offer Stage 4.
+        let second = runner
+            .complete_sealed_run(request.0, request.1, request.2, &[])
+            .await
+            .expect("second pass")
+            .expect("still completes");
+        assert!(second.bundle.is_none(), "stage4-offered gates the bundle");
+        let bundles = sink
+            .events()
+            .iter()
+            .filter(|ev| matches!(ev, WorkerEvent::AcceptanceBundleReady(_)))
+            .count();
+        assert_eq!(bundles, 1, "exactly one AcceptanceBundleReady may exist");
+        assert!(driver.cfgs().is_empty());
+    }
+
+    #[tokio::test]
+    async fn restart_reconcile_leaves_an_unsealed_ledger_to_the_recovery_card_path() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo = tmp.path().join("repo");
+        init_repo(&repo);
+
+        let sink = Arc::new(RecordingSink::default());
+        let driver = Arc::new(ScriptedDriver::new(vec![]));
+        let runner = make_runner(tmp.path(), &repo, driver.clone(), Arc::clone(&sink));
+        let wt = runner
+            .worktrees
+            .ensure_integration_worktree("proj-1", "brief-running", "main", None)
+            .await
+            .expect("integration worktree");
+        let flow_dir = wt.join(".pi").join("matt-implement").join("brief-running");
+        std::fs::create_dir_all(&flow_dir).expect("flow dir");
+        std::fs::write(
+            flow_dir.join("ledger.md"),
+            "---\nstate: running\nfinal: pending\n---\n\n| Ticket | Status |\n| :--- | :--- |\n| 01 | running |\n",
+        )
+        .expect("running ledger.md");
+
+        assert!(runner.sealed_ledger_briefs("proj-1").is_empty());
+        let outcome = runner
+            .complete_sealed_run("proj-1", "brief-running", "main", &[])
+            .await
+            .expect("unsealed ledger is not an error");
+        assert!(outcome.is_none(), "an unsealed ledger never auto-completes");
+        assert!(sink.events().is_empty());
+        assert!(driver.cfgs().is_empty());
     }
 
     #[tokio::test]
@@ -3448,6 +3855,23 @@ mod tests {
         .expect("ledger.md");
     }
 
+    /// Sealed ledger header plus an explicit ticket table whose rows carry `ticket_status` —
+    /// used to prove the shared completion criterion requires every row `done`.
+    fn write_sealed_ledger_with_tickets(cwd: &Path, brief_id: &str, ticket_status: &str) {
+        let flow_dir = cwd.join(".pi/matt-implement").join(brief_id);
+        std::fs::create_dir_all(&flow_dir).expect("flow dir");
+        std::fs::write(
+            flow_dir.join("ledger.md"),
+            format!(
+                "---\nstate: complete\nfinal: ready\n---\n\n\
+                 | Ticket | Title | Status | Wave |\n\
+                 | :--- | :--- | :--- | :--- |\n\
+                 | 01 | Add widget | {ticket_status} | 1 |\n"
+            ),
+        )
+        .expect("ledger.md");
+    }
+
     fn settled_round(last_assistant_message: Option<&str>) -> ControlledRound {
         ControlledRound {
             action: None,
@@ -3672,7 +4096,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn wake_with_prompt_completing_ledger_returns_completed_and_drops_after_return() {
+    async fn wake_with_prompt_completing_ledger_returns_completed_and_keeps_session_until_signoff()
+    {
         let tmp = tempfile::tempdir().expect("tempdir");
         let repo = tmp.path().join("repo");
         init_repo(&repo);
@@ -3690,9 +4115,11 @@ mod tests {
 
         let driver = Arc::new(ControlledDriver::new(vec![handle.clone()]));
         let sink = Arc::new(RecordingSink::default());
+        let registry = Arc::new(SessionRegistry::default());
         let runner = Arc::new(
             make_runner(tmp.path(), &repo, driver, Arc::clone(&sink))
-                .with_active_subagent_probe(probe.clone()),
+                .with_active_subagent_probe(probe.clone())
+                .with_session_registry(Arc::clone(&registry)),
         );
 
         let outcome: Arc<StdMutex<Option<Result<ImplementFlowRunOutcome, ImplementFlowError>>>> =
@@ -3737,10 +4164,12 @@ mod tests {
             .unwrap()
             .take()
             .expect("run_session stored a result");
-        assert!(
-            matches!(outcome_value, Ok(ImplementFlowRunOutcome::Completed { .. })),
-            "expected Completed, got {outcome_value:?}"
-        );
+        let head_commit_sha = match outcome_value {
+            Ok(ImplementFlowRunOutcome::Completed {
+                head_commit_sha, ..
+            }) => head_commit_sha,
+            other => panic!("expected Completed, got {other:?}"),
+        };
         assert!(
             !sink
                 .events()
@@ -3749,12 +4178,198 @@ mod tests {
             "PausedForHuman must not appear on the completion path"
         );
         assert!(
-            handle.dropped(),
-            "the session drops only after run_session returned"
+            !handle.dropped(),
+            "the session must survive the completed run: retention until sign-off"
         );
+        // The retained session is still live in the registry: continued questioning works.
+        assert!(matches!(
+            registry
+                .send_prompt(&session_id, "follow-up question after seal")
+                .await,
+            Ok(true)
+        ));
         let prompts = handle.prompts();
-        assert_eq!(prompts.len(), 2);
+        assert_eq!(prompts.len(), 3);
         assert_eq!(prompts[1], "wake: continue to completion");
+        assert_eq!(prompts[2], "follow-up question after seal");
+
+        // Sign-off (`FinalizeAcceptance`) ends the kept-alive session.
+        runner
+            .finalize_acceptance(FinalizeAcceptanceCommand {
+                project_id: "proj-1".to_string(),
+                brief_id: "brief-wake".to_string(),
+                integration_branch: "panel/brief-wake/integration".to_string(),
+                integration_commit_sha: head_commit_sha,
+                target_branch: "main".to_string(),
+                mode: FinalizeAcceptanceMode::TagArchive,
+            })
+            .await
+            .expect("finalize TagArchive");
+        assert!(
+            handle.dropped(),
+            "sign-off must drop the retained Stage 3 session"
+        );
+        assert!(matches!(
+            registry.send_prompt(&session_id, "anyone there?").await,
+            Ok(false)
+        ));
+    }
+
+    #[tokio::test]
+    async fn tick_poll_completes_sealed_run_without_session_settled() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo = tmp.path().join("repo");
+        init_repo(&repo);
+        let session_id = implement_flow_session_id("brief-tick");
+
+        // One round writes a running ledger and never delivers `SessionSettled`.
+        let handle = ControlledHandle::new(&session_id);
+        let mut round1 = ControlledRound {
+            action: None,
+            events: vec![AgentTelemetryEvent::SessionEnded {
+                session_id: String::new(),
+                will_retry: false,
+                last_assistant_message: Some("Wave 1 dispatched.".to_string()),
+            }],
+        };
+        stamp_round(&mut round1, &session_id);
+        let brief_id = "brief-tick".to_string();
+        round1.action = Some(Box::new(move |cwd| {
+            write_running_ledger(cwd, &brief_id, None);
+        }));
+        handle.push_round(round1);
+
+        let driver = Arc::new(ControlledDriver::new(vec![handle.clone()]));
+        let sink = Arc::new(RecordingSink::default());
+        let runner = Arc::new(make_runner(tmp.path(), &repo, driver, Arc::clone(&sink)));
+
+        let outcome: Arc<StdMutex<Option<Result<ImplementFlowRunOutcome, ImplementFlowError>>>> =
+            Arc::new(StdMutex::new(None));
+        let task_outcome = Arc::clone(&outcome);
+        let task_runner = Arc::clone(&runner);
+        let task = tokio::spawn(async move {
+            let result = task_runner
+                .run_session(
+                    "proj-1",
+                    "brief-tick",
+                    ".scratch/brief-tick/spec.md",
+                    "panel/brief-tick/integration",
+                    "main",
+                    &[],
+                    ImplementFlowMode::Initial,
+                )
+                .await;
+            *task_outcome.lock().unwrap() = Some(result);
+        });
+
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            outcome.lock().unwrap().is_none(),
+            "a running ledger must not complete the run"
+        );
+
+        // The ledger is sealed (all tickets `done`) with no settle ever delivered: the next
+        // poll cycle must enter the completion path on its own.
+        let integration = tmp.path().join("worktrees/proj-1/brief-tick-integration");
+        write_sealed_ledger_with_tickets(&integration, "brief-tick", "done");
+
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("sealed ledger must complete within one poll cycle without a settle")
+            .expect("join");
+        let outcome_value = outcome.lock().unwrap().take().expect("result stored");
+        assert!(
+            matches!(outcome_value, Ok(ImplementFlowRunOutcome::Completed { .. })),
+            "expected Completed, got {outcome_value:?}"
+        );
+        let events = sink.events();
+        assert!(events
+            .iter()
+            .any(|ev| matches!(ev, WorkerEvent::ImplementFlowCompleted(_))));
+        assert!(events
+            .iter()
+            .any(|ev| matches!(ev, WorkerEvent::AcceptanceBundleReady(_))));
+        assert!(!events
+            .iter()
+            .any(|ev| matches!(ev, WorkerEvent::HumanDecisionRequested(_))));
+    }
+
+    #[tokio::test]
+    async fn sealed_ledger_with_undone_tickets_keeps_run_open_and_emits_fallback_card() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo = tmp.path().join("repo");
+        init_repo(&repo);
+        let session_id = implement_flow_session_id("brief-sealed");
+
+        let probe = Arc::new(SwitchableProbe::new(false));
+        let handle = ControlledHandle::new(&session_id);
+        let mut round1 = settled_round(None);
+        stamp_round(&mut round1, &session_id);
+        let brief_id = "brief-sealed".to_string();
+        round1.action = Some(Box::new(move |cwd| {
+            // Sealed header but the ticket table still has a non-`done` row: must NOT complete.
+            write_sealed_ledger_with_tickets(cwd, &brief_id, "running");
+        }));
+        handle.push_round(round1);
+
+        let driver = Arc::new(ControlledDriver::new(vec![handle.clone()]));
+        let sink = Arc::new(RecordingSink::default());
+        let runner = Arc::new(
+            make_runner(tmp.path(), &repo, driver, Arc::clone(&sink))
+                .with_active_subagent_probe(probe.clone()),
+        );
+
+        let outcome: Arc<StdMutex<Option<Result<ImplementFlowRunOutcome, ImplementFlowError>>>> =
+            Arc::new(StdMutex::new(None));
+        let task_outcome = Arc::clone(&outcome);
+        let task_runner = Arc::clone(&runner);
+        let task = tokio::spawn(async move {
+            let result = task_runner
+                .run_session(
+                    "proj-1",
+                    "brief-sealed",
+                    ".scratch/brief-sealed/spec.md",
+                    "panel/brief-sealed/integration",
+                    "main",
+                    &[],
+                    ImplementFlowMode::Initial,
+                )
+                .await;
+            *task_outcome.lock().unwrap() = Some(result);
+        });
+
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(
+            outcome.lock().unwrap().is_none(),
+            "a sealed ledger with unfinished ticket rows must not complete the run"
+        );
+        assert!(!handle.dropped(), "no completion means no session teardown");
+        let events = sink.events();
+        assert!(!events
+            .iter()
+            .any(|ev| matches!(ev, WorkerEvent::ImplementFlowCompleted(_))));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|ev| matches!(ev, WorkerEvent::HumanDecisionRequested(_)))
+                .count(),
+            1,
+            "the still-open run must emit exactly one fallback pause card per pause"
+        );
+
+        // A later real exit leaves the run open (PausedForHuman), never Completed.
+        handle.push_event(AgentTelemetryEvent::ProcessExited {
+            session_id: session_id.clone(),
+        });
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("run_session must finish after ProcessExited")
+            .expect("join");
+        let joined = outcome.lock().unwrap().take().expect("result stored");
+        assert!(matches!(
+            joined,
+            Ok(ImplementFlowRunOutcome::PausedForHuman { .. })
+        ));
     }
 
     fn wake_resolution(note: &str) -> AttentionResolution {
@@ -3798,5 +4413,209 @@ mod tests {
 
         assert!(!prompt.contains("Commander note:"), "empty note is dropped");
         assert!(prompt.contains("`continue`"));
+    }
+
+    // -- Ledger header parsing: the reader must understand the real seal -------------
+
+    /// Verbatim header + ticket table of a sealed ledger produced by the ledger's only
+    /// writer (`pi-matt-implement-flow/scripts/ledger.js build`, fixture run
+    /// `fx`, 2026-12-17): `state: complete（封账 <ts>）` with CJK parens,
+    /// `outcome: completed`, `final: ready (<shortRunId>)` with a runId suffix.
+    /// Exact whole-value matching reads this as Running — which is what kept a finished
+    /// run from ever reaching Stage 4.
+    const REAL_SEALED_LEDGER: &str = "# fx — implement ledger\n\
+        \n\
+        state: complete（封账 2026-12-17 00:32:19）\n\
+        outcome: completed\n\
+        branch: feat/fx\n\
+        branchBase: develop\n\
+        baselineSha: c0544b81cba721b261a76d9c42f38560f5dfa943\n\
+        spec: .scratch/fixturespec/spec.md\n\
+        testCommand: `cargo test`\n\
+        tracker: local\n\
+        flow: reviewer=off, maxConcurrent=3\n\
+        pr: none\n\
+        final: ready (d60fcea5)\n\
+        \n\
+        | ticket | title | status | blockedBy | coderRunId | coderWorktree | branch | headSha | mergedIn | fixes | escalated |\n\
+        |---|---|---|---|---|---|---|---|---|---|---|\n\
+        | 01 | fixture | done | — | — | — | ticket-01(已删) | b71b216 | b71b216 | 0 | — |\n";
+
+    /// Verbatim header of a sealed ledger produced by `ledger.js add close --outcome abandoned`
+    /// followed by `ledger.js build` (fixture run `fx-abandoned`, 2026-12-17). The seal is real —
+    /// `state: complete（封账 …）` — but the run was given up on and must never read as done.
+    const REAL_ABANDONED_SEALED_LEDGER: &str = "# fx-abandoned — implement ledger\n\
+        \n\
+        state: complete（封账 2026-12-17 00:32:21）\n\
+        outcome: abandoned\n\
+        branch: feat/fx2\n\
+        branchBase: develop\n\
+        baselineSha: b71b216c1583d78584fe99434209ed14b8473d23\n\
+        spec: .scratch/fixturespec/spec.md\n\
+        testCommand: `cargo test`\n\
+        tracker: local\n\
+        flow: reviewer=off, maxConcurrent=3\n\
+        pr: none\n\
+        final: none\n\
+        \n\
+        | ticket | title | status | blockedBy | coderRunId | coderWorktree | branch | headSha | mergedIn | fixes | escalated |\n\
+        |---|---|---|---|---|---|---|---|---|---|---|\n\
+        | 01 | fixture | open | — | — | — | — | — | — | 0 | — |\n";
+
+    fn write_ledger(dir: &Path, brief_id: &str, ledger: &str) -> std::path::PathBuf {
+        let flow_dir = dir.join(".pi/matt-implement").join(brief_id);
+        std::fs::create_dir_all(&flow_dir).expect("flow dir");
+        std::fs::write(flow_dir.join("ledger.md"), ledger).expect("ledger.md");
+        flow_dir
+    }
+
+    #[test]
+    fn header_token_stops_at_ledger_decorations() {
+        // The writer decorates facts with human context; the token is the machine fact.
+        assert_eq!(
+            header_token("complete（封账 2026-12-17 00:32:19）"),
+            "complete"
+        );
+        assert_eq!(header_token("ready (d60fcea5)"), "ready");
+        assert_eq!(header_token("Complete（封账 …）"), "Complete");
+        assert_eq!(header_token("`running`"), "running");
+        // Old format without decoration must pass through unchanged.
+        assert_eq!(header_token("complete"), "complete");
+        // Verdicts that merely start with `ready` keep their whole token — the real
+        // verdict set is ready / ready_with_fixes / not_ready (ledger-core.js).
+        assert_eq!(
+            header_token("ready_with_fixes (abc12345)"),
+            "ready_with_fixes"
+        );
+        assert_eq!(header_token("not_ready (abc12345)"), "not_ready");
+        // Empty and missing values degrade to an empty token.
+        assert_eq!(header_token(""), "");
+        assert_eq!(header_token("   "), "");
+    }
+
+    #[test]
+    fn real_sealed_ledger_reads_complete() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let flow_dir = write_ledger(tmp.path(), "brief-real-seal", REAL_SEALED_LEDGER);
+        let sanitizer = Sanitizer::new(SanitizerConfig::new(tmp.path(), tmp.path()));
+
+        let snapshot =
+            read_ledger_snapshot(&flow_dir, "brief-real-seal", "feat/fx", "", &sanitizer)
+                .expect("read ledger")
+                .expect("some snapshot");
+
+        assert_eq!(snapshot.state, ImplementFlowRunState::Complete);
+        assert_eq!(
+            snapshot.final_review_status.as_deref(),
+            Some("ready (d60fcea5)")
+        );
+        assert_eq!(snapshot.tickets.len(), 1, "the ticket table still parses");
+        assert_eq!(snapshot.tickets[0].status, "done");
+        assert!(
+            is_ledger_complete(&snapshot),
+            "a real sealed ledger is a finished run: {snapshot:?}"
+        );
+    }
+
+    #[test]
+    fn real_sealed_ledger_state_is_case_insensitive_on_first_token() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ledger = REAL_SEALED_LEDGER.replace(
+            "state: complete（封账 2026-12-17 00:32:19）",
+            "state: COMPLETE（封账 2026-12-17 00:32:19）",
+        );
+        let flow_dir = write_ledger(tmp.path(), "brief-real-seal-upper", &ledger);
+        let sanitizer = Sanitizer::new(SanitizerConfig::new(tmp.path(), tmp.path()));
+
+        let snapshot = read_ledger_snapshot(
+            &flow_dir,
+            "brief-real-seal-upper",
+            "feat/fx",
+            "",
+            &sanitizer,
+        )
+        .expect("read ledger")
+        .expect("some snapshot");
+
+        assert_eq!(snapshot.state, ImplementFlowRunState::Complete);
+    }
+
+    #[test]
+    fn real_abandoned_seal_never_reads_complete() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let flow_dir = write_ledger(tmp.path(), "brief-abandoned", REAL_ABANDONED_SEALED_LEDGER);
+        let sanitizer = Sanitizer::new(SanitizerConfig::new(tmp.path(), tmp.path()));
+
+        let snapshot =
+            read_ledger_snapshot(&flow_dir, "brief-abandoned", "feat/fx2", "", &sanitizer)
+                .expect("read ledger")
+                .expect("some snapshot");
+
+        assert_ne!(snapshot.state, ImplementFlowRunState::Complete);
+        assert!(
+            !is_ledger_complete(&snapshot),
+            "an abandoned run is not delivered: {snapshot:?}"
+        );
+    }
+
+    #[test]
+    fn outcome_unknown_from_old_records_does_not_affect_parsing() {
+        // Pre-outcome ledgers render `outcome: unknown（旧记录未记录结果）` after re-seal;
+        // anomalous outcome values must not disturb state / final determination.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ledger = REAL_SEALED_LEDGER
+            .replace("outcome: completed", "outcome: unknown（旧记录未记录结果）");
+        let flow_dir = write_ledger(tmp.path(), "brief-unknown-outcome", &ledger);
+        let sanitizer = Sanitizer::new(SanitizerConfig::new(tmp.path(), tmp.path()));
+
+        let snapshot = read_ledger_snapshot(
+            &flow_dir,
+            "brief-unknown-outcome",
+            "feat/fx",
+            "",
+            &sanitizer,
+        )
+        .expect("read ledger")
+        .expect("some snapshot");
+
+        assert_eq!(snapshot.state, ImplementFlowRunState::Complete);
+        assert!(is_ledger_complete(&snapshot));
+    }
+
+    #[test]
+    fn not_ready_verdict_on_sealed_ledger_is_not_complete() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ledger =
+            REAL_SEALED_LEDGER.replace("final: ready (d60fcea5)", "final: not_ready (d60fcea5)");
+        let flow_dir = write_ledger(tmp.path(), "brief-not-ready", &ledger);
+        let sanitizer = Sanitizer::new(SanitizerConfig::new(tmp.path(), tmp.path()));
+
+        let snapshot =
+            read_ledger_snapshot(&flow_dir, "brief-not-ready", "feat/fx", "", &sanitizer)
+                .expect("read ledger")
+                .expect("some snapshot");
+
+        assert!(
+            !is_ledger_complete(&snapshot),
+            "not_ready fails the final gate: {snapshot:?}"
+        );
+    }
+
+    #[test]
+    fn old_format_unsealed_ledger_still_reads_running() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let flow_dir = write_ledger(
+            tmp.path(),
+            "brief-old",
+            "---\nstate: running\nfinal: none\n---\n",
+        );
+        let sanitizer = Sanitizer::new(SanitizerConfig::new(tmp.path(), tmp.path()));
+
+        let snapshot = read_ledger_snapshot(&flow_dir, "brief-old", "feat/fx", "", &sanitizer)
+            .expect("read ledger")
+            .expect("some snapshot");
+
+        assert_eq!(snapshot.state, ImplementFlowRunState::Running);
+        assert!(!is_ledger_complete(&snapshot));
     }
 }

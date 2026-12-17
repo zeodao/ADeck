@@ -407,11 +407,20 @@ export function refreshesProjects(event: HubEvent): boolean {
 /**
  * Which brief details (`GET /api/v1/briefs/{brief_id}`) `event` requires re-reading so
  * `ComparisonReport` updates (including Round 2+) and newly frozen `TicketSpec`s land live.
+ *
+ * Stage 3 ticket events participate too: a `ticket_status_changed` naming a ticket (or brief) the
+ * console has not loaded — because the snapshot predated the freeze, or its own read failed once —
+ * must heal the projection instead of being dropped forever, so it re-reads the brief through the
+ * same deduplicated queue as every other trigger.
  */
 export function briefIdsToRefresh(event: HubEvent, data: PanelData): string[] {
   switch (event.type) {
     case "stage2_substate_changed":
       return [event.data.brief_id];
+    case "ticket_status_changed": {
+      const tickets = data.ticketsByBriefId[event.data.brief_id];
+      return tickets?.[event.data.ticket_id] === undefined ? [event.data.brief_id] : [];
+    }
     case "brief_created":
       return [event.data.brief.brief_id];
     case "attention_card_created":
@@ -484,6 +493,8 @@ export function applyEvent(data: PanelData, event: HubEvent): PanelData {
     case "ticket_status_changed": {
       const tickets = data.ticketsByBriefId[event.data.brief_id];
       const ticket = tickets?.[event.data.ticket_id];
+      // An unknown ticket changes nothing here — but `briefIdsToRefresh` schedules the brief's
+      // re-read, so the frame heals the projection instead of being dropped forever.
       if (tickets === undefined || ticket === undefined) return data;
       const updatedTicket: TicketResponse =
         event.data.retry_count === undefined

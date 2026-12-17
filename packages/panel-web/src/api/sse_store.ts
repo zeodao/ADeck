@@ -23,6 +23,8 @@
  * `attention_card_created` for `stage2_spec_gate`, `baseline_scanned`, `project_synced`,
  * `project_created`) trigger targeted REST refreshes (`GET /api/v1/briefs/{id}` or
  * `GET /api/v1/projects`) so every Stage 1 → 2 → 3 → 4 transition updates live without reloads.
+ * A `ticket_status_changed` naming a ticket the console has not loaded triggers the same refresh:
+ * the projection must heal instead of dropping Stage 3 frames forever.
  *
  * # Ordering, reconnect races, and logout isolation
  *
@@ -122,8 +124,12 @@ export class SseStore {
   private inboxRefreshQueued = false;
   private projectsRefresh: Promise<void> | null = null;
   private projectsRefreshQueued = false;
-  private readonly briefRefreshes = new Map<string, Promise<void>>();
+  private readonly briefRefreshes = new Map<string, Promise<boolean>>();
   private readonly briefRefreshQueued = new Set<string>();
+  /** Consecutive failed re-reads per brief, driving the retry backoff. */
+  private readonly briefRefreshRetries = new Map<string, number>();
+  /** Pending retry timers per brief, cancelled on disconnect/reconnect. */
+  private readonly briefRetryTimers = new Map<string, number>();
 
   constructor(options: SseStoreOptions) {
     this.client = options.client;
@@ -255,6 +261,7 @@ export class SseStore {
     this.inboxRefreshQueued = false;
     this.projectsRefreshQueued = false;
     this.briefRefreshQueued.clear();
+    this.cancelBriefRetryTimers();
     if (this.retryTimer !== null) {
       this.cancel(this.retryTimer);
       this.retryTimer = null;
@@ -267,6 +274,12 @@ export class SseStore {
       roundListsVersionByBriefId: {},
     };
     this.notify();
+  }
+
+  private cancelBriefRetryTimers(): void {
+    for (const timer of this.briefRetryTimers.values()) this.cancel(timer);
+    this.briefRetryTimers.clear();
+    this.briefRefreshRetries.clear();
   }
 
   // -------------------------------------------------------------------------
@@ -331,6 +344,7 @@ export class SseStore {
     this.inboxRefreshQueued = false;
     this.projectsRefreshQueued = false;
     this.briefRefreshQueued.clear();
+    this.cancelBriefRetryTimers();
     if (this.retryTimer !== null) {
       this.cancel(this.retryTimer);
       this.retryTimer = null;
@@ -365,15 +379,21 @@ export class SseStore {
       const detail = await this.client.project(project.project_id);
       for (const brief of detail.briefs) {
         briefsById[brief.brief_id] = brief;
-        const briefDetail = await this.client.brief(brief.brief_id);
-        briefsById[brief.brief_id] = briefDetail.brief;
-        if (briefDetail.round !== null) roundsByBriefId[brief.brief_id] = briefDetail.round;
-        ticketsByBriefId[brief.brief_id] = keyById(briefDetail.tickets, (ticket) => ticket.ticket_id);
-        if (briefDetail.implement_flow_ledger != null) {
-          implementFlowLedgersByBriefId[brief.brief_id] = briefDetail.implement_flow_ledger;
-        }
-        if (briefDetail.spec_queries && briefDetail.spec_queries.length > 0) {
-          specQueriesByBriefId[brief.brief_id] = briefDetail.spec_queries;
+        // One unreadable brief (an archived brief's 404, a transient 5xx) degrades to its summary
+        // instead of failing the whole snapshot; a later reconnect or ticket frame re-reads it.
+        try {
+          const briefDetail = await this.client.brief(brief.brief_id);
+          briefsById[brief.brief_id] = briefDetail.brief;
+          if (briefDetail.round !== null) roundsByBriefId[brief.brief_id] = briefDetail.round;
+          ticketsByBriefId[brief.brief_id] = keyById(briefDetail.tickets, (ticket) => ticket.ticket_id);
+          if (briefDetail.implement_flow_ledger != null) {
+            implementFlowLedgersByBriefId[brief.brief_id] = briefDetail.implement_flow_ledger;
+          }
+          if (briefDetail.spec_queries && briefDetail.spec_queries.length > 0) {
+            specQueriesByBriefId[brief.brief_id] = briefDetail.spec_queries;
+          }
+        } catch (error) {
+          if (error instanceof ApiError && error.isUnauthenticated) throw error;
         }
       }
     }
@@ -507,14 +527,14 @@ export class SseStore {
     this.briefRefreshes.set(briefId, task);
   }
 
-  private async refreshBrief(briefId: string, generation: number): Promise<void> {
+  private async refreshBrief(briefId: string, generation: number): Promise<boolean> {
     try {
       const detail = await this.client.brief(briefId);
-      if (this.disconnected || this.generation !== generation) return;
+      if (this.disconnected || this.generation !== generation) return true;
       const current = this.state.briefsById[briefId];
       // Do not let an older-round HTTP response regress a brief that already advanced via SSE.
       if (current !== undefined && detail.brief.active_round < current.active_round) {
-        return;
+        return true;
       }
 
       const nextRounds = { ...this.state.roundsByBriefId };
@@ -554,10 +574,37 @@ export class SseStore {
           [briefId]: (this.state.roundListsVersionByBriefId?.[briefId] ?? 0) + 1,
         },
       };
+      this.briefRefreshRetries.delete(briefId);
       this.notify();
-    } catch {
-      // Transient read errors heal on the next frame or reconnect; a `401` already reached the shell.
+      return true;
+    } catch (error) {
+      // A `401` has already reached the shell through `onUnauthorized`.
+      if (error instanceof ApiError && error.isUnauthenticated) return false;
+      if (error instanceof ApiError && error.status === 404) {
+        // The brief is gone (archived): there is nothing left to heal, so no retry.
+        this.briefRefreshRetries.delete(briefId);
+        return false;
+      }
+      // A transient failure must stay healable: schedule a backoff retry instead of swallowing
+      // the error — the projection this read owns would otherwise never come back.
+      this.scheduleBriefRetry(briefId, generation);
+      return false;
     }
+  }
+
+  /** Schedule one retry of a failed brief re-read, with the connection's backoff curve. */
+  private scheduleBriefRetry(briefId: string, generation: number): void {
+    if (this.disconnected || this.generation !== generation) return;
+    if (this.briefRetryTimers.has(briefId)) return;
+    const attempts = this.briefRefreshRetries.get(briefId) ?? 0;
+    this.briefRefreshRetries.set(briefId, attempts + 1);
+    const delay = Math.min(this.backoffBaseMs * 2 ** attempts, this.backoffMaxMs);
+    const timer = this.schedule(() => {
+      if (this.briefRetryTimers.get(briefId) !== timer) return;
+      this.briefRetryTimers.delete(briefId);
+      this.refreshBriefSoon(briefId);
+    }, delay);
+    this.briefRetryTimers.set(briefId, timer);
   }
 
   private setConnection(connection: ConnectionState): void {

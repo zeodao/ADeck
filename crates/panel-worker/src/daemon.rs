@@ -56,7 +56,7 @@ use crate::explore_compare_runner::{
 use crate::hub_link::{HubLink, HubLinkConfig, HubLinkError, OutboundEventSink};
 use crate::implement_flow_runner::{
     implement_flow_session_id, AgentSpawnDefaults, ImplementFlowError, ImplementFlowMode,
-    ImplementFlowRunner, PreFlightOutcome,
+    ImplementFlowRunOutcome, ImplementFlowRunner, PreFlightOutcome,
 };
 use crate::local_ipc::{AcceptedStage2Artifact, LocalIpcConfig, LocalIpcError, RunningLocalIpc};
 use crate::sanitizer::{Sanitizer, SanitizerConfig};
@@ -1456,6 +1456,20 @@ impl SessionRegistry {
         self.lock().remove(session_id);
     }
 
+    /// Drop the finished task handle for `session_id` but keep a live session handle registered
+    /// (the Stage 3 completion path keeps the session alive until sign-off drops it). If no live
+    /// handle exists the whole entry is forgotten, matching [`Self::forget`].
+    pub fn forget_task_keep_live(&self, session_id: &str) {
+        let mut running = self.lock();
+        if let Some(entry) = running.get_mut(session_id) {
+            entry.handle = None;
+            entry.ack_cmd_id = None;
+            if entry.live.is_none() {
+                running.remove(session_id);
+            }
+        }
+    }
+
     /// Whether `session_id` was explicitly aborted or cancelled via [`Self::abort`]/[`Self::abort_with_cmd`].
     pub fn was_cancelled(&self, session_id: &str) -> bool {
         self.cancelled
@@ -1550,6 +1564,7 @@ impl SessionRegistry {
 pub struct LiveSessionGuard {
     registry: Arc<SessionRegistry>,
     session_id: String,
+    armed: bool,
 }
 
 impl LiveSessionGuard {
@@ -1558,13 +1573,24 @@ impl LiveSessionGuard {
         Self {
             registry,
             session_id,
+            armed: true,
         }
+    }
+
+    /// Consumes the guard **without** detaching the live session: the registry keeps ownership
+    /// so the session survives the runner returning, and it is dropped only by sign-off
+    /// (`FinalizeAcceptance`), cancel, or abort. Used by the Stage 3 completion path, which
+    /// must keep the session alive for continued questioning (`ADR-0021`).
+    pub fn retain_in_registry(mut self) {
+        self.armed = false;
     }
 }
 
 impl Drop for LiveSessionGuard {
     fn drop(&mut self) {
-        self.registry.detach_live_session(&self.session_id);
+        if self.armed {
+            self.registry.detach_live_session(&self.session_id);
+        }
     }
 }
 
@@ -1577,6 +1603,9 @@ struct SessionCleanupGuard {
     link: Arc<HubLink>,
     heartbeat_emitted: bool,
     final_state: AgentRunState,
+    /// Stage 3 completion keeps the live session handle registered after the runner task ends
+    /// (session retention until sign-off); `false` forgets the whole entry as before.
+    keep_live: bool,
 }
 
 impl SessionCleanupGuard {
@@ -1587,6 +1616,7 @@ impl SessionCleanupGuard {
             link,
             heartbeat_emitted: false,
             final_state: AgentRunState::Aborted,
+            keep_live: false,
         }
     }
 
@@ -1610,7 +1640,11 @@ impl SessionCleanupGuard {
 
 impl Drop for SessionCleanupGuard {
     fn drop(&mut self) {
-        self.sessions.forget(&self.session_id);
+        if self.keep_live {
+            self.sessions.forget_task_keep_live(&self.session_id);
+        } else {
+            self.sessions.forget(&self.session_id);
+        }
         self.link.untrack_session(&self.session_id);
         if self.heartbeat_emitted {
             let _ = self
@@ -1722,6 +1756,52 @@ impl ProjectRegistry {
     fn clear(&mut self) {
         self.order.clear();
         self.projects.clear();
+    }
+}
+
+/// Background restart reconcile (`ticket 03`): auto-complete every brief whose sealed Stage 3
+/// ledger was found at boot with no live session. Emits `ImplementFlowCompleted` + the Stage 4
+/// offer without respawning a session; a failure falls back to the `ADR-0017` recovery-card path
+/// (`ImplementFlowFailed`) so the Commander can still intervene.
+async fn complete_sealed_implement_runs(runs: Vec<(Arc<ProjectRuntime>, String)>) {
+    for (project, brief_id) in runs {
+        let project_id = project.config.project_id.clone();
+        let target_branch = project.config.target_branch.clone();
+        let acceptance_cmds = project.config.acceptance_cmds.clone();
+        match project
+            .implement_flow
+            .complete_sealed_run(&project_id, &brief_id, &target_branch, &acceptance_cmds)
+            .await
+        {
+            Ok(Some(outcome)) if outcome.bundle.is_some() => {
+                eprintln!(
+                    "panel-worker: restart reconcile completed Stage 3 for `{brief_id}` at {} \
+                     and offered Stage 4 acceptance",
+                    outcome.head_commit_sha
+                );
+            }
+            Ok(Some(outcome)) => {
+                eprintln!(
+                    "panel-worker: restart reconcile re-emitted Stage 3 completion for \
+                     `{brief_id}` at {} (Stage 4 already offered)",
+                    outcome.head_commit_sha
+                );
+            }
+            Ok(None) => {}
+            Err(error) => {
+                eprintln!(
+                    "panel-worker: restart reconcile could not complete `{brief_id}`: {error}"
+                );
+                if let Ok(branch) = project.worktrees.integration_branch(&brief_id) {
+                    project.implement_flow.emit_implement_flow_failed(
+                        &project_id,
+                        &brief_id,
+                        &branch,
+                        &format!("restart reconcile auto-completion failed: {error}"),
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -2920,6 +3000,20 @@ impl Daemon {
             self.link.track_session(unmanaged);
         }
 
+        // Restart reconcile (`ticket 03`): before the initial `ReconcileSnapshot` is reported,
+        // scan every project for Stage 3 briefs whose ledger is sealed with no live orchestrator
+        // session. The snapshot reports them so the Hub suppresses the crash recovery card, and
+        // the background task auto-completes them (re-emits `ImplementFlowCompleted` and offers
+        // Stage 4 unless `stage4-offered` already records it) without respawning a session.
+        let sealed_runs = self.scan_sealed_implement_briefs();
+        self.link.set_implement_flow_sealed_briefs(
+            sealed_runs
+                .iter()
+                .map(|(_, brief_id)| brief_id.clone())
+                .collect(),
+        );
+        tokio::spawn(complete_sealed_implement_runs(sealed_runs));
+
         // Subscribe to `ReconcileDirective` BEFORE starting `link.run` so the initial startup
         // reconcile directive is never missed.
         let mut reconcile_rx = self.link.subscribe_reconcile();
@@ -3002,6 +3096,35 @@ impl Daemon {
         if let Some(ipc) = Arc::into_inner(ipc) {
             ipc.shutdown().await;
         }
+    }
+
+    /// Restart-reconcile scan (`ticket 03`): every configured project's Stage 3 brief whose
+    /// ledger is sealed with no live orchestrator session, as `(project, brief_id)` pairs.
+    /// Called before the initial `ReconcileSnapshot` is reported so the Hub can suppress the
+    /// crash recovery card for these briefs while they are auto-completed in the background.
+    fn scan_sealed_implement_briefs(&self) -> Vec<(Arc<ProjectRuntime>, String)> {
+        let projects = self
+            .projects
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .all_ordered();
+        let mut sealed = Vec::new();
+        for project in projects {
+            for brief_id in project
+                .implement_flow
+                .sealed_ledger_briefs(&project.config.project_id)
+            {
+                if self
+                    .sessions
+                    .is_running(&implement_flow_session_id(&brief_id))
+                {
+                    // A live session completes through the normal drive loop; never race it.
+                    continue;
+                }
+                sealed.push((Arc::clone(&project), brief_id));
+            }
+        }
+        sealed
     }
 
     /// Queue one sanitized event for the Hub using the given sanitizer.
@@ -3136,14 +3259,62 @@ impl Daemon {
     ) {
         let session_id = implement_flow_session_id(&brief_id);
         if self.sessions.is_running(&session_id) {
-            eprintln!(
-                "panel-worker: ImplementFlow session `{session_id}` for brief `{brief_id}` \
-                 is already running; ignoring duplicate directive"
-            );
-            if let Some(id) = ack_cmd_id {
-                self.link.ack_command(id);
+            // Ticket 05: a cold-resume directive arriving while the Stage 3 session is still
+            // alive must wake the session in place (`ADR-0017`): inject the Commander's decision
+            // as a fresh prompt on the kept-alive orchestrator instead of silently acking and
+            // hiding the problem. A failed injection is reported as an `ImplementFlowFailed`
+            // event so the Hub re-opens a recovery card rather than believing the run resumed.
+            match mode {
+                ImplementFlowMode::ColdResume(resolution) => {
+                    let prompt = crate::implement_flow_runner::build_live_commander_prompt(
+                        &brief_id,
+                        &resolution,
+                    );
+                    match self.sessions.send_prompt(&session_id, &prompt).await {
+                        Ok(true) => {
+                            println!(
+                                "panel-worker: woke live ImplementFlow session `{session_id}` \
+                                 with cold-resume decision for card `{}`",
+                                resolution.card_id
+                            );
+                        }
+                        outcome => {
+                            let error = match outcome {
+                                Ok(false) => "no live session is attached for the prompt injection"
+                                    .to_string(),
+                                Err(error) => error.to_string(),
+                                Ok(true) => unreachable!("handled above"),
+                            };
+                            eprintln!(
+                                "panel-worker: cold-resume prompt injection for `{session_id}` \
+                                 failed: {error}"
+                            );
+                            project.implement_flow.emit_implement_flow_failed(
+                                &project.config.project_id,
+                                &brief_id,
+                                &integration_branch,
+                                &format!(
+                                    "cold-resume prompt injection into live session failed: {error}"
+                                ),
+                            );
+                        }
+                    }
+                    if let Some(id) = ack_cmd_id {
+                        self.link.ack_command(id);
+                    }
+                    return;
+                }
+                _ => {
+                    eprintln!(
+                        "panel-worker: ImplementFlow session `{session_id}` for brief `{brief_id}` \
+                         is already running; ignoring duplicate directive"
+                    );
+                    if let Some(id) = ack_cmd_id {
+                        self.link.ack_command(id);
+                    }
+                    return;
+                }
             }
-            return;
         }
 
         let implement_flow = Arc::clone(&project.implement_flow);
@@ -3189,8 +3360,13 @@ impl Daemon {
                 )
                 .await
             {
-                Ok(_) => {
+                Ok(outcome) => {
                     cleanup.final_state = AgentRunState::Completed;
+                    // Stage 3 session retention: a completed run keeps the live session handle
+                    // registered so the Commander can keep questioning in place until
+                    // sign-off (`FinalizeAcceptance`) drops it.
+                    cleanup.keep_live =
+                        matches!(outcome, ImplementFlowRunOutcome::Completed { .. });
                 }
                 Err(error) => {
                     cleanup.final_state = AgentRunState::Failed;
@@ -3539,7 +3715,7 @@ pub fn stage2_compare_prompt(
 mod tests {
     use super::*;
 
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use async_trait::async_trait;
     use panel_protocol::{
@@ -5436,5 +5612,206 @@ repo_root = "{}"
             .hub_link()
             .pending_acks()
             .contains(&"cmd-wake".to_string()));
+    }
+
+    // -- Ticket 05: a cold-resume directive must really resume a live Stage 3 session ------
+
+    fn cold_resume_envelope(
+        cmd_id: &str,
+        brief_id: &str,
+        card_id: &str,
+        seq_id: u64,
+    ) -> HubCommandEnvelope {
+        HubCommandEnvelope {
+            cmd_id: cmd_id.to_string(),
+            worker_id: "work-wsl-01".to_string(),
+            seq_id,
+            issued_at_ms: 1_732_000_000_000,
+            command: HubCommand::DispatchImplementFlow(
+                panel_protocol::DispatchImplementFlowCommand {
+                    brief_id: brief_id.to_string(),
+                    spec_path: format!(".scratch/{brief_id}/spec.md"),
+                    integration_branch: format!("panel/{brief_id}/integration"),
+                    target_branch: "main".to_string(),
+                    resume: Some(AttentionResolution {
+                        card_id: card_id.to_string(),
+                        answer_to: None,
+                        tier2_approval: None,
+                        resolution_kind: panel_protocol::AttentionResolutionKind::Resolved,
+                        chosen_option_id: Some("continue".to_string()),
+                        open_question_answers: vec![],
+                        note: "keep going".to_string(),
+                        resolved_by: "commander".to_string(),
+                        resolved_at_ms: 1_732_000_000_000,
+                    }),
+                },
+            ),
+        }
+    }
+
+    fn prompt_recording_session(
+        prompts: Arc<std::sync::Mutex<Vec<String>>>,
+        fail: Arc<AtomicBool>,
+    ) -> LiveSessionHandle {
+        Arc::new(tokio::sync::Mutex::new(
+            Box::new(PromptRecordingSession { prompts, fail }) as Box<dyn ManagedAgentSession>,
+        ))
+    }
+
+    fn queued_worker_events(daemon: &Daemon) -> Vec<panel_protocol::WorkerEventEnvelope> {
+        let worker_id = daemon.hub_link().config().worker_id.clone();
+        daemon
+            .hub_link()
+            .queue()
+            .pending(&worker_id, 128)
+            .expect("the WAL queue is readable")
+    }
+
+    #[tokio::test]
+    async fn cold_resume_dispatch_wakes_a_live_stage3_session_instead_of_acking_silently() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let repo = dir.path().join("repo");
+        init_temp_repo(&repo);
+        let holder = Arc::new(HoldingDriver::new());
+        let daemon = Daemon::start_with_driver(
+            single_project_config(dir.path(), repo),
+            Arc::new(ArcHoldingDriver(Arc::clone(&holder))),
+        )
+        .await
+        .expect("daemon");
+
+        let sid = implement_flow_session_id("brief-live");
+        // The session is "running" (a tracked task) and kept alive (a live handle the runner
+        // left registered after completion): exactly the post-completion Stage 3 state.
+        let (_release, held) = tokio::sync::oneshot::channel::<()>();
+        daemon.sessions.track(
+            sid.clone(),
+            tokio::spawn(async move {
+                let _ = held.await;
+            }),
+        );
+        let prompts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        daemon.sessions.attach_live_session(
+            &sid,
+            prompt_recording_session(Arc::clone(&prompts), Arc::new(AtomicBool::new(false))),
+        );
+
+        daemon
+            .dispatch(cold_resume_envelope(
+                "cmd-live",
+                "brief-live",
+                "card-live",
+                7,
+            ))
+            .await;
+
+        let injected = prompts.lock().unwrap().clone();
+        assert_eq!(
+            injected.len(),
+            1,
+            "the live session must receive exactly one resume prompt: {injected:?}"
+        );
+        let prompt = &injected[0];
+        assert!(
+            prompt.contains("card-live"),
+            "the prompt carries the card id: {prompt}"
+        );
+        assert!(
+            prompt.contains("continue"),
+            "the prompt carries the chosen option: {prompt}"
+        );
+        assert!(
+            prompt.contains("keep going"),
+            "the prompt carries the Commander note: {prompt}"
+        );
+        assert_eq!(
+            holder.spawn_count.load(Ordering::SeqCst),
+            0,
+            "a live session is resumed in place, no competing cold-resume spawn"
+        );
+        assert!(
+            daemon
+                .hub_link()
+                .pending_acks()
+                .contains(&"cmd-live".to_string()),
+            "the directive is still acked"
+        );
+        assert!(
+            !queued_worker_events(&daemon)
+                .iter()
+                .any(|envelope| { matches!(envelope.event, WorkerEvent::ImplementFlowFailed(_)) }),
+            "a successful wake reports no failure"
+        );
+    }
+
+    #[tokio::test]
+    async fn cold_resume_dispatch_reports_failure_when_prompt_write_fails() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let repo = dir.path().join("repo");
+        init_temp_repo(&repo);
+        let holder = Arc::new(HoldingDriver::new());
+        let daemon = Daemon::start_with_driver(
+            single_project_config(dir.path(), repo),
+            Arc::new(ArcHoldingDriver(Arc::clone(&holder))),
+        )
+        .await
+        .expect("daemon");
+
+        let sid = implement_flow_session_id("brief-broken");
+        let (_release, held) = tokio::sync::oneshot::channel::<()>();
+        daemon.sessions.track(
+            sid.clone(),
+            tokio::spawn(async move {
+                let _ = held.await;
+            }),
+        );
+        let prompts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        daemon.sessions.attach_live_session(
+            &sid,
+            prompt_recording_session(Arc::clone(&prompts), Arc::new(AtomicBool::new(true))),
+        );
+
+        daemon
+            .dispatch(cold_resume_envelope(
+                "cmd-broken",
+                "brief-broken",
+                "card-broken",
+                8,
+            ))
+            .await;
+
+        assert!(
+            prompts.lock().unwrap().is_empty(),
+            "the failed write must not record a prompt"
+        );
+        assert_eq!(
+            holder.spawn_count.load(Ordering::SeqCst),
+            0,
+            "a failed injection must not silently spawn a competitor either"
+        );
+        assert!(
+            daemon
+                .hub_link()
+                .pending_acks()
+                .contains(&"cmd-broken".to_string()),
+            "the directive is acked; the failure travels via the event"
+        );
+        let failures: Vec<ImplementFlowFailedEvent> = queued_worker_events(&daemon)
+            .into_iter()
+            .filter_map(|envelope| match envelope.event {
+                WorkerEvent::ImplementFlowFailed(event) => Some(event),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            failures.len(),
+            1,
+            "the failed injection is reported: {failures:?}"
+        );
+        assert_eq!(failures[0].brief_id, "brief-broken");
+        assert!(
+            failures[0].error.contains("prompt injection"),
+            "the error names the failed resume injection: {failures:?}"
+        );
     }
 }

@@ -420,6 +420,11 @@ export function dagLayers(tickets: readonly TicketResponse[]): TicketResponse[][
     layer.push(ticket);
     layers[depth] = layer;
   }
+  // A hole (a depth nobody landed in) would make `layers.map` skip an index and desynchronise the
+  // `dag-layer-{depth}` testids; degrade it to an empty layer instead of a sparse array.
+  for (let depth = 0; depth < layers.length; depth += 1) {
+    layers[depth] ??= [];
+  }
   return layers;
 }
 
@@ -442,6 +447,8 @@ export function ticketStatusLabel(status: TicketResponse["status"]): string {
       return "Blocked";
     case "failed":
       return "Failed";
+    default:
+      return "Unknown";
   }
 }
 

@@ -1051,6 +1051,14 @@ pub struct ReconcileSnapshot {
     pub last_ack_seq_id: u64,
     /// Every session the Worker is actually running right now.
     pub active_sessions: Vec<ActiveSessionReport>,
+    /// Stage 3 briefs whose on-disk `/pi-matt-implement` ledger the Worker judges **sealed**
+    /// (`state: complete` + every ticket row `done`) with no live orchestrator session. The
+    /// Worker's restart reconcile auto-completes these — it re-emits `ImplementFlowCompleted`
+    /// and the Stage 4 offer without respawning a session — so the Hub must not open the
+    /// `Stage 3 需要故障恢复` recovery card for them. Workers older than this field simply omit
+    /// it (serde default), which keeps the card path.
+    #[serde(default)]
+    pub implement_flow_sealed_briefs: Vec<String>,
     /// When the snapshot was taken, in Unix milliseconds.
     pub reported_at_ms: i64,
 }
@@ -2376,6 +2384,7 @@ mod tests {
                     started_at_ms: 1_732_000_000_000,
                 },
             ],
+            implement_flow_sealed_briefs: vec!["brief-42".to_string()],
             reported_at_ms: 1_732_000_500_000,
         };
 
@@ -2384,7 +2393,24 @@ mod tests {
         assert_eq!(json["last_ack_seq_id"], 9);
         assert_eq!(json["active_sessions"][0]["scope"], "managed_ticket");
         assert_eq!(json["active_sessions"][1]["scope"], "unmanaged");
+        assert_eq!(
+            json["implement_flow_sealed_briefs"],
+            serde_json::json!(["brief-42"])
+        );
         assert_eq!(snapshot.active_sessions.len(), 2);
+    }
+
+    #[test]
+    fn reconcile_snapshot_tolerates_workers_that_omit_sealed_briefs() {
+        let json = serde_json::json!({
+            "worker_id": "work-old",
+            "reported_seq_id": 1,
+            "last_ack_seq_id": 0,
+            "active_sessions": [],
+            "reported_at_ms": 1_732_000_500_000_i64
+        });
+        let snapshot: ReconcileSnapshot = serde_json::from_value(json).expect("legacy snapshot");
+        assert!(snapshot.implement_flow_sealed_briefs.is_empty());
     }
 
     #[test]
@@ -2634,6 +2660,7 @@ mod tests {
                 state: AgentRunState::Running,
                 started_at_ms: 1_732_000_000_000,
             }],
+            implement_flow_sealed_briefs: vec!["brief-42".to_string()],
             reported_at_ms: 1_732_000_500_000,
         };
         assert_conforms(

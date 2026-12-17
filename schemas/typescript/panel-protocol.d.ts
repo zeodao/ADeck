@@ -574,6 +574,7 @@ export interface ReconcileDirective {
 
 export interface ReconcileSnapshot {
   active_sessions: Array<ActiveSessionReport>;
+  implement_flow_sealed_briefs?: Array<string>;
   last_ack_seq_id: number;
   reported_at_ms: number;
   reported_seq_id: number;

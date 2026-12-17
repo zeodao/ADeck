@@ -222,6 +222,93 @@ describe("SseStore", () => {
     expect(hub.requestsTo("GET", BRIEF_PATH)).toHaveLength(1);
   });
 
+  test("a ticket_status_changed for a ticket the store has not loaded heals via a brief re-read", async () => {
+    const hub = scriptedHub();
+    const { streams, state } = await live(hub);
+    expect(hub.requestsTo("GET", BRIEF_PATH)).toHaveLength(1);
+
+    // The snapshot predates the ticket's freeze, so the frame names a ticket the store has never
+    // seen. The old reducer dropped it forever; the store must re-read the brief instead.
+    hub.reply(
+      "GET",
+      BRIEF_PATH,
+      briefDetail({
+        tickets: [
+          ticketResponse({ status: "ready" }),
+          ticketResponse({ ticket_id: "ticket-late", status: "succeeded" }),
+        ],
+      }),
+    );
+    stream(streams).emit("ticket_status_changed", {
+      type: "ticket_status_changed",
+      data: {
+        brief_id: "brief-1",
+        ticket_id: "ticket-late",
+        from: "merging_integration",
+        to: "succeeded",
+      },
+    });
+
+    await eventually(() =>
+      expect(state().ticketsByBriefId["brief-1"]?.["ticket-late"]?.status).toBe("succeeded"),
+    );
+    expect(hub.requestsTo("GET", BRIEF_PATH)).toHaveLength(2);
+  });
+
+  test("a failed brief re-read is retried instead of silently swallowed", async () => {
+    const hub = scriptedHub();
+    const { streams, timers, state } = await live(hub);
+    let briefReads = 0;
+    hub.route("GET", BRIEF_PATH, async () => {
+      briefReads += 1;
+      if (briefReads === 1) return { status: 503, body: { error: "unavailable" } };
+      return {
+        body: briefDetail({
+          tickets: [ticketResponse({ ticket_id: "ticket-late", status: "running" })],
+        }),
+      };
+    });
+
+    stream(streams).emit("ticket_status_changed", {
+      type: "ticket_status_changed",
+      data: {
+        brief_id: "brief-1",
+        ticket_id: "ticket-late",
+        from: "pending",
+        to: "running",
+      },
+    });
+
+    // The first re-read failed; the store schedules a retry instead of dropping the error.
+    await eventually(() => expect(timers.scheduled.length).toBeGreaterThan(0));
+    await timers.runNext();
+    await eventually(() =>
+      expect(state().ticketsByBriefId["brief-1"]?.["ticket-late"]?.status).toBe("running"),
+    );
+    expect(briefReads).toBe(2);
+  });
+
+  test("an archived brief's 404 degrades its projection instead of emptying the whole snapshot", async () => {
+    const hub = new MockHub()
+      .reply("GET", INBOX_PATH, { cards: [], batches: [], generated_at_ms: 1 })
+      .reply("GET", PROJECTS_PATH, [projectResponse()])
+      .reply("GET", PROJECT_PATH, {
+        project: projectResponse(),
+        briefs: [briefSummary(), briefSummary({ brief_id: "brief-gone" })],
+      })
+      .reply("GET", BRIEF_PATH, briefDetail({ tickets: [ticketResponse({ status: "ready" })] }))
+      .reply("GET", "/api/v1/briefs/brief-gone", { error: "not found" }, 404)
+      .reply("GET", SESSIONS_PATH, { sessions: [] });
+
+    const { state } = await live(hub);
+
+    expect(state().connection).toBe("live");
+    expect(state().ticketsByBriefId["brief-1"]?.["ticket-1"]?.status).toBe("ready");
+    // The unreadable brief keeps its summary (no tickets) instead of failing everyone else.
+    expect(state().briefsById["brief-gone"]?.brief_id).toBe("brief-gone");
+    expect(state().ticketsByBriefId["brief-gone"]).toBeUndefined();
+  });
+
   test("a project's macro stage moves with project_stage_changed", async () => {
     const { streams, state } = await live();
 

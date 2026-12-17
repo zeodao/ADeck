@@ -40,6 +40,11 @@ const STATUS_ICONS: Record<TicketResponse["status"], typeof Clock> = {
   failed: XCircle,
 };
 
+/** A status the console does not know still needs an icon; the clock says "state unclear". */
+function statusIcon(status: TicketResponse["status"]): typeof Clock {
+  return STATUS_ICONS[status as TicketResponse["status"]] ?? Clock;
+}
+
 /**
  * Multi-column topological swimlane DAG board with an adaptive SVG Bézier edge overlay and
  * transitive upstream/downstream hover/focus chain highlighting.
@@ -217,7 +222,7 @@ export function DagSwimlanes({
               {layer.map((ticket) => {
                 const holdsMergeLock = lockHolderId === ticket.ticket_id;
                 const visual = ticketStatusVisual(ticket.status);
-                const Icon = STATUS_ICONS[ticket.status];
+                const Icon = statusIcon(ticket.status);
                 const isFocused = focusedId === ticket.ticket_id;
                 const chainRole = isFocused
                   ? "focus"

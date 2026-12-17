@@ -62,6 +62,11 @@ const STATUS_ICONS: Record<TicketResponse["status"], typeof Clock> = {
   failed: XCircle,
 };
 
+/** A status the console does not know still needs an icon; the clock says "state unclear". */
+function statusIcon(status: TicketResponse["status"]): typeof Clock {
+  return STATUS_ICONS[status as TicketResponse["status"]] ?? Clock;
+}
+
 function isActiveStatus(status: TicketResponse["status"]): boolean {
   return (
     status === "running" ||
@@ -74,7 +79,7 @@ function TicketCanvasNode({ data }: NodeProps<TicketFlowNode>): ReactElement {
   const { t } = useTranslation();
   const { ticket, holdsMergeLock } = data;
   const visual = ticketStatusVisual(ticket.status);
-  const Icon = STATUS_ICONS[ticket.status];
+  const Icon = statusIcon(ticket.status);
 
   return (
     <div
