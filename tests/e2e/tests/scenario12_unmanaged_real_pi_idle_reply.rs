@@ -25,6 +25,7 @@ use axum::response::IntoResponse;
 use axum::routing::post;
 use axum::{Json, Router};
 use panel_e2e::support::fixtures::mcp_proposal;
+use panel_e2e::support::pi_env::scrub_host_pi_env;
 use panel_e2e::support::stack::{wait_for, Stack, STEP_TIMEOUT};
 use panel_protocol::{
     AgentRunState, AgentRuntimeKind, LocalIpcRequest, UnmanagedHeartbeatRequest,
@@ -227,13 +228,12 @@ async fn real_local_pi_unmanaged_idle_message_and_remote_reply_e2e() {
     .unwrap();
 
     // 3. Spawn real `pi` CLI in `--mode rpc` without `PANEL_SESSION_ID` (unmanaged mode).
-    let mut pi_child = Command::new(&pi_bin)
+    // `scrub_host_pi_env` strips the host's `PI_*`/`PANEL_*` variables so the spawned `pi`
+    // always boots as a fresh unmanaged session, even under a `pi`-nested gate shell.
+    let mut pi_command = Command::new(&pi_bin);
+    pi_command
         .current_dir(stack.repo.root())
         .env("HOME", &temp_home)
-        .env_remove("PANEL_SESSION_ID")
-        .env_remove("PANEL_PROFILE")
-        .env_remove("PANEL_IPC_URL")
-        .env_remove("PANEL_IPC_TOKEN")
         .args([
             "--mode",
             "rpc",
@@ -254,9 +254,9 @@ async fn real_local_pi_unmanaged_idle_message_and_remote_reply_e2e() {
         ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn real pi");
+        .stderr(Stdio::piped());
+    scrub_host_pi_env(&mut pi_command);
+    let mut pi_child = pi_command.spawn().expect("spawn real pi");
 
     let mut pi_stdin = pi_child.stdin.take().unwrap();
     let pi_stdout = pi_child.stdout.take().unwrap();

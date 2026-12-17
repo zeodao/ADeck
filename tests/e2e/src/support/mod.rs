@@ -5,6 +5,7 @@ pub mod fixtures;
 pub mod gate;
 pub mod hub;
 pub mod mcp;
+pub mod pi_env;
 pub mod pi_script;
 pub mod repo;
 pub mod stack;
