@@ -206,6 +206,8 @@ impl Stack {
             repo_root: self.repo.root().to_path_buf(),
             target_branch: "main".to_string(),
             acceptance_cmds: acceptance_cmds.clone(),
+            sandbox_writable_paths: Vec::new(),
+            max_acceptance_fix_attempts: None,
         };
         DaemonConfig {
             hub_base_url: self.gate.base_url(),
@@ -229,6 +231,9 @@ impl Stack {
             long_tool_threshold_secs: None,
             sanitizer_enabled: false,
             worktree_exclude_symlinks: vec!["target".to_string()],
+            sandbox_mode: panel_worker::SandboxMode::Off,
+            sandbox_writable_paths: Vec::new(),
+            max_acceptance_fix_attempts: panel_worker::daemon::DEFAULT_MAX_ACCEPTANCE_FIX_ATTEMPTS,
         }
     }
 

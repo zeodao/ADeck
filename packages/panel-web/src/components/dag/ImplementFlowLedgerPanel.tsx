@@ -1,12 +1,15 @@
 import { Activity, GitBranch, OctagonX, Send, Terminal } from "lucide-react";
+import type { TFunction } from "i18next";
 import { useEffect, useState, type ReactElement } from "react";
 import { useTranslation } from "react-i18next";
 
 import type {
+  AcceptanceGateStatus,
   AgentHeartbeatEvent,
   ImplementFlowLedgerSnapshot,
   ImplementFlowRunState,
   PanelClient,
+  WorkflowStage,
 } from "../../api/client";
 import { messageOf } from "../../lib/format";
 import { MarkdownContent } from "../markdown";
@@ -24,6 +27,23 @@ export interface ImplementFlowLedgerPanelProps {
   ledger: ImplementFlowLedgerSnapshot | undefined;
   sessions: AgentHeartbeatEvent[];
   client: PanelClient | undefined;
+  stage?: WorkflowStage;
+}
+
+function acceptanceGateMessage(gate: AcceptanceGateStatus, t: TFunction): string {
+  if (gate.phase === "repairing") {
+    return t("dag.implementFlow.acceptanceGate.repairing", {
+      attempt: gate.repair_attempt,
+      max: gate.max_repair_attempts,
+    });
+  }
+  if (gate.repair_attempt > 0) {
+    return t("dag.implementFlow.acceptanceGate.checkingRecheck", {
+      attempt: gate.repair_attempt,
+      max: gate.max_repair_attempts,
+    });
+  }
+  return t("dag.implementFlow.acceptanceGate.checkingInitial");
 }
 
 function ledgerStateTone(state: ImplementFlowRunState): StatusDotTone {
@@ -48,6 +68,7 @@ export function ImplementFlowLedgerPanel({
   ledger,
   sessions,
   client,
+  stage,
 }: ImplementFlowLedgerPanelProps): ReactElement | null {
   const { t } = useTranslation();
   const [selectedSessionId, setSelectedSessionId] = useState<string>(
@@ -74,6 +95,8 @@ export function ImplementFlowLedgerPanel({
 
   const activeSessionId = selectedSessionId || sessions[0]?.session_id || "";
   const hasSessionControls = client !== undefined && activeSessionId !== "";
+  const acceptanceGate =
+    (stage === undefined || stage === "implement") ? ledger?.acceptance_gate ?? null : null;
 
   async function sendFeedback(): Promise<void> {
     if (client === undefined || activeSessionId === "") return;
@@ -111,6 +134,20 @@ export function ImplementFlowLedgerPanel({
 
   return (
     <Card className="space-y-4" data-testid="implement-flow-ledger">
+      {acceptanceGate !== null && (
+        <div
+          role="status"
+          aria-live="polite"
+          data-testid="acceptance-gate-banner"
+          className={`rounded-md border border-l-4 px-3.5 py-2.5 text-sm font-medium ${
+            acceptanceGate.phase === "repairing"
+              ? "border-warning-border border-l-warning bg-warning-bg text-ink"
+              : "border-info-border border-l-info bg-info-bg text-ink"
+          }`}
+        >
+          {acceptanceGateMessage(acceptanceGate, t)}
+        </div>
+      )}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2">
           <Activity className="size-4 text-accent shrink-0" strokeWidth={1.75} aria-hidden="true" />

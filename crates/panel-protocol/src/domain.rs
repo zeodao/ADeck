@@ -50,6 +50,51 @@ impl AgentRuntimeKind {
 // Stage 1 (`Discuss`)
 // ---------------------------------------------------------------------------
 
+/// Severity level for a deterministic [`ProjectHealthFinding`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum HealthSeverity {
+    /// Informational finding that does not block workflow execution.
+    Info,
+    /// Actionable warning about repository harness or workstation readiness.
+    Warning,
+}
+
+/// Deterministic rule code for a [`ProjectHealthFinding`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectHealthCode {
+    /// `AGENTS.md` or `CLAUDE.md` exceeds size/line-count budget.
+    AgentsDocBloat,
+    /// `AGENTS.md` or `CLAUDE.md` contains a broken relative Markdown link.
+    AgentsDocBrokenLink,
+    /// `global_acceptance_cmds` is empty or unconfigured.
+    MissingAcceptanceCmds,
+    /// `Landlock` sandbox is unavailable or running in degraded mode.
+    SandboxDegraded,
+    /// `pi` binary is missing or not executable on the workstation.
+    PiBinaryUnavailable,
+    /// Repository resides on a slow WSL `/mnt/*` 9P mount.
+    Wsl9pSlowMount,
+}
+
+/// One deterministic repository or workstation health finding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProjectHealthFinding {
+    /// Deterministic rule identifier.
+    pub code: ProjectHealthCode,
+    /// Finding severity (`info` or `warning`).
+    pub severity: HealthSeverity,
+    /// Short human-readable summary.
+    pub summary: String,
+    /// Optional remediation detail.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// Optional `<REPO_ROOT>`-normalized or relative file path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
 /// Project-level sanitized metadata, scanned when a project is bound or `HEAD` advances.
 ///
 /// Available in Stage 1 so the Commander can pick the modules a requirement touches.
@@ -65,6 +110,9 @@ pub struct RepoBaselineFacts {
     pub module_topology: Vec<ModuleTopologyEntry>,
     /// The project's build and test commands.
     pub build_and_test_cmds: Vec<String>,
+    /// Deterministic project and workstation health findings.
+    #[serde(default)]
+    pub health_findings: Vec<ProjectHealthFinding>,
     /// Scan timestamp in Unix milliseconds.
     pub scanned_at_ms: i64,
 }
@@ -589,6 +637,27 @@ pub struct ImplementFlowTicketRow {
     pub note: Option<String>,
 }
 
+/// Coarse phase of Stage 3 global acceptance self-repair (`ADR-0022`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AcceptanceGatePhase {
+    /// Running global acceptance checks (`Stage 4 Target Preflight` and `global_acceptance_cmds`).
+    Checking,
+    /// Global acceptance failed; automatically repairing via `ImplementFlowSession`.
+    Repairing,
+}
+
+/// Coarse Stage 3 global acceptance self-repair progress projected to `panel-web`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AcceptanceGateStatus {
+    /// Current coarse phase (`checking` or `repairing`).
+    pub phase: AcceptanceGatePhase,
+    /// 1-based repair attempt index (0 while initial `checking`).
+    pub repair_attempt: u32,
+    /// Configured maximum repair attempts.
+    pub max_repair_attempts: u32,
+}
+
 /// Lightweight read-only projection of `.pi/matt-implement/<brief_id>/ledger.md` and `events.jsonl`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ImplementFlowLedgerSnapshot {
@@ -610,6 +679,9 @@ pub struct ImplementFlowLedgerSnapshot {
     /// Sanitized excerpt from `.pi/matt-implement/<brief_id>/notes.md`.
     #[serde(default)]
     pub notes_excerpt: String,
+    /// Coarse Stage 3 global acceptance self-repair status, when the gate is active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acceptance_gate: Option<AcceptanceGateStatus>,
     /// Snapshot timestamp in Unix milliseconds.
     pub updated_at_ms: i64,
 }
@@ -1232,6 +1304,7 @@ mod tests {
                 depends_on: vec![],
             }],
             build_and_test_cmds: vec!["cargo test --workspace".to_string()],
+            health_findings: Vec::new(),
             scanned_at_ms: 1_732_000_000_000,
         };
 
@@ -1666,10 +1739,64 @@ mod tests {
             }],
             active_summary: "Waiting on decision".to_string(),
             notes_excerpt: "Need clarification".to_string(),
+            acceptance_gate: None,
             updated_at_ms: 1_732_000_000_000,
         };
         let snap_json = round_trip(&snapshot);
         assert_eq!(snap_json["state"], "paused");
+        assert!(snap_json.get("acceptance_gate").is_none());
+
+        let legacy_snap_json = serde_json::json!({
+            "brief_id": "brief-42",
+            "state": "paused",
+            "integration_branch": "panel/brief-42/integration",
+            "tickets": [],
+            "active_summary": "",
+            "notes_excerpt": "",
+            "updated_at_ms": 1_732_000_000_000_i64
+        });
+        let parsed_legacy_snap: ImplementFlowLedgerSnapshot =
+            serde_json::from_value(legacy_snap_json).expect("legacy snapshot");
+        assert_eq!(parsed_legacy_snap.acceptance_gate, None);
+
+        let gate_status = AcceptanceGateStatus {
+            phase: AcceptanceGatePhase::Repairing,
+            repair_attempt: 1,
+            max_repair_attempts: 2,
+        };
+        let gate_json = round_trip(&gate_status);
+        assert_eq!(gate_json["phase"], "repairing");
+        assert_eq!(gate_json["repair_attempt"], 1);
+        assert_eq!(gate_json["max_repair_attempts"], 2);
+
+        let checking_phase = round_trip(&AcceptanceGatePhase::Checking);
+        assert_eq!(checking_phase, serde_json::json!("checking"));
+    }
+
+    #[test]
+    fn project_health_finding_and_legacy_baseline_round_trip() {
+        let finding = ProjectHealthFinding {
+            code: ProjectHealthCode::AgentsDocBloat,
+            severity: HealthSeverity::Warning,
+            summary: "AGENTS.md exceeds 200 lines".to_string(),
+            detail: Some("Split module details into docs/".to_string()),
+            path: Some("<REPO_ROOT>/AGENTS.md".to_string()),
+        };
+        let finding_json = round_trip(&finding);
+        assert_eq!(finding_json["code"], "agents_doc_bloat");
+        assert_eq!(finding_json["severity"], "warning");
+
+        let legacy_facts_json = serde_json::json!({
+            "project_id": "project-7",
+            "head_commit_sha": "c41031e",
+            "tech_stack": ["rust"],
+            "module_topology": [],
+            "build_and_test_cmds": ["cargo test"],
+            "scanned_at_ms": 1_732_000_000_000_i64
+        });
+        let parsed_legacy: RepoBaselineFacts =
+            serde_json::from_value(legacy_facts_json).expect("legacy RepoBaselineFacts");
+        assert!(parsed_legacy.health_findings.is_empty());
     }
 
     #[test]

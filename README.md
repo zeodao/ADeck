@@ -7,7 +7,7 @@ Panel 是一个双区隔离的控制平面，用于从单一 Web 控制台跨多
   - `panel-web`：TypeScript/React B/S 控制台（Attention Inbox 注意力收件箱、以 `RequirementBrief` 为中心的四阶段 `Brief Workspace`、Project → Brief 导航树与 hash 深链、Proposal Round 只读时间线与 Agent 舰队监控）。
   - `solution-mcp`：纯 Rust 实现的 MCP 服务端（`AgyCliBackend`，在隔离的空临时目录中调用 `agy --print`），仅基于脱敏后的项目事实独立生成外部方案。
 - **工作电脑区（Linux / WSL，仅主动出站）**：
-  - `panel-worker`：Rust 守护进程，通过 `~/.panel/worker.toml` 管理多个本地 Git 仓库，运行 `Sanitizer`（三层出站脱敏）、`WorktreeManager`、`PiDriver`（`pi --mode rpc`）、`ImplementFlowRunner`、`unmanaged_supervisor`（非托管 `pid` 存活与长耗时工具监督、`AnonymousProject` 路由）以及本地回环 IPC（`127.0.0.1` + `0600` 权限 `~/.panel/ipc.token`），并提供 `panel-worker install-bridges` / `bridges-status` 一键安装插件。
+  - `panel-worker`：Rust 守护进程，通过 `~/.panel/worker.toml` 管理多个本地 Git 仓库，运行 `Sanitizer`（三层出站脱敏）、`WorktreeManager`、`ManagedSandbox`（Linux `Landlock` 统一托管沙箱）、`PiDriver`（`pi --mode rpc`）、`ImplementFlowRunner`（含 Stage 3 全局验收有界自修 `Acceptance Self-Repair`）、`unmanaged_supervisor`（非托管 `pid` 存活与长耗时工具监督、`AnonymousProject` 路由）以及本地回环 IPC（`127.0.0.1` + `0600` 权限 `~/.panel/ipc.token`），并提供 `panel-worker doctor [--json]` 与 `panel-worker install-bridges` / `bridges-status` 子命令。
   - `pi-panel-bridge` & `panel-unmanaged-bridge`：TypeScript 扩展与插件集合，为 `pi`、OpenCode 与 Antigravity（`hooks.json` + Stdio MCP）提供结构化 Stage 2/3 控制面工具、`ask_human_decision` / `notify_human`（全量 L1–L3 脱敏）、非托管终端会话全量末轮回复 `Idle` 推送与 `pi` 专属远程回复唤醒（`ADR-0019`）。
 
 ---

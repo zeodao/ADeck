@@ -85,11 +85,13 @@ pub mod active_subagents;
 pub mod baseline_scanner;
 pub mod bridge_installer;
 pub mod daemon;
+pub mod doctor;
 pub mod drivers;
 pub mod explore_compare_runner;
 pub mod hub_link;
 pub mod implement_flow_runner;
 pub mod local_ipc;
+pub mod sandbox;
 pub mod sanitizer;
 pub mod spec_materializer;
 pub mod stage2_grill_runner;
@@ -100,7 +102,7 @@ pub use active_subagents::{
     pi_subagents_async_runs_dir, pi_subagents_temp_root, ActiveSubagentProbe,
     FileActiveSubagentProbe, NoActiveSubagents, PID_LESS_FRESHNESS_WINDOW,
 };
-pub use baseline_scanner::{BaselineScanError, BaselineScanner};
+pub use baseline_scanner::{BaselineHealthContext, BaselineScanError, BaselineScanner};
 pub use bridge_installer::{
     bridges_status, install_bridges, BridgeInstallReport, BridgeStatusReport,
 };
@@ -108,6 +110,10 @@ pub use daemon::{
     Daemon, DaemonConfig, DaemonError, LiveSessionGuard, LiveSessionHandle, ProjectConfig,
     SessionRegistry, WorkerConfigFile, DEFAULT_MAX_CONCURRENT_SESSIONS,
     IMPLEMENT_FLOW_TIMEOUT_SECS_ENV, WORKTREES_DIR_ENV,
+};
+pub use doctor::{
+    format_doctor_report_json, format_doctor_report_text, inspect_project_health,
+    is_executable_binary, DoctorConfig, MAX_AGENTS_DOC_BYTES, MAX_AGENTS_DOC_LINES,
 };
 pub use explore_compare_runner::{
     ExploreCompareRunner, Stage2IpcEndpoint, Stage2RoundKind, Stage2RunError, Stage2RunOutcome,
@@ -125,6 +131,10 @@ pub use implement_flow_runner::{
     TIMED_OUT_EXIT_CODE,
 };
 pub use local_ipc::{LocalIpcConfig, LocalIpcError, LocalIpcServer, RunningLocalIpc};
+pub use sandbox::{
+    run_sandbox_exec_from_args, wrap_command, wrap_command_with_probe, ManagedSandboxSpec,
+    SandboxError, SandboxMode, SandboxProbeStatus, SANDBOX_EXEC_SUBCOMMAND,
+};
 pub use sanitizer::{
     Sanitizer, SanitizerConfig, SanitizerError, SanitizerViolation, DEFAULT_MAX_IMPL_LINES,
     HOME_PLACEHOLDER, REPO_ROOT_PLACEHOLDER, WORKTREES_DIR_PLACEHOLDER,

@@ -7,7 +7,7 @@
  * The seam is the one §Testing Decisions §1 names: the view over the *real* `SseStore` and
  * `PanelClient`, driven through the deterministic Mock REST + SSE transport.
  */
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { ReactElement } from "react";
 import { useSyncExternalStore } from "react";
@@ -830,5 +830,94 @@ describe("PipelineDagBoard", () => {
     expect(screen.getByTestId("ticket-status-t-x")).toBeInTheDocument();
     // A dependency that never froze still renders its dependent, in the first layer.
     expect(layerTicketIds(0)).toEqual(["t-x", "t-y"]);
+  });
+
+  test("renders coarse acceptance_gate banner for checking, recheck, and repairing phases", async () => {
+    const hub = new MockHub()
+      .reply("GET", INBOX_PATH, { cards: [], batches: [], generated_at_ms: 1 })
+      .reply("GET", PROJECTS_PATH, [projectResponse({ current_stage: "implement" })])
+      .reply("GET", PROJECT_PATH, {
+        project: projectResponse({ current_stage: "implement" }),
+        briefs: [briefSummary()],
+      })
+      .reply("GET", BRIEF_PATH, {
+        ...briefDetail(),
+        implement_flow_ledger: {
+          brief_id: "brief-1",
+          state: "running",
+          integration_branch: "panel/brief-1/integration",
+          final_review_status: "ready",
+          tickets: [],
+          active_summary: "Global acceptance",
+          notes_excerpt: "",
+          acceptance_gate: {
+            phase: "checking",
+            repair_attempt: 0,
+            max_repair_attempts: 2,
+          },
+          updated_at_ms: 1000,
+        },
+      });
+    const { store, streams } = await live(hub);
+
+    renderBoard(store);
+    expect(screen.getByTestId("acceptance-gate-banner")).toHaveTextContent(
+      "Running global acceptance checks…",
+    );
+
+    const sse = streams.latest!;
+    act(() => {
+      sse.emit("implement_flow_ledger_updated", {
+        type: "implement_flow_ledger_updated",
+        data: {
+          project_id: "project-1",
+          snapshot: {
+            brief_id: "brief-1",
+            state: "running",
+            integration_branch: "panel/brief-1/integration",
+            final_review_status: "ready",
+            tickets: [],
+            active_summary: "Auto-repair",
+            notes_excerpt: "",
+            acceptance_gate: {
+              phase: "repairing",
+              repair_attempt: 1,
+              max_repair_attempts: 2,
+            },
+            updated_at_ms: 2000,
+          },
+        },
+      });
+    });
+    expect(screen.getByTestId("acceptance-gate-banner")).toHaveTextContent(
+      "Global acceptance failed; agent is running auto-repair 1/2…",
+    );
+
+    act(() => {
+      sse.emit("implement_flow_ledger_updated", {
+        type: "implement_flow_ledger_updated",
+        data: {
+          project_id: "project-1",
+          snapshot: {
+            brief_id: "brief-1",
+            state: "running",
+            integration_branch: "panel/brief-1/integration",
+            final_review_status: "ready",
+            tickets: [],
+            active_summary: "Recheck",
+            notes_excerpt: "",
+            acceptance_gate: {
+              phase: "checking",
+              repair_attempt: 1,
+              max_repair_attempts: 2,
+            },
+            updated_at_ms: 3000,
+          },
+        },
+      });
+    });
+    expect(screen.getByTestId("acceptance-gate-banner")).toHaveTextContent(
+      "Re-checking global acceptance (after repair 1/2)…",
+    );
   });
 });

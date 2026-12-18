@@ -36,6 +36,7 @@
 //! | `POST /api/v1/projects` | A (Web) | cookie + `X-CSRF-Token`; bind a repository to a Worker |
 //! | `GET /api/v1/projects` | A (Web) | cookie; every project with its Stage 1 baseline |
 //! | `GET /api/v1/projects/{project_id}` | A (Web) | cookie; one project, its baseline, its briefs |
+//! | `POST /api/v1/projects/{project_id}/inspect` | A (Web) | cookie + `X-CSRF-Token`; queue baseline & health inspection |
 //! | `POST /api/v1/projects/{project_id}/briefs` | A (Web) | cookie + `X-CSRF-Token`; freeze Stage 1 |
 //! | `GET /api/v1/projects/{project_id}/briefs` | A (Web) | cookie; the project's briefs |
 //! | `GET /api/v1/briefs/{brief_id}` | A (Web) | cookie; round, report, DAG and open cards |
@@ -86,12 +87,12 @@ pub use web_api::{
     abort_session_route, acceptance_bundle_route, archive_brief_route, attention_inbox,
     batch_resolve_route, brief_detail_route, brief_round_detail_route, brief_rounds_route,
     cancel_brief_route, create_brief_route, create_project_route, delete_card_route, event_stream,
-    health_route, inject_feedback_route, integration_branch, list_briefs_route,
-    list_projects_route, list_sessions_route, project_detail_route, resolve_card_route,
-    spec_query_route, update_project_route, AbortSessionRequest, AcceptanceBundleResponse,
-    AgentSessionResponse, AttentionInboxResponse, BatchResolveReply, BatchResolveRequest,
-    BriefDetailResponse, BriefSummary, CancelBriefReply, CreateBriefReply, CreateBriefRequest,
-    CreateProjectRequest, DeleteCardQuery, DeleteCardReply, EventBus, HubEvent,
+    health_route, inject_feedback_route, inspect_project_route, integration_branch,
+    list_briefs_route, list_projects_route, list_sessions_route, project_detail_route,
+    resolve_card_route, spec_query_route, update_project_route, AbortSessionRequest,
+    AcceptanceBundleResponse, AgentSessionResponse, AttentionInboxResponse, BatchResolveReply,
+    BatchResolveRequest, BriefDetailResponse, BriefSummary, CancelBriefReply, CreateBriefReply,
+    CreateBriefRequest, CreateProjectRequest, DeleteCardQuery, DeleteCardReply, EventBus, HubEvent,
     ImplementFlowScheduler, InjectFeedbackRequest, PostSpecQueryRequest, ProjectDetailResponse,
     ProjectResponse, ResolveCardRequest, ResolveReply, RoundListResponse, RoundOutcome,
     RoundResponse, RoundSummary, SchedulerConfig, SessionActionReply, SessionListQuery,
@@ -179,6 +180,9 @@ pub enum HubError {
     /// The project is bound to no Worker, so no directive can be dispatched for it.
     #[error("project `{0}` is not bound to a Worker")]
     UnboundProject(String),
+    /// An anonymous project cannot be inspected on demand.
+    #[error("anonymous project `{0}` cannot be inspected")]
+    AnonymousProject(String),
     /// A submitted report describes a different requirement, round, project or mode.
     #[error("the ComparisonReport does not describe brief `{brief_id}` round {round}")]
     ReportMismatch {
@@ -487,6 +491,10 @@ pub fn router_with_web_dist(state: AppState, web_dist: Option<PathBuf>) -> Route
         .route(
             "/api/v1/projects/{project_id}",
             get(project_detail_route).patch(update_project_route),
+        )
+        .route(
+            "/api/v1/projects/{project_id}/inspect",
+            post(inspect_project_route),
         )
         .route(
             "/api/v1/projects/{project_id}/briefs",

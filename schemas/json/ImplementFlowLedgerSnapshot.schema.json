@@ -1,5 +1,47 @@
 {
   "$defs": {
+    "AcceptanceGatePhase": {
+      "description": "Coarse phase of Stage 3 global acceptance self-repair (`ADR-0022`).",
+      "oneOf": [
+        {
+          "const": "checking",
+          "description": "Running global acceptance checks (`Stage 4 Target Preflight` and `global_acceptance_cmds`).",
+          "type": "string"
+        },
+        {
+          "const": "repairing",
+          "description": "Global acceptance failed; automatically repairing via `ImplementFlowSession`.",
+          "type": "string"
+        }
+      ]
+    },
+    "AcceptanceGateStatus": {
+      "description": "Coarse Stage 3 global acceptance self-repair progress projected to `panel-web`.",
+      "properties": {
+        "max_repair_attempts": {
+          "description": "Configured maximum repair attempts.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "phase": {
+          "$ref": "#/$defs/AcceptanceGatePhase",
+          "description": "Current coarse phase (`checking` or `repairing`)."
+        },
+        "repair_attempt": {
+          "description": "1-based repair attempt index (0 while initial `checking`).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "phase",
+        "repair_attempt",
+        "max_repair_attempts"
+      ],
+      "type": "object"
+    },
     "ImplementFlowRunState": {
       "description": "Lifecycle state of a session-mode `/pi-matt-implement-flow` Stage 3 run.",
       "oneOf": [
@@ -75,6 +117,17 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "description": "Lightweight read-only projection of `.pi/matt-implement/<brief_id>/ledger.md` and `events.jsonl`.",
   "properties": {
+    "acceptance_gate": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/AcceptanceGateStatus"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Coarse Stage 3 global acceptance self-repair status, when the gate is active."
+    },
     "active_summary": {
       "default": "",
       "description": "Human-readable summary of currently active or blocked work.",

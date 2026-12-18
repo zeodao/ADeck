@@ -128,6 +128,48 @@
       ],
       "type": "object"
     },
+    "AcceptanceGatePhase": {
+      "description": "Coarse phase of Stage 3 global acceptance self-repair (`ADR-0022`).",
+      "oneOf": [
+        {
+          "const": "checking",
+          "description": "Running global acceptance checks (`Stage 4 Target Preflight` and `global_acceptance_cmds`).",
+          "type": "string"
+        },
+        {
+          "const": "repairing",
+          "description": "Global acceptance failed; automatically repairing via `ImplementFlowSession`.",
+          "type": "string"
+        }
+      ]
+    },
+    "AcceptanceGateStatus": {
+      "description": "Coarse Stage 3 global acceptance self-repair progress projected to `panel-web`.",
+      "properties": {
+        "max_repair_attempts": {
+          "description": "Configured maximum repair attempts.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "phase": {
+          "$ref": "#/$defs/AcceptanceGatePhase",
+          "description": "Current coarse phase (`checking` or `repairing`)."
+        },
+        "repair_attempt": {
+          "description": "1-based repair attempt index (0 while initial `checking`).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "phase",
+        "repair_attempt",
+        "max_repair_attempts"
+      ],
+      "type": "object"
+    },
     "AdoptedIdea": {
       "description": "A high-value `McpProposal` design point the Worker adopted into the synthesis.",
       "properties": {
@@ -665,6 +707,21 @@
       ],
       "type": "object"
     },
+    "HealthSeverity": {
+      "description": "Severity level for a deterministic [`ProjectHealthFinding`].",
+      "oneOf": [
+        {
+          "const": "info",
+          "description": "Informational finding that does not block workflow execution.",
+          "type": "string"
+        },
+        {
+          "const": "warning",
+          "description": "Actionable warning about repository harness or workstation readiness.",
+          "type": "string"
+        }
+      ]
+    },
     "HumanDecisionRequestedEvent": {
       "description": "A Stage 3 or unmanaged agent asks a structured question that only the Commander can answer.",
       "properties": {
@@ -814,6 +871,17 @@
     "ImplementFlowLedgerSnapshot": {
       "description": "Lightweight read-only projection of `.pi/matt-implement/<brief_id>/ledger.md` and `events.jsonl`.",
       "properties": {
+        "acceptance_gate": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AcceptanceGateStatus"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Coarse Stage 3 global acceptance self-repair status, when the gate is active."
+        },
         "active_summary": {
           "default": "",
           "description": "Human-readable summary of currently active or blocked work.",
@@ -1072,6 +1140,78 @@
       ],
       "type": "object"
     },
+    "ProjectHealthCode": {
+      "description": "Deterministic rule code for a [`ProjectHealthFinding`].",
+      "oneOf": [
+        {
+          "const": "agents_doc_bloat",
+          "description": "`AGENTS.md` or `CLAUDE.md` exceeds size/line-count budget.",
+          "type": "string"
+        },
+        {
+          "const": "agents_doc_broken_link",
+          "description": "`AGENTS.md` or `CLAUDE.md` contains a broken relative Markdown link.",
+          "type": "string"
+        },
+        {
+          "const": "missing_acceptance_cmds",
+          "description": "`global_acceptance_cmds` is empty or unconfigured.",
+          "type": "string"
+        },
+        {
+          "const": "sandbox_degraded",
+          "description": "`Landlock` sandbox is unavailable or running in degraded mode.",
+          "type": "string"
+        },
+        {
+          "const": "pi_binary_unavailable",
+          "description": "`pi` binary is missing or not executable on the workstation.",
+          "type": "string"
+        },
+        {
+          "const": "wsl9p_slow_mount",
+          "description": "Repository resides on a slow WSL `/mnt/*` 9P mount.",
+          "type": "string"
+        }
+      ]
+    },
+    "ProjectHealthFinding": {
+      "description": "One deterministic repository or workstation health finding.",
+      "properties": {
+        "code": {
+          "$ref": "#/$defs/ProjectHealthCode",
+          "description": "Deterministic rule identifier."
+        },
+        "detail": {
+          "description": "Optional remediation detail.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "path": {
+          "description": "Optional `<REPO_ROOT>`-normalized or relative file path.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "severity": {
+          "$ref": "#/$defs/HealthSeverity",
+          "description": "Finding severity (`info` or `warning`)."
+        },
+        "summary": {
+          "description": "Short human-readable summary.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "code",
+        "severity",
+        "summary"
+      ],
+      "type": "object"
+    },
     "ProjectSyncEvent": {
       "description": "The projects a Worker runs, reported on startup and whenever its configuration changes.\n\nThis is the auto-registration half of multi-project support: a Worker started against a\n`worker.toml` declares every project in it, so the Hub needs no manual binding step and no\nknowledge of the Worker's disk layout.",
       "properties": {
@@ -1270,6 +1410,14 @@
         "head_commit_sha": {
           "description": "Commit the facts were scanned at.",
           "type": "string"
+        },
+        "health_findings": {
+          "default": [],
+          "description": "Deterministic project and workstation health findings.",
+          "items": {
+            "$ref": "#/$defs/ProjectHealthFinding"
+          },
+          "type": "array"
         },
         "module_topology": {
           "description": "`<REPO_ROOT>`-normalized module topology.",

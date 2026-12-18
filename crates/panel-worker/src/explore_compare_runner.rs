@@ -348,6 +348,8 @@ pub struct ExploreCompareRunner {
     extension_paths: Vec<PathBuf>,
     sanitizer: Option<Sanitizer>,
     sessions: Option<Arc<SessionRegistry>>,
+    sandbox_mode: crate::sandbox::SandboxMode,
+    sandbox_writable_paths: Vec<PathBuf>,
 }
 
 impl ExploreCompareRunner {
@@ -374,7 +376,21 @@ impl ExploreCompareRunner {
             extension_paths: Vec::new(),
             sanitizer: None,
             sessions: None,
+            sandbox_mode: crate::sandbox::SandboxMode::Off,
+            sandbox_writable_paths: Vec::new(),
         }
+    }
+
+    /// Configures the Landlock sandbox mode for spawned Stage 2 sessions.
+    pub fn with_sandbox_mode(mut self, mode: crate::sandbox::SandboxMode) -> Self {
+        self.sandbox_mode = mode;
+        self
+    }
+
+    /// Configures extra writable paths for the Landlock sandbox.
+    pub fn with_sandbox_writable_paths(mut self, paths: Vec<PathBuf>) -> Self {
+        self.sandbox_writable_paths = paths;
+        self
     }
 
     /// Pass every failure summary through `sanitizer` before it is queued for the Hub.
@@ -473,6 +489,15 @@ impl ExploreCompareRunner {
         self.ipc
             .register_session_sanitizer(&session_id, Sanitizer::new(session_sanitizer_config));
 
+        let mut sandbox_spec = crate::sandbox::ManagedSandboxSpec::new(
+            self.sandbox_mode,
+            self.worktrees.repo_root().to_path_buf(),
+            self.worktrees.worktrees_dir().to_path_buf(),
+            request.project_id.clone(),
+            Some(request.brief_id.clone()),
+        );
+        sandbox_spec.extra_writable_paths = self.sandbox_writable_paths.clone();
+
         let spawn_config = SpawnConfig {
             session_id: session_id.clone(),
             cwd: snapshot_path.clone(),
@@ -485,6 +510,7 @@ impl ExploreCompareRunner {
             pi_binary_path: self.agent_binary_path.clone(),
             extension_paths: self.extension_paths.clone(),
             brief_id: Some(request.brief_id.clone()),
+            sandbox: Some(sandbox_spec),
         };
         let session = match self.driver.spawn(spawn_config).await {
             Ok(session) => Arc::new(tokio::sync::Mutex::new(session)),

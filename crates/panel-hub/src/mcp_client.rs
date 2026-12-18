@@ -799,6 +799,7 @@ pub(crate) mod fixtures {
                 depends_on: vec!["<REPO_ROOT>/crates/panel-protocol".to_string()],
             }],
             build_and_test_cmds: vec!["bash scripts/test-all.sh".to_string()],
+            health_findings: Vec::new(),
             scanned_at_ms: 1_732_000_000_000,
         }
     }

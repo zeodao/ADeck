@@ -44,14 +44,54 @@
 //! ```
 
 use std::error::Error;
+use std::ffi::OsString;
+use std::path::PathBuf;
 
-use panel_worker::daemon::{Daemon, DaemonConfig};
+use panel_worker::daemon::{
+    load_worker_config_file, Daemon, DaemonConfig, PI_BINARY_ENV, SANDBOX_MODE_ENV,
+    WORKER_CONFIG_ENV, WORKER_CONFIG_FILE, WORKTREES_DIR_ENV,
+};
+use panel_worker::{
+    bridges_status, format_doctor_report_text, inspect_project_health, run_sandbox_exec_from_args,
+    DoctorConfig, SandboxMode, SandboxProbeStatus, SANDBOX_EXEC_SUBCOMMAND,
+};
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn Error>> {
+fn main() -> Result<(), Box<dyn Error>> {
+    let raw_args: Vec<OsString> = std::env::args_os().collect();
+    if raw_args.get(1).and_then(|s| s.to_str()) == Some(SANDBOX_EXEC_SUBCOMMAND) {
+        if let Err(err) = run_sandbox_exec_from_args(&raw_args[2..]) {
+            eprintln!("panel-worker {SANDBOX_EXEC_SUBCOMMAND}: {err}");
+            std::process::exit(126);
+        }
+        return Ok(());
+    }
+
+    let rt = tokio::runtime::Runtime::new()?;
+    rt.block_on(async_main())
+}
+
+async fn async_main() -> Result<(), Box<dyn Error>> {
     let mut args = std::env::args().skip(1);
     if let Some(cmd) = args.next() {
         match cmd.as_str() {
+            "doctor" => {
+                let mut json_mode = false;
+                let mut config_path: Option<PathBuf> = None;
+                while let Some(arg) = args.next() {
+                    match arg.as_str() {
+                        "--json" => json_mode = true,
+                        "--config" => {
+                            let val = args.next().ok_or("`--config` requires a path")?;
+                            config_path = Some(PathBuf::from(val));
+                        }
+                        other => {
+                            eprintln!("panel-worker doctor: unknown option `{other}`");
+                            std::process::exit(2);
+                        }
+                    }
+                }
+                return run_doctor_cli(json_mode, config_path);
+            }
             "install-bridges" => {
                 let home = panel_worker::panel_home_dir()
                     .and_then(|p| p.parent().map(|h| h.to_path_buf()))
@@ -154,5 +194,126 @@ async fn main() -> Result<(), Box<dyn Error>> {
     // server and every managed session together. What stops is this binary's business.
     daemon.run(panel_process::shutdown_signal()).await;
     println!("panel-worker: stopped");
+    Ok(())
+}
+
+fn run_doctor_cli(json_mode: bool, explicit_config: Option<PathBuf>) -> Result<(), Box<dyn Error>> {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let panel_dir = home.join(".panel");
+    let config_path = explicit_config
+        .or_else(|| {
+            std::env::var(WORKER_CONFIG_ENV)
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(|| {
+            let candidate = panel_dir.join(WORKER_CONFIG_FILE);
+            candidate.exists().then_some(candidate)
+        });
+
+    let file_cfg = match &config_path {
+        Some(path) => Some(load_worker_config_file(path, &home)?),
+        None => None,
+    };
+
+    let sandbox_mode = std::env::var(SANDBOX_MODE_ENV)
+        .ok()
+        .and_then(|v| v.parse::<SandboxMode>().ok())
+        .or_else(|| file_cfg.as_ref().and_then(|c| c.sandbox_mode))
+        .unwrap_or(SandboxMode::Auto);
+    let sandbox_probe = SandboxProbeStatus::probe();
+    let pi_binary_path = std::env::var(PI_BINARY_ENV)
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| file_cfg.as_ref().and_then(|c| c.pi_binary_path.clone()))
+        .unwrap_or_else(|| PathBuf::from("pi"));
+    let worktrees_dir = std::env::var(WORKTREES_DIR_ENV)
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| file_cfg.as_ref().and_then(|c| c.worktrees_dir.clone()))
+        .unwrap_or_else(|| panel_dir.join("worktrees"));
+
+    let bridges = bridges_status(&home);
+
+    let mut project_targets: Vec<(String, PathBuf, Vec<String>)> = file_cfg
+        .as_ref()
+        .map(|cfg| {
+            cfg.projects
+                .iter()
+                .map(|p| {
+                    (
+                        p.project_id.clone(),
+                        p.repo_root.clone(),
+                        p.acceptance_cmds.clone(),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if project_targets.is_empty() {
+        let cwd = std::env::current_dir()?;
+        project_targets.push(("local".to_string(), cwd, Vec::new()));
+    }
+
+    let mut project_reports = Vec::with_capacity(project_targets.len());
+    for (project_id, repo_root, acceptance_cmds) in &project_targets {
+        let doc_cfg = DoctorConfig {
+            repo_root: repo_root.clone(),
+            worktrees_dir: Some(worktrees_dir.clone()),
+            acceptance_cmds: acceptance_cmds.clone(),
+            sandbox_mode,
+            sandbox_probe: Some(sandbox_probe.clone()),
+            pi_binary_path: Some(pi_binary_path.clone()),
+            commit_sha: None,
+        };
+        let findings = inspect_project_health(&doc_cfg);
+        project_reports.push((project_id.clone(), repo_root.clone(), findings));
+    }
+
+    if json_mode {
+        let payload = serde_json::json!({
+            "workstation": {
+                "sandbox_mode": sandbox_mode,
+                "landlock_supported": sandbox_probe.supported,
+                "landlock_detail": sandbox_probe.detail,
+                "bridges": {
+                    "pi_installed": bridges.pi_installed,
+                    "opencode_installed": bridges.opencode_installed,
+                    "antigravity_installed": bridges.antigravity_installed,
+                    "ipc_token_present": bridges.ipc_token_present,
+                },
+            },
+            "projects": project_reports
+                .iter()
+                .map(|(id, root, findings)| {
+                    serde_json::json!({
+                        "project_id": id,
+                        "repo_root": root,
+                        "findings": findings,
+                    })
+                })
+                .collect::<Vec<_>>(),
+        });
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+    } else {
+        println!(
+            "Workstation: sandbox={sandbox_mode}, landlock={} ({}), bridges(pi={}, opencode={}, antigravity={})",
+            sandbox_probe.supported,
+            sandbox_probe.detail,
+            bridges.pi_installed,
+            bridges.opencode_installed,
+            bridges.antigravity_installed,
+        );
+        for (id, root, findings) in &project_reports {
+            println!("Project `{id}` ({}):", root.display());
+            print!("{}", format_doctor_report_text(findings));
+        }
+    }
+
     Ok(())
 }

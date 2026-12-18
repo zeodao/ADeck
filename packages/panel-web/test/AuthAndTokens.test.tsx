@@ -516,5 +516,60 @@ describe("AuthAndTokens", () => {
       expect(clearSpy).toHaveBeenCalled();
       clearSpy.mockRestore();
     });
+
+    test("displays project health summary and triggers POST /api/v1/projects/{id}/inspect", async () => {
+      const user = userEvent.setup();
+      const proj = projectResponse({
+        project_id: "proj-health",
+        name: "health-repo",
+        worker_id: "worker-1",
+        baseline_facts: {
+          project_id: "proj-health",
+          head_commit_sha: "abc1234",
+          tech_stack: ["rust"],
+          module_topology: [],
+          build_and_test_cmds: ["cargo test"],
+          health_findings: [
+            {
+              code: "agents_doc_bloat",
+              severity: "warning",
+              summary: "AGENTS.md is oversized",
+              path: "<REPO_ROOT>/AGENTS.md",
+            },
+          ],
+          scanned_at_ms: NOW,
+        },
+      });
+      const hub = scriptedHub([worker({ worker_id: "worker-1", name: "work-1", status: "active" })])
+        .reply("GET", PROJECTS_PATH, [proj])
+        .reply("POST", "/api/v1/projects/proj-health/inspect", {
+          project_id: "proj-health",
+          worker_id: "worker-1",
+          queued: true,
+        }, 202);
+
+      const client = new PanelClient({ fetch: hub.fetch });
+      client.setCsrfToken(SESSION.csrf_token);
+      render(
+        <AuthAndTokens
+          client={client}
+          session={SESSION}
+          onSessionChange={vi.fn()}
+          now={() => NOW}
+          projects={[proj]}
+        />,
+      );
+
+      await screen.findByTestId("project-row-proj-health");
+      expect(screen.getByTestId("project-row-proj-health")).toHaveTextContent(/1 suggestions/);
+
+      await user.click(screen.getByTestId("inspect-project-proj-health"));
+      await waitFor(() =>
+        expect(hub.requestsTo("POST", "/api/v1/projects/proj-health/inspect")).toHaveLength(1),
+      );
+      expect(screen.getByTestId("project-health-details-proj-health")).toHaveTextContent(
+        "AGENTS.md is oversized",
+      );
+    });
   });
 });

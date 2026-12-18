@@ -1,4 +1,4 @@
-import { Cpu, FolderTree, Lock, RefreshCw, Terminal, Zap } from "lucide-react";
+import { CheckCircle2, Cpu, FolderTree, Lock, RefreshCw, ShieldAlert, Terminal, Zap } from "lucide-react";
 import { useState } from "react";
 import type { ReactElement } from "react";
 import { useTranslation } from "react-i18next";
@@ -37,14 +37,22 @@ export function Stage1Form({
   const [fastTrack, setFastTrack] = useState(false);
   const [freezing, setFreezing] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
+  const [inspectQueued, setInspectQueued] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   async function refreshBaseline(): Promise<void> {
-    if (onRefreshBaseline === undefined) return;
+    if (onRefreshBaseline === undefined && projectId.trim() === "") return;
     setError(null);
+    setInspectQueued(false);
     setRefreshing(true);
     try {
-      await onRefreshBaseline();
+      if (projectId.trim() !== "") {
+        await client.inspectProject(projectId);
+        setInspectQueued(true);
+      }
+      if (onRefreshBaseline !== undefined) {
+        await onRefreshBaseline();
+      }
     } catch (failure) {
       setError(messageOf(failure));
     } finally {
@@ -118,6 +126,12 @@ export function Stage1Form({
         </div>
       </div>
 
+      {inspectQueued && (
+        <AlertBanner tone="info" data-testid="inspect-queued-banner">
+          {t("spec.stage1.inspectQueuedNotice")}
+        </AlertBanner>
+      )}
+
       {facts === null ? (
         <LoadingState message={t("spec.stage1.waitingBaseline")} />
       ) : (
@@ -184,6 +198,66 @@ export function Stage1Form({
                     </li>
                   ))}
                 </ul>
+              </div>
+
+              <div
+                className="space-y-2 border-t border-border-subtle pt-3"
+                data-testid="project-health-panel"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-ink-secondary">
+                    {(facts.health_findings ?? []).length === 0 ? (
+                      <CheckCircle2
+                        className="size-3.5 text-success"
+                        strokeWidth={1.75}
+                        aria-hidden="true"
+                      />
+                    ) : (
+                      <ShieldAlert
+                        className="size-3.5 text-warning"
+                        strokeWidth={1.75}
+                        aria-hidden="true"
+                      />
+                    )}
+                    <h3 className="text-xs font-semibold text-ink-secondary m-0">
+                      {t("spec.stage1.healthHeading")}
+                    </h3>
+                  </div>
+                  <Badge tone={(facts.health_findings ?? []).length === 0 ? "success" : "warning"}>
+                    {(facts.health_findings ?? []).length === 0
+                      ? t("spec.stage1.healthPassed")
+                      : t("spec.stage1.healthFindingsCount", {
+                          count: (facts.health_findings ?? []).length,
+                        })}
+                  </Badge>
+                </div>
+                {(facts.health_findings ?? []).length === 0 ? (
+                  <p className="text-xs text-success m-0">{t("spec.stage1.healthPassed")}</p>
+                ) : (
+                  <ul className="space-y-2 m-0 p-0 list-none">
+                    {(facts.health_findings ?? []).map((finding, idx) => (
+                      <li
+                        key={`${finding.code}-${idx}`}
+                        className="rounded-md border border-border-subtle bg-canvas p-2.5 space-y-1 text-xs"
+                      >
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <Badge tone={finding.severity === "warning" ? "warning" : "info"}>
+                            {finding.severity}
+                          </Badge>
+                          <span className="font-medium text-ink">{finding.summary}</span>
+                        </div>
+                        {finding.path !== undefined && finding.path !== null && (
+                          <code className="font-mono-tabular block text-[11px] text-ink-muted">
+                            {finding.path}
+                          </code>
+                        )}
+                        {finding.detail !== undefined && finding.detail !== null && (
+                          <p className="text-ink-secondary m-0">{finding.detail}</p>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                )}
               </div>
             </Card>
           </div>

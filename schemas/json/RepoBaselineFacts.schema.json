@@ -1,5 +1,20 @@
 {
   "$defs": {
+    "HealthSeverity": {
+      "description": "Severity level for a deterministic [`ProjectHealthFinding`].",
+      "oneOf": [
+        {
+          "const": "info",
+          "description": "Informational finding that does not block workflow execution.",
+          "type": "string"
+        },
+        {
+          "const": "warning",
+          "description": "Actionable warning about repository harness or workstation readiness.",
+          "type": "string"
+        }
+      ]
+    },
     "ModuleTopologyEntry": {
       "description": "One `<REPO_ROOT>`-normalized module in the baseline topology.",
       "properties": {
@@ -25,6 +40,78 @@
         "depends_on"
       ],
       "type": "object"
+    },
+    "ProjectHealthCode": {
+      "description": "Deterministic rule code for a [`ProjectHealthFinding`].",
+      "oneOf": [
+        {
+          "const": "agents_doc_bloat",
+          "description": "`AGENTS.md` or `CLAUDE.md` exceeds size/line-count budget.",
+          "type": "string"
+        },
+        {
+          "const": "agents_doc_broken_link",
+          "description": "`AGENTS.md` or `CLAUDE.md` contains a broken relative Markdown link.",
+          "type": "string"
+        },
+        {
+          "const": "missing_acceptance_cmds",
+          "description": "`global_acceptance_cmds` is empty or unconfigured.",
+          "type": "string"
+        },
+        {
+          "const": "sandbox_degraded",
+          "description": "`Landlock` sandbox is unavailable or running in degraded mode.",
+          "type": "string"
+        },
+        {
+          "const": "pi_binary_unavailable",
+          "description": "`pi` binary is missing or not executable on the workstation.",
+          "type": "string"
+        },
+        {
+          "const": "wsl9p_slow_mount",
+          "description": "Repository resides on a slow WSL `/mnt/*` 9P mount.",
+          "type": "string"
+        }
+      ]
+    },
+    "ProjectHealthFinding": {
+      "description": "One deterministic repository or workstation health finding.",
+      "properties": {
+        "code": {
+          "$ref": "#/$defs/ProjectHealthCode",
+          "description": "Deterministic rule identifier."
+        },
+        "detail": {
+          "description": "Optional remediation detail.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "path": {
+          "description": "Optional `<REPO_ROOT>`-normalized or relative file path.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "severity": {
+          "$ref": "#/$defs/HealthSeverity",
+          "description": "Finding severity (`info` or `warning`)."
+        },
+        "summary": {
+          "description": "Short human-readable summary.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "code",
+        "severity",
+        "summary"
+      ],
+      "type": "object"
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -40,6 +127,14 @@
     "head_commit_sha": {
       "description": "Commit the facts were scanned at.",
       "type": "string"
+    },
+    "health_findings": {
+      "default": [],
+      "description": "Deterministic project and workstation health findings.",
+      "items": {
+        "$ref": "#/$defs/ProjectHealthFinding"
+      },
+      "type": "array"
     },
     "module_topology": {
       "description": "`<REPO_ROOT>`-normalized module topology.",

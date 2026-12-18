@@ -1135,16 +1135,37 @@ describe("SpecStudio helpers", () => {
     const { hub } = await mountStudio({ briefId: null });
 
     expect(screen.getByText(/HEAD 958c7b4/)).toBeInTheDocument();
+    expect(screen.getByTestId("project-health-panel")).toHaveTextContent(
+      /Project harness & prompt checks passed/,
+    );
 
+    hub.reply("POST", "/api/v1/projects/project-1/inspect", {
+      project_id: "project-1",
+      worker_id: "w-1",
+      queued: true,
+    });
     hub.reply("GET", "/api/v1/projects", [
       projectResponse({
         baseline_commit_sha: "deadbeef123",
-        baseline_facts: repoBaselineFacts({ head_commit_sha: "deadbeef123" }),
+        baseline_facts: repoBaselineFacts({
+          head_commit_sha: "deadbeef123",
+          health_findings: [
+            {
+              code: "missing_acceptance_cmds",
+              severity: "warning",
+              summary: "No acceptance_cmds configured",
+            },
+          ],
+        }),
       }),
     ]);
 
     await user.click(screen.getByTestId("refresh-baseline-btn"));
     expect(await screen.findByText(/HEAD deadbee/)).toBeInTheDocument();
+    expect(screen.getByTestId("project-health-panel")).toHaveTextContent(
+      /No acceptance_cmds configured/,
+    );
+    expect(hub.requestsTo("POST", "/api/v1/projects/project-1/inspect")).toHaveLength(1);
   });
 
   test("SpecQueryDrawer renders error banner and clears spinner when spec_query_answered carries an error", async () => {

@@ -19,6 +19,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use panel_protocol::{ModuleTopologyEntry, RepoBaselineFacts};
 use regex::Regex;
 
+use crate::doctor::{inspect_project_health, DoctorConfig};
+use crate::sandbox::{SandboxMode, SandboxProbeStatus};
 use crate::sanitizer::{
     Sanitizer, SanitizerConfig, SanitizerError, DEFAULT_MAX_IMPL_LINES, REPO_ROOT_PLACEHOLDER,
 };
@@ -88,6 +90,21 @@ pub enum BaselineScanError {
 // Scanner
 // ---------------------------------------------------------------------------
 
+/// Optional workstation & project context injected into [`BaselineScanner::scan_branch_with_health`].
+#[derive(Debug, Clone, Default)]
+pub struct BaselineHealthContext {
+    /// Configured `global_acceptance_cmds` for this project.
+    pub acceptance_cmds: Vec<String>,
+    /// Configured Landlock sandbox mode.
+    pub sandbox_mode: SandboxMode,
+    /// Optional pre-computed Landlock probe.
+    pub sandbox_probe: Option<SandboxProbeStatus>,
+    /// Optional `pi` binary path.
+    pub pi_binary_path: Option<PathBuf>,
+    /// Optional Worker `worktrees_dir`.
+    pub worktrees_dir: Option<PathBuf>,
+}
+
 /// Extracts sanitized `RepoBaselineFacts` from a real Git repository.
 #[derive(Debug, Clone)]
 pub struct BaselineScanner {
@@ -131,6 +148,17 @@ impl BaselineScanner {
         repo_root: &Path,
         target_branch: Option<&str>,
     ) -> Result<RepoBaselineFacts, BaselineScanError> {
+        self.scan_branch_with_health(repo_root, target_branch, &BaselineHealthContext::default())
+    }
+
+    /// Scans `repo_root` anchored to `refs/heads/<target_branch>` and runs deterministic project
+    /// health checks using `health_ctx`, populating `RepoBaselineFacts.health_findings`.
+    pub fn scan_branch_with_health(
+        &self,
+        repo_root: &Path,
+        target_branch: Option<&str>,
+        health_ctx: &BaselineHealthContext,
+    ) -> Result<RepoBaselineFacts, BaselineScanError> {
         let root =
             repo_root
                 .canonicalize()
@@ -143,12 +171,24 @@ impl BaselineScanner {
         let files = self.tracked_files(&root)?;
         let modules = discover_modules(&root, &files)?;
 
+        let doctor_cfg = DoctorConfig {
+            repo_root: root.clone(),
+            worktrees_dir: health_ctx.worktrees_dir.clone(),
+            acceptance_cmds: health_ctx.acceptance_cmds.clone(),
+            sandbox_mode: health_ctx.sandbox_mode,
+            sandbox_probe: health_ctx.sandbox_probe.clone(),
+            pi_binary_path: health_ctx.pi_binary_path.clone(),
+            commit_sha: Some(head_commit_sha.clone()),
+        };
+        let health_findings = inspect_project_health(&doctor_cfg);
+
         let mut facts = RepoBaselineFacts {
             project_id: self.project_id.clone(),
             head_commit_sha,
             tech_stack: detect_tech_stack(&root, &files, &modules),
             module_topology: module_entries(&modules),
             build_and_test_cmds: detect_commands(&root, &files, &modules),
+            health_findings,
             scanned_at_ms: unix_millis(),
         };
 

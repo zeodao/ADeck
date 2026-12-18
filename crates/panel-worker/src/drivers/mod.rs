@@ -145,6 +145,8 @@ pub struct SpawnConfig {
     /// them (`docs/adr/0011-…`). A Stage 2 session is scoped to the brief it explores, so this is not
     /// the same thing as a ticket id.
     pub brief_id: Option<String>,
+    /// Optional unified Linux Landlock sandbox specification (`ADR-0022`).
+    pub sandbox: Option<crate::sandbox::ManagedSandboxSpec>,
 }
 
 /// A driver failure: the child could not be started or driven.
@@ -153,6 +155,9 @@ pub enum DriverError {
     /// The agent process could not be spawned, or its pipes failed.
     #[error("agent process I/O failed: {0}")]
     Io(#[from] std::io::Error),
+    /// Managed sandbox setup failed (e.g. `SandboxMode::Required` on an unsupported host).
+    #[error("managed sandbox error: {0}")]
+    Sandbox(#[from] crate::sandbox::SandboxError),
     /// The child's `stdin` is closed, so no further command can be delivered.
     #[error("agent stdin is closed; the session can no longer accept commands")]
     StdinClosed,

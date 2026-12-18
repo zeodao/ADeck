@@ -34,6 +34,9 @@
 | `implement_flow_timeout_secs` | — | 否 | 未设置 / `0`（无限制） | `PANEL_IMPLEMENT_FLOW_TIMEOUT_SECS` | 可选。Stage 3 `/pi-matt-implement-flow` 单次执行超时秒数；未设置或 `0` 表示无超时限制（支持 `>24h` 长时间编排与人工阻塞等待）。 |
 | `idle_notify_min_turn_secs` | — | 否 | `30` | — | 可选。非托管会话（`pi` / OpenCode / Antigravity）从 `Running -> Idle` 触发交互空闲通知的最小回合时长（秒）；设为 `0` 表示每回合都发送通知。 |
 | `long_tool_threshold_secs` | — | 否 | `3600` | — | 可选。非托管会话单次工具持续执行超过该秒数（默认 1 小时）时发出 `UnmanagedLongTool` 告警的阈值。 |
+| `sandbox_mode` | — | 否 | `"auto"` | `PANEL_SANDBOX_MODE` | 可选。统一 Linux `Landlock` 托管沙箱策略：`auto`（支持则启用，否则降级告警）、`required`（不支持时 Fail-Closed）、`off`（关闭）。 |
+| `sandbox_writable_paths` | — | 否 | `[]` | — | 可选。额外允许托管子进程写入的目录白名单（支持 `~/`），与 `[[projects]]` 中的同名配置取并集。 |
+| `max_acceptance_fix_attempts` | — | 否 | `2` | `PANEL_MAX_ACCEPTANCE_FIX_ATTEMPTS` | 可选。Stage 3 全局验收失败时的有界自动自修最大尝试次数。 |
 
 > 注意：若同名环境变量存在且非空，环境变量优先级高于配置文件中的顶层字段。
 
@@ -50,6 +53,8 @@
 | `repo_root` | — | 是 | 无 | **可自动探测**。本地 Git 仓库根目录路径（支持 `~/` 展开）。该路径仅在本地使用，**不会上传到 Hub**。 |
 | `target_branch` | — | 否 | `"main"` | **可自动探测**。Stage 4 验收签收后默认合入的本地分支名（可通过 `git symbolic-ref --short HEAD` 或检查 `main`/`master` 确认）。 |
 | `acceptance_cmds` | `global_acceptance_cmds` | 否 | `[]` | **可自动探测并由用户确认**。Stage 4 在集成分支上执行的全局验收命令数组（字符串列表）。 |
+| `sandbox_writable_paths` | — | 否 | `[]` | — | 可选。项目级额外沙箱可写路径，与顶层 `sandbox_writable_paths` 取并集。 |
+| `max_acceptance_fix_attempts` | — | 否 | 继承顶层 | — | 可选。覆盖该项目在 Stage 3 全局验收红灯时的最大自修次数。 |
 
 ### `acceptance_cmds` 常见技术栈推断参考
 

@@ -692,6 +692,10 @@ impl From<MaterializeError> for SpecQueryError {
 pub struct SpecQueryRunner {
     pi_binary_path: PathBuf,
     timeout: Duration,
+    sandbox_mode: crate::sandbox::SandboxMode,
+    sandbox_writable_paths: Vec<PathBuf>,
+    project_id: String,
+    worktrees_dir: PathBuf,
 }
 
 impl SpecQueryRunner {
@@ -700,12 +704,31 @@ impl SpecQueryRunner {
         Self {
             pi_binary_path: pi_binary_path.into(),
             timeout: DEFAULT_SPEC_QUERY_TIMEOUT,
+            sandbox_mode: crate::sandbox::SandboxMode::Off,
+            sandbox_writable_paths: Vec::new(),
+            project_id: String::new(),
+            worktrees_dir: PathBuf::from("/tmp"),
         }
     }
 
     /// Overrides the per-query timeout.
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    /// Configures Landlock sandbox wrapping for stateless `SpecQuery` subprocesses.
+    pub fn with_sandbox(
+        mut self,
+        mode: crate::sandbox::SandboxMode,
+        writable_paths: Vec<PathBuf>,
+        project_id: impl Into<String>,
+        worktrees_dir: impl Into<PathBuf>,
+    ) -> Self {
+        self.sandbox_mode = mode;
+        self.sandbox_writable_paths = writable_paths;
+        self.project_id = project_id.into();
+        self.worktrees_dir = worktrees_dir.into();
         self
     }
 
@@ -758,13 +781,35 @@ impl SpecQueryRunner {
         }
 
         let prompt = Self::build_prompt(request);
-        let mut command = Command::new(&self.pi_binary_path);
+        let raw_args = vec![
+            std::ffi::OsString::from("--print"),
+            std::ffi::OsString::from("--no-session"),
+            std::ffi::OsString::from("--tools"),
+            std::ffi::OsString::from(SPEC_QUERY_TOOLS),
+            std::ffi::OsString::from(&prompt),
+        ];
+        let mut sandbox_spec = crate::sandbox::ManagedSandboxSpec::new(
+            self.sandbox_mode,
+            repo_root.to_path_buf(),
+            self.worktrees_dir.clone(),
+            if self.project_id.is_empty() {
+                "spec-query"
+            } else {
+                &self.project_id
+            },
+            Some(request.brief_id.clone()),
+        );
+        sandbox_spec.extra_writable_paths = self.sandbox_writable_paths.clone();
+        let (program, args) = crate::sandbox::wrap_command(
+            Some(&sandbox_spec),
+            self.pi_binary_path.as_os_str(),
+            &raw_args,
+        )
+        .map_err(|err| SpecQueryError::Io(std::io::Error::other(err.to_string())))?;
+
+        let mut command = Command::new(program);
         command
-            .arg("--print")
-            .arg("--no-session")
-            .arg("--tools")
-            .arg(SPEC_QUERY_TOOLS)
-            .arg(&prompt)
+            .args(args)
             .current_dir(repo_root)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

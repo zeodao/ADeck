@@ -5203,6 +5203,7 @@ mod tests {
             tech_stack: vec!["rust".to_string()],
             module_topology: vec![],
             build_and_test_cmds: vec!["cargo test".to_string()],
+            health_findings: Vec::new(),
             scanned_at_ms: 3,
         };
         assert!(db

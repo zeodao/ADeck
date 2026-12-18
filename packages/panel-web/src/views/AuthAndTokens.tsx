@@ -16,7 +16,7 @@ import {
   ShieldAlert,
   Trash2,
 } from "lucide-react";
-import { useCallback, useEffect, useId, useState } from "react";
+import { Fragment, useCallback, useEffect, useId, useState } from "react";
 import type { FormEvent, ReactElement } from "react";
 import { useTranslation } from "react-i18next";
 
@@ -371,6 +371,8 @@ function TokenConsole({
   const [rebindingId, setRebindingId] = useState<string | null>(null);
   const [rebindError, setRebindError] = useState<string | null>(null);
   const [rebindStatus, setRebindStatus] = useState<string | null>(null);
+  const [inspectingId, setInspectingId] = useState<string | null>(null);
+  const [expandedHealthIds, setExpandedHealthIds] = useState<Record<string, boolean>>({});
 
   const refresh = useCallback(async (): Promise<void> => {
     try {
@@ -484,6 +486,26 @@ function TokenConsole({
       setRebindError(messageOf(failure));
     } finally {
       setRebindingId(null);
+    }
+  }
+
+  async function inspectProject(project: ProjectResponse): Promise<void> {
+    setInspectingId(project.project_id);
+    setRebindError(null);
+    setRebindStatus(null);
+    try {
+      const reply = await client.inspectProject(project.project_id);
+      setRebindStatus(
+        t("auth.projects.inspectQueued", {
+          project: project.name,
+          worker: reply.worker_id,
+        }),
+      );
+      setExpandedHealthIds((current) => ({ ...current, [project.project_id]: true }));
+    } catch (failure) {
+      setRebindError(messageOf(failure));
+    } finally {
+      setInspectingId(null);
     }
   }
 
@@ -715,6 +737,9 @@ function TokenConsole({
                   <th scope="col" className="px-4 py-2.5">
                     {t("auth.projects.table.assignedWorker")}
                   </th>
+                  <th scope="col" className="px-4 py-2.5">
+                    {t("auth.projects.table.health")}
+                  </th>
                   <th scope="col" className="px-4 py-2.5 text-right">
                     {t("auth.projects.table.action")}
                   </th>
@@ -736,9 +761,17 @@ function TokenConsole({
                     selectedWorkerId !== currentWorkerId &&
                     selectedIsActive;
 
+                  const findings = project.baseline_facts?.health_findings ?? [];
+                  const hasBaseline = project.baseline_facts !== null;
+                  const healthExpanded = expandedHealthIds[project.project_id] ?? false;
+                  const canInspect =
+                    inspectingId === null &&
+                    !project.is_anonymous &&
+                    project.worker_id !== null;
+
                   return (
+                    <Fragment key={project.project_id}>
                     <tr
-                      key={project.project_id}
                       data-testid={`project-row-${project.project_id}`}
                       className="hover:bg-subtle/60 transition-colors"
                     >
@@ -783,19 +816,87 @@ function TokenConsole({
                           ))}
                         </select>
                       </td>
+                      <td className="px-4 py-3 whitespace-nowrap">
+                        <div className="flex items-center gap-2">
+                          {!hasBaseline ? (
+                            <Badge tone="neutral">{t("auth.projects.healthNotScanned")}</Badge>
+                          ) : findings.length === 0 ? (
+                            <Badge tone="success">{t("auth.projects.healthHealthy")}</Badge>
+                          ) : (
+                            <Badge tone="warning">
+                              {t("auth.projects.healthSuggestions", { count: findings.length })}
+                            </Badge>
+                          )}
+                          {hasBaseline && findings.length > 0 && (
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              aria-expanded={healthExpanded}
+                              onClick={() =>
+                                setExpandedHealthIds((current) => ({
+                                  ...current,
+                                  [project.project_id]: !healthExpanded,
+                                }))
+                              }
+                            >
+                              {healthExpanded
+                                ? t("auth.projects.healthToggleHide")
+                                : t("auth.projects.healthToggleShow")}
+                            </Button>
+                          )}
+                        </div>
+                      </td>
                       <td className="px-4 py-3 text-right whitespace-nowrap">
-                        <Button
-                          variant="secondary"
-                          size="sm"
-                          disabled={!canRebind}
-                          onClick={() => void rebind(project, selectedWorkerId)}
-                        >
-                          {rebindingId === project.project_id
-                            ? t("auth.projects.rebinding")
-                            : t("auth.projects.rebindButton")}
-                        </Button>
+                        <div className="inline-flex items-center gap-2">
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            data-testid={`inspect-project-${project.project_id}`}
+                            disabled={!canInspect}
+                            onClick={() => void inspectProject(project)}
+                          >
+                            {inspectingId === project.project_id
+                              ? t("auth.projects.inspecting")
+                              : t("auth.projects.inspectButton")}
+                          </Button>
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            disabled={!canRebind}
+                            onClick={() => void rebind(project, selectedWorkerId)}
+                          >
+                            {rebindingId === project.project_id
+                              ? t("auth.projects.rebinding")
+                              : t("auth.projects.rebindButton")}
+                          </Button>
+                        </div>
                       </td>
                     </tr>
+                    {healthExpanded && findings.length > 0 && (
+                      <tr
+                        data-testid={`project-health-details-${project.project_id}`}
+                        className="bg-canvas/60"
+                      >
+                        <td colSpan={6} className="px-4 py-3">
+                          <ul className="space-y-1.5 m-0 p-0 list-none text-xs">
+                            {findings.map((finding, idx) => (
+                              <li key={`${finding.code}-${idx}`} className="flex flex-wrap items-center gap-2">
+                                <Badge tone={finding.severity === "warning" ? "warning" : "info"}>
+                                  {finding.severity}
+                                </Badge>
+                                <span className="font-medium text-ink">{finding.summary}</span>
+                                {finding.path !== undefined && finding.path !== null && (
+                                  <code className="font-mono-tabular text-[11px] text-ink-muted">
+                                    {finding.path}
+                                  </code>
+                                )}
+                              </li>
+                            ))}
+                          </ul>
+                        </td>
+                      </tr>
+                    )}
+                    </Fragment>
                   );
                 })}
               </tbody>

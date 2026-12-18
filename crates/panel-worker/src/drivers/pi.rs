@@ -119,23 +119,30 @@ impl PiDriver {
 
     /// Spawn a session and keep the concrete handle, for callers that need `pi`-specific detail.
     pub async fn spawn_session(&self, cfg: SpawnConfig) -> Result<PiManagedSession, DriverError> {
-        let mut command = if cfg!(unix)
+        let (raw_program, raw_args): (std::ffi::OsString, Vec<std::ffi::OsString>) = if cfg!(unix)
             && matches!(
                 cfg.profile,
                 AgentSessionProfile::ImplementFlowOrchestrator
                     | AgentSessionProfile::Stage2Grill { .. }
             ) {
-            let mut cmd = Command::new("/bin/sh");
-            cmd.arg("-c")
-                .arg("export PANEL_ORCHESTRATOR_PID=$$; exec \"$0\" \"$@\"")
-                .arg(&cfg.pi_binary_path)
-                .args(command_args(&cfg));
-            cmd
+            let mut args = vec![
+                std::ffi::OsString::from("-c"),
+                std::ffi::OsString::from("export PANEL_ORCHESTRATOR_PID=$$; exec \"$0\" \"$@\""),
+                cfg.pi_binary_path.as_os_str().to_os_string(),
+            ];
+            args.extend(command_args(&cfg).into_iter().map(std::ffi::OsString::from));
+            (std::ffi::OsString::from("/bin/sh"), args)
         } else {
-            let mut cmd = Command::new(&cfg.pi_binary_path);
-            cmd.args(command_args(&cfg));
-            cmd
+            let args = command_args(&cfg)
+                .into_iter()
+                .map(std::ffi::OsString::from)
+                .collect();
+            (cfg.pi_binary_path.as_os_str().to_os_string(), args)
         };
+        let (program, args) =
+            crate::sandbox::wrap_command(cfg.sandbox.as_ref(), &raw_program, &raw_args)?;
+        let mut command = Command::new(program);
+        command.args(args);
         command
             .current_dir(&cfg.cwd)
             .envs(panel_environment(&cfg))
@@ -700,6 +707,7 @@ mod tests {
                 pi_binary_path: self.exe.clone(),
                 extension_paths: vec![self.path("panel-bridge")],
                 brief_id: Some(BRIEF_ID.to_owned()),
+                sandbox: None,
             }
         }
     }
@@ -726,6 +734,7 @@ mod tests {
             pi_binary_path: PathBuf::from("/usr/local/bin/pi"),
             extension_paths: Vec::new(),
             brief_id: Some(BRIEF_ID.to_owned()),
+            sandbox: None,
         }
     }
 

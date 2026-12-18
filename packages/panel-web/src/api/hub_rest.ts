@@ -391,3 +391,10 @@ export interface RevokedWorkerToken {
   worker_id: string;
   revoked_at_ms: number;
 }
+
+/** `POST /api/v1/projects/{project_id}/inspect` reply. */
+export interface InspectProjectReply {
+  project_id: string;
+  worker_id: string;
+  queued: boolean;
+}

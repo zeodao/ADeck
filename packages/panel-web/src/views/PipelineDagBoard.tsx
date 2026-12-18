@@ -342,7 +342,12 @@ export function PipelineDagBoard({
         />
       )}
 
-      <ImplementFlowLedgerPanel ledger={ledger} sessions={managedSessions} client={client} />
+      <ImplementFlowLedgerPanel
+        ledger={ledger}
+        sessions={managedSessions}
+        client={client}
+        stage={brief?.requirement.project_id !== undefined ? project?.current_stage : undefined}
+      />
 
       {!hideStage4 && (
         <Stage4Review

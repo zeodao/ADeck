@@ -22,6 +22,9 @@ serde_json = "1"
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "process", "time", "sync", "io-util", "signal"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock = "0.4"
+
 [dev-dependencies]
 axum-server = { version = "0.9", features = ["tls-rustls"] }
 rcgen = "0.14"

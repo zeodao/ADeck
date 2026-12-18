@@ -48,6 +48,7 @@ import type {
   CreateProjectRequest,
   DeleteCardReply,
   InjectFeedbackRequest,
+  InspectProjectReply,
   IssueWorkerTokenRequest,
   IssueWorkerTokenResponse,
   LoginRequest,
@@ -293,6 +294,15 @@ export class PanelClient {
       "PATCH",
       `/api/v1/projects/${encodeURIComponent(projectId)}`,
       { body },
+    );
+  }
+
+  /** `POST /api/v1/projects/{project_id}/inspect`: trigger deterministic project health inspection & baseline scan. */
+  inspectProject(projectId: string): Promise<InspectProjectReply> {
+    return this.request<InspectProjectReply>(
+      "POST",
+      `/api/v1/projects/${encodeURIComponent(projectId)}/inspect`,
+      { body: {} },
     );
   }
 

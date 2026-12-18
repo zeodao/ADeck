@@ -741,6 +741,17 @@ pub struct ProjectDetailResponse {
     pub briefs: Vec<BriefSummary>,
 }
 
+/// `POST /api/v1/projects/{project_id}/inspect`: queue a deterministic health inspection & baseline scan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct InspectProjectReply {
+    /// The inspected project identifier.
+    pub project_id: String,
+    /// The bound Worker that will run the inspection.
+    pub worker_id: String,
+    /// Whether `HubCommand::ScanBaseline` was enqueued.
+    pub queued: bool,
+}
+
 /// `GET /api/v1/briefs/{brief_id}`: everything the Spec Studio and the ticket board need.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct BriefDetailResponse {
@@ -3672,6 +3683,36 @@ impl WebRuntime {
         Ok(response)
     }
 
+    /// Trigger a deterministic project health inspection & baseline rescan
+    /// (`POST /api/v1/projects/{project_id}/inspect`).
+    pub async fn inspect_project(&self, project_id: &str) -> Result<InspectProjectReply, HubError> {
+        let project = self
+            .db
+            .project(project_id)
+            .await?
+            .ok_or_else(|| HubError::UnknownProject(project_id.to_string()))?;
+        if project.is_anonymous {
+            return Err(HubError::AnonymousProject(project_id.to_string()));
+        }
+        let worker_id = project
+            .worker_id
+            .ok_or_else(|| HubError::UnboundProject(project_id.to_string()))?;
+        self.gateway
+            .enqueue_command(
+                &worker_id,
+                Some(project_id),
+                HubCommand::ScanBaseline(ScanBaselineCommand {
+                    project_id: project_id.to_string(),
+                }),
+            )
+            .await?;
+        Ok(InspectProjectReply {
+            project_id: project_id.to_string(),
+            worker_id,
+            queued: true,
+        })
+    }
+
     /// Live (non-ended) agent sessions from `agent_sessions` (`GET /api/v1/sessions`).
     pub async fn sessions(
         &self,
@@ -4962,6 +5003,16 @@ pub async fn project_detail_route(
     Ok(Json(ProjectDetailResponse { project, briefs }))
 }
 
+/// `POST /api/v1/projects/{project_id}/inspect`: trigger a project health inspection & baseline scan.
+pub async fn inspect_project_route(
+    State(state): State<AppState>,
+    Path(project_id): Path<String>,
+    _session: WebSession,
+) -> Result<(StatusCode, Json<InspectProjectReply>), WebError> {
+    let reply = state.web.inspect_project(&project_id).await?;
+    Ok((StatusCode::ACCEPTED, Json(reply)))
+}
+
 /// `POST /api/v1/projects/{project_id}/briefs`: freeze the Stage 1 output and open Stage 2.
 pub async fn create_brief_route(
     State(state): State<AppState>,
@@ -5225,6 +5276,7 @@ impl From<HubError> for WebError {
             | HubError::AcceptanceNotReady { .. }
             | HubError::DecisionNotOwned { .. }
             | HubError::UnboundProject(_)
+            | HubError::AnonymousProject(_)
             | HubError::Stage2SessionNotRetryable { .. }
             | HubError::DuplicateBrief(_)
             | HubError::BriefNotArchivable { .. }
@@ -6158,6 +6210,7 @@ mod tests {
             tickets: vec![],
             active_summary: "Running wave 1".to_string(),
             notes_excerpt: String::new(),
+            acceptance_gate: None,
             updated_at_ms: now_ms(),
         };
         let walk: Vec<WorkerEventEnvelope> = vec![
@@ -8154,6 +8207,7 @@ mod tests {
             }],
             active_summary: "All waves complete".to_string(),
             notes_excerpt: String::new(),
+            acceptance_gate: None,
             updated_at_ms: now_ms(),
         };
         h.publish(vec![WorkerEvent::ImplementFlowCompleted(
@@ -8362,6 +8416,7 @@ mod tests {
                     tickets: vec![],
                     active_summary: "Wave 1".to_string(),
                     notes_excerpt: String::new(),
+                    acceptance_gate: None,
                     updated_at_ms: now_ms(),
                 },
             },
@@ -9053,6 +9108,7 @@ mod tests {
             }],
             active_summary: String::new(),
             notes_excerpt: String::new(),
+            acceptance_gate: None,
             updated_at_ms: now_ms(),
         }
     }
@@ -10070,6 +10126,7 @@ mod tests {
                     }],
                     active_summary: String::new(),
                     notes_excerpt: String::new(),
+                    acceptance_gate: None,
                     updated_at_ms: now_ms(),
                 },
             },
@@ -10276,6 +10333,7 @@ mod tests {
             }],
             active_summary: "All waves complete".to_string(),
             notes_excerpt: String::new(),
+            acceptance_gate: None,
             updated_at_ms: now_ms(),
         }
     }
@@ -10577,6 +10635,176 @@ mod tests {
                 HubCommand::DispatchImplementFlow(_) | HubCommand::DecisionReply(_)
             )),
             "a stale cold-resume card dispatches no command: {commands:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn inspect_project_endpoint_validates_auth_project_state_and_persists_findings() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use panel_protocol::domain::{
+            AcceptanceGatePhase, AcceptanceGateStatus, HealthSeverity, ProjectHealthCode,
+            ProjectHealthFinding,
+        };
+        use tower::ServiceExt;
+
+        let h = harness().await;
+
+        // 1) Unauthenticated request is rejected (401).
+        let unauth_req = Request::builder()
+            .method("POST")
+            .uri(format!("/api/v1/projects/{}/inspect", h.project_id))
+            .body(Body::empty())
+            .expect("req");
+        let unauth_resp = h.app.clone().oneshot(unauth_req).await.expect("oneshot");
+        assert_eq!(unauth_resp.status(), StatusCode::UNAUTHORIZED);
+
+        // 2) Missing CSRF token is rejected (403).
+        let no_csrf_req = Request::builder()
+            .method("POST")
+            .uri(format!("/api/v1/projects/{}/inspect", h.project_id))
+            .header("cookie", h.cookie.clone())
+            .body(Body::empty())
+            .expect("req");
+        let no_csrf_resp = h.app.clone().oneshot(no_csrf_req).await.expect("oneshot");
+        assert_eq!(no_csrf_resp.status(), StatusCode::FORBIDDEN);
+
+        // 3) Unknown project returns 404.
+        let (status, _) = h
+            .post_json("/api/v1/projects/non-existent-project/inspect", &json!({}))
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // 4) Unbound project returns 409.
+        let (created_status, unbound_body) = h
+            .post_json("/api/v1/projects", &json!({ "name": "unbound-inspect" }))
+            .await;
+        assert_eq!(created_status, StatusCode::CREATED);
+        let unbound_id = unbound_body["project_id"].as_str().expect("project_id");
+        let (status, _) = h
+            .post_json(
+                &format!("/api/v1/projects/{unbound_id}/inspect"),
+                &json!({}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+
+        // 5) Anonymous project returns 409.
+        let anon_id = h
+            .db()
+            .await
+            .ensure_anonymous_project(&h.worker_id)
+            .await
+            .expect("anon project");
+        let (status, _) = h
+            .post_json(&format!("/api/v1/projects/{anon_id}/inspect"), &json!({}))
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+
+        // 6) Bound project returns 202 Accepted and enqueues ScanBaseline.
+        let _ = h.poll().await;
+        let (status, body) = h
+            .post_json(
+                &format!("/api/v1/projects/{}/inspect", h.project_id),
+                &json!({}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        assert_eq!(body["project_id"], h.project_id);
+        assert_eq!(body["worker_id"], h.worker_id);
+        assert_eq!(body["queued"], true);
+        let cmds = h.poll().await;
+        assert!(
+            cmds.iter().any(|c| matches!(
+                c,
+                HubCommand::ScanBaseline(s) if s.project_id == h.project_id
+            )),
+            "expected ScanBaseline command, got: {cmds:?}"
+        );
+
+        // 7) Worker reports BaselineScanned with health_findings -> persisted, no AttentionCard opened.
+        let before_inbox = inbox_card_ids(&h).await;
+        let mut facts = crate::mcp_client::fixtures::sample_baseline_facts(&h.project_id);
+        facts.health_findings = vec![ProjectHealthFinding {
+            code: ProjectHealthCode::MissingAcceptanceCmds,
+            severity: HealthSeverity::Warning,
+            summary: "acceptance_cmds is empty".to_string(),
+            detail: Some("Configure global_acceptance_cmds".to_string()),
+            path: None,
+        }];
+        h.publish(vec![WorkerEvent::BaselineScanned(
+            panel_protocol::BaselineScannedEvent { facts },
+        )])
+        .await;
+        let after_inbox = inbox_card_ids(&h).await;
+        assert_eq!(
+            before_inbox, after_inbox,
+            "inspect must not open AttentionCards"
+        );
+
+        let (status, projects) = h.get_json("/api/v1/projects").await;
+        assert_eq!(status, StatusCode::OK);
+        let proj = projects
+            .as_array()
+            .expect("array")
+            .iter()
+            .find(|p| p["project_id"] == h.project_id)
+            .expect("project present");
+        assert_eq!(
+            proj["baseline_facts"]["health_findings"][0]["code"],
+            "missing_acceptance_cmds"
+        );
+
+        let (status, detail) = h
+            .get_json(&format!("/api/v1/projects/{}", h.project_id))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            detail["project"]["baseline_facts"]["health_findings"][0]["code"],
+            "missing_acceptance_cmds"
+        );
+
+        // 8) ImplementFlowLedgerUpdated with acceptance_gate persists & keeps stage = implement.
+        h.approve_diamond(&h.brief).await;
+        let _ = h.poll().await;
+        let snap = panel_protocol::domain::ImplementFlowLedgerSnapshot {
+            brief_id: h.brief.brief_id.clone(),
+            state: panel_protocol::domain::ImplementFlowRunState::Running,
+            integration_branch: integration_branch(&h.brief.brief_id),
+            final_review_status: Some("ready".to_string()),
+            tickets: vec![],
+            active_summary: "Running global acceptance".to_string(),
+            notes_excerpt: String::new(),
+            acceptance_gate: Some(AcceptanceGateStatus {
+                phase: AcceptanceGatePhase::Repairing,
+                repair_attempt: 1,
+                max_repair_attempts: 2,
+            }),
+            updated_at_ms: now_ms(),
+        };
+        h.publish(vec![WorkerEvent::ImplementFlowLedgerUpdated(
+            ImplementFlowLedgerUpdatedEvent {
+                project_id: h.project_id.clone(),
+                snapshot: snap,
+            },
+        )])
+        .await;
+        let (status, brief_detail) = h
+            .get_json(&format!("/api/v1/briefs/{}", h.brief.brief_id))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(brief_detail["brief"]["stage"], "implement");
+        assert_eq!(
+            brief_detail["implement_flow_ledger"]["acceptance_gate"]["phase"],
+            "repairing"
+        );
+        assert_eq!(
+            brief_detail["implement_flow_ledger"]["acceptance_gate"]["repair_attempt"],
+            1
+        );
+        assert_eq!(
+            brief_detail["implement_flow_ledger"]["acceptance_gate"]["max_repair_attempts"],
+            2
         );
     }
 }

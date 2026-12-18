@@ -48,7 +48,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, mpsc, Semaphore};
 use tokio::task::JoinHandle;
 
-use crate::baseline_scanner::{BaselineScanError, BaselineScanner};
+use crate::baseline_scanner::{BaselineHealthContext, BaselineScanError, BaselineScanner};
 use crate::drivers::{AgentDriver, DriverError, ManagedAgentSession, PiDriver};
 use crate::explore_compare_runner::{
     ExploreCompareRunner, Stage2IpcEndpoint, Stage2RoundKind, Stage2RunRequest,
@@ -59,6 +59,7 @@ use crate::implement_flow_runner::{
     ImplementFlowRunOutcome, ImplementFlowRunner, PreFlightOutcome,
 };
 use crate::local_ipc::{AcceptedStage2Artifact, LocalIpcConfig, LocalIpcError, RunningLocalIpc};
+use crate::sandbox::{SandboxMode, SandboxProbeStatus};
 use crate::sanitizer::{Sanitizer, SanitizerConfig};
 use crate::spec_materializer::{self, SpecQueryRunner};
 use crate::stage2_grill_runner::{stage2_grill_session_id, Stage2GrillRunner};
@@ -96,6 +97,12 @@ pub const IMPLEMENT_FLOW_TIMEOUT_SECS_ENV: &str = "PANEL_IMPLEMENT_FLOW_TIMEOUT_
 pub const MAX_CONCURRENT_SESSIONS_ENV: &str = "PANEL_MAX_CONCURRENT_SESSIONS";
 /// Optional path to the L1 `pi-panel-bridge` extension entry point passed as `--extension <path>`.
 pub const BRIDGE_EXTENSION_ENV: &str = "PANEL_BRIDGE_EXTENSION";
+/// Optional Landlock sandbox mode (`auto`, `required`, `off`; default `auto`).
+pub const SANDBOX_MODE_ENV: &str = "PANEL_SANDBOX_MODE";
+/// Optional Stage 3 global acceptance self-repair retry limit (default `2`).
+pub const MAX_ACCEPTANCE_FIX_ATTEMPTS_ENV: &str = "PANEL_MAX_ACCEPTANCE_FIX_ATTEMPTS";
+/// Default Stage 3 global acceptance self-repair retry limit.
+pub const DEFAULT_MAX_ACCEPTANCE_FIX_ATTEMPTS: u32 = 2;
 
 /// Default global concurrency cap for Stage 2 / Stage 3 managed sessions (ADR-0011).
 pub const DEFAULT_MAX_CONCURRENT_SESSIONS: usize = 4;
@@ -138,6 +145,12 @@ pub struct ProjectConfig {
     /// Global Stage 4 acceptance commands run on `panel/<brief_id>/integration`.
     #[serde(default, alias = "global_acceptance_cmds")]
     pub acceptance_cmds: Vec<String>,
+    /// Additional writable paths for this project's Landlock sandbox (unioned with top-level).
+    #[serde(default)]
+    pub sandbox_writable_paths: Vec<PathBuf>,
+    /// Optional project-level override for Stage 3 global acceptance self-repair attempts.
+    #[serde(default)]
+    pub max_acceptance_fix_attempts: Option<u32>,
 }
 
 impl ProjectConfig {
@@ -160,6 +173,8 @@ impl ProjectConfig {
             repo_root: repo_root.into(),
             target_branch: default_target_branch(),
             acceptance_cmds: Vec::new(),
+            sandbox_writable_paths: Vec::new(),
+            max_acceptance_fix_attempts: None,
         }
     }
 
@@ -254,6 +269,15 @@ pub struct WorkerConfigFile {
     /// `PANEL_IMPLEMENT_FLOW_TIMEOUT_SECS`).
     #[serde(default)]
     pub implement_flow_timeout_secs: Option<u64>,
+    /// Optional Landlock sandbox mode (`auto`, `required`, `off`; overridden by `PANEL_SANDBOX_MODE`).
+    #[serde(default)]
+    pub sandbox_mode: Option<SandboxMode>,
+    /// Additional writable paths for Landlock sandbox (`~/` expanded).
+    #[serde(default)]
+    pub sandbox_writable_paths: Vec<PathBuf>,
+    /// Optional Stage 3 global acceptance self-repair retry limit (`PANEL_MAX_ACCEPTANCE_FIX_ATTEMPTS`).
+    #[serde(default)]
+    pub max_acceptance_fix_attempts: Option<u32>,
     /// Minimum turn duration in seconds before `Running -> Idle` emits an inbox notice (default `30`, `0` = all turns).
     #[serde(default)]
     pub idle_notify_min_turn_secs: Option<u64>,
@@ -319,6 +343,12 @@ pub struct DaemonConfig {
     pub sanitizer_enabled: bool,
     /// Top-level gitignored entry names excluded from worktree symlink mounting.
     pub worktree_exclude_symlinks: Vec<String>,
+    /// Unified Linux Landlock sandbox mode (`auto`, `required`, `off`).
+    pub sandbox_mode: SandboxMode,
+    /// Top-level extra writable paths for Landlock sandbox.
+    pub sandbox_writable_paths: Vec<PathBuf>,
+    /// Top-level Stage 3 global acceptance self-repair retry limit.
+    pub max_acceptance_fix_attempts: u32,
 }
 
 /// Why the daemon could not be configured or started.
@@ -447,6 +477,8 @@ impl DaemonConfig {
                     repo_root: expand_tilde(&repo_root.to_string_lossy(), &home_dir),
                     target_branch,
                     acceptance_cmds,
+                    sandbox_writable_paths: Vec::new(),
+                    max_acceptance_fix_attempts: None,
                 }]
             }
         };
@@ -576,6 +608,14 @@ impl DaemonConfig {
             .and_then(|cfg| cfg.worktree_exclude_symlinks.clone())
             .unwrap_or_else(|| vec!["target".to_string()]);
 
+        let sandbox_mode = resolve_sandbox_mode(file_cfg.as_ref(), &lookup)?;
+        let sandbox_writable_paths = file_cfg
+            .as_ref()
+            .map(|cfg| cfg.sandbox_writable_paths.clone())
+            .unwrap_or_default();
+        let max_acceptance_fix_attempts =
+            resolve_max_acceptance_fix_attempts(file_cfg.as_ref(), &lookup)?;
+
         Ok(Self {
             hub_base_url,
             worker_id,
@@ -602,6 +642,9 @@ impl DaemonConfig {
                 .and_then(|cfg| cfg.long_tool_threshold_secs),
             sanitizer_enabled,
             worktree_exclude_symlinks,
+            sandbox_mode,
+            sandbox_writable_paths,
+            max_acceptance_fix_attempts,
         })
     }
 
@@ -621,6 +664,8 @@ impl DaemonConfig {
                 self.target_branch.clone()
             },
             acceptance_cmds: self.global_acceptance_cmds.clone(),
+            sandbox_writable_paths: Vec::new(),
+            max_acceptance_fix_attempts: None,
         }]
     }
 
@@ -827,6 +872,44 @@ where
     Ok(secs.filter(|&n| n > 0).map(Duration::from_secs))
 }
 
+fn resolve_sandbox_mode<F>(
+    file_cfg: Option<&WorkerConfigFile>,
+    lookup: &F,
+) -> Result<SandboxMode, DaemonError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if let Some(raw) = optional(lookup, SANDBOX_MODE_ENV) {
+        return raw
+            .parse::<SandboxMode>()
+            .map_err(|why| DaemonError::Config {
+                variable: SANDBOX_MODE_ENV,
+                why: Box::leak(why.into_boxed_str()),
+            });
+    }
+    Ok(file_cfg
+        .and_then(|cfg| cfg.sandbox_mode)
+        .unwrap_or(SandboxMode::Auto))
+}
+
+fn resolve_max_acceptance_fix_attempts<F>(
+    file_cfg: Option<&WorkerConfigFile>,
+    lookup: &F,
+) -> Result<u32, DaemonError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if let Some(raw) = optional(lookup, MAX_ACCEPTANCE_FIX_ATTEMPTS_ENV) {
+        return raw.trim().parse::<u32>().map_err(|_| DaemonError::Config {
+            variable: MAX_ACCEPTANCE_FIX_ATTEMPTS_ENV,
+            why: "must be a non-negative integer",
+        });
+    }
+    Ok(file_cfg
+        .and_then(|cfg| cfg.max_acceptance_fix_attempts)
+        .unwrap_or(DEFAULT_MAX_ACCEPTANCE_FIX_ATTEMPTS))
+}
+
 /// Parse `PANEL_ACCEPTANCE_CMDS` as a JSON string array, `;;`/newline-delimited list, or legacy
 /// comma-separated list.
 pub fn parse_acceptance_cmds(raw: &str) -> Result<Vec<String>, DaemonError> {
@@ -988,6 +1071,8 @@ pub fn parse_worker_config_toml(input: &str) -> Result<WorkerConfigFile, String>
                     repo_root: PathBuf::new(),
                     target_branch: default_target_branch(),
                     acceptance_cmds: Vec::new(),
+                    sandbox_writable_paths: Vec::new(),
+                    max_acceptance_fix_attempts: None,
                 });
                 section = TomlSection::Project;
                 continue;
@@ -1089,6 +1174,25 @@ fn apply_root_key(
         "implement_flow_timeout_secs" => {
             config.implement_flow_timeout_secs = Some(parse_toml_u64(value, line_no)?);
         }
+        "sandbox_mode" => {
+            let raw = parse_toml_string(value, line_no)?;
+            let mode = raw
+                .parse::<SandboxMode>()
+                .map_err(|err| format!("line {line_no}: {err}"))?;
+            config.sandbox_mode = Some(mode);
+        }
+        "sandbox_writable_paths" => {
+            config.sandbox_writable_paths = parse_toml_string_array(value, line_no)?
+                .into_iter()
+                .map(PathBuf::from)
+                .collect();
+        }
+        "max_acceptance_fix_attempts" => {
+            let v = parse_toml_u64(value, line_no)?;
+            let v = u32::try_from(v)
+                .map_err(|_| format!("line {line_no}: `max_acceptance_fix_attempts` overflow"))?;
+            config.max_acceptance_fix_attempts = Some(v);
+        }
         other => {
             return Err(format!("line {line_no}: unknown top-level key `{other}`"));
         }
@@ -1109,6 +1213,18 @@ fn apply_project_key(
         "target_branch" => project.target_branch = parse_toml_string(value, line_no)?,
         "acceptance_cmds" | "global_acceptance_cmds" => {
             project.acceptance_cmds = parse_toml_string_array(value, line_no)?;
+        }
+        "sandbox_writable_paths" => {
+            project.sandbox_writable_paths = parse_toml_string_array(value, line_no)?
+                .into_iter()
+                .map(PathBuf::from)
+                .collect();
+        }
+        "max_acceptance_fix_attempts" => {
+            let v = parse_toml_u64(value, line_no)?;
+            let v = u32::try_from(v)
+                .map_err(|_| format!("line {line_no}: `max_acceptance_fix_attempts` overflow"))?;
+            project.max_acceptance_fix_attempts = Some(v);
         }
         other => {
             return Err(format!(
@@ -1828,6 +1944,9 @@ pub struct Daemon {
     projects: RwLock<ProjectRegistry>,
     active_worktrees_dir: RwLock<PathBuf>,
     active_implement_flow_timeout: RwLock<Option<Duration>>,
+    active_sandbox_mode: RwLock<SandboxMode>,
+    active_sandbox_writable_paths: RwLock<Vec<PathBuf>>,
+    active_max_acceptance_fix_attempts: RwLock<u32>,
     brief_projects: Mutex<HashMap<String, String>>,
     briefs: Mutex<HashMap<String, RequirementBrief>>,
     sessions: Arc<SessionRegistry>,
@@ -1893,6 +2012,9 @@ impl Daemon {
 
         let active_worktrees_dir = RwLock::new(config.worktrees_dir());
         let active_implement_flow_timeout = RwLock::new(config.implement_flow_timeout);
+        let active_sandbox_mode = RwLock::new(config.sandbox_mode);
+        let active_sandbox_writable_paths = RwLock::new(config.sandbox_writable_paths.clone());
+        let active_max_acceptance_fix_attempts = RwLock::new(config.max_acceptance_fix_attempts);
         let sessions = Arc::new(SessionRegistry::default());
         let daemon = Self {
             config,
@@ -1902,6 +2024,9 @@ impl Daemon {
             projects: RwLock::new(ProjectRegistry::default()),
             active_worktrees_dir,
             active_implement_flow_timeout,
+            active_sandbox_mode,
+            active_sandbox_writable_paths,
+            active_max_acceptance_fix_attempts,
             brief_projects: Mutex::new(HashMap::new()),
             briefs: Mutex::new(HashMap::new()),
             sessions,
@@ -1927,6 +2052,37 @@ impl Daemon {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    fn current_sandbox_mode(&self) -> SandboxMode {
+        *self
+            .active_sandbox_mode
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn current_sandbox_writable_paths(&self) -> Vec<PathBuf> {
+        self.active_sandbox_writable_paths
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    fn current_max_acceptance_fix_attempts(&self) -> u32 {
+        *self
+            .active_max_acceptance_fix_attempts
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn effective_project_writable_paths(&self, project: &ProjectConfig) -> Vec<PathBuf> {
+        let mut combined = self.current_sandbox_writable_paths();
+        for p in &project.sandbox_writable_paths {
+            if !combined.contains(p) {
+                combined.push(p.clone());
+            }
+        }
+        combined
+    }
+
     fn build_project_runtime(
         &self,
         project: ProjectConfig,
@@ -1944,6 +2100,11 @@ impl Daemon {
         let outbound: Arc<dyn OutboundEventSink> =
             Arc::clone(&self.link) as Arc<dyn OutboundEventSink>;
         let weak_ipc: Arc<dyn Stage2IpcEndpoint> = Arc::new(WeakStage2IpcEndpoint::new(&self.ipc));
+        let sandbox_mode = self.current_sandbox_mode();
+        let writable_paths = self.effective_project_writable_paths(&project);
+        let max_acceptance_fix_attempts = project
+            .max_acceptance_fix_attempts
+            .unwrap_or_else(|| self.current_max_acceptance_fix_attempts());
 
         let runner = Arc::new(
             ExploreCompareRunner::new(
@@ -1955,20 +2116,26 @@ impl Daemon {
             )
             .with_sanitizer(sanitizer.clone())
             .with_extension_paths(extension_paths.clone())
-            .with_session_registry(Arc::clone(&self.sessions)),
+            .with_session_registry(Arc::clone(&self.sessions))
+            .with_sandbox_mode(sandbox_mode)
+            .with_sandbox_writable_paths(writable_paths.clone()),
         );
 
-        let stage2_grill = Arc::new(Stage2GrillRunner::new(
-            project.project_id.clone(),
-            worktrees.clone(),
-            Arc::clone(&self.driver),
-            self.config.pi_binary_path.clone(),
-            extension_paths.clone(),
-            self.ipc.base_url(),
-            self.ipc.token().to_string(),
-            sanitizer.clone(),
-            Arc::clone(&outbound),
-        ));
+        let stage2_grill = Arc::new(
+            Stage2GrillRunner::new(
+                project.project_id.clone(),
+                worktrees.clone(),
+                Arc::clone(&self.driver),
+                self.config.pi_binary_path.clone(),
+                extension_paths.clone(),
+                self.ipc.base_url(),
+                self.ipc.token().to_string(),
+                sanitizer.clone(),
+                Arc::clone(&outbound),
+            )
+            .with_sandbox_mode(sandbox_mode)
+            .with_sandbox_writable_paths(writable_paths.clone()),
+        );
 
         let agent = AgentSpawnDefaults {
             ipc_url: self.ipc.base_url(),
@@ -1987,9 +2154,17 @@ impl Daemon {
             .with_optional_agent_turn_timeout(implement_flow_timeout)
             .with_extension_paths(extension_paths)
             .with_session_registry(Arc::clone(&self.sessions))
-            .with_local_ipc(Arc::clone(&self.ipc)),
+            .with_local_ipc(Arc::clone(&self.ipc))
+            .with_sandbox_mode(sandbox_mode)
+            .with_sandbox_writable_paths(writable_paths.clone())
+            .with_max_acceptance_fix_attempts(max_acceptance_fix_attempts),
         );
-        let spec_query = SpecQueryRunner::new(&self.config.pi_binary_path);
+        let spec_query = SpecQueryRunner::new(&self.config.pi_binary_path).with_sandbox(
+            sandbox_mode,
+            writable_paths,
+            project.project_id.clone(),
+            worktrees_dir,
+        );
 
         let baseline =
             BaselineScanner::new(project.project_id.clone()).with_home_dir(self.config.home_dir());
@@ -2126,6 +2301,8 @@ impl Daemon {
             let next_worktrees_dir =
                 resolve_worktrees_dir(&self.config.panel_dir, &home_dir, Some(&loaded), &lookup);
             let next_timeout = resolve_implement_flow_timeout(Some(&loaded), &lookup)?;
+            let next_sandbox_mode = resolve_sandbox_mode(Some(&loaded), &lookup)?;
+            let next_max_attempts = resolve_max_acceptance_fix_attempts(Some(&loaded), &lookup)?;
 
             *self
                 .active_worktrees_dir
@@ -2135,6 +2312,19 @@ impl Daemon {
                 .active_implement_flow_timeout
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()) = next_timeout;
+            *self
+                .active_sandbox_mode
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = next_sandbox_mode;
+            *self
+                .active_sandbox_writable_paths
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                loaded.sandbox_writable_paths.clone();
+            *self
+                .active_max_acceptance_fix_attempts
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = next_max_attempts;
 
             let next_projects = if !loaded.projects.is_empty() {
                 loaded.projects
@@ -2199,8 +2389,15 @@ impl Daemon {
         let scanner = project.baseline.clone();
         let repo_root = project.canonical_repo_root.clone();
         let target_branch = project.config.target_branch.clone();
+        let health_ctx = BaselineHealthContext {
+            acceptance_cmds: project.config.acceptance_cmds.clone(),
+            sandbox_mode: self.current_sandbox_mode(),
+            sandbox_probe: Some(SandboxProbeStatus::probe()),
+            pi_binary_path: Some(self.config.pi_binary_path.clone()),
+            worktrees_dir: Some(self.current_worktrees_dir()),
+        };
         let facts = tokio::task::spawn_blocking(move || {
-            scanner.scan_branch(&repo_root, Some(target_branch.as_str()))
+            scanner.scan_branch_with_health(&repo_root, Some(target_branch.as_str()), &health_ctx)
         })
         .await
         .map_err(|source| DaemonError::TaskJoin {
@@ -3989,6 +4186,8 @@ mod tests {
             repo_root: repo.clone(),
             target_branch: "main".to_string(),
             acceptance_cmds: vec![],
+            sandbox_writable_paths: Vec::new(),
+            max_acceptance_fix_attempts: None,
         };
         DaemonConfig {
             hub_base_url: "https://hub.invalid".to_string(),
@@ -4012,6 +4211,9 @@ mod tests {
             long_tool_threshold_secs: None,
             sanitizer_enabled: false,
             worktree_exclude_symlinks: vec!["target".to_string()],
+            sandbox_mode: SandboxMode::Off,
+            sandbox_writable_paths: Vec::new(),
+            max_acceptance_fix_attempts: DEFAULT_MAX_ACCEPTANCE_FIX_ATTEMPTS,
         }
     }
 
@@ -5376,6 +5578,7 @@ mod tests {
                 (PROJECT_ID_ENV, "proj-sq"),
                 (REPO_ROOT_ENV, repo.to_str().unwrap()),
                 (PI_BINARY_ENV, mock_pi.to_str().unwrap()),
+                (SANDBOX_MODE_ENV, "off"),
             ]),
         )
         .expect("config");
@@ -6041,5 +6244,49 @@ repo_root = "{}"
             failures[0].error.contains("prompt injection"),
             "the error names the failed resume injection: {failures:?}"
         );
+    }
+
+    #[test]
+    fn worker_toml_parses_sandbox_and_acceptance_fix_attempts_with_project_overrides() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let toml = r#"
+hub_base_url = "https://hub.example.com"
+worker_id = "w-1"
+node_token = "tok-1"
+pi_binary_path = "/bin/true"
+sandbox_mode = "required"
+sandbox_writable_paths = ["~/shared-cache", "/opt/cache"]
+max_acceptance_fix_attempts = 3
+
+[[projects]]
+project_id = "proj-a"
+name = "Proj A"
+repo_root = "~/code/proj-a"
+target_branch = "main"
+acceptance_cmds = ["cargo test"]
+sandbox_writable_paths = ["/var/tmp/proj-a"]
+max_acceptance_fix_attempts = 5
+
+[[projects]]
+project_id = "proj-b"
+name = "Proj B"
+repo_root = "~/code/proj-b"
+"#;
+        let cfg_path = dir.path().join("worker.toml");
+        std::fs::write(&cfg_path, toml).expect("write toml");
+        let cfg = load_worker_config_file(&cfg_path, dir.path()).expect("parse toml");
+        assert_eq!(cfg.sandbox_mode, Some(SandboxMode::Required));
+        assert_eq!(
+            cfg.sandbox_writable_paths,
+            vec![PathBuf::from("~/shared-cache"), PathBuf::from("/opt/cache")]
+        );
+        assert_eq!(cfg.max_acceptance_fix_attempts, Some(3));
+        assert_eq!(cfg.projects.len(), 2);
+        assert_eq!(
+            cfg.projects[0].sandbox_writable_paths,
+            vec![PathBuf::from("/var/tmp/proj-a")]
+        );
+        assert_eq!(cfg.projects[0].max_acceptance_fix_attempts, Some(5));
+        assert_eq!(cfg.projects[1].max_acceptance_fix_attempts, None);
     }
 }

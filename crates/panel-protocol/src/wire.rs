@@ -1548,6 +1548,7 @@ mod tests {
             tickets: vec![],
             active_summary: "Running wave 1".to_string(),
             notes_excerpt: String::new(),
+            acceptance_gate: None,
             updated_at_ms: 1_732_000_000_000,
         }
     }
@@ -1709,6 +1710,7 @@ mod tests {
                         tech_stack: vec!["rust".to_string()],
                         module_topology: vec![],
                         build_and_test_cmds: vec!["cargo test --workspace".to_string()],
+                        health_findings: Vec::new(),
                         scanned_at_ms: 1_732_000_000_000,
                     },
                 }),

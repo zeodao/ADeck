@@ -65,6 +65,16 @@ export interface AcceptanceFinalizeFailedEvent {
   target_branch: string;
 }
 
+export type AcceptanceGatePhase =
+  | "checking"
+  | "repairing";
+
+export interface AcceptanceGateStatus {
+  max_repair_attempts: number;
+  phase: AcceptanceGatePhase;
+  repair_attempt: number;
+}
+
 export interface ActiveSessionReport {
   brief_id?: string | null;
   proposal_round?: number | null;
@@ -342,6 +352,10 @@ export interface GlossaryEntryDraft {
   term: string;
 }
 
+export type HealthSeverity =
+  | "info"
+  | "warning";
+
 export interface HeartbeatAcknowledged {
   acknowledged_seq_id: number;
   session_id: string;
@@ -425,6 +439,7 @@ export interface ImplementFlowFailedEvent {
 }
 
 export interface ImplementFlowLedgerSnapshot {
+  acceptance_gate?: AcceptanceGateStatus | null;
   active_summary?: string;
   brief_id: string;
   final_review_status?: string | null;
@@ -527,6 +542,22 @@ export interface PrepareImplementFlowBranchCommand {
   target_branch: string;
 }
 
+export type ProjectHealthCode =
+  | "agents_doc_bloat"
+  | "agents_doc_broken_link"
+  | "missing_acceptance_cmds"
+  | "sandbox_degraded"
+  | "pi_binary_unavailable"
+  | "wsl9p_slow_mount";
+
+export interface ProjectHealthFinding {
+  code: ProjectHealthCode;
+  detail?: string | null;
+  path?: string | null;
+  severity: HealthSeverity;
+  summary: string;
+}
+
 export interface ProjectSyncEvent {
   projects: Array<WorkerProjectDescriptor>;
 }
@@ -618,6 +649,7 @@ export interface RejectedIdea {
 export interface RepoBaselineFacts {
   build_and_test_cmds: Array<string>;
   head_commit_sha: string;
+  health_findings?: Array<ProjectHealthFinding>;
   module_topology: Array<ModuleTopologyEntry>;
   project_id: string;
   scanned_at_ms: number;

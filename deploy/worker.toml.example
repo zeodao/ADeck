@@ -21,6 +21,15 @@ max_concurrent_sessions = 4
 # 可选：非托管会话单次工具执行长耗时告警阈值（秒），默认 3600（1 小时）
 # long_tool_threshold_secs = 3600
 
+# 可选：统一 Linux Landlock 托管沙箱模式（"auto" | "required" | "off"，默认 "auto"，可通过 PANEL_SANDBOX_MODE 覆盖）
+# sandbox_mode = "auto"
+
+# 可选：额外允许写入的路径列表（支持 ~/ 展开，与 [[projects]] 中的同名配置取并集）
+# sandbox_writable_paths = []
+
+# 可选：Stage 3 全局验收红灯自动自修最大重试次数（默认 2，可通过 PANEL_MAX_ACCEPTANCE_FIX_ATTEMPTS 覆盖）
+# max_acceptance_fix_attempts = 2
+
 # 可选：企业 TLS CA 证书（PEM）与 L1 桥接扩展路径
 # custom_ca_cert_path = "/etc/ssl/certs/corp-ca.pem"
 # bridge_extension_path = "/opt/panel/packages/pi-panel-bridge/src/index.ts"

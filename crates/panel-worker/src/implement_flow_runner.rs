@@ -45,13 +45,13 @@ use std::time::{Duration, Instant};
 
 use panel_protocol::{
     AcceptanceBundle, AcceptanceBundleReadyEvent, AcceptanceFinalizeFailedEvent,
-    AttentionResolution, ContractChange, ContractDiffSummary, FileDiffSummary,
-    FinalizeAcceptanceCommand, FinalizeAcceptanceMode, HumanDecisionRequestedEvent,
-    ImplementFlowCompletedEvent, ImplementFlowFailedEvent, ImplementFlowLedgerSnapshot,
-    ImplementFlowLedgerUpdatedEvent, ImplementFlowRunState, ImplementFlowTicketRow,
-    PreFlightDirtyTreeEvent, PrepareImplementFlowBranchCommand, ReconcileIntegrationCommand,
-    ResolveConflictWithAgentCommand, VerifyCmdResult, VerifyPhase, VerifyReport, WorkerEvent,
-    WorkerEventEnvelope, CONFLICT_RESOLUTION_SESSION_PREFIX,
+    AcceptanceGatePhase, AcceptanceGateStatus, AttentionResolution, ContractChange,
+    ContractDiffSummary, FileDiffSummary, FinalizeAcceptanceCommand, FinalizeAcceptanceMode,
+    HumanDecisionRequestedEvent, ImplementFlowCompletedEvent, ImplementFlowFailedEvent,
+    ImplementFlowLedgerSnapshot, ImplementFlowLedgerUpdatedEvent, ImplementFlowRunState,
+    ImplementFlowTicketRow, PreFlightDirtyTreeEvent, PrepareImplementFlowBranchCommand,
+    ReconcileIntegrationCommand, ResolveConflictWithAgentCommand, VerifyCmdResult, VerifyPhase,
+    VerifyReport, WorkerEvent, WorkerEventEnvelope, CONFLICT_RESOLUTION_SESSION_PREFIX,
 };
 use serde_json::Value;
 use tokio::process::Command;
@@ -494,6 +494,9 @@ pub struct ImplementFlowRunner {
     verify_cmd_timeout: Duration,
     log_tail_lines: usize,
     ledger_poll_interval: Duration,
+    sandbox_mode: crate::sandbox::SandboxMode,
+    sandbox_writable_paths: Vec<PathBuf>,
+    max_acceptance_fix_attempts: u32,
 }
 
 impl std::fmt::Debug for ImplementFlowRunner {
@@ -536,7 +539,40 @@ impl ImplementFlowRunner {
             verify_cmd_timeout: DEFAULT_VERIFY_CMD_TIMEOUT,
             log_tail_lines: DEFAULT_LOG_TAIL_LINES,
             ledger_poll_interval: DEFAULT_LEDGER_POLL_INTERVAL,
+            sandbox_mode: crate::sandbox::SandboxMode::Off,
+            sandbox_writable_paths: Vec::new(),
+            max_acceptance_fix_attempts: 2,
         }
+    }
+
+    /// Configures Landlock sandbox mode for managed Stage 3/4 sessions and acceptance commands.
+    pub fn with_sandbox_mode(mut self, mode: crate::sandbox::SandboxMode) -> Self {
+        self.sandbox_mode = mode;
+        self
+    }
+
+    /// Configures extra writable paths for the Landlock sandbox.
+    pub fn with_sandbox_writable_paths(mut self, paths: Vec<PathBuf>) -> Self {
+        self.sandbox_writable_paths = paths;
+        self
+    }
+
+    /// Configures the bounded Stage 3 global acceptance self-repair retry limit (default `2`).
+    pub fn with_max_acceptance_fix_attempts(mut self, max_attempts: u32) -> Self {
+        self.max_acceptance_fix_attempts = max_attempts;
+        self
+    }
+
+    fn sandbox_spec(&self, project_id: &str, brief_id: &str) -> crate::sandbox::ManagedSandboxSpec {
+        let mut spec = crate::sandbox::ManagedSandboxSpec::new(
+            self.sandbox_mode,
+            self.worktrees.repo_root().to_path_buf(),
+            self.worktrees.worktrees_dir().to_path_buf(),
+            project_id,
+            Some(brief_id.to_string()),
+        );
+        spec.extra_writable_paths = self.sandbox_writable_paths.clone();
+        spec
     }
 
     /// Overrides the durable state directory (`~/.panel/state`) for `stage4-offered` markers.
@@ -814,6 +850,7 @@ impl ImplementFlowRunner {
                 pi_binary_path: self.agent.pi_binary_path.clone(),
                 extension_paths: self.extension_paths.clone(),
                 brief_id: Some(brief_id.to_string()),
+                sandbox: Some(self.sandbox_spec(project_id, brief_id)),
             })
             .await?;
 
@@ -828,7 +865,10 @@ impl ImplementFlowRunner {
             .join(".pi")
             .join("matt-implement")
             .join(brief_id);
-        let drive = self
+        if matches!(mode, ImplementFlowMode::Stage4Rework { .. }) {
+            let _ = save_acceptance_repair_state(&flow_dir, &AcceptanceRepairState::default());
+        }
+        let mut drive = self
             .drive_and_tail(
                 project_id,
                 brief_id,
@@ -841,91 +881,106 @@ impl ImplementFlowRunner {
             )
             .await?;
 
-        match drive {
-            DriveOutcome::Complete(final_snapshot) => {
-                // Completion path: only push `ImplementFlowCompleted` and upload the Stage 4
-                // acceptance bundle. The session is NOT dropped here — the registry keeps it
-                // alive for continued questioning (`ADR-0021`): it ends only at sign-off
-                // (`FinalizeAcceptance`), cancel, or abort, which drop the live handle.
-                if let Some(guard) = live_guard {
-                    guard.retain_in_registry();
-                }
-                let head_commit_sha = self
-                    .emit_implement_flow_completed(
-                        project_id,
-                        brief_id,
-                        integration_branch,
-                        &final_snapshot,
-                        &session_sanitizer,
-                    )
-                    .await?;
-
-                let acceptance = self
-                    .stage4_accept(Stage4Request {
+        loop {
+            match drive {
+                DriveOutcome::Complete(mut final_snapshot) => {
+                    let stage4_req = Stage4Request {
                         project_id: project_id.to_string(),
                         brief_id: brief_id.to_string(),
                         target_branch: target_branch.to_string(),
                         global_acceptance_cmds: global_acceptance_cmds.to_vec(),
-                    })
-                    .await?;
-
-                Ok(ImplementFlowRunOutcome::Completed {
-                    head_commit_sha,
-                    snapshot: final_snapshot,
-                    bundle: acceptance.map(|acceptance| acceptance.bundle),
-                })
-            }
-            DriveOutcome::Exited(emitted_card) => {
-                // Dead-session / crash path: the process is gone (`ProcessExited` or closed
-                // channel) with an incomplete ledger — the drive loop already judged the latest
-                // ledger before exiting, so this path never completes. If the keep-alive loop
-                // already emitted (or suppressed and marked) a fallback card this run, do not
-                // emit a duplicate; otherwise follow the old rules (`ADR-0017`): notes-based
-                // context, suppressed while an L1 ask is open or the session was
-                // cancelled/aborted.
-                let snapshot = read_ledger_snapshot(
-                    &flow_dir,
-                    brief_id,
-                    integration_branch,
-                    "",
-                    &session_sanitizer,
-                )?;
-                let has_open_ask = self
-                    .ipc
-                    .as_ref()
-                    .is_some_and(|ipc| ipc.has_open_human_ask(&session_id));
-                let was_cancelled = self
-                    .sessions
-                    .as_ref()
-                    .is_some_and(|registry| registry.was_cancelled(&session_id));
-                let (question_event, already_handled) = match emitted_card {
-                    Some(card) => (card, true),
-                    None => {
-                        let notes_blocker = snapshot
-                            .as_ref()
-                            .map(|s| s.notes_excerpt.trim().to_string())
-                            .filter(|s| !s.is_empty());
-                        let mut card = self.build_pause_card(
-                            &session_id,
-                            project_id,
-                            brief_id,
-                            integration_branch,
-                            None,
-                            notes_blocker,
+                    };
+                    match self
+                        .evaluate_acceptance_gate(
+                            &stage4_req,
+                            &flow_dir,
+                            &mut final_snapshot,
                             &session_sanitizer,
-                        );
-                        session_sanitizer.scrub_and_validate(&mut card)?;
-                        (card, false)
+                        )
+                        .await?
+                    {
+                        AcceptanceGateStep::Completed {
+                            head_commit_sha,
+                            bundle,
+                        } => {
+                            if let Some(guard) = live_guard {
+                                guard.retain_in_registry();
+                            }
+                            return Ok(ImplementFlowRunOutcome::Completed {
+                                head_commit_sha,
+                                snapshot: final_snapshot,
+                                bundle: bundle.map(|b| *b),
+                            });
+                        }
+                        AcceptanceGateStep::Repair { repair_prompt } => {
+                            drive = self
+                                .drive_and_tail(
+                                    project_id,
+                                    brief_id,
+                                    integration_branch,
+                                    &flow_dir,
+                                    &session_sanitizer,
+                                    &session,
+                                    &session_id,
+                                    &repair_prompt,
+                                )
+                                .await?;
+                            continue;
+                        }
                     }
-                };
-                if !already_handled && !has_open_ask && !was_cancelled {
-                    self.emit(WorkerEvent::HumanDecisionRequested(question_event.clone()))?;
                 }
+                DriveOutcome::Exited(emitted_card) => {
+                    // Dead-session / crash path: the process is gone (`ProcessExited` or closed
+                    // channel) with an incomplete ledger — the drive loop already judged the latest
+                    // ledger before exiting, so this path never completes. If the keep-alive loop
+                    // already emitted (or suppressed and marked) a fallback card this run, do not
+                    // emit a duplicate; otherwise follow the old rules (`ADR-0017`): notes-based
+                    // context, suppressed while an L1 ask is open or the session was
+                    // cancelled/aborted.
+                    let snapshot = read_ledger_snapshot(
+                        &flow_dir,
+                        brief_id,
+                        integration_branch,
+                        "",
+                        &session_sanitizer,
+                    )?;
+                    let has_open_ask = self
+                        .ipc
+                        .as_ref()
+                        .is_some_and(|ipc| ipc.has_open_human_ask(&session_id));
+                    let was_cancelled = self
+                        .sessions
+                        .as_ref()
+                        .is_some_and(|registry| registry.was_cancelled(&session_id));
+                    let (question_event, already_handled) = match emitted_card {
+                        Some(card) => (card, true),
+                        None => {
+                            let notes_blocker = snapshot
+                                .as_ref()
+                                .map(|s| s.notes_excerpt.trim().to_string())
+                                .filter(|s| !s.is_empty());
+                            let mut card = self.build_pause_card(
+                                &session_id,
+                                project_id,
+                                brief_id,
+                                integration_branch,
+                                None,
+                                notes_blocker,
+                                &session_sanitizer,
+                            );
+                            session_sanitizer.scrub_and_validate(&mut card)?;
+                            (card, false)
+                        }
+                    };
+                    if !already_handled && !has_open_ask && !was_cancelled {
+                        self.emit(WorkerEvent::HumanDecisionRequested(question_event.clone()))?;
+                    }
 
-                Ok(ImplementFlowRunOutcome::PausedForHuman {
-                    question: question_event,
-                    snapshot,
-                })
+                    return Ok(ImplementFlowRunOutcome::PausedForHuman {
+                        question: question_event,
+                        snapshot,
+                    });
+                }
             }
         }
     }
@@ -1399,48 +1454,108 @@ impl ImplementFlowRunner {
             .join("matt-implement")
             .join(brief_id);
         let sanitizer = self.session_sanitizer(&integration_worktree);
-        let Some(snapshot) =
-            read_ledger_snapshot(&flow_dir, brief_id, &integration_branch, "", &sanitizer)?
-        else {
-            return Ok(None);
-        };
+        let mut snapshot =
+            match read_ledger_snapshot(&flow_dir, brief_id, &integration_branch, "", &sanitizer)? {
+                Some(snapshot) => snapshot,
+                None => return Ok(None),
+            };
         if !is_run_complete(&snapshot) {
             return Ok(None);
         }
 
-        let head_commit_sha = self
-            .emit_implement_flow_completed(
-                project_id,
-                brief_id,
-                &integration_branch,
-                &snapshot,
-                &sanitizer,
-            )
-            .await?;
-
         // Idempotence (`ticket 03`): `stage4-offered` already recorded the offer before the
         // restart, so re-offering would produce a second `AcceptanceBundleReady`; re-emit only
-        // the completion event. A fresh completion uploads the bundle and records the marker.
+        // the completion event.
         if self.stage4_offered(project_id, brief_id) {
+            let head_commit_sha = self
+                .emit_implement_flow_completed(
+                    project_id,
+                    brief_id,
+                    &integration_branch,
+                    &snapshot,
+                    &sanitizer,
+                )
+                .await?;
             return Ok(Some(RestartReconcileOutcome {
                 head_commit_sha,
                 snapshot,
                 bundle: None,
             }));
         }
-        let acceptance = self
-            .stage4_accept(Stage4Request {
-                project_id: project_id.to_string(),
-                brief_id: brief_id.to_string(),
-                target_branch: target_branch.to_string(),
-                global_acceptance_cmds: global_acceptance_cmds.to_vec(),
-            })
-            .await?;
-        Ok(Some(RestartReconcileOutcome {
-            head_commit_sha,
-            snapshot,
-            bundle: acceptance.map(|acceptance| acceptance.bundle),
-        }))
+
+        let stage4_req = Stage4Request {
+            project_id: project_id.to_string(),
+            brief_id: brief_id.to_string(),
+            target_branch: target_branch.to_string(),
+            global_acceptance_cmds: global_acceptance_cmds.to_vec(),
+        };
+
+        loop {
+            match self
+                .evaluate_acceptance_gate(&stage4_req, &flow_dir, &mut snapshot, &sanitizer)
+                .await?
+            {
+                AcceptanceGateStep::Completed {
+                    head_commit_sha,
+                    bundle,
+                } => {
+                    return Ok(Some(RestartReconcileOutcome {
+                        head_commit_sha,
+                        snapshot,
+                        bundle: bundle.map(|b| *b),
+                    }));
+                }
+                AcceptanceGateStep::Repair { repair_prompt } => {
+                    let session_id = implement_flow_session_id(brief_id);
+                    let boxed_session = self
+                        .driver
+                        .spawn(SpawnConfig {
+                            session_id: session_id.clone(),
+                            cwd: integration_worktree.clone(),
+                            profile: AgentSessionProfile::ImplementFlowOrchestrator,
+                            ipc_url: self.agent.ipc_url.clone(),
+                            ipc_token: self.agent.ipc_token.clone(),
+                            pi_binary_path: self.agent.pi_binary_path.clone(),
+                            extension_paths: self.extension_paths.clone(),
+                            brief_id: Some(brief_id.to_string()),
+                            sandbox: Some(self.sandbox_spec(project_id, brief_id)),
+                        })
+                        .await?;
+                    let session = Arc::new(Mutex::new(boxed_session));
+                    let live_guard = self.sessions.as_ref().map(|registry| {
+                        registry.attach_live_session(&session_id, Arc::clone(&session));
+                        LiveSessionGuard::new(Arc::clone(registry), session_id.clone())
+                    });
+                    let drive = self
+                        .drive_and_tail(
+                            project_id,
+                            brief_id,
+                            &integration_branch,
+                            &flow_dir,
+                            &sanitizer,
+                            &session,
+                            &session_id,
+                            &repair_prompt,
+                        )
+                        .await?;
+                    match drive {
+                        DriveOutcome::Complete(next_snapshot) => {
+                            if let Some(guard) = live_guard {
+                                guard.retain_in_registry();
+                            }
+                            snapshot = next_snapshot;
+                            continue;
+                        }
+                        DriveOutcome::Exited(emitted_card) => {
+                            if let Some(card) = emitted_card {
+                                let _ = self.emit(WorkerEvent::HumanDecisionRequested(card));
+                            }
+                            return Ok(None);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Runs `global_acceptance_cmds` on a detached checkout of `panel/<brief_id>/integration`,
@@ -1584,6 +1699,200 @@ impl ImplementFlowRunner {
             );
         }
         Ok(Some(Stage4Acceptance { bundle, envelope }))
+    }
+
+    async fn evaluate_acceptance_gate(
+        &self,
+        request: &Stage4Request,
+        flow_dir: &Path,
+        snapshot: &mut ImplementFlowLedgerSnapshot,
+        sanitizer: &Sanitizer,
+    ) -> Result<AcceptanceGateStep, ImplementFlowError> {
+        let mut repair_state = load_acceptance_repair_state(flow_dir);
+        snapshot.acceptance_gate = Some(AcceptanceGateStatus {
+            phase: AcceptanceGatePhase::Checking,
+            repair_attempt: repair_state.repair_attempt,
+            max_repair_attempts: self.max_acceptance_fix_attempts,
+        });
+        let mut checking_event = ImplementFlowLedgerUpdatedEvent {
+            project_id: request.project_id.clone(),
+            snapshot: snapshot.clone(),
+        };
+        sanitizer.scrub_and_validate(&mut checking_event)?;
+        self.emit(WorkerEvent::ImplementFlowLedgerUpdated(checking_event))?;
+
+        let integration_branch = self.worktrees.integration_branch(&request.brief_id)?;
+        let git = self.git();
+        self.sync_target_before_offer(
+            &git,
+            &request.project_id,
+            &request.brief_id,
+            &integration_branch,
+            &request.target_branch,
+        )
+        .await?;
+        let integration_head_sha = git
+            .run(&[
+                "rev-parse",
+                "--verify",
+                &format!("refs/heads/{integration_branch}"),
+            ])
+            .await?;
+        let previous_head = self.stage4_offered_head(&request.project_id, &request.brief_id);
+        if previous_head.as_deref() == Some(integration_head_sha.as_str()) {
+            snapshot.acceptance_gate = None;
+            let head_commit_sha = self
+                .emit_implement_flow_completed(
+                    &request.project_id,
+                    &request.brief_id,
+                    &integration_branch,
+                    snapshot,
+                    sanitizer,
+                )
+                .await?;
+            return Ok(AcceptanceGateStep::Completed {
+                head_commit_sha,
+                bundle: None,
+            });
+        }
+
+        let global_verify_report = if request.global_acceptance_cmds.is_empty() {
+            VerifyReport {
+                ticket_id: None,
+                phase: VerifyPhase::GlobalAcceptance,
+                passed: true,
+                results: Vec::new(),
+                ran_at_ms: now_unix_millis(),
+            }
+        } else {
+            self.run_global_acceptance(
+                &request.project_id,
+                &request.brief_id,
+                &integration_head_sha,
+                &request.global_acceptance_cmds,
+            )
+            .await?
+        };
+
+        let no_new_commit =
+            repair_state.last_failed_head_sha.as_deref() == Some(integration_head_sha.as_str());
+        let budget_exhausted = repair_state.repair_attempt >= self.max_acceptance_fix_attempts;
+
+        if !global_verify_report.passed && !budget_exhausted && !no_new_commit {
+            repair_state.repair_attempt += 1;
+            repair_state.last_failed_head_sha = Some(integration_head_sha.clone());
+            let _ = save_acceptance_repair_state(flow_dir, &repair_state);
+
+            snapshot.acceptance_gate = Some(AcceptanceGateStatus {
+                phase: AcceptanceGatePhase::Repairing,
+                repair_attempt: repair_state.repair_attempt,
+                max_repair_attempts: self.max_acceptance_fix_attempts,
+            });
+            let mut repairing_event = ImplementFlowLedgerUpdatedEvent {
+                project_id: request.project_id.clone(),
+                snapshot: snapshot.clone(),
+            };
+            sanitizer.scrub_and_validate(&mut repairing_event)?;
+            self.emit(WorkerEvent::ImplementFlowLedgerUpdated(repairing_event))?;
+
+            let repair_prompt = build_acceptance_repair_prompt(
+                &request.brief_id,
+                &integration_branch,
+                &global_verify_report,
+                repair_state.repair_attempt,
+                self.max_acceptance_fix_attempts,
+                sanitizer,
+            );
+            return Ok(AcceptanceGateStep::Repair { repair_prompt });
+        }
+
+        snapshot.acceptance_gate = None;
+        let head_commit_sha = self
+            .emit_implement_flow_completed(
+                &request.project_id,
+                &request.brief_id,
+                &integration_branch,
+                snapshot,
+                sanitizer,
+            )
+            .await?;
+
+        let head_change_files = match &previous_head {
+            Some(previous_head) => {
+                self.head_change_file_summaries(&git, previous_head, &integration_head_sha)
+                    .await?
+            }
+            None => Vec::new(),
+        };
+        let acceptance = self
+            .build_and_emit_acceptance_bundle(
+                request,
+                &git,
+                integration_branch,
+                integration_head_sha,
+                previous_head,
+                head_change_files,
+                global_verify_report,
+            )
+            .await?;
+
+        Ok(AcceptanceGateStep::Completed {
+            head_commit_sha,
+            bundle: Some(Box::new(acceptance.bundle)),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn build_and_emit_acceptance_bundle(
+        &self,
+        request: &Stage4Request,
+        git: &Git,
+        integration_branch: String,
+        integration_head_sha: String,
+        previous_head: Option<String>,
+        head_change_files: Vec<FileDiffSummary>,
+        global_verify_report: VerifyReport,
+    ) -> Result<Stage4Acceptance, ImplementFlowError> {
+        let base = self
+            .merge_base_with(git, &request.target_branch, &integration_head_sha)
+            .await?;
+        let file_diffs = self
+            .file_diff_summaries(git, &base, &integration_head_sha)
+            .await?;
+        let contract_diffs = self
+            .contract_diff_summaries(git, &base, &integration_head_sha)
+            .await?;
+
+        let mut bundle = AcceptanceBundle {
+            project_id: request.project_id.clone(),
+            brief_id: request.brief_id.clone(),
+            head_commit_sha: integration_head_sha,
+            integration_branch,
+            file_diffs,
+            contract_diffs,
+            ticket_reports: Vec::new(),
+            global_verify_report,
+            previous_head_commit_sha: previous_head,
+            head_change_files,
+            generated_at_ms: now_unix_millis(),
+        };
+        self.sanitizer.scrub_and_validate(&mut bundle)?;
+        let envelope = self.emit(WorkerEvent::AcceptanceBundleReady(
+            AcceptanceBundleReadyEvent {
+                bundle: bundle.clone(),
+            },
+        ))?;
+        if let Err(error) = self.record_stage4_offer(
+            &request.project_id,
+            &request.brief_id,
+            &bundle.head_commit_sha,
+        ) {
+            eprintln!(
+                "panel-worker: could not record the Stage 4 offer for {}: {error}",
+                request.brief_id
+            );
+        }
+        Ok(Stage4Acceptance { bundle, envelope })
     }
 
     /// Ticket 01: the Stage 4 pre-offer target preflight. A **side-effect-free** `git
@@ -2179,6 +2488,7 @@ impl ImplementFlowRunner {
                 pi_binary_path: self.agent.pi_binary_path.clone(),
                 extension_paths: self.extension_paths.clone(),
                 brief_id: Some(brief_id.clone()),
+                sandbox: Some(self.sandbox_spec(&project_id, &brief_id)),
             })
             .await?;
         let provenance = self
@@ -3185,17 +3495,23 @@ The answer is applied by the Worker (first two options) or left to you (third)."
             integration_head_sha,
         ])
         .await?;
-        let report = self.run_verify_cmds(&path, cmds).await;
+        let sandbox = self.sandbox_spec(project_id, brief_id);
+        let report = self.run_verify_cmds(&path, cmds, Some(&sandbox)).await;
         Self::remove_checkout(&git, &path).await;
         Ok(report)
     }
 
-    async fn run_verify_cmds(&self, worktree: &Path, cmds: &[String]) -> VerifyReport {
+    async fn run_verify_cmds(
+        &self,
+        worktree: &Path,
+        cmds: &[String],
+        sandbox: Option<&crate::sandbox::ManagedSandboxSpec>,
+    ) -> VerifyReport {
         let mut results = Vec::with_capacity(cmds.len());
         let mut all_passed = true;
 
         for cmd in cmds {
-            let result = self.run_one_verify_cmd(worktree, cmd).await;
+            let result = self.run_one_verify_cmd(worktree, cmd, sandbox).await;
             let passed = result.exit_code == 0;
             results.push(result);
             if !passed {
@@ -3213,12 +3529,33 @@ The answer is applied by the Worker (first two options) or left to you (third)."
         }
     }
 
-    async fn run_one_verify_cmd(&self, worktree: &Path, command_line: &str) -> VerifyCmdResult {
+    async fn run_one_verify_cmd(
+        &self,
+        worktree: &Path,
+        command_line: &str,
+        sandbox: Option<&crate::sandbox::ManagedSandboxSpec>,
+    ) -> VerifyCmdResult {
         let started = Instant::now();
-        let mut command = Command::new("/bin/sh");
+        let raw_args = [
+            std::ffi::OsString::from("-c"),
+            std::ffi::OsString::from(command_line),
+        ];
+        let (program, args) =
+            match crate::sandbox::wrap_command(sandbox, std::ffi::OsStr::new("/bin/sh"), &raw_args)
+            {
+                Ok(pair) => pair,
+                Err(err) => {
+                    return VerifyCmdResult {
+                        command: self.scrubbed_text(command_line),
+                        exit_code: -1,
+                        duration_ms: started.elapsed().as_millis() as u64,
+                        log_tail: self.scrubbed_text(&format!("sandbox setup failed: {err}")),
+                    };
+                }
+            };
+        let mut command = Command::new(program);
         command
-            .arg("-c")
-            .arg(command_line)
+            .args(args)
             .current_dir(worktree)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
@@ -3705,6 +4042,7 @@ pub fn read_ledger_snapshot(
         tickets,
         active_summary: sanitizer.scrub_str(active_summary),
         notes_excerpt,
+        acceptance_gate: None,
         updated_at_ms: now_unix_millis(),
     }))
 }
@@ -4036,6 +4374,76 @@ fn acceptance_failure_reason(report: &VerifyReport) -> String {
     } else {
         format!("acceptance failed: {}", failures.join("; "))
     }
+}
+
+const ACCEPTANCE_REPAIR_FILE: &str = "acceptance-repair.json";
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct AcceptanceRepairState {
+    #[serde(default)]
+    repair_attempt: u32,
+    #[serde(default)]
+    last_failed_head_sha: Option<String>,
+}
+
+enum AcceptanceGateStep {
+    Completed {
+        head_commit_sha: String,
+        bundle: Option<Box<AcceptanceBundle>>,
+    },
+    Repair {
+        repair_prompt: String,
+    },
+}
+
+fn load_acceptance_repair_state(flow_dir: &Path) -> AcceptanceRepairState {
+    let path = flow_dir.join(ACCEPTANCE_REPAIR_FILE);
+    let Ok(raw) = fs::read_to_string(path) else {
+        return AcceptanceRepairState::default();
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+fn save_acceptance_repair_state(
+    flow_dir: &Path,
+    state: &AcceptanceRepairState,
+) -> std::io::Result<()> {
+    fs::create_dir_all(flow_dir)?;
+    let path = flow_dir.join(ACCEPTANCE_REPAIR_FILE);
+    let encoded = serde_json::to_string_pretty(state)
+        .map_err(|err| std::io::Error::other(err.to_string()))?;
+    fs::write(path, encoded)
+}
+
+fn build_acceptance_repair_prompt(
+    brief_id: &str,
+    integration_branch: &str,
+    report: &VerifyReport,
+    repair_attempt: u32,
+    max_repair_attempts: u32,
+    sanitizer: &Sanitizer,
+) -> String {
+    let zh_rule = crate::stage2_grill_runner::MANDATORY_ZH_CN_PROMPT_RULE;
+    let mut details = String::new();
+    for result in report.results.iter().filter(|r| r.exit_code != 0) {
+        details.push_str(&format!(
+            "- 命令: `{}`\n  退出码: {}\n  输出摘要:\n```\n{}\n```\n",
+            sanitizer.scrub_str(&result.command),
+            result.exit_code,
+            sanitizer.scrub_str(&result.log_tail),
+        ));
+    }
+    if details.is_empty() {
+        details.push_str("- 全局验收命令未通过（无详细输出）。\n");
+    }
+
+    format!(
+        "{zh_rule}\n\n\
+         需求 `{brief_id}` 的集成工作区 `{integration_branch}` 在进入 Stage 4 签收前的全局验收检查未通过（第 {repair_attempt}/{max_repair_attempts} 次自动自修）。\n\n\
+         失败详情：\n{details}\n\
+         请直接修复以上失败原因，在集成分支 `{integration_branch}` 上提交新的修复提交，并重新运行全局验收检查确认通过，最后将 `.pi/matt-implement/{brief_id}/ledger.md` 保持/更新为 `state: complete`（`final: ready`）。\n\
+         注意：若遇到确实需要人类架构决策或外部权限的阻塞，请通过 `ask_human_decision` 提问；否则不要停下来询问确认，直接完成修复并提交。"
+    )
 }
 
 /// The deterministic `PANEL_SESSION_ID` for a brief's ticket-03 conflict-resolution agent, built
@@ -7596,5 +8004,290 @@ mod tests {
 
         assert_eq!(snapshot.state, ImplementFlowRunState::Running);
         assert!(!is_ledger_complete(&snapshot));
+    }
+
+    #[tokio::test]
+    async fn acceptance_self_repair_fixes_red_gate_on_live_session_then_emits_green_bundle() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path().join("repo");
+        init_repo(&repo);
+        let integration_branch = "panel/brief-repair/integration";
+        let session_id = implement_flow_session_id("brief-repair");
+
+        let handle = ControlledHandle::new(&session_id);
+        let mut round1 = ControlledRound {
+            action: Some(Box::new(|cwd| {
+                let flow_dir = cwd.join(".pi/matt-implement/brief-repair");
+                std::fs::create_dir_all(&flow_dir).unwrap();
+                std::fs::write(
+                    flow_dir.join("ledger.md"),
+                    "---\nstate: complete\nfinal: ready (run1)\n---\n\n| Ticket | Status |\n| :--- | :--- |\n| 01 | done |\n",
+                )
+                .unwrap();
+                std::fs::write(cwd.join("impl.txt"), "v1\n").unwrap();
+                git_out(cwd, &["add", "impl.txt"]);
+                git_out(cwd, &["commit", "-m", "initial impl"]);
+            })),
+            events: vec![AgentTelemetryEvent::SessionSettled {
+                session_id: String::new(),
+                aborted: false,
+            }],
+        };
+        stamp_round(&mut round1, &session_id);
+        let mut round2 = ControlledRound {
+            action: Some(Box::new(|cwd| {
+                std::fs::write(cwd.join("acceptance.ok"), "ok\n").unwrap();
+                git_out(cwd, &["add", "acceptance.ok"]);
+                git_out(cwd, &["commit", "-m", "fix acceptance"]);
+            })),
+            events: vec![AgentTelemetryEvent::SessionSettled {
+                session_id: String::new(),
+                aborted: false,
+            }],
+        };
+        stamp_round(&mut round2, &session_id);
+        handle.push_round(round1);
+        handle.push_round(round2);
+
+        let driver = Arc::new(ControlledDriver::new(vec![handle.clone()]));
+        let sink = Arc::new(RecordingSink::default());
+        let runner = make_runner(dir.path(), &repo, driver.clone(), Arc::clone(&sink))
+            .with_ledger_poll_interval(Duration::from_millis(5))
+            .with_agent_turn_timeout(Duration::from_secs(5))
+            .with_max_acceptance_fix_attempts(2);
+
+        let integration_wt = runner
+            .worktrees
+            .ensure_integration_worktree("proj-1", "brief-repair", "main", None)
+            .await
+            .expect("prepare integration worktree");
+        let spec_path = integration_wt.join(".scratch/brief-repair/spec.md");
+        std::fs::create_dir_all(spec_path.parent().unwrap()).unwrap();
+        std::fs::write(&spec_path, "# Spec\n").unwrap();
+
+        let outcome = runner
+            .run_session(
+                "proj-1",
+                "brief-repair",
+                spec_path.to_str().unwrap(),
+                integration_branch,
+                "main",
+                &["test -f acceptance.ok".to_string()],
+                ImplementFlowMode::Initial,
+            )
+            .await
+            .expect("run_session");
+
+        match outcome {
+            ImplementFlowRunOutcome::Completed { bundle, .. } => {
+                let bundle = bundle.expect("bundle");
+                assert!(bundle.global_verify_report.passed);
+            }
+            other => panic!("expected Completed, got {other:?}"),
+        }
+
+        // Only 1 session was spawned (live in-place repair!).
+        let prompts = handle.prompts();
+        assert_eq!(prompts.len(), 2);
+        assert!(prompts[1].contains("test -f acceptance.ok"));
+
+        // Verify coarse gate sequence: Checking(0/2) -> Repairing(1/2) -> Checking(1/2).
+        let gate_events: Vec<AcceptanceGateStatus> = sink
+            .events()
+            .into_iter()
+            .filter_map(|e| match e {
+                WorkerEvent::ImplementFlowLedgerUpdated(u) => u.snapshot.acceptance_gate,
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            gate_events,
+            vec![
+                AcceptanceGateStatus {
+                    phase: AcceptanceGatePhase::Checking,
+                    repair_attempt: 0,
+                    max_repair_attempts: 2,
+                },
+                AcceptanceGateStatus {
+                    phase: AcceptanceGatePhase::Repairing,
+                    repair_attempt: 1,
+                    max_repair_attempts: 2,
+                },
+                AcceptanceGateStatus {
+                    phase: AcceptanceGatePhase::Checking,
+                    repair_attempt: 1,
+                    max_repair_attempts: 2,
+                },
+            ]
+        );
+        let completed_count = sink
+            .events()
+            .iter()
+            .filter(|e| matches!(e, WorkerEvent::ImplementFlowCompleted(_)))
+            .count();
+        assert_eq!(completed_count, 1);
+    }
+
+    #[tokio::test]
+    async fn acceptance_self_repair_circuit_breaker_and_rework_reset() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path().join("repo");
+        init_repo(&repo);
+        let integration_branch = "panel/brief-cb/integration";
+        let session_id = implement_flow_session_id("brief-cb");
+
+        let handle1 = ControlledHandle::new(&session_id);
+        let mut r1 = ControlledRound {
+            action: Some(Box::new(|cwd| {
+                let flow_dir = cwd.join(".pi/matt-implement/brief-cb");
+                std::fs::create_dir_all(&flow_dir).unwrap();
+                std::fs::write(
+                    flow_dir.join("ledger.md"),
+                    "---\nstate: complete\nfinal: ready (r1)\n---\n\n| Ticket | Status |\n| :--- | :--- |\n| 01 | done |\n",
+                )
+                .unwrap();
+            })),
+            events: vec![AgentTelemetryEvent::SessionSettled {
+                session_id: String::new(),
+                aborted: false,
+            }],
+        };
+        stamp_round(&mut r1, &session_id);
+        let mut r2 = ControlledRound {
+            action: Some(Box::new(|cwd| {
+                std::fs::write(cwd.join("attempt1.txt"), "1\n").unwrap();
+                git_out(cwd, &["add", "attempt1.txt"]);
+                git_out(cwd, &["commit", "-m", "attempt 1"]);
+            })),
+            events: vec![AgentTelemetryEvent::SessionSettled {
+                session_id: String::new(),
+                aborted: false,
+            }],
+        };
+        stamp_round(&mut r2, &session_id);
+        handle1.push_round(r1);
+        handle1.push_round(r2);
+
+        let handle2 = ControlledHandle::new(&session_id);
+        let mut r_rework = ControlledRound {
+            action: None,
+            events: vec![AgentTelemetryEvent::SessionSettled {
+                session_id: String::new(),
+                aborted: false,
+            }],
+        };
+        stamp_round(&mut r_rework, &session_id);
+        handle2.push_round(r_rework);
+
+        let driver = Arc::new(ControlledDriver::new(vec![handle1, handle2]));
+        let sink = Arc::new(RecordingSink::default());
+        let runner = make_runner(dir.path(), &repo, driver, Arc::clone(&sink))
+            .with_ledger_poll_interval(Duration::from_millis(5))
+            .with_agent_turn_timeout(Duration::from_secs(5))
+            .with_max_acceptance_fix_attempts(1);
+
+        let integration_wt = runner
+            .worktrees
+            .ensure_integration_worktree("proj-1", "brief-cb", "main", None)
+            .await
+            .expect("prepare integration worktree");
+        let spec_path = integration_wt.join(".scratch/brief-cb/spec.md");
+        std::fs::create_dir_all(spec_path.parent().unwrap()).unwrap();
+        std::fs::write(&spec_path, "# Spec\n").unwrap();
+
+        let outcome = runner
+            .run_session(
+                "proj-1",
+                "brief-cb",
+                spec_path.to_str().unwrap(),
+                integration_branch,
+                "main",
+                &["false".to_string()],
+                ImplementFlowMode::Initial,
+            )
+            .await
+            .expect("run_session");
+
+        match outcome {
+            ImplementFlowRunOutcome::Completed { bundle, .. } => {
+                let bundle = bundle.expect("red bundle");
+                assert!(!bundle.global_verify_report.passed);
+            }
+            other => panic!("expected Completed, got {other:?}"),
+        }
+
+        let flow_dir = integration_wt.join(".pi/matt-implement/brief-cb");
+        assert_eq!(load_acceptance_repair_state(&flow_dir).repair_attempt, 1);
+
+        let _ = runner
+            .run_session(
+                "proj-1",
+                "brief-cb",
+                spec_path.to_str().unwrap(),
+                integration_branch,
+                "main",
+                &["true".to_string()],
+                ImplementFlowMode::Stage4Rework {
+                    feedback: "rework".to_string(),
+                },
+            )
+            .await
+            .expect("rework");
+        assert_eq!(load_acceptance_repair_state(&flow_dir).repair_attempt, 0);
+    }
+
+    #[tokio::test]
+    async fn complete_sealed_run_triggers_cold_resume_repair_when_unoffered_and_red() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path().join("repo");
+        init_repo(&repo);
+        let session_id = implement_flow_session_id("brief-cold");
+
+        let handle = ControlledHandle::new(&session_id);
+        let mut r_cold = ControlledRound {
+            action: Some(Box::new(|cwd| {
+                std::fs::write(cwd.join("repaired.ok"), "yes\n").unwrap();
+                git_out(cwd, &["add", "repaired.ok"]);
+                git_out(cwd, &["commit", "-m", "cold resume fix"]);
+            })),
+            events: vec![AgentTelemetryEvent::SessionSettled {
+                session_id: String::new(),
+                aborted: false,
+            }],
+        };
+        stamp_round(&mut r_cold, &session_id);
+        handle.push_round(r_cold);
+
+        let driver = Arc::new(ControlledDriver::new(vec![handle]));
+        let sink = Arc::new(RecordingSink::default());
+        let runner = make_runner(dir.path(), &repo, driver.clone(), Arc::clone(&sink))
+            .with_ledger_poll_interval(Duration::from_millis(5))
+            .with_agent_turn_timeout(Duration::from_secs(5))
+            .with_max_acceptance_fix_attempts(2);
+
+        let integration_wt = runner
+            .worktrees
+            .ensure_integration_worktree("proj-1", "brief-cold", "main", None)
+            .await
+            .expect("prepare integration worktree");
+        let flow_dir = integration_wt.join(".pi/matt-implement/brief-cold");
+        std::fs::create_dir_all(&flow_dir).unwrap();
+        std::fs::write(
+            flow_dir.join("ledger.md"),
+            "---\nstate: complete\nfinal: ready (r1)\n---\n\n| Ticket | Status |\n| :--- | :--- |\n| 01 | done |\n",
+        )
+        .unwrap();
+
+        let outcome = runner
+            .complete_sealed_run(
+                "proj-1",
+                "brief-cold",
+                "main",
+                &["test -f repaired.ok".to_string()],
+            )
+            .await
+            .expect("complete_sealed_run")
+            .expect("some outcome");
+        assert!(outcome.bundle.expect("bundle").global_verify_report.passed);
     }
 }

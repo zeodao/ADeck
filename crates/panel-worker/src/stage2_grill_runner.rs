@@ -87,6 +87,8 @@ pub struct Stage2GrillRunner {
     outbound: Arc<dyn OutboundEventSink>,
     sessions: SessionPool,
     turn_timeout: Duration,
+    sandbox_mode: crate::sandbox::SandboxMode,
+    sandbox_writable_paths: Vec<PathBuf>,
 }
 
 impl Stage2GrillRunner {
@@ -115,12 +117,26 @@ impl Stage2GrillRunner {
             outbound,
             sessions: Arc::new(Mutex::new(HashMap::new())),
             turn_timeout: DEFAULT_TURN_TIMEOUT,
+            sandbox_mode: crate::sandbox::SandboxMode::Off,
+            sandbox_writable_paths: Vec::new(),
         }
     }
 
     /// Override per-turn timeout (primarily for tests).
     pub fn with_turn_timeout(mut self, timeout: Duration) -> Self {
         self.turn_timeout = timeout;
+        self
+    }
+
+    /// Configures the Landlock sandbox mode for spawned Stage 2 Grill sessions.
+    pub fn with_sandbox_mode(mut self, mode: crate::sandbox::SandboxMode) -> Self {
+        self.sandbox_mode = mode;
+        self
+    }
+
+    /// Configures extra writable paths for the Landlock sandbox.
+    pub fn with_sandbox_writable_paths(mut self, paths: Vec<PathBuf>) -> Self {
+        self.sandbox_writable_paths = paths;
         self
     }
 
@@ -320,6 +336,15 @@ impl Stage2GrillRunner {
             }
         }
 
+        let mut sandbox_spec = crate::sandbox::ManagedSandboxSpec::new(
+            self.sandbox_mode,
+            self.worktrees.repo_root().to_path_buf(),
+            self.worktrees.worktrees_dir().to_path_buf(),
+            self.project_id.clone(),
+            Some(cmd.brief.brief_id.clone()),
+        );
+        sandbox_spec.extra_writable_paths = self.sandbox_writable_paths.clone();
+
         let spawn_cfg = SpawnConfig {
             pi_binary_path: self.pi_binary_path.clone(),
             cwd: wt_path.to_path_buf(),
@@ -331,6 +356,7 @@ impl Stage2GrillRunner {
             ipc_token: self.ipc_token.clone(),
             extension_paths: self.extension_paths.clone(),
             brief_id: Some(cmd.brief.brief_id.clone()),
+            sandbox: Some(sandbox_spec),
         };
 
         let session = self.driver.spawn(spawn_cfg).await?;

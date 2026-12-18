@@ -402,6 +402,8 @@ async fn worktree_lifecycle_reconnect_and_cancel_hardening() {
         acceptance_cmds: vec![
             "bash scripts/check.sh crates/delta/src/lib.rs delta_feature".to_string(),
         ],
+        sandbox_writable_paths: Vec::new(),
+        max_acceptance_fix_attempts: None,
     });
 
     let cold_resume_hold = stack.repo.temp_dir().join("brief-b-cold-resume.hold");
