@@ -707,6 +707,49 @@
       ],
       "type": "object"
     },
+    "ReconcileIntegrationCommand": {
+      "description": "Stage 4 re-reconcile: merge the current `target_branch` into `panel/<brief_id>/integration`,\nre-run acceptance on the merged head, and re-offer the `AcceptanceBundle` when the head\nchanged (ticket 02 re-sign-off). Conflicts are never forced: the Worker reports them through\nthe Stage 4 conflict path instead of leaving the integration branch dirty.",
+      "properties": {
+        "brief_id": {
+          "description": "The requirement being re-reconciled.",
+          "type": "string"
+        },
+        "expected_previous_head": {
+          "description": "The signed-off head the re-reconcile must move past, when the Hub dispatched it from the\nticket-03 `conflict_resolved_retry` option: a merge that leaves the head at this SHA\nmeans nothing was resolved, so the Worker reports a failure instead of silently\nre-offering nothing. `#[serde(default)]`/`None` for every other caller (ticket 02's\nrestart reconcile and the e2e outbox path keep the lenient idempotent behaviour).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "global_acceptance_cmds": {
+          "default": [],
+          "description": "Commands re-run on the merged head before a new bundle is offered.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "integration_branch": {
+          "description": "`panel/<brief_id>/integration`, the branch the target is merged into.",
+          "type": "string"
+        },
+        "project_id": {
+          "description": "Owning project identifier.",
+          "type": "string"
+        },
+        "target_branch": {
+          "description": "Target branch to merge into the integration branch.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "project_id",
+        "brief_id",
+        "integration_branch",
+        "target_branch"
+      ],
+      "type": "object"
+    },
     "RequirementBrief": {
       "description": "The frozen Stage 1 output: goal, target modules, constraints, and `fast_track` mode.",
       "properties": {
@@ -759,6 +802,42 @@
         "constraints",
         "fast_track",
         "created_at_ms"
+      ],
+      "type": "object"
+    },
+    "ResolveConflictWithAgentCommand": {
+      "description": "Stage 4 conflict resolution (ticket 03): run the conflict-resolution agent inside the\nintegration worktree. The agent follows `docs/merge-conflict-policy.md`: whitelist\ndocumentation conflicts (`.gitignore`, `GLOSSARY.md`, `docs/STATUS.md`) are unioned and\ncommitted; anything else opens a Commander question instead of being auto-resolved. After a\nresolution the `global_acceptance_cmds` are re-run and the bundle re-offered only when they\npass.",
+      "properties": {
+        "brief_id": {
+          "description": "The requirement whose merge conflict is being resolved.",
+          "type": "string"
+        },
+        "global_acceptance_cmds": {
+          "default": [],
+          "description": "Commands re-run on the resolved head before a new bundle is offered.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "integration_branch": {
+          "description": "`panel/<brief_id>/integration`, the conflicted branch.",
+          "type": "string"
+        },
+        "project_id": {
+          "description": "Owning project identifier.",
+          "type": "string"
+        },
+        "target_branch": {
+          "description": "Target branch that conflicts with the integration branch.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "project_id",
+        "brief_id",
+        "integration_branch",
+        "target_branch"
       ],
       "type": "object"
     },
@@ -1349,6 +1428,40 @@
         },
         "type": {
           "const": "rework_stage4",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Stage 4: merge the current `target_branch` into the integration branch, re-run\nacceptance, and re-offer the bundle when the head changed (re-sign-off).",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/ReconcileIntegrationCommand"
+        },
+        "type": {
+          "const": "reconcile_integration",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Stage 4: run the conflict-resolution agent on the integration branch (ticket 03).",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/ResolveConflictWithAgentCommand"
+        },
+        "type": {
+          "const": "resolve_conflict_with_agent",
           "type": "string"
         }
       },

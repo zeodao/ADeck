@@ -140,19 +140,22 @@ use panel_protocol::wire::{
     DecisionReplyCommand, DispatchImplementFlowCommand, FinalizeAcceptanceCommand,
     FinalizeAcceptanceMode, HubCommand, HumanDecisionRequestedEvent, ImplementFlowCompletedEvent,
     ImplementFlowFailedEvent, ImplementFlowLedgerUpdatedEvent, InjectFeedbackCommand,
-    PreFlightDirtyTreeEvent, PrepareImplementFlowBranchCommand, ReworkStage4Command,
-    RunSpecQueryCommand, ScanBaselineCommand, SessionEndedEvent, SpecQueryAnsweredEvent,
-    UnmanagedInteractiveIdleReportedEvent, UnmanagedLongToolDetectedEvent,
-    UnmanagedNotificationRequestedEvent, UnmanagedToolCompletedEvent,
-    UnmanagedUnexpectedStopDetectedEvent, WorkerEvent, WorkerEventEnvelope, WslMountWarningEvent,
+    PreFlightDirtyTreeEvent, PrepareImplementFlowBranchCommand, ReconcileIntegrationCommand,
+    ResolveConflictWithAgentCommand, ReworkStage4Command, RunSpecQueryCommand, ScanBaselineCommand,
+    SessionEndedEvent, SpecQueryAnsweredEvent, UnmanagedInteractiveIdleReportedEvent,
+    UnmanagedLongToolDetectedEvent, UnmanagedNotificationRequestedEvent,
+    UnmanagedToolCompletedEvent, UnmanagedUnexpectedStopDetectedEvent, WorkerEvent,
+    WorkerEventEnvelope, WslMountWarningEvent,
 };
 pub use panel_protocol::{
     CARD_OPTION_ACCEPT_AND_MERGE, CARD_OPTION_ACCEPT_AND_TAG, CARD_OPTION_ACK_UNEXPECTED_STOP,
-    CARD_OPTION_ACK_WORKER_OFFLINE, CARD_OPTION_CANCEL_BRIEF, CARD_OPTION_DISMISS_NOTICE,
-    CARD_OPTION_PREFLIGHT_COMMIT_ALL, CARD_OPTION_PREFLIGHT_RETRY_AFTER_MANUAL_CLEANUP,
+    CARD_OPTION_ACK_WORKER_OFFLINE, CARD_OPTION_CANCEL_BRIEF, CARD_OPTION_CONFLICT_RESOLVED_RETRY,
+    CARD_OPTION_DISMISS_NOTICE, CARD_OPTION_PREFLIGHT_COMMIT_ALL,
+    CARD_OPTION_PREFLIGHT_RETRY_AFTER_MANUAL_CLEANUP,
     CARD_OPTION_PREFLIGHT_STASH_UNRELATED_AND_COMMIT_DOCS, CARD_OPTION_REPLY_UNMANAGED_PI,
-    CARD_OPTION_SNOOZE_LONG_TOOL, CARD_OPTION_STAGE3_COLD_RESUME,
-    CARD_OPTION_STAGE4_REJECT_AND_REWORK, CARD_OPTION_TIER2_APPROVE, CARD_OPTION_TIER2_DENY,
+    CARD_OPTION_RESOLVE_CONFLICT_WITH_AGENT, CARD_OPTION_SNOOZE_LONG_TOOL,
+    CARD_OPTION_STAGE3_COLD_RESUME, CARD_OPTION_STAGE4_REJECT_AND_REWORK,
+    CARD_OPTION_TIER2_APPROVE, CARD_OPTION_TIER2_DENY,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -172,6 +175,10 @@ use crate::workflow_engine::{
     Stage2Decision, Stage2Step, WorkflowEngine, CARD_OPTION_APPROVE_AND_FREEZE,
 };
 use crate::{now_ms, random_hex, AppState, HubError};
+
+/// The sanitizer's `<REPO_ROOT>` placeholder (panel-protocol/worker convention); the Hub
+/// re-renders sanitized repo-relative paths with it, e.g. the ticket-03 conflict file list.
+const REPO_ROOT_PLACEHOLDER: &str = "<REPO_ROOT>";
 
 /// The branch a `FinalizeAcceptance` lands on when the Commander names none.
 ///
@@ -1343,7 +1350,7 @@ impl ImplementFlowScheduler {
         if already_open {
             return Ok(Vec::new());
         }
-        let tickets = self.db.tickets(&brief.brief_id).await?;
+        let tickets = tickets_for_brief(&self.db, &brief.brief_id).await?;
         let card =
             stage3_recovery_card(brief, tickets.len() as u32, integration_branch_name, reason);
         self.db.insert_attention_card(&card).await?;
@@ -1499,11 +1506,11 @@ impl ImplementFlowScheduler {
                 .collect()
         };
 
-        let tickets = self.db.tickets(&brief.brief_id).await?;
+        let tickets = tickets_for_brief(&self.db, &brief.brief_id).await?;
         let downstream = if event.ticket_id.is_empty() {
             tickets.len() as u32
         } else {
-            let graph = TicketGraph::from_tickets(&tickets);
+            let graph = ticket_graph(&tickets);
             let d = graph.transitive_downstream(&event.ticket_id);
             if d == 0 && tickets.iter().all(|t| t.ticket_id != event.ticket_id) {
                 tickets.len() as u32
@@ -1665,13 +1672,15 @@ impl ImplementFlowScheduler {
         // concurrent briefs on the same project can both enter Stage 4 independently.
         if brief.stage == WorkflowStage::Accept {
             if let Some(accepted) = self.db.acceptance_bundle(&bundle.brief_id).await? {
-                if accepted.head_commit_sha != bundle.head_commit_sha {
-                    eprintln!(
-                        "panel-hub: absorbed a re-offered acceptance bundle for {} naming {}; the \
-                         signed-off head is {}",
-                        bundle.brief_id, bundle.head_commit_sha, accepted.head_commit_sha
-                    );
+                if accepted.head_commit_sha == bundle.head_commit_sha {
+                    // Same head: a re-delivered batch or restart replay stays idempotent.
+                    return Ok(Vec::new());
                 }
+                // Ticket 02 re-sign-off: the integration head moved after a sign-off was already
+                // offered, so the new bundle replaces the stored one and the Commander signs a
+                // fresh card instead of the head the Worker's `SignedOffCommitMismatch` would
+                // otherwise reject.
+                return self.replace_resign_bundle(&accepted, bundle).await;
             }
             return Ok(Vec::new());
         }
@@ -1803,9 +1812,45 @@ impl ImplementFlowScheduler {
             .collect()
     }
 
-    /// Stage 4 finalization could not land the integration branch cleanly (e.g. concurrent brief
-    /// merge conflict on `main`). Open a high-priority recovery card carrying the conflict
-    /// diagnostic so the Commander can choose `Accept & Tag` or resolve locally and retry merge.
+    /// Ticket 02 re-sign-off: the Worker re-offered a bundle whose head differs from the
+    /// signed-off one. In one transaction the stored bundle is replaced, every `Open`
+    /// `Stage4SignOff` card of the brief is superseded, and a new sign-off card opens showing
+    /// `old head → new head`. A same-head re-offer never reaches this path.
+    async fn replace_resign_bundle(
+        &self,
+        accepted: &AcceptanceBundle,
+        bundle: &AcceptanceBundle,
+    ) -> Result<Vec<HubEvent>, HubError> {
+        let superseded_at_ms = now_ms();
+        let card = stage4_resign_off_card(accepted, bundle);
+        let superseded = self
+            .db
+            .replace_acceptance_bundle(bundle, &card, superseded_at_ms)
+            .await?;
+        eprintln!(
+            "panel-hub: {} re-offered acceptance at {} (was {}); {} sign-off card(s) superseded",
+            bundle.brief_id,
+            bundle.head_commit_sha,
+            accepted.head_commit_sha,
+            superseded.len(),
+        );
+        let mut events: Vec<HubEvent> = superseded
+            .into_iter()
+            .map(|card_id| HubEvent::AttentionCardSuperseded {
+                card_id,
+                brief_id: Some(bundle.brief_id.clone()),
+                proposal_round: None,
+                superseded_at_ms,
+            })
+            .collect();
+        events.push(HubEvent::AttentionCardCreated { card });
+        Ok(events)
+    }
+
+    /// Stage 4 finalization could not land the integration branch cleanly (ticket-01 preflight
+    /// conflict or a ticket-02/03 reconcile conflict). Open a high-priority recovery card
+    /// carrying the conflict diagnostic (files, both heads) so the Commander can choose the
+    /// conflict-resolution agent, retry after a manual resolution, or `Accept & Tag`.
     async fn on_acceptance_finalize_failed(
         &self,
         event: &AcceptanceFinalizeFailedEvent,
@@ -1815,9 +1860,27 @@ impl ImplementFlowScheduler {
             .brief(&event.brief_id)
             .await?
             .ok_or_else(|| HubError::UnknownBrief(event.brief_id.clone()))?;
-        let card = stage4_finalize_failed_card(&brief, event);
-        self.db.insert_attention_card(&card).await?;
-        Ok(vec![HubEvent::AttentionCardCreated { card }])
+        // Ticket 01 preflight conflicts fire before any `AcceptanceBundle` exists, so the branch
+        // always comes from the brief id (a stored bundle, when present, names the same branch).
+        let integration_branch = integration_branch(&event.brief_id);
+        let shape = Stage4FailureShape::for_event(event);
+        let card = stage4_finalize_failed_card(&brief, event, &integration_branch, shape);
+        let superseded_at_ms = now_ms();
+        let superseded = self
+            .db
+            .replace_stage4_sign_off_card(&brief.brief_id, &card, superseded_at_ms)
+            .await?;
+        let mut events: Vec<HubEvent> = superseded
+            .into_iter()
+            .map(|card_id| HubEvent::AttentionCardSuperseded {
+                card_id,
+                brief_id: Some(brief.brief_id.clone()),
+                proposal_round: None,
+                superseded_at_ms,
+            })
+            .collect();
+        events.push(HubEvent::AttentionCardCreated { card });
+        Ok(events)
     }
 
     /// The Commander signed off the `Stage4SignOff` card: land the integration branch.
@@ -1829,10 +1892,18 @@ impl ImplementFlowScheduler {
         target_branch: Option<String>,
     ) -> Result<Vec<HubEvent>, HubError> {
         let brief_id = card_brief_id(card)?;
-        let bundle = self
-            .db
-            .acceptance_bundle(brief_id)
-            .await?
+        let bundle = self.db.acceptance_bundle(brief_id).await?;
+        // Ticket 01 preflight conflicts open the conflict card before any bundle exists: fall
+        // back to the integration branch derived from the brief id and the event head the card
+        // carries, so `Accept & Tag` still tags the conflicting integration head.
+        let integration_branch = bundle
+            .as_ref()
+            .map(|bundle| bundle.integration_branch.clone())
+            .unwrap_or_else(|| integration_branch(brief_id));
+        let integration_commit_sha = card
+            .integration_head_commit_sha
+            .clone()
+            .or_else(|| bundle.as_ref().map(|bundle| bundle.head_commit_sha.clone()))
             .ok_or_else(|| HubError::MissingAcceptanceBundle(brief_id.to_string()))?;
         let worker_id = self.project_worker(&card.project_id).await?;
 
@@ -1847,12 +1918,92 @@ impl ImplementFlowScheduler {
                 HubCommand::FinalizeAcceptance(FinalizeAcceptanceCommand {
                     project_id: card.project_id.clone(),
                     brief_id: brief_id.to_string(),
-                    integration_branch: bundle.integration_branch.clone(),
-                    integration_commit_sha: bundle.head_commit_sha.clone(),
+                    integration_branch,
+                    integration_commit_sha,
                     target_branch: resolved_target_branch,
                     mode,
                 }),
             )
+            .await?;
+
+        self.record_resolution(card, resolution).await?;
+        Ok(vec![HubEvent::AttentionCardResolved {
+            card_id: card.card_id.clone(),
+            card_kind: card.kind,
+            resolution: resolution.clone(),
+        }])
+    }
+
+    /// Ticket 03, option (b): the Commander resolved the conflict on the integration branch by
+    /// hand. Dispatch `ReconcileIntegration` naming the signed-off head, so the Worker re-runs
+    /// the acceptance commands on the new head and re-offers the bundle for a fresh sign-off —
+    /// or reports a failure (conflict still present, head unchanged, red acceptance) that reopens
+    /// an actionable conflict card.
+    pub async fn conflict_resolved_retry(
+        &self,
+        card: &AttentionCard,
+        resolution: &AttentionResolution,
+    ) -> Result<Vec<HubEvent>, HubError> {
+        self.dispatch_conflict_resolution(card, resolution, false)
+            .await
+    }
+
+    /// Ticket 03, option (a): run the policy-driven conflict-resolution agent inside the
+    /// integration worktree (`HubCommand::ResolveConflictWithAgent`). Whitelist documents are
+    /// unioned and committed; anything else opens a question card; the acceptance commands are
+    /// re-run and the bundle re-offered only on a passing verdict.
+    pub async fn resolve_conflict_with_agent(
+        &self,
+        card: &AttentionCard,
+        resolution: &AttentionResolution,
+    ) -> Result<Vec<HubEvent>, HubError> {
+        self.dispatch_conflict_resolution(card, resolution, true)
+            .await
+    }
+
+    /// Shared dispatch of the two ticket-03 conflict resolution paths: the stored bundle (when
+    /// one exists) supplies the integration branch and the signed-off head; a preflight conflict
+    /// before any bundle falls back to the branch derived from the brief id, with no
+    /// `expected_previous_head` check. The Hub does not carry the acceptance commands on the
+    /// directive; the Worker falls back to its own project configuration when the list is empty.
+    async fn dispatch_conflict_resolution(
+        &self,
+        card: &AttentionCard,
+        resolution: &AttentionResolution,
+        with_agent: bool,
+    ) -> Result<Vec<HubEvent>, HubError> {
+        let brief_id = card_brief_id(card)?;
+        let bundle = self.db.acceptance_bundle(brief_id).await?;
+        let worker_id = self.project_worker(&card.project_id).await?;
+        let target_branch = self.project_target_branch(&card.project_id).await?;
+        let integration_branch = bundle
+            .as_ref()
+            .map(|bundle| bundle.integration_branch.clone())
+            .unwrap_or_else(|| integration_branch(brief_id));
+        let command = if with_agent {
+            HubCommand::ResolveConflictWithAgent(ResolveConflictWithAgentCommand {
+                project_id: card.project_id.clone(),
+                brief_id: brief_id.to_string(),
+                integration_branch,
+                target_branch,
+                global_acceptance_cmds: Vec::new(),
+            })
+        } else {
+            HubCommand::ReconcileIntegration(ReconcileIntegrationCommand {
+                project_id: card.project_id.clone(),
+                brief_id: brief_id.to_string(),
+                integration_branch,
+                target_branch,
+                global_acceptance_cmds: Vec::new(),
+                // With a stored bundle the Worker must move the head past the signed-off SHA
+                // before re-offering; a no-bundle preflight conflict omits the check.
+                expected_previous_head: bundle
+                    .as_ref()
+                    .map(|bundle| bundle.head_commit_sha.clone()),
+            })
+        };
+        self.gateway
+            .enqueue_command(&worker_id, Some(&card.project_id), command)
             .await?;
 
         self.record_resolution(card, resolution).await?;
@@ -1947,6 +2098,12 @@ impl ImplementFlowScheduler {
     /// `resume: Some(resolution)` (Cold Resume). When the asking session is still live in
     /// `agent_sessions` (`ended_at_ms == None`), `DecisionReply` wakes it in place without a
     /// duplicate `DispatchImplementFlow` (`ADR-0017`).
+    ///
+    /// Exception (ticket 03): a conflict question's session id starts with
+    /// `conflict-resolution-` and has no live Stage 3 flow behind it — cold-resuming the sealed
+    /// brief's implement flow would ignore the Commander's choice and respawn a Stage 3 session.
+    /// The Worker owns the continuation: `DecisionReply` reaches its conflict-answer handler,
+    /// which applies the chosen side (or defers to the manual conflict-card path).
     async fn record_resolutions(
         &self,
         gesture: &[(&AttentionCard, &AttentionResolution)],
@@ -1954,6 +2111,14 @@ impl ImplementFlowScheduler {
     ) -> Result<RecordedResolutions, HubError> {
         for (card, resolution) in gesture {
             if card.kind == AttentionKind::Stage3BlockedQuestion {
+                let is_conflict_question = card.answer_to.as_ref().is_some_and(|ask| {
+                    ask.session_id
+                        .starts_with(panel_protocol::CONFLICT_RESOLUTION_SESSION_PREFIX)
+                });
+                if is_conflict_question {
+                    // The Worker's DecisionReply handler applies the choice (ticket 03).
+                    continue;
+                }
                 let session_live = match card.answer_to.as_ref() {
                     Some(ask) if !ask.session_id.is_empty() => self
                         .db
@@ -2081,6 +2246,7 @@ fn stage3_question_card(
         .or_else(|| (!event.ticket_id.is_empty()).then_some(event.ticket_id.as_str()))
         .unwrap_or(brief.requirement.title.as_str());
     AttentionCard {
+        integration_head_commit_sha: None,
         card_id: format!("card_{}", random_hex(8)),
         answer_to,
         tier2_approval: None,
@@ -2127,6 +2293,7 @@ fn preflight_dirty_tree_card(brief: &BriefRow, event: &PreFlightDirtyTreeEvent) 
         format!("\nDirty paths: {}", event.dirty_paths.join(", "))
     };
     AttentionCard {
+        integration_head_commit_sha: None,
         card_id: format!("card_{}", random_hex(8)),
         answer_to: None,
         tier2_approval: None,
@@ -2182,6 +2349,7 @@ fn preflight_dirty_tree_card(brief: &BriefRow, event: &PreFlightDirtyTreeEvent) 
 /// The `Stage4SignOff` card: the sanitized bundle, ready for the Commander's signature.
 fn stage4_sign_off_card(bundle: &AcceptanceBundle) -> AttentionCard {
     AttentionCard {
+        integration_head_commit_sha: None,
         card_id: format!("card_{}", random_hex(8)),
         answer_to: None,
         tier2_approval: None,
@@ -2244,13 +2412,131 @@ fn stage4_sign_off_card(bundle: &AcceptanceBundle) -> AttentionCard {
     }
 }
 
-/// High-priority Stage 4 recovery card opened when `FinalizeAcceptance` fails to merge cleanly
-/// (e.g. concurrent brief conflict on `main`, ADR-0011).
+/// The ticket-02 re-sign-off `Stage4SignOff` card: the integration head moved after a sign-off
+/// was already offered, so the Commander signs the new head — the card names both heads, the
+/// files that changed between them (annotated when the change is documentation-only), and the
+/// fresh global acceptance verdict.
+fn stage4_resign_off_card(previous: &AcceptanceBundle, bundle: &AcceptanceBundle) -> AttentionCard {
+    let mut card = stage4_sign_off_card(bundle);
+    let changed_files: Vec<&str> = bundle
+        .head_change_files
+        .iter()
+        .map(|file| file.path.as_str())
+        .collect();
+    let change = if changed_files.is_empty() {
+        "no file-level diff between the two heads".to_string()
+    } else if changed_files.iter().all(|path| is_documentation_path(path)) {
+        format!("documentation-only change(s): {}", changed_files.join(", "))
+    } else {
+        format!(
+            "{} changed file(s): {}",
+            changed_files.len(),
+            changed_files.join(", ")
+        )
+    };
+    card.title = format!(
+        "Stage 4 re-sign-off: {} ({} → {})",
+        bundle.integration_branch, previous.head_commit_sha, bundle.head_commit_sha
+    );
+    card.question = format!(
+        "The integration head moved from {} to {}: {}. Global acceptance: {}. Re-sign to merge \
+         the updated integration branch locally, archive it as a tag, or reject and rework?",
+        previous.head_commit_sha,
+        bundle.head_commit_sha,
+        change,
+        if bundle.global_verify_report.passed {
+            "passed"
+        } else {
+            "failed"
+        },
+    );
+    card
+}
+
+/// Whether a sanitized bundle path is documentation: the ticket-02 re-sign-off card annotates
+/// an old→new head diff made only of such paths as documentation-only.
+fn is_documentation_path(path: &str) -> bool {
+    let file = path.rsplit('/').next().unwrap_or(path);
+    file.ends_with(".md") || path.starts_with(&format!("{REPO_ROOT_PLACEHOLDER}/docs/"))
+}
+
+/// How a Stage 4 finalization failure renders: a real merge conflict with its conflicted
+/// `<REPO_ROOT>`-relative paths, or a no-conflict failure (red acceptance verdict, unchanged
+/// head, agent give-up) whose `reason` is the whole diagnostic.
+enum Stage4FailureShape<'a> {
+    /// The event carried conflicted paths; render the merge-conflict template.
+    Conflict { files: &'a [String] },
+    /// No conflicted paths (`conflict_files` is empty): render an acceptance/finalize failure
+    /// instead of claiming a conflict in "see the diagnostic".
+    NoConflictFiles,
+}
+
+impl<'a> Stage4FailureShape<'a> {
+    /// Pick the card shape from the structured event: a non-empty `conflict_files` list is a
+    /// merge conflict, an empty one is a gated/unchanged-head/other finalize failure.
+    fn for_event(event: &'a AcceptanceFinalizeFailedEvent) -> Self {
+        if event.conflict_files.is_empty() {
+            Self::NoConflictFiles
+        } else {
+            Self::Conflict {
+                files: &event.conflict_files,
+            }
+        }
+    }
+}
+
+/// High-priority Stage 4 recovery card opened when a Stage 4 merge cannot land (ticket 01
+/// preflight conflict or ticket 02/03 reconcile conflict, ADR-0011). The card names
+/// `target_branch`, the integration branch, the integration head, and the conflicted files, and
+/// offers the three conflict resolution paths (ticket 03): the policy-driven conflict-resolution
+/// agent, a retry after a manual resolution, or `Accept & Tag`. The unconditional
+/// `Retry Accept & Merge` is gone: retrying an unchanged branch fails identically (the incident
+/// that motivated ticket 03), so both resolution options re-run acceptance on a changed head
+/// instead.
 fn stage4_finalize_failed_card(
     brief: &crate::db::BriefRow,
     event: &AcceptanceFinalizeFailedEvent,
+    integration_branch: &str,
+    shape: Stage4FailureShape<'_>,
 ) -> AttentionCard {
+    let (title, question) = match shape {
+        Stage4FailureShape::Conflict { files } => {
+            let file_list = files
+                .iter()
+                .map(|file| format!("{REPO_ROOT_PLACEHOLDER}/{file}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            (
+                format!(
+                    "Stage 4 merge conflict: `{}` × {integration_branch} @ {} ({})",
+                    event.target_branch, event.head_commit_sha, brief.requirement.title
+                ),
+                format!(
+                    "Merging {} into `{}` conflicts in {file_list}: {}. Resolve the conflict on \
+                     {integration_branch} — with the agent (whitelist documents per \
+                     `docs/merge-conflict-policy.md`, code conflicts ask you first) or by hand — \
+                     then re-run acceptance and re-sign, or archive a tag without touching `{}`.",
+                    event.head_commit_sha, event.target_branch, event.reason, event.target_branch
+                ),
+            )
+        }
+        Stage4FailureShape::NoConflictFiles => (
+            format!(
+                "Stage 4 finalize failed: `{}` × {integration_branch} @ {} ({})",
+                event.target_branch, event.head_commit_sha, brief.requirement.title
+            ),
+            format!(
+                "Stage 4 finalization failed for {} against `{}` on {integration_branch}: {}. \
+                 Resolve the failure on {integration_branch} — with the agent (whitelist \
+                 documents per `docs/merge-conflict-policy.md`, code conflicts ask you first) or \
+                 by hand — then re-run acceptance and re-sign, or archive a tag without touching \
+                 `{}`.",
+                event.head_commit_sha, event.target_branch, event.reason, event.target_branch
+            ),
+        ),
+    };
     AttentionCard {
+        integration_head_commit_sha: Some(event.head_commit_sha.clone()),
         card_id: format!("card_{}", random_hex(8)),
         answer_to: None,
         tier2_approval: None,
@@ -2265,30 +2551,33 @@ fn stage4_finalize_failed_card(
         kind: AttentionKind::Stage4SignOff,
         tier: AttentionTier::TierTwo,
         status: AttentionStatus::Open,
-        title: format!(
-            "Stage 4 finalize conflict on `{}` ({})",
-            event.target_branch, brief.requirement.title
-        ),
-        question: format!(
-            "Merging {} into `{}` failed: {}. Archive as a tag (`Accept & Tag`) without \
-             touching `{}`, or retry the merge after resolving locally?",
-            event.head_commit_sha, event.target_branch, event.reason, event.target_branch
-        ),
+        title,
+        question,
         options: vec![
+            AttentionOption {
+                option_id: CARD_OPTION_RESOLVE_CONFLICT_WITH_AGENT.to_string(),
+                label: "Resolve with Agent".to_string(),
+                description: format!(
+                    "Run the conflict-resolution agent on {integration_branch}: union whitelist \
+                     documents (`.gitignore`, `GLOSSARY.md`, `docs/STATUS.md`), re-run \
+                     acceptance, and re-offer the bundle; non-documentation conflicts open a \
+                     question card."
+                ),
+            },
+            AttentionOption {
+                option_id: CARD_OPTION_CONFLICT_RESOLVED_RETRY.to_string(),
+                label: "I Resolved It Manually".to_string(),
+                description: format!(
+                    "Re-run acceptance on the new head of {integration_branch} after your manual \
+                     resolution commit and re-offer the bundle for a fresh sign-off."
+                ),
+            },
             AttentionOption {
                 option_id: CARD_OPTION_ACCEPT_AND_TAG.to_string(),
                 label: "Accept & Tag".to_string(),
                 description: format!(
                     "Archive {} as a tag without modifying `{}`.",
                     event.head_commit_sha, event.target_branch
-                ),
-            },
-            AttentionOption {
-                option_id: CARD_OPTION_ACCEPT_AND_MERGE.to_string(),
-                label: "Retry Accept & Merge".to_string(),
-                description: format!(
-                    "Retry merging the integration branch into `{}`.",
-                    event.target_branch
                 ),
             },
         ],
@@ -2315,6 +2604,7 @@ fn stage3_recovery_card(
     reason: &str,
 ) -> AttentionCard {
     AttentionCard {
+        integration_head_commit_sha: None,
         card_id: format!("card_{}", random_hex(8)),
         answer_to: None,
         tier2_approval: None,
@@ -2385,6 +2675,7 @@ fn unmanaged_human_question_card(
         .filter(|s| !s.is_empty())
         .unwrap_or(&event.session_id);
     AttentionCard {
+        integration_head_commit_sha: None,
         card_id: format!("card_{}", random_hex(8)),
         answer_to: Some(HumanAskIdentity {
             session_id: event.session_id.clone(),
@@ -2431,6 +2722,7 @@ fn unmanaged_notification_card(
     event: &UnmanagedNotificationRequestedEvent,
 ) -> AttentionCard {
     AttentionCard {
+        integration_head_commit_sha: None,
         card_id: format!("card_{}", random_hex(8)),
         answer_to: None,
         tier2_approval: None,
@@ -2482,6 +2774,7 @@ fn unmanaged_interactive_idle_card(
         .filter(|s| !s.is_empty())
         .unwrap_or("Turn finished; session is now idle.");
     AttentionCard {
+        integration_head_commit_sha: None,
         card_id: format!("card_{}", random_hex(8)),
         answer_to: None,
         tier2_approval: None,
@@ -2546,6 +2839,7 @@ fn unmanaged_long_tool_card(
         .unwrap_or(&event.session_id);
     let mins = event.elapsed_secs / 60;
     AttentionCard {
+        integration_head_commit_sha: None,
         card_id: format!("card_{}", random_hex(8)),
         answer_to: Some(HumanAskIdentity {
             session_id: event.session_id.clone(),
@@ -2603,6 +2897,7 @@ fn unmanaged_unexpected_stop_card(
         None => "The local agent process exited unexpectedly without graceful shutdown.".to_string(),
     };
     AttentionCard {
+        integration_head_commit_sha: None,
         card_id: format!("card_{}", random_hex(8)),
         answer_to: None,
         tier2_approval: None,
@@ -2645,6 +2940,7 @@ fn worker_offline_card(
     detected_at_ms: i64,
 ) -> AttentionCard {
     AttentionCard {
+        integration_head_commit_sha: None,
         card_id: format!("card_{}", random_hex(8)),
         answer_to: None,
         tier2_approval: None,
@@ -2701,6 +2997,12 @@ enum ResolveRoute {
     /// `stage4_reject_and_rework` on a `Stage4SignOff`: transition `Accept -> Implement` and
     /// dispatch `HubCommand::ReworkStage4`.
     Stage4Rework,
+    /// `conflict_resolved_retry` on a Stage 4 conflict card: dispatch
+    /// `HubCommand::ReconcileIntegration` with the signed-off head (ticket 03 option b).
+    ConflictResolvedRetry,
+    /// `resolve_conflict_with_agent` on a Stage 4 conflict card: dispatch
+    /// `HubCommand::ResolveConflictWithAgent` (ticket 03 option a).
+    ResolveConflictWithAgent,
     /// `stage3_cold_resume` on a Stage 3 `DegradedRecovery` card: cold-resume `DispatchImplementFlow`.
     Stage3ColdResume,
     /// `cancel_brief` on a recovery card: cancel the requirement and tear down worktrees.
@@ -2747,6 +3049,12 @@ fn resolve_route(card: &AttentionCard, option_id: &str) -> ResolveRoute {
         }
         if option_id == CARD_OPTION_STAGE4_REJECT_AND_REWORK {
             return ResolveRoute::Stage4Rework;
+        }
+        if option_id == CARD_OPTION_CONFLICT_RESOLVED_RETRY {
+            return ResolveRoute::ConflictResolvedRetry;
+        }
+        if option_id == CARD_OPTION_RESOLVE_CONFLICT_WITH_AGENT {
+            return ResolveRoute::ResolveConflictWithAgent;
         }
     }
     match Stage2Decision::from_option_id(option_id) {
@@ -3620,14 +3928,7 @@ impl WebRuntime {
         } else {
             stored_tickets
                 .into_iter()
-                .map(|ticket| TicketResponse {
-                    ticket_id: ticket.ticket_id,
-                    status: ticket.status,
-                    depends_on: ticket.depends_on,
-                    spec: ticket.spec,
-                    retry_count: ticket.retry_count,
-                    integration_commit_sha: ticket.integration_commit_sha,
-                })
+                .map(TicketResponse::from)
                 .collect()
         };
         let open_cards = self
@@ -3817,6 +4118,16 @@ impl WebRuntime {
                     .await?
             }
             ResolveRoute::Stage4Rework => self.scheduler.rework_stage4(&card, &resolution).await?,
+            ResolveRoute::ConflictResolvedRetry => {
+                self.scheduler
+                    .conflict_resolved_retry(&card, &resolution)
+                    .await?
+            }
+            ResolveRoute::ResolveConflictWithAgent => {
+                self.scheduler
+                    .resolve_conflict_with_agent(&card, &resolution)
+                    .await?
+            }
             ResolveRoute::Stage3ColdResume => {
                 self.scheduler
                     .cold_resume_stage3(&card, &resolution)
@@ -4428,11 +4739,11 @@ impl WebRuntime {
             .collect();
         let mut graphs = BTreeMap::new();
         for brief_id in briefs {
-            let tickets = self.db.tickets(brief_id).await?;
+            let tickets = tickets_for_brief(&self.db, brief_id).await?;
             if tickets.is_empty() {
                 continue;
             }
-            graphs.insert(brief_id.to_string(), TicketGraph::from_tickets(&tickets));
+            graphs.insert(brief_id.to_string(), ticket_graph(&tickets));
         }
         Ok(graphs)
     }
@@ -4958,6 +5269,56 @@ impl From<HubError> for WebError {
             | HubError::McpTimeout { .. } => Self::internal(err),
         }
     }
+}
+
+impl From<crate::db::TicketRow> for TicketResponse {
+    fn from(row: crate::db::TicketRow) -> Self {
+        TicketResponse {
+            ticket_id: row.ticket_id,
+            status: row.status,
+            depends_on: row.depends_on,
+            spec: row.spec,
+            retry_count: row.retry_count,
+            integration_commit_sha: row.integration_commit_sha,
+        }
+    }
+}
+
+/// The dependency graph of a brief's projected tickets (`tickets_for_brief`), shared by the
+/// Stage 3 question path and the inbox ranker so both read the same `(ticket_id, depends_on)`
+/// edges.
+fn ticket_graph(tickets: &[TicketResponse]) -> TicketGraph {
+    TicketGraph::from_dependencies(
+        tickets
+            .iter()
+            .map(|ticket| (ticket.ticket_id.clone(), ticket.depends_on.clone())),
+    )
+}
+
+/// The Stage 3 ticket projection of one brief: its `tickets` rows when the freeze path
+/// instantiated them, else — for grill-frozen briefs (ADR-0020) — the `spec_snapshot` +
+/// implement-flow ledger synthesis. Every read path that needs "the tickets of this brief"
+/// goes through here, so both freeze paths stay indistinguishable downstream.
+async fn tickets_for_brief(
+    db: &crate::db::Db,
+    brief_id: &str,
+) -> Result<Vec<TicketResponse>, HubError> {
+    let stored = db.tickets(brief_id).await?;
+    if !stored.is_empty() {
+        return Ok(stored.into_iter().map(TicketResponse::from).collect());
+    }
+    let active_round = db
+        .brief(brief_id)
+        .await?
+        .map(|brief| brief.active_round)
+        .unwrap_or(1);
+    let round = db.stage2_round(brief_id, active_round).await?;
+    let ledger = db.implement_flow_ledger(brief_id).await?;
+    Ok(tickets_from_spec_snapshot(
+        brief_id,
+        round.as_ref(),
+        ledger.as_ref(),
+    ))
 }
 
 /// Synthesizes the Stage 3 ticket projection for a brief frozen through the conversational
@@ -5598,6 +5959,25 @@ mod tests {
                 .to_string()
         }
 
+        /// A second connection to the harness's database, for asserting persisted state the
+        /// API surface hides (e.g. a superseded card's status).
+        async fn db(&self) -> Db {
+            Db::open(self._dir.path().join("panel-hub.sqlite3"))
+                .await
+                .expect("open database")
+        }
+
+        /// Every open `stage4_sign_off` card id of `brief_id`, as the inbox shows them.
+        async fn open_sign_offs(&self, brief_id: &str) -> Vec<String> {
+            self.inbox().await["cards"]
+                .as_array()
+                .expect("cards")
+                .iter()
+                .filter(|card| card["kind"] == "stage4_sign_off" && card["brief_id"] == brief_id)
+                .filter_map(|card| card["card_id"].as_str().map(str::to_string))
+                .collect()
+        }
+
         /// The sanitized sign-off package a Worker uploads for `brief`.
         fn bundle(&self, brief: &RequirementBrief, head_commit_sha: &str) -> AcceptanceBundle {
             AcceptanceBundle {
@@ -5605,6 +5985,8 @@ mod tests {
                 brief_id: brief.brief_id.clone(),
                 head_commit_sha: head_commit_sha.to_string(),
                 integration_branch: integration_branch(&brief.brief_id),
+                previous_head_commit_sha: None,
+                head_change_files: Vec::new(),
                 file_diffs: vec![FileDiffSummary {
                     path: "<REPO_ROOT>/crates/panel-hub/src/db.rs".to_string(),
                     additions: 320,
@@ -6020,6 +6402,153 @@ mod tests {
                 .iter()
                 .any(|card| card["kind"] == "stage4_sign_off"),
             "a signed-off brief never returns to the inbox"
+        );
+    }
+
+    /// Ticket 02: while the brief is in `Accept`, a re-offered bundle with a changed head
+    /// replaces the stored bundle, supersedes the old sign-off card, and opens a fresh one
+    /// showing `old head → new head`. A same-head replay stays idempotent (no new card).
+    #[tokio::test]
+    async fn a_new_head_bundle_in_accept_supersedes_the_old_sign_off_and_opens_a_new_one() {
+        let h = harness().await;
+        h.approve_diamond(&h.brief).await;
+        let _ = h.poll().await;
+        h.publish(vec![WorkerEvent::AcceptanceBundleReady(
+            AcceptanceBundleReadyEvent {
+                bundle: h.bundle(&h.brief, "old-head"),
+            },
+        )])
+        .await;
+        let old_card = h.open_card(&h.brief.brief_id, "stage4_sign_off").await;
+
+        let mut new_bundle = h.bundle(&h.brief, "new-head");
+        new_bundle.previous_head_commit_sha = Some("old-head".to_string());
+        new_bundle.head_change_files = vec![
+            FileDiffSummary {
+                path: "<REPO_ROOT>/crates/panel-worker/src/daemon.rs".to_string(),
+                additions: 40,
+                deletions: 6,
+            },
+            FileDiffSummary {
+                path: "<REPO_ROOT>/docs/STATUS.md".to_string(),
+                additions: 12,
+                deletions: 2,
+            },
+        ];
+
+        let re_offered = h
+            .publish(vec![WorkerEvent::AcceptanceBundleReady(
+                AcceptanceBundleReadyEvent {
+                    bundle: new_bundle.clone(),
+                },
+            )])
+            .await;
+        assert_eq!(
+            re_offered.applied_seq_ids.len(),
+            1,
+            "the re-offer is ingested like any other event: {re_offered:?}"
+        );
+
+        // The stored bundle is the new one.
+        let (status, body) = h
+            .get_json(&format!(
+                "/api/v1/briefs/{}/acceptance-bundle",
+                h.brief.brief_id
+            ))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["bundle"]["head_commit_sha"], "new-head", "{body}");
+
+        // The old card is superseded — not resolved — so it left the inbox as stale evidence.
+        let db = h.db().await;
+        let old = db
+            .attention_card(&old_card)
+            .await
+            .expect("read the old card")
+            .expect("the old card still exists");
+        assert_eq!(old.status, AttentionStatus::Superseded);
+
+        let open = h.open_sign_offs(&h.brief.brief_id).await;
+        assert_eq!(open.len(), 1, "exactly one sign-off card stays open");
+        assert_ne!(open[0], old_card, "a new card replaced the old one");
+        let db = h.db().await;
+        let fresh = db
+            .attention_card(&open[0])
+            .await
+            .expect("read the new card")
+            .expect("the new card exists");
+        assert!(
+            fresh.question.contains("old-head") && fresh.question.contains("new-head"),
+            "the card names both heads: {}",
+            fresh.question
+        );
+        assert!(
+            fresh.question.contains("2 changed file(s)"),
+            "the card lists the old→new diff: {}",
+            fresh.question
+        );
+        assert!(
+            fresh.question.contains("daemon.rs") && fresh.question.contains("STATUS.md"),
+            "the card lists the changed files: {}",
+            fresh.question
+        );
+        assert!(
+            fresh.question.contains("passed"),
+            "the card carries the fresh acceptance verdict: {}",
+            fresh.question
+        );
+
+        // The same head again: idempotent — no new card, bundle unchanged.
+        h.publish(vec![WorkerEvent::AcceptanceBundleReady(
+            AcceptanceBundleReadyEvent { bundle: new_bundle },
+        )])
+        .await;
+        let still_open = h.open_sign_offs(&h.brief.brief_id).await;
+        assert_eq!(
+            still_open, open,
+            "a same-head replay never opens a second sign-off card"
+        );
+    }
+
+    /// Ticket 02: when everything that moved between the two heads is documentation, the
+    /// re-sign-off card says so instead of listing a scary diff.
+    #[tokio::test]
+    async fn a_documentation_only_head_change_is_annotated_on_the_re_sign_off_card() {
+        let h = harness().await;
+        h.approve_diamond(&h.brief).await;
+        let _ = h.poll().await;
+        h.publish(vec![WorkerEvent::AcceptanceBundleReady(
+            AcceptanceBundleReadyEvent {
+                bundle: h.bundle(&h.brief, "old-head"),
+            },
+        )])
+        .await;
+        let _ = h.open_card(&h.brief.brief_id, "stage4_sign_off").await;
+
+        let mut new_bundle = h.bundle(&h.brief, "new-head");
+        new_bundle.previous_head_commit_sha = Some("old-head".to_string());
+        new_bundle.head_change_files = vec![FileDiffSummary {
+            path: "<REPO_ROOT>/GLOSSARY.md".to_string(),
+            additions: 5,
+            deletions: 0,
+        }];
+        h.publish(vec![WorkerEvent::AcceptanceBundleReady(
+            AcceptanceBundleReadyEvent { bundle: new_bundle },
+        )])
+        .await;
+
+        let open = h.open_sign_offs(&h.brief.brief_id).await;
+        assert_eq!(open.len(), 1);
+        let db = h.db().await;
+        let card = db
+            .attention_card(&open[0])
+            .await
+            .expect("read the card")
+            .expect("the card exists");
+        assert!(
+            card.question.contains("documentation-only"),
+            "a docs-only diff is annotated: {}",
+            card.question
         );
     }
 
@@ -6539,6 +7068,7 @@ mod tests {
     /// A `DegradedRecovery` card: `Tier 1`, binary, and owned by the Stage 2 engine.
     fn degraded_card(card_id: &str, round: u32) -> AttentionCard {
         AttentionCard {
+            integration_head_commit_sha: None,
             card_id: card_id.to_string(),
             answer_to: None,
             tier2_approval: None,
@@ -7045,7 +7575,9 @@ mod tests {
         let card_b = h.open_card(&brief_b.brief_id, "stage4_sign_off").await;
         assert_ne!(card_a, card_b, "Brief B opens its own Stage4SignOff card");
 
-        // Stage 4 finalize conflict recovery (ADR-0011):
+        // Stage 4 finalize conflict recovery (ADR-0011, ticket 03 card rework): the card names
+        // the conflict files and offers the three resolution paths — never an unconditional
+        // retry.
         h.publish(vec![WorkerEvent::AcceptanceFinalizeFailed(
             AcceptanceFinalizeFailedEvent {
                 brief_id: brief_b.brief_id.clone(),
@@ -7053,6 +7585,7 @@ mod tests {
                 head_commit_sha: "b-t4".to_string(),
                 reason: "CONFLICT (content): Merge conflict in crates/panel-hub/src/lib.rs"
                     .to_string(),
+                conflict_files: vec!["crates/panel-hub/src/lib.rs".to_string()],
             },
         )])
         .await;
@@ -7069,6 +7602,39 @@ mod tests {
             })
             .expect("conflict recovery card opened")
             .clone();
+        assert!(
+            recovery["title"]
+                .as_str()
+                .is_some_and(|t| t.contains("main") && t.contains("b-t4")),
+            "the card names the target branch and the integration head: {}",
+            recovery["title"]
+        );
+        assert!(
+            recovery["question"]
+                .as_str()
+                .is_some_and(|q| q.contains("<REPO_ROOT>/crates/panel-hub/src/lib.rs")),
+            "the card shows the conflicted file list: {}",
+            recovery["question"]
+        );
+        let option_ids: Vec<&str> = recovery["options"]
+            .as_array()
+            .expect("options")
+            .iter()
+            .filter_map(|option| option["option_id"].as_str())
+            .collect();
+        assert_eq!(
+            option_ids,
+            vec![
+                CARD_OPTION_RESOLVE_CONFLICT_WITH_AGENT,
+                CARD_OPTION_CONFLICT_RESOLVED_RETRY,
+                CARD_OPTION_ACCEPT_AND_TAG,
+            ],
+            "the three ticket-03 resolution paths, in order"
+        );
+        assert!(
+            !option_ids.contains(&CARD_OPTION_ACCEPT_AND_MERGE),
+            "the unconditional Retry Accept & Merge is gone"
+        );
         let recovery_id = recovery["card_id"].as_str().expect("card id").to_string();
         let (status, _) = h
             .resolve(
@@ -7086,6 +7652,339 @@ mod tests {
             )),
             "resolving conflict recovery card with Accept & Tag enqueues TagArchive: {polled:?}"
         );
+    }
+
+    /// Ticket 03, option (b): resolving the conflict card with `conflict_resolved_retry`
+    /// dispatches `ReconcileIntegration` naming the signed-off head, so the Worker only re-offers
+    /// a bundle once the integration head moved past it.
+    #[tokio::test]
+    async fn conflict_resolved_retry_dispatches_a_head_checked_reconcile() {
+        let h = harness().await;
+        h.approve_diamond(&h.brief).await;
+        let _ = h.poll().await;
+
+        h.publish(vec![WorkerEvent::AcceptanceBundleReady(
+            AcceptanceBundleReadyEvent {
+                bundle: h.bundle(&h.brief, "signed-head"),
+            },
+        )])
+        .await;
+        let _ = h.open_card(&h.brief.brief_id, "stage4_sign_off").await;
+        h.publish(vec![WorkerEvent::AcceptanceFinalizeFailed(
+            AcceptanceFinalizeFailedEvent {
+                brief_id: h.brief.brief_id.clone(),
+                target_branch: "main".to_string(),
+                head_commit_sha: "signed-head".to_string(),
+                reason: "CONFLICT (content): Merge conflict in GLOSSARY.md".to_string(),
+                conflict_files: vec!["GLOSSARY.md".to_string()],
+            },
+        )])
+        .await;
+        let card_id = h.open_card(&h.brief.brief_id, "stage4_sign_off").await;
+
+        let (status, _) = h
+            .resolve(
+                &card_id,
+                json!({ "chosen_option_id": CARD_OPTION_CONFLICT_RESOLVED_RETRY }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let polled = h.poll().await;
+        assert!(
+            polled.iter().any(|cmd| matches!(
+                cmd,
+                HubCommand::ReconcileIntegration(r)
+                    if r.brief_id == h.brief.brief_id
+                        && r.expected_previous_head.as_deref() == Some("signed-head")
+                        && r.integration_branch == integration_branch(&h.brief.brief_id)
+            )),
+            "the manual retry dispatches a reconcile checked against the signed-off head: {polled:?}"
+        );
+    }
+
+    /// Ticket 03, option (a): resolving the conflict card with `resolve_conflict_with_agent`
+    /// dispatches `ResolveConflictWithAgent` for the stored bundle's integration branch.
+    #[tokio::test]
+    async fn resolve_conflict_with_agent_dispatches_the_conflict_agent() {
+        let h = harness().await;
+        h.approve_diamond(&h.brief).await;
+        let _ = h.poll().await;
+
+        h.publish(vec![WorkerEvent::AcceptanceBundleReady(
+            AcceptanceBundleReadyEvent {
+                bundle: h.bundle(&h.brief, "signed-head"),
+            },
+        )])
+        .await;
+        let _ = h.open_card(&h.brief.brief_id, "stage4_sign_off").await;
+        h.publish(vec![WorkerEvent::AcceptanceFinalizeFailed(
+            AcceptanceFinalizeFailedEvent {
+                brief_id: h.brief.brief_id.clone(),
+                target_branch: "main".to_string(),
+                head_commit_sha: "signed-head".to_string(),
+                reason: "CONFLICT (content): Merge conflict in GLOSSARY.md".to_string(),
+                conflict_files: vec!["GLOSSARY.md".to_string()],
+            },
+        )])
+        .await;
+        let card_id = h.open_card(&h.brief.brief_id, "stage4_sign_off").await;
+
+        let (status, _) = h
+            .resolve(
+                &card_id,
+                json!({ "chosen_option_id": CARD_OPTION_RESOLVE_CONFLICT_WITH_AGENT }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let polled = h.poll().await;
+        assert!(
+            polled.iter().any(|cmd| matches!(
+                cmd,
+                HubCommand::ResolveConflictWithAgent(c)
+                    if c.brief_id == h.brief.brief_id
+                        && c.integration_branch == integration_branch(&h.brief.brief_id)
+            )),
+            "the agent option dispatches the conflict-resolution command: {polled:?}"
+        );
+    }
+
+    /// Final-review P0: the ticket-01 preflight conflict fires inside `stage4_accept` before
+    /// any `AcceptanceBundle` exists. All three conflict-card options must still work: the
+    /// integration branch comes from the brief id, `conflict_resolved_retry` omits
+    /// `expected_previous_head`, and `accept_and_tag` tags the integration head the card was
+    /// opened for.
+    #[tokio::test]
+    async fn conflict_card_without_a_stored_bundle_keeps_all_three_options_actionable() {
+        let h = harness().await;
+        h.approve_diamond(&h.brief).await;
+        let _ = h.poll().await;
+
+        let (status, body) = h
+            .get_json(&format!(
+                "/api/v1/briefs/{}/acceptance-bundle",
+                h.brief.brief_id
+            ))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body["bundle"].is_null(), "no bundle exists yet: {body}");
+
+        let expected_branch = integration_branch(&h.brief.brief_id);
+        for (option_id, expected_command) in [
+            (CARD_OPTION_RESOLVE_CONFLICT_WITH_AGENT, "agent"),
+            (CARD_OPTION_CONFLICT_RESOLVED_RETRY, "manual"),
+            (CARD_OPTION_ACCEPT_AND_TAG, "tag"),
+        ] {
+            h.publish(vec![WorkerEvent::AcceptanceFinalizeFailed(
+                AcceptanceFinalizeFailedEvent {
+                    brief_id: h.brief.brief_id.clone(),
+                    target_branch: "main".to_string(),
+                    head_commit_sha: "preflight-head".to_string(),
+                    reason: "Stage 4 target preflight: merging `main` would conflict in \
+                             `<REPO_ROOT>/GLOSSARY.md`"
+                        .to_string(),
+                    conflict_files: vec!["GLOSSARY.md".to_string()],
+                },
+            )])
+            .await;
+            let inbox = h.inbox().await;
+            let card = inbox["cards"]
+                .as_array()
+                .expect("cards")
+                .iter()
+                .find(|card| {
+                    card["brief_id"] == json!(h.brief.brief_id)
+                        && card["kind"] == json!("stage4_sign_off")
+                })
+                .expect("the no-bundle conflict card opened")
+                .clone();
+            assert!(
+                card["title"].as_str().is_some_and(|title| {
+                    title.contains(&expected_branch) && title.contains("preflight-head")
+                }),
+                "the conflict card names the derived branch and event head: {card}"
+            );
+            assert!(
+                card["question"]
+                    .as_str()
+                    .is_some_and(|q| q.contains("<REPO_ROOT>/GLOSSARY.md")),
+                "the conflict card lists the conflicted files: {card}"
+            );
+            let card_id = card["card_id"].as_str().expect("card id").to_string();
+            let (status, body) = h
+                .resolve(&card_id, json!({ "chosen_option_id": option_id }))
+                .await;
+            assert_eq!(status, StatusCode::OK, "{option_id}: {body}");
+            let polled = h.poll().await;
+            match expected_command {
+                "agent" => assert!(
+                    polled.iter().any(|cmd| matches!(
+                        cmd,
+                        HubCommand::ResolveConflictWithAgent(c)
+                            if c.brief_id == h.brief.brief_id
+                                && c.integration_branch == expected_branch
+                    )),
+                    "the agent option works without a stored bundle: {polled:?}"
+                ),
+                "manual" => assert!(
+                    polled.iter().any(|cmd| matches!(
+                        cmd,
+                        HubCommand::ReconcileIntegration(r)
+                            if r.brief_id == h.brief.brief_id
+                                && r.integration_branch == expected_branch
+                                && r.expected_previous_head.is_none()
+                    )),
+                    "the manual retry omits expected_previous_head without a bundle: {polled:?}"
+                ),
+                "tag" => assert!(
+                    polled.iter().any(|cmd| matches!(
+                        cmd,
+                        HubCommand::FinalizeAcceptance(f)
+                            if f.brief_id == h.brief.brief_id
+                                && f.integration_branch == expected_branch
+                                && f.integration_commit_sha == "preflight-head"
+                                && f.mode == FinalizeAcceptanceMode::TagArchive
+                    )),
+                    "accept & tag tags the event head without a stored bundle: {polled:?}"
+                ),
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    /// Final-review FIX NOW (T03#6 + Spec P2 #3): a gated acceptance verdict or unchanged-head
+    /// failure renders through the finalize-failed shape (real branch, reason verbatim), never
+    /// the merge-conflict template, and opening it supersedes the still-open sign-off card.
+    #[tokio::test]
+    async fn non_conflict_finalize_failure_card_is_not_the_conflict_template() {
+        let h = harness().await;
+        h.approve_diamond(&h.brief).await;
+        let _ = h.poll().await;
+        h.publish(vec![WorkerEvent::AcceptanceBundleReady(
+            AcceptanceBundleReadyEvent {
+                bundle: h.bundle(&h.brief, "signed-head"),
+            },
+        )])
+        .await;
+        let signoff_card = h.open_card(&h.brief.brief_id, "stage4_sign_off").await;
+
+        h.publish(vec![WorkerEvent::AcceptanceFinalizeFailed(
+            AcceptanceFinalizeFailedEvent {
+                brief_id: h.brief.brief_id.clone(),
+                target_branch: "main".to_string(),
+                head_commit_sha: "signed-head".to_string(),
+                reason: "acceptance failed: `cargo test` exited 1".to_string(),
+                conflict_files: Vec::new(),
+            },
+        )])
+        .await;
+        let inbox = h.inbox().await;
+        let cards = inbox["cards"].as_array().expect("cards");
+        let failure_card = cards
+            .iter()
+            .find(|card| {
+                card["brief_id"] == json!(h.brief.brief_id)
+                    && card["question"]
+                        .as_str()
+                        .is_some_and(|q| q.contains("acceptance failed"))
+            })
+            .expect("the non-conflict finalize card opened");
+        let branch = integration_branch(&h.brief.brief_id);
+        assert!(
+            failure_card["title"].as_str().is_some_and(|title| {
+                title.contains(&branch) && title.contains("Stage 4 finalize failed")
+            }),
+            "the card names the real branch without the merge-conflict template: {failure_card}"
+        );
+        assert!(
+            !failure_card["question"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("see the diagnostic"),
+            "a no-conflict failure must not say 'conflicts in see the diagnostic': {failure_card}"
+        );
+        assert!(
+            cards
+                .iter()
+                .all(|card| card["card_id"] != json!(signoff_card)),
+            "opening the conflict card superseded the still-open sign-off card: {inbox}"
+        );
+    }
+
+    /// Ticket 03 (review round 1, P1): the code-conflict `Stage3BlockedQuestion` card's answer
+    /// must reach the Worker as a `DecisionReply` for the `conflict-resolution-` session — and
+    /// must NOT cold-resume `DispatchImplementFlow`, which would ignore the choice and respawn a
+    /// Stage 3 session for a sealed brief. Every conflict option routes the same way: the Worker
+    /// applies `keep_integration_side` / `keep_target_side`, while `resolve_manually_and_retry`
+    /// defers to the actionable conflict card's manual path.
+    #[tokio::test]
+    async fn conflict_question_resolution_replies_to_the_worker_without_cold_resume() {
+        let h = harness().await;
+        h.approve_diamond(&h.brief).await;
+        let _ = h.poll().await;
+
+        for (chosen, note) in [
+            ("keep_integration_side", "keep ours"),
+            ("keep_target_side", "keep theirs"),
+            ("resolve_manually_and_retry", "I will resolve by hand"),
+        ] {
+            h.publish(vec![WorkerEvent::HumanDecisionRequested(
+                HumanDecisionRequestedEvent {
+                    session_id: "conflict-resolution-brief-x".to_string(),
+                    ask_id: String::new(),
+                    project_id: Some(h.brief.project_id.clone()),
+                    brief_id: Some(h.brief.brief_id.clone()),
+                    ticket_id: String::new(),
+                    agent_kind: None,
+                    session_cwd: None,
+                    session_label: None,
+                    question: "code conflict needs a decision".to_string(),
+                    options: vec![
+                        "keep_integration_side".to_string(),
+                        "keep_target_side".to_string(),
+                        "resolve_manually_and_retry".to_string(),
+                    ],
+                    recommended_option: "resolve_manually_and_retry".to_string(),
+                    context: "provenance".to_string(),
+                },
+            )])
+            .await;
+            let card_id = h
+                .open_card(&h.brief.brief_id, "stage3_blocked_question")
+                .await;
+
+            let (status, _) = h
+                .resolve(
+                    &card_id,
+                    json!({ "chosen_option_id": chosen, "note": note }),
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "resolving with {chosen}");
+            let polled = h.poll().await;
+            assert!(
+                polled.iter().any(|cmd| matches!(
+                    cmd,
+                    HubCommand::DecisionReply(reply)
+                        if reply.resolutions.iter().any(|resolution| {
+                            resolution.chosen_option_id.as_deref() == Some(chosen)
+                                && resolution
+                                    .answer_to
+                                    .as_ref()
+                                    .is_some_and(|ask| {
+                                        ask.session_id == "conflict-resolution-brief-x"
+                                    })
+                        })
+                )),
+                "the {chosen} answer is echoed back to the Worker with the conflict ask identity: \
+                 {polled:?}"
+            );
+            assert!(
+                !polled
+                    .iter()
+                    .any(|cmd| matches!(cmd, HubCommand::DispatchImplementFlow(_))),
+                "a conflict question never cold-resumes the sealed brief's implement flow \
+                 ({chosen}): {polled:?}"
+            );
+        }
     }
 
     /// Ticket 03: `PreFlightDirtyTree` opens an `AttentionKind::PreFlightDirtyTree` card with the 3
@@ -9184,6 +10083,163 @@ mod tests {
             detail["tickets"][0]["status"],
             json!("succeeded"),
             "the ledger status drives the projected ticket: {detail}"
+        );
+    }
+
+    /// Ticket 06: the attention-inbox ticket graphs read the same "tickets of this brief"
+    /// source as `brief_detail`, so a grill-frozen brief (ADR-0020, no `tickets` rows) still
+    /// scores its cards against the snapshot's DAG: the spec gate is worth every snapshot
+    /// ticket (placeholder `blocked_by` tokens never become phantom nodes) and a Stage 3
+    /// question on a snapshot ticket sees its transitive dependents.
+    #[tokio::test]
+    async fn grill_frozen_brief_attention_cards_project_the_spec_snapshot_ticket_graph() {
+        use panel_protocol::domain::{Stage2SpecSnapshot, Stage2TicketSummary};
+        use panel_protocol::wire::{Stage2GrillTurnCompletedEvent, Stage2WrapUpCompletedEvent};
+        use panel_protocol::{
+            CARD_OPTION_APPROVE_AND_FREEZE, CARD_OPTION_REPLY_GRILL, CARD_OPTION_WRAP_UP_GRILL,
+        };
+
+        let h = harness().await;
+        let mut brief = h.brief.clone();
+        brief.brief_id = "brief_grill_graph".to_string();
+        h.freeze(&brief).await;
+
+        // The conversational freeze flow of `stage2_conversational_grill_...`: two grill turns,
+        // wrap-up, then the Commander approves the spec gate.
+        h.publish(vec![WorkerEvent::Stage2GrillTurnCompleted(
+            Stage2GrillTurnCompletedEvent {
+                brief_id: brief.brief_id.clone(),
+                proposal_round: 1,
+                turn_index: 1,
+                assistant_message: "请问需要支持多分支并发吗？".to_string(),
+                rolled_back_paths: vec![],
+            },
+        )])
+        .await;
+        let (_, inbox1) = h.get_json("/api/v1/attention-inbox").await;
+        let card1_id = inbox1["cards"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["kind"] == "stage2_grill")
+            .unwrap()["card_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let (reply_status, _) = h
+            .post_json(
+                &format!("/api/v1/attention-inbox/{card1_id}/resolve"),
+                &json!({ "chosen_option_id": CARD_OPTION_REPLY_GRILL, "note": "需要支持" }),
+            )
+            .await;
+        assert_eq!(reply_status, StatusCode::OK);
+
+        h.publish(vec![WorkerEvent::Stage2GrillTurnCompleted(
+            Stage2GrillTurnCompletedEvent {
+                brief_id: brief.brief_id.clone(),
+                proposal_round: 1,
+                turn_index: 2,
+                assistant_message: "已明确，可以收尾。".to_string(),
+                rolled_back_paths: vec![],
+            },
+        )])
+        .await;
+        let (_, inbox2) = h.get_json("/api/v1/attention-inbox").await;
+        let card2_id = inbox2["cards"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["kind"] == "stage2_grill")
+            .unwrap()["card_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let (wrap_status, _) = h
+            .post_json(
+                &format!("/api/v1/attention-inbox/{card2_id}/resolve"),
+                &json!({ "chosen_option_id": CARD_OPTION_WRAP_UP_GRILL, "note": "" }),
+            )
+            .await;
+        assert_eq!(wrap_status, StatusCode::OK);
+
+        // Three snapshot tickets: 02 depends on 01, 03 carries the `无` placeholder.
+        let ticket = |number: &str, title: &str, blocked_by: &[&str]| Stage2TicketSummary {
+            number: number.to_string(),
+            slug: title.to_string(),
+            title: title.to_string(),
+            status: "ready-for-agent".to_string(),
+            blocked_by: blocked_by.iter().map(ToString::to_string).collect(),
+            path: format!(".scratch/{}/issues/{number}.md", brief.brief_id),
+            markdown: format!("# {number}: {title}\n"),
+        };
+        let snapshot = Stage2SpecSnapshot {
+            brief_id: brief.brief_id.clone(),
+            proposal_round: 1,
+            integration_branch: format!("panel/{}/integration", brief.brief_id),
+            head_commit_sha: "deadbeef".to_string(),
+            spec_path: format!(".scratch/{}/spec.md", brief.brief_id),
+            spec_markdown: "# Spec\n".to_string(),
+            tickets: vec![
+                ticket("01", "核心实现", &[]),
+                ticket("02", "依赖边", &["01"]),
+                ticket("03", "占位依赖", &["无"]),
+            ],
+            domain_doc_commit_sha: None,
+            domain_doc_diff: String::new(),
+        };
+        h.publish(vec![WorkerEvent::Stage2WrapUpCompleted(
+            Stage2WrapUpCompletedEvent {
+                brief_id: brief.brief_id.clone(),
+                proposal_round: 1,
+                snapshot,
+            },
+        )])
+        .await;
+
+        // The spec gate gates the whole DAG: with the snapshot projected through
+        // `ticket_graphs` it is worth all three tickets — and the `无` placeholder never
+        // becomes a phantom fourth node.
+        let (_, inbox3) = h.get_json("/api/v1/attention-inbox").await;
+        let gate = inbox3["cards"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["kind"] == "stage2_spec_gate")
+            .unwrap();
+        assert_eq!(
+            gate["priority"]["downstream_blocked_count"],
+            json!(3),
+            "the spec gate scores against the snapshot DAG: {inbox3}"
+        );
+
+        let gate_id = gate["card_id"].as_str().unwrap().to_string();
+        let (freeze_status, _) = h
+            .post_json(
+                &format!("/api/v1/attention-inbox/{gate_id}/resolve"),
+                &json!({ "chosen_option_id": CARD_OPTION_APPROVE_AND_FREEZE }),
+            )
+            .await;
+        assert_eq!(freeze_status, StatusCode::OK);
+        let impl_cmds = h.poll().await;
+        assert!(impl_cmds.iter().any(|c| matches!(
+            c,
+            HubCommand::DispatchImplementFlow(cmd) if cmd.brief_id == brief.brief_id
+        )));
+
+        // A ticket-scoped Stage 3 question sees its transitive dependents through the
+        // snapshot edge 01 -> 02.
+        h.publish(vec![question(&brief.brief_id, "01", &[])]).await;
+        let (_, inbox4) = h.get_json("/api/v1/attention-inbox").await;
+        let question_card = inbox4["cards"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["kind"] == "stage3_blocked_question" && c["ticket_id"] == "01")
+            .unwrap();
+        assert_eq!(
+            question_card["priority"]["downstream_blocked_count"],
+            json!(1),
+            "the question card scores against the snapshot DAG: {inbox4}"
         );
     }
 

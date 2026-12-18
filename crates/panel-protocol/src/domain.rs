@@ -745,6 +745,14 @@ pub struct AcceptanceBundle {
     pub ticket_reports: Vec<VerifyReport>,
     /// The Stage 4 `global_acceptance_cmds` evidence.
     pub global_verify_report: VerifyReport,
+    /// The previously offered integration head this bundle supersedes, when the branch moved
+    /// after a sign-off was already offered (ticket 02 re-sign-off). `None` on a first offer.
+    #[serde(default)]
+    pub previous_head_commit_sha: Option<String>,
+    /// Files changed between [`Self::previous_head_commit_sha`] and
+    /// [`Self::head_commit_sha`], empty when this is a first offer.
+    #[serde(default)]
+    pub head_change_files: Vec<FileDiffSummary>,
     /// Generation timestamp in Unix milliseconds.
     pub generated_at_ms: i64,
 }
@@ -833,6 +841,11 @@ pub struct AttentionOption {
     pub description: String,
 }
 
+/// The `PANEL_SESSION_ID` prefix of a brief's Stage 4 conflict-resolution agent session
+/// (ticket 03): the Hub keys its `DecisionReply` pass-through and the Worker builds/parses the
+/// session id from this one shared prefix.
+pub const CONFLICT_RESOLUTION_SESSION_PREFIX: &str = "conflict-resolution-";
+
 /// The waiting agent ask an [`AttentionCard`] answers.
 ///
 /// A Stage 3 agent blocks inside `POST /ipc/v1/human/ask` until the Commander decides, and the
@@ -917,6 +930,13 @@ pub struct AttentionCard {
     /// `None` for every other kind, and for cards stored before this field existed.
     #[serde(default)]
     pub tier2_approval: Option<Tier2ApprovalTarget>,
+    /// The integration head a Stage 4 conflict card was opened for before any `AcceptanceBundle`
+    /// existed (a preflight conflict): the Hub tags this head on `Accept & Tag` and derives the
+    /// integration branch from the brief id for the conflict-resolution paths.
+    ///
+    /// `None` for every other card, and for cards stored before this field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integration_head_commit_sha: Option<String>,
     /// What kind of decision is requested.
     pub kind: AttentionKind,
     /// The card's urgency tier.
@@ -1157,6 +1177,7 @@ mod tests {
 
     fn sample_attention_card() -> AttentionCard {
         AttentionCard {
+            integration_head_commit_sha: None,
             card_id: "card-9".to_string(),
             answer_to: None,
             tier2_approval: None,
@@ -1399,6 +1420,8 @@ mod tests {
             }],
             ticket_reports: vec![sample_verify_report(VerifyPhase::PhaseB, Some("T1"))],
             global_verify_report: sample_verify_report(VerifyPhase::GlobalAcceptance, None),
+            previous_head_commit_sha: None,
+            head_change_files: Vec::new(),
             generated_at_ms: 1_732_000_000_000,
         };
 
@@ -1424,6 +1447,7 @@ mod tests {
     #[test]
     fn a_tier2_gate_card_carries_the_operation_it_gates() {
         let card = AttentionCard {
+            integration_head_commit_sha: None,
             card_id: "card-t2".to_string(),
             kind: AttentionKind::Stage3BlockedQuestion,
             tier: AttentionTier::TierTwo,

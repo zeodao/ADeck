@@ -30,6 +30,14 @@
           "$ref": "#/$defs/VerifyReport",
           "description": "The Stage 4 `global_acceptance_cmds` evidence."
         },
+        "head_change_files": {
+          "default": [],
+          "description": "Files changed between [`Self::previous_head_commit_sha`] and\n[`Self::head_commit_sha`], empty when this is a first offer.",
+          "items": {
+            "$ref": "#/$defs/FileDiffSummary"
+          },
+          "type": "array"
+        },
         "head_commit_sha": {
           "description": "The commit the integration branch reached.",
           "type": "string"
@@ -37,6 +45,14 @@
         "integration_branch": {
           "description": "`panel/<brief_id>/integration`.",
           "type": "string"
+        },
+        "previous_head_commit_sha": {
+          "default": null,
+          "description": "The previously offered integration head this bundle supersedes, when the branch moved\nafter a sign-off was already offered (ticket 02 re-sign-off). `None` on a first offer.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "project_id": {
           "description": "Owning project identifier.",
@@ -77,11 +93,19 @@
       "type": "object"
     },
     "AcceptanceFinalizeFailedEvent": {
-      "description": "Stage 4 could not land the accepted requirement, so nothing was changed.\n\nThe Worker fails closed when landing the integration commit would conflict with the target\nbranch: an already-signed-off branch is never rewritten or silently overwritten\n(`docs/adr/0011-…`). The Hub opens a recovery card from this diagnostic and lets the Commander\nchoose `accept_and_tag` or resolve locally and retry.",
+      "description": "Stage 4 could not land the accepted requirement, so nothing was changed.\n\nThe Worker fails closed when landing the integration commit would conflict with the target\nbranch: an already-signed-off branch is never rewritten or silently overwritten\n(`docs/adr/0011-…`). The Hub opens a recovery card from this diagnostic and lets the Commander\nresolve with the conflict agent, retry after a manual resolution, or `accept_and_tag`.",
       "properties": {
         "brief_id": {
           "description": "The requirement that could not be finished.",
           "type": "string"
+        },
+        "conflict_files": {
+          "default": [],
+          "description": "Sanitized `<REPO_ROOT>`-relative conflicted paths, when the failure was a Git merge\nconflict (ticket 03). Empty for non-conflict failures; `#[serde(default)]` keeps the\ndeploy order — an older Worker that embeds the list only in `reason` still deserialises.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         },
         "head_commit_sha": {
           "description": "The integration commit that could not be landed, unchanged.",

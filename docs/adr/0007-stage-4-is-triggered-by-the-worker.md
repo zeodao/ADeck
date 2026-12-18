@@ -94,3 +94,117 @@ Until one lands, `tests/e2e` records the diamond's expected ticket set up front
 (`Stack::expect_tickets`, the same durable record a dispatch writes) so the one offer it makes is
 complete, and this note is where an operator reading ADR-0007 learns that the marker can be armed
 prematurely.
+
+## Addendum (stage4-reconcile-resign, ticket 02): the marker records the offered head, and a changed head re-offers
+
+The decision above said the Worker "does not re-bundle a completed requirement at all" and that the
+`stage4-offered` marker is "cleared only by `restart_stage3`". Both statements are superseded by the
+stage4-reconcile-resign decision (`Commander`, 2026-12-17): signing off pins the bundle's
+`head_commit_sha`, but the integration branch must stay mutable — resolving a merge conflict or
+merging a moved `target_branch` adds commits, and re-running `finalize_acceptance` against the old
+head fails with `SignedOffCommitMismatch` with no recovery path. A completed requirement therefore
+sometimes *must* re-bundle.
+
+The marker semantics change as follows:
+
+1. **The marker records the offered head.** `~/.panel/state/<project_id>/<brief_id>/stage4-offered`
+   (the ADR-0016 state location, not the worktrees path above) contains the integration head the
+   queued `AcceptanceBundle` described.
+2. **The same head keeps the offer idempotent.** Re-delivered batches, restart reconciles of a
+   sealed ledger, and re-runs against an unchanged branch never produce a second
+   `AcceptanceBundleReady` — the property ADR-0007 originally bought, now keyed on the head instead
+   of the marker's mere existence.
+3. **A changed head re-offers.** When the integration head differs from the recorded one, the
+   Worker builds and queues a fresh bundle naming `previous_head_commit_sha` and the
+   `head_change_files` between the two heads, and updates the marker. This runs on the normal
+   completion paths and on the new `HubCommand::ReconcileIntegration` (merge the current
+   `target_branch` into the integration branch, re-run the acceptance commands, re-offer).
+4. **Clearing semantics stay explicit.** `Stage4Rework` (reject & rework) and brief teardown clear
+   the marker; nothing else does.
+
+The Hub side changes with it: for a brief already in `Accept`, a same-head bundle is still absorbed
+silently, but a changed-head bundle now replaces `briefs.acceptance_bundle_json`, supersedes every
+open `Stage4SignOff` card, and opens a fresh sign-off card showing `old head → new head` — so the
+Commander signs the new head instead of `finalize_acceptance` failing on the pinned one. Re-signing
+is always a human gesture: the head moving never auto-accepts (parent spec §2, decision on
+re-sign-off). Conflicts surfaced by `ReconcileIntegration` abort the merge and go through the Stage 4
+conflict path (ticket 03); nothing is forced onto disk.
+
+## Addendum (stage4-reconcile-resign, ticket 01): the offer preflights the target
+
+The accident that produced the stage4-reconcile-resign round exposed one more gap upstream of the
+re-sign-off loop: a bundle is generated at the Stage 3 completion head, but `target_branch` may have
+advanced since (another brief's `LocalMerge`), and the conflict only surfaced at sign-off time inside
+`finalize_acceptance`'s `git merge` — after the Commander had already inspected and accepted a bundle
+that described a head that could no longer be landed.
+
+The Worker therefore preflights `target_branch` before generating any bundle, inside
+`stage4_accept` — the single funnel every bundle-producing path shares (Stage 3 completion, the
+restart reconcile of a sealed ledger, and `ReconcileIntegration`). The preflight is a side-effect-free
+`git merge-tree --write-tree --name-only <integration head> <target head>` run in the Integration
+Worktree:
+
+1. **Clean and the target advanced** → the target is merged into the integration branch (a real
+   merge, in the Integration Worktree) before the `global_acceptance_cmds` re-run, so the offered
+   bundle's `head_commit_sha` names the synced head and its `global_verify_report` was produced
+   there. This composes with the ticket-02 marker semantics: the sync moves the head, so the offer is
+   never swallowed by the same-head idempotence. An already-merged target (ancestor or equal head)
+   produces no extra merge commit — the pre-upfront behavior is preserved byte for byte.
+2. **Conflicts** → no bundle is generated and nothing is touched: the conflicted file list (from
+   `merge-tree`'s `--name-only` output) plus both heads are reported to the Hub through
+   `WorkerEvent::AcceptanceFinalizeFailed`, the same Stage 4 conflict path ticket 03 turns into
+   actionable cards, and `stage4_accept` fails (`Stage4PreflightConflict`).
+3. **Any other failure** (unwritable worktree, unexpected git state, a real merge that fails even
+   though the simulation was clean) → also reported through `AcceptanceFinalizeFailed`
+   (`Stage4PreflightSyncFailed`); the preflight result is never faked into a bundle.
+
+Stage 3 in-session merging and review are untouched: the preflight runs only on the Stage 4
+bundle-generation path, after the ledger is sealed.
+
+## Addendum (stage4-reconcile-resign, ticket 03): the conflict card has three resolution paths, and a resolution re-offer must pass acceptance
+
+Tickets 01 and 02 made conflicts surface early and re-offers possible; ticket 03 closes the loop the
+2026-12-17 accident exposed at the card level: the `AcceptanceFinalizeFailed` conflict card offered
+only `Accept & Tag` and an unconditional `Retry Accept & Merge` that re-failed identically on an
+unchanged branch (the user clicked it three times in the incident). Three decisions:
+
+1. **The conflict card names the conflict and offers the paths.**
+   `WorkerEvent::AcceptanceFinalizeFailed` carries a structured, sanitized
+   `<REPO_ROOT>`-relative `conflict_files` list (`#[serde(default)]` for deploy order — an older
+   Worker's prose-only event still deserialises), and the Hub's conflict card shows
+   `target_branch`, the integration head, the branch name, and the file list. Its options are the
+   three paths from the parent spec §2 decision 3: `resolve_conflict_with_agent` (option a),
+   `conflict_resolved_retry` (option b), and `accept_and_tag` (unchanged). The unconditional
+   `Retry Accept & Merge` is removed: retrying a head that has not moved is the failure mode the
+   round exists to eliminate, and both resolution options already re-run acceptance on a changed
+   head before anything is re-offered.
+2. **Option (a) — the conflict-resolution agent.** `HubCommand::ResolveConflictWithAgent` runs a
+   managed agent session inside the Integration Worktree, prompted with
+   `docs/merge-conflict-policy.md`'s whitelist (`.gitignore`, `GLOSSARY.md`, `docs/STATUS.md`) and
+   union rules plus both provenances (heads, commit subjects, conflict-hunk summaries, and where
+   both sides' documents live). The worktree is the source of truth, not the agent's word: the
+   Worker starts the real merge, lets the agent resolve and commit, and then verifies no unmerged
+   paths remain and the head advanced. A conflict that touches anything outside the whitelist is
+   never auto-resolved: the agent does not even run; a `Stage3BlockedQuestion` card (via
+   `HumanDecisionRequested`) opens with both provenances and 2–3 trade-off options, and the
+   conflict is reported so a conflict card stays actionable. The Commander's answer returns to the
+   Worker as a `DecisionReply` for the `conflict-resolution-<brief_id>` session (the Hub skips the
+   Stage 3 cold-resume for that identity): `keep_integration_side` / `keep_target_side` apply the
+   chosen side to every conflicted file, conclude the merge, and continue into the gated
+   re-offer; `resolve_manually_and_retry` changes nothing and leaves the continuation to the
+   conflict card's manual path. An agent that gives up is reported honestly: the merge is
+   aborted, the branch stays at its head, and `AcceptanceFinalizeFailed` is emitted — no faked
+   success.
+3. **Option (b) — manual resolution is head-checked.** `conflict_resolved_retry` dispatches
+   `ReconcileIntegration` with a new optional `expected_previous_head` naming the signed-off SHA.
+   A merge that leaves the head at that SHA means nothing was resolved; the Worker reports a
+   failure instead of silently offering nothing (other callers — ticket 02's restart reconcile and
+   the e2e outbox path — leave the field `None` and keep the lenient idempotent behaviour).
+
+One gate binds both options and was missing from every re-offer path: **any commit produced by
+conflict resolution changes the integration tree, so the `global_acceptance_cmds` must pass on the
+new head before a bundle is re-offered.** A red verdict offers no bundle; the failure (failing
+commands, exit codes, output tails) is emitted through `AcceptanceFinalizeFailed` and the conflict
+card path stays actionable. Stage 3 completion and the ticket-02 restart reconcile are untouched:
+they still offer the bundle with its (possibly red) report attached, as ADR-0007 originally
+specified.
