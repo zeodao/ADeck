@@ -868,6 +868,25 @@ impl ImplementFlowRunner {
         if matches!(mode, ImplementFlowMode::Stage4Rework { .. }) {
             let _ = save_acceptance_repair_state(&flow_dir, &AcceptanceRepairState::default());
         }
+        // A follow-up prompt on an already-sealed ledger (Stage 4 Reject & Rework, or any resume
+        // of a sealed run) must not treat that stale `state: complete` as completion of this
+        // prompt: require a fresh commit on the integration branch plus a settled turn.
+        let ledger_sealed_at_start = read_ledger_snapshot(
+            &flow_dir,
+            brief_id,
+            integration_branch,
+            "",
+            &session_sanitizer,
+        )
+        .ok()
+        .flatten()
+        .is_some_and(|snapshot| is_run_complete(&snapshot));
+        let followup_start_head =
+            if matches!(mode, ImplementFlowMode::Stage4Rework { .. }) || ledger_sealed_at_start {
+                Some(self.integration_head(integration_branch).await?)
+            } else {
+                None
+            };
         let mut drive = self
             .drive_and_tail(
                 project_id,
@@ -878,6 +897,7 @@ impl ImplementFlowRunner {
                 &session,
                 &session_id,
                 &prompt,
+                followup_start_head,
             )
             .await?;
 
@@ -913,6 +933,8 @@ impl ImplementFlowRunner {
                             });
                         }
                         AcceptanceGateStep::Repair { repair_prompt } => {
+                            let repair_start_head =
+                                self.integration_head(integration_branch).await?;
                             drive = self
                                 .drive_and_tail(
                                     project_id,
@@ -923,6 +945,7 @@ impl ImplementFlowRunner {
                                     &session,
                                     &session_id,
                                     &repair_prompt,
+                                    Some(repair_start_head),
                                 )
                                 .await?;
                             continue;
@@ -1023,6 +1046,7 @@ impl ImplementFlowRunner {
         session: &Arc<Mutex<Box<dyn ManagedAgentSession>>>,
         session_id: &str,
         prompt: &str,
+        followup_start_head: Option<String>,
     ) -> Result<DriveOutcome, ImplementFlowError> {
         let mut events_offset: u64 = 0;
         let mut active_summary = String::new();
@@ -1054,7 +1078,7 @@ impl ImplementFlowRunner {
 
             tokio::select! {
                 _ = tick.tick() => {
-                    if let Some(snapshot) = self.poll_ledger_and_judge(
+                    let candidate = self.poll_ledger_and_judge(
                         project_id,
                         brief_id,
                         integration_branch,
@@ -1063,7 +1087,16 @@ impl ImplementFlowRunner {
                         &mut events_offset,
                         &mut active_summary,
                         &mut last_emitted,
-                    ) {
+                    );
+                    if let Some(snapshot) = self
+                        .completion_if_ready(
+                            integration_branch,
+                            candidate,
+                            followup_start_head.as_deref(),
+                            false,
+                        )
+                        .await?
+                    {
                         return Ok(DriveOutcome::Complete(snapshot));
                     }
                 }
@@ -1078,7 +1111,7 @@ impl ImplementFlowRunner {
                         Ok(AgentTelemetryEvent::TurnCompleted { session_id: turned, .. })
                             if turned == session_id =>
                         {
-                            if let Some(snapshot) = self.poll_ledger_and_judge(
+                            let candidate = self.poll_ledger_and_judge(
                                 project_id,
                                 brief_id,
                                 integration_branch,
@@ -1087,7 +1120,16 @@ impl ImplementFlowRunner {
                                 &mut events_offset,
                                 &mut active_summary,
                                 &mut last_emitted,
-                            ) {
+                            );
+                            if let Some(snapshot) = self
+                                .completion_if_ready(
+                                    integration_branch,
+                                    candidate,
+                                    followup_start_head.as_deref(),
+                                    false,
+                                )
+                                .await?
+                            {
                                 return Ok(DriveOutcome::Complete(snapshot));
                             }
                         }
@@ -1098,7 +1140,7 @@ impl ImplementFlowRunner {
                             // the previous round's last assistant message is stale.
                             pause_card_emitted = false;
                             last_assistant_message = None;
-                            if let Some(snapshot) = self.poll_ledger_and_judge(
+                            let candidate = self.poll_ledger_and_judge(
                                 project_id,
                                 brief_id,
                                 integration_branch,
@@ -1107,7 +1149,16 @@ impl ImplementFlowRunner {
                                 &mut events_offset,
                                 &mut active_summary,
                                 &mut last_emitted,
-                            ) {
+                            );
+                            if let Some(snapshot) = self
+                                .completion_if_ready(
+                                    integration_branch,
+                                    candidate,
+                                    followup_start_head.as_deref(),
+                                    false,
+                                )
+                                .await?
+                            {
                                 return Ok(DriveOutcome::Complete(snapshot));
                             }
                         }
@@ -1119,7 +1170,7 @@ impl ImplementFlowRunner {
                             // `agent_end` only closes the current run; the process stays alive and
                             // a native wake can start the next round at any time.
                             last_assistant_message = message;
-                            if let Some(snapshot) = self.poll_ledger_and_judge(
+                            let candidate = self.poll_ledger_and_judge(
                                 project_id,
                                 brief_id,
                                 integration_branch,
@@ -1128,7 +1179,16 @@ impl ImplementFlowRunner {
                                 &mut events_offset,
                                 &mut active_summary,
                                 &mut last_emitted,
-                            ) {
+                            );
+                            if let Some(snapshot) = self
+                                .completion_if_ready(
+                                    integration_branch,
+                                    candidate,
+                                    followup_start_head.as_deref(),
+                                    false,
+                                )
+                                .await?
+                            {
                                 return Ok(DriveOutcome::Complete(snapshot));
                             }
                         }
@@ -1136,7 +1196,7 @@ impl ImplementFlowRunner {
                             session_id: settled,
                             ..
                         }) if settled == session_id => {
-                            if let Some(snapshot) = self.poll_ledger_and_judge(
+                            let candidate = self.poll_ledger_and_judge(
                                 project_id,
                                 brief_id,
                                 integration_branch,
@@ -1145,8 +1205,39 @@ impl ImplementFlowRunner {
                                 &mut events_offset,
                                 &mut active_summary,
                                 &mut last_emitted,
-                            ) {
-                                return Ok(DriveOutcome::Complete(snapshot));
+                            );
+                            if followup_start_head.is_none() {
+                                if let Some(snapshot) = candidate {
+                                    return Ok(DriveOutcome::Complete(snapshot));
+                                }
+                            } else {
+                                let identities = {
+                                    let mut guard = session.lock().await;
+                                    guard
+                                        .session_identity()
+                                        .await
+                                        .unwrap_or_default()
+                                        .map(|identity| identity.candidates())
+                                        .unwrap_or_default()
+                                };
+                                let has_open_ask = self
+                                    .ipc
+                                    .as_ref()
+                                    .is_some_and(|ipc| ipc.has_open_human_ask(session_id));
+                                if !self.active_subagents.has_active_runs(&identities) && !has_open_ask
+                                {
+                                    if let Some(snapshot) = self
+                                        .completion_if_ready(
+                                            integration_branch,
+                                            candidate,
+                                            followup_start_head.as_deref(),
+                                            true,
+                                        )
+                                        .await?
+                                    {
+                                        return Ok(DriveOutcome::Complete(snapshot));
+                                    }
+                                }
                             }
                             if !pause_card_emitted {
                                 let identities = {
@@ -1199,7 +1290,7 @@ impl ImplementFlowRunner {
                         Ok(AgentTelemetryEvent::ProcessExited {
                             session_id: exited,
                         }) if exited == session_id => {
-                            if let Some(snapshot) = self.poll_ledger_and_judge(
+                            let candidate = self.poll_ledger_and_judge(
                                 project_id,
                                 brief_id,
                                 integration_branch,
@@ -1208,8 +1299,11 @@ impl ImplementFlowRunner {
                                 &mut events_offset,
                                 &mut active_summary,
                                 &mut last_emitted,
-                            ) {
-                                return Ok(DriveOutcome::Complete(snapshot));
+                            );
+                            if followup_start_head.is_none() {
+                                if let Some(snapshot) = candidate {
+                                    return Ok(DriveOutcome::Complete(snapshot));
+                                }
                             }
                             return Ok(DriveOutcome::Exited(emitted_card));
                         }
@@ -1225,7 +1319,7 @@ impl ImplementFlowRunner {
                         }
                         Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
                         Err(broadcast::error::RecvError::Closed) => {
-                            if let Some(snapshot) = self.poll_ledger_and_judge(
+                            let candidate = self.poll_ledger_and_judge(
                                 project_id,
                                 brief_id,
                                 integration_branch,
@@ -1234,8 +1328,11 @@ impl ImplementFlowRunner {
                                 &mut events_offset,
                                 &mut active_summary,
                                 &mut last_emitted,
-                            ) {
-                                return Ok(DriveOutcome::Complete(snapshot));
+                            );
+                            if followup_start_head.is_none() {
+                                if let Some(snapshot) = candidate {
+                                    return Ok(DriveOutcome::Complete(snapshot));
+                                }
                             }
                             return Ok(DriveOutcome::Exited(emitted_card));
                         }
@@ -1348,6 +1445,53 @@ impl ImplementFlowRunner {
             .as_ref()
             .filter(|snapshot| is_run_complete(snapshot))
             .cloned()
+    }
+
+    /// Decides whether a judged-complete ledger snapshot actually represents the completion of
+    /// the **current** prompt.
+    ///
+    /// A Stage 4 rework or an acceptance self-repair runs on a run whose ledger is already sealed
+    /// (`state: complete`, every ticket `done`): the stale sealed ledger is not completion of the
+    /// new work, or the Worker would immediately re-offer the unchanged head before the session's
+    /// turn even starts. For those follow-up prompts completion requires both:
+    /// - a new commit on the integration branch (head differs from the head when the prompt was
+    ///   issued), and
+    /// - the turn to have settled with no active detached subagent runs.
+    async fn completion_if_ready(
+        &self,
+        integration_branch: &str,
+        candidate: Option<ImplementFlowLedgerSnapshot>,
+        followup_start_head: Option<&str>,
+        settled: bool,
+    ) -> Result<Option<ImplementFlowLedgerSnapshot>, ImplementFlowError> {
+        let Some(snapshot) = candidate else {
+            return Ok(None);
+        };
+        let Some(start_head) = followup_start_head else {
+            return Ok(Some(snapshot));
+        };
+        if !settled {
+            return Ok(None);
+        }
+        let head = self.integration_head(integration_branch).await?;
+        if head == start_head {
+            return Ok(None);
+        }
+        Ok(Some(snapshot))
+    }
+
+    /// Resolves the current head SHA of the integration branch (git truth, not the ledger).
+    async fn integration_head(
+        &self,
+        integration_branch: &str,
+    ) -> Result<String, ImplementFlowError> {
+        self.git()
+            .run(&[
+                "rev-parse",
+                "--verify",
+                &format!("refs/heads/{integration_branch}"),
+            ])
+            .await
     }
 
     /// Pushes the sanitized `ImplementFlowCompleted` event for a judged-complete run and returns
@@ -1506,6 +1650,7 @@ impl ImplementFlowRunner {
                     }));
                 }
                 AcceptanceGateStep::Repair { repair_prompt } => {
+                    let repair_start_head = self.integration_head(&integration_branch).await?;
                     let session_id = implement_flow_session_id(brief_id);
                     let boxed_session = self
                         .driver
@@ -1536,6 +1681,7 @@ impl ImplementFlowRunner {
                             &session,
                             &session_id,
                             &repair_prompt,
+                            Some(repair_start_head),
                         )
                         .await?;
                     match drive {
@@ -3800,9 +3946,14 @@ pub fn build_implement_flow_prompt(
              Spec: `{normalized_spec}`\n\
              Ledger directory: `.pi/matt-implement/{brief_id}/`\n\n\
              Commander Git-review feedback:\n{feedback}\n\n\
-             Resume `/pi-matt-implement-flow` on `{integration_branch}`, address the feedback, \
-             re-run verification and final-reviewer, and update \
-             `.pi/matt-implement/{brief_id}/ledger.md` to `state: complete` and `final: ready`."
+             The previous run's ledger is already sealed (`state: complete`): do **not** append to \
+             `.pi/matt-implement/{brief_id}/events.jsonl`, do **not** hand-edit `ledger.md`, and do \
+             not try to re-seal it — the ledger script rejects all writes after `close`. Treat this \
+             as a rework round on `{integration_branch}`: address the Commander feedback, commit \
+             the changes on the branch (leave a clean tree), re-run the project's verification and \
+             the final-reviewer (write findings under `.pi/matt-implement/{brief_id}/findings/` and \
+             update `notes.md`), then end your turn. The Worker re-runs global acceptance and \
+             re-offers the Stage 4 bundle once a new commit lands."
         ),
     }
 }
@@ -4441,8 +4592,9 @@ fn build_acceptance_repair_prompt(
         "{zh_rule}\n\n\
          需求 `{brief_id}` 的集成工作区 `{integration_branch}` 在进入 Stage 4 签收前的全局验收检查未通过（第 {repair_attempt}/{max_repair_attempts} 次自动自修）。\n\n\
          失败详情：\n{details}\n\
-         请直接修复以上失败原因，在集成分支 `{integration_branch}` 上提交新的修复提交，并重新运行全局验收检查确认通过，最后将 `.pi/matt-implement/{brief_id}/ledger.md` 保持/更新为 `state: complete`（`final: ready`）。\n\
-         注意：若遇到确实需要人类架构决策或外部权限的阻塞，请通过 `ask_human_decision` 提问；否则不要停下来询问确认，直接完成修复并提交。"
+         请直接修复以上失败原因，在集成分支 `{integration_branch}` 上提交新的修复提交并结束回合；Worker 检测到新提交后会重新运行全局验收。\n\
+         注意：`.pi/matt-implement/{brief_id}/ledger.md` 若已封账请保持只读——不要追加事件流、不要手写或改写 ledger.md（封账后 ledger 脚本拒绝一切写入）。\n\
+         若遇到确实需要人类架构决策或外部权限的阻塞，请通过 `ask_human_decision` 提问；否则不要停下来询问确认，直接完成修复并提交。"
     )
 }
 
@@ -8170,7 +8322,11 @@ mod tests {
 
         let handle2 = ControlledHandle::new(&session_id);
         let mut r_rework = ControlledRound {
-            action: None,
+            action: Some(Box::new(|cwd| {
+                std::fs::write(cwd.join("rework.txt"), "reworked\n").unwrap();
+                git_out(cwd, &["add", "rework.txt"]);
+                git_out(cwd, &["commit", "-m", "rework commit"]);
+            })),
             events: vec![AgentTelemetryEvent::SessionSettled {
                 session_id: String::new(),
                 aborted: false,
@@ -8219,7 +8375,7 @@ mod tests {
         let flow_dir = integration_wt.join(".pi/matt-implement/brief-cb");
         assert_eq!(load_acceptance_repair_state(&flow_dir).repair_attempt, 1);
 
-        let _ = runner
+        let rework_outcome = runner
             .run_session(
                 "proj-1",
                 "brief-cb",
@@ -8233,7 +8389,149 @@ mod tests {
             )
             .await
             .expect("rework");
+        assert!(
+            matches!(rework_outcome, ImplementFlowRunOutcome::Completed { .. }),
+            "a committed rework lands and completes: {rework_outcome:?}"
+        );
         assert_eq!(load_acceptance_repair_state(&flow_dir).repair_attempt, 0);
+    }
+
+    #[tokio::test]
+    async fn stage4_rework_waits_for_new_commit_instead_of_completing_from_stale_sealed_ledger() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path().join("repo");
+        init_repo(&repo);
+        let integration_branch = "panel/brief-rework/integration";
+        let session_id = implement_flow_session_id("brief-rework");
+
+        // First rework round: the agent only explores and settles without a new commit.
+        let handle1 = ControlledHandle::new(&session_id);
+        let mut r1 = settled_round(Some("explored only, no commit yet"));
+        r1.events.push(AgentTelemetryEvent::ProcessExited {
+            session_id: String::new(),
+        });
+        stamp_round(&mut r1, &session_id);
+        handle1.push_round(r1);
+
+        // Second rework round: a new commit lands, then the turn settles.
+        let handle2 = ControlledHandle::new(&session_id);
+        let mut r2 = ControlledRound {
+            action: Some(Box::new(|cwd| {
+                std::fs::write(cwd.join("rework.txt"), "reworked\n").unwrap();
+                git_out(cwd, &["add", "rework.txt"]);
+                git_out(cwd, &["commit", "-m", "fix: address stage4 review"]);
+            })),
+            events: vec![
+                AgentTelemetryEvent::SessionEnded {
+                    session_id: String::new(),
+                    will_retry: false,
+                    last_assistant_message: Some("addressed feedback".to_string()),
+                },
+                AgentTelemetryEvent::SessionSettled {
+                    session_id: String::new(),
+                    aborted: false,
+                },
+            ],
+        };
+        stamp_round(&mut r2, &session_id);
+        handle2.push_round(r2);
+
+        let driver = Arc::new(ControlledDriver::new(vec![handle1, handle2]));
+        let sink = Arc::new(RecordingSink::default());
+        let runner = make_runner(dir.path(), &repo, driver, Arc::clone(&sink))
+            .with_ledger_poll_interval(Duration::from_millis(5))
+            .with_agent_turn_timeout(Duration::from_secs(5));
+
+        let integration_wt = runner
+            .worktrees
+            .ensure_integration_worktree("proj-1", "brief-rework", "main", None)
+            .await
+            .expect("integration worktree");
+        write_sealed_ledger_with_tickets(&integration_wt, "brief-rework", "done");
+        let spec_path = integration_wt.join(".scratch/brief-rework/spec.md");
+        std::fs::create_dir_all(spec_path.parent().unwrap()).unwrap();
+        std::fs::write(&spec_path, "# Spec\n").unwrap();
+        let head_before = runner
+            .integration_head(integration_branch)
+            .await
+            .expect("head before");
+
+        let paused = runner
+            .run_session(
+                "proj-1",
+                "brief-rework",
+                spec_path.to_str().unwrap(),
+                integration_branch,
+                "main",
+                &["test -f rework.txt".to_string()],
+                ImplementFlowMode::Stage4Rework {
+                    feedback: "make the rework change".to_string(),
+                },
+            )
+            .await
+            .expect("first rework run");
+        assert!(
+            matches!(paused, ImplementFlowRunOutcome::PausedForHuman { .. }),
+            "a stale sealed ledger at the unchanged head must pause, not complete: {paused:?}"
+        );
+        assert_eq!(
+            runner.integration_head(integration_branch).await.unwrap(),
+            head_before,
+            "no commit means the head is unchanged"
+        );
+        assert!(
+            !runner.stage4_offered("proj-1", "brief-rework"),
+            "a paused rework must not record a Stage 4 offer"
+        );
+        let events = sink.events();
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, WorkerEvent::HumanDecisionRequested(_))),
+            "the settle without a new commit must surface the fallback pause card"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, WorkerEvent::ImplementFlowCompleted(_))),
+            "stale sealed ledger must not emit ImplementFlowCompleted"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, WorkerEvent::AcceptanceBundleReady(_))),
+            "stale sealed ledger must not re-offer a bundle for the unchanged head"
+        );
+
+        let completed = runner
+            .run_session(
+                "proj-1",
+                "brief-rework",
+                spec_path.to_str().unwrap(),
+                integration_branch,
+                "main",
+                &["test -f rework.txt".to_string()],
+                ImplementFlowMode::Stage4Rework {
+                    feedback: "make the rework change".to_string(),
+                },
+            )
+            .await
+            .expect("second rework run");
+        let (head_after, bundle) = match completed {
+            ImplementFlowRunOutcome::Completed {
+                head_commit_sha,
+                bundle,
+                ..
+            } => (head_commit_sha, bundle.expect("rework bundle")),
+            other => panic!("expected Completed after a new commit, got {other:?}"),
+        };
+        assert_ne!(
+            head_after, head_before,
+            "the rework commit must advance HEAD"
+        );
+        assert_eq!(bundle.head_commit_sha, head_after);
+        assert!(bundle.global_verify_report.passed);
+        assert!(runner.stage4_offered("proj-1", "brief-rework"));
     }
 
     #[tokio::test]
