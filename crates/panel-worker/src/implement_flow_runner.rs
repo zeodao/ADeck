@@ -1,4 +1,4 @@
-//! Session-mode Stage 3 `/pi-matt-implement-flow` runner, isolated `IntegrationWorktree`
+//! Session-mode Stage 3 `/skill:pi-matt-implement-flow` runner, isolated `IntegrationWorktree`
 //! preparation (`ADR-0016`), incremental ledger projection, single-card `ask_human_decision` pause
 //! catching (`ADR-0017`), and branch-aware Stage 4 acceptance / teardown.
 //!
@@ -130,7 +130,7 @@ pub struct AgentSpawnDefaults {
     pub pi_binary_path: PathBuf,
 }
 
-/// Mode in which [`ImplementFlowRunner::run_session`] launches `/pi-matt-implement-flow`.
+/// Mode in which [`ImplementFlowRunner::run_session`] launches `/skill:pi-matt-implement-flow`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ImplementFlowMode {
     /// Fresh Stage 3 run on `panel/<brief_id>/integration`.
@@ -171,7 +171,7 @@ enum DriveOutcome {
 /// Result of [`ImplementFlowRunner::run_session`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ImplementFlowRunOutcome {
-    /// `/pi-matt-implement-flow` reached `state: complete` (`final: ready`) and Stage 4 bundled.
+    /// `/skill:pi-matt-implement-flow` reached `state: complete` (`final: ready`) and Stage 4 bundled.
     Completed {
         /// Head commit SHA on `panel/<brief_id>/integration`.
         head_commit_sha: String,
@@ -510,6 +510,18 @@ impl std::fmt::Debug for ImplementFlowRunner {
     }
 }
 
+/// How a prompt is written into an existing managed session.
+///
+/// Fresh sessions take a plain `send_prompt`; acceptance-repair prompts are delivered as
+/// steered feedback (`streamingBehavior: "steer"`) because a poll tick can observe a sealed
+/// ledger while the agent is still processing its current turn — a plain prompt would be
+/// rejected with "Agent is already processing", failing the whole Stage 3 run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PromptDelivery {
+    Fresh,
+    Steer,
+}
+
 impl ImplementFlowRunner {
     /// Creates a new [`ImplementFlowRunner`] for one project's repository.
     pub fn new(
@@ -799,7 +811,7 @@ impl ImplementFlowRunner {
         }
     }
 
-    /// Runs session-mode `/pi-matt-implement-flow` inside `<worktrees_dir>/<project_id>/<brief_id>-integration`.
+    /// Runs session-mode `/skill:pi-matt-implement-flow` inside `<worktrees_dir>/<project_id>/<brief_id>-integration`.
     #[allow(clippy::too_many_arguments)]
     pub async fn run_session(
         &self,
@@ -898,6 +910,7 @@ impl ImplementFlowRunner {
                 &session_id,
                 &prompt,
                 followup_start_head,
+                PromptDelivery::Fresh,
             )
             .await?;
 
@@ -946,6 +959,7 @@ impl ImplementFlowRunner {
                                     &session_id,
                                     &repair_prompt,
                                     Some(repair_start_head),
+                                    PromptDelivery::Steer,
                                 )
                                 .await?;
                             continue;
@@ -1047,6 +1061,7 @@ impl ImplementFlowRunner {
         session_id: &str,
         prompt: &str,
         followup_start_head: Option<String>,
+        prompt_delivery: PromptDelivery,
     ) -> Result<DriveOutcome, ImplementFlowError> {
         let mut events_offset: u64 = 0;
         let mut active_summary = String::new();
@@ -1058,7 +1073,10 @@ impl ImplementFlowRunner {
         let mut events = {
             let mut guard = session.lock().await;
             let events = guard.subscribe_events();
-            guard.send_prompt(prompt).await?;
+            match prompt_delivery {
+                PromptDelivery::Fresh => guard.send_prompt(prompt).await?,
+                PromptDelivery::Steer => guard.inject_feedback(prompt).await?,
+            }
             events
         };
 
@@ -1386,7 +1404,7 @@ impl ImplementFlowRunner {
             session_cwd: None,
             session_label: None,
             question: format!(
-                "/pi-matt-implement-flow paused on `{integration_branch}` before completion. How should the orchestrator proceed?"
+                "/skill:pi-matt-implement-flow paused on `{integration_branch}` before completion. How should the orchestrator proceed?"
             ),
             options: vec!["Acknowledge & Resume".to_string()],
             recommended_option: "Acknowledge & Resume".to_string(),
@@ -1682,6 +1700,7 @@ impl ImplementFlowRunner {
                             &session_id,
                             &repair_prompt,
                             Some(repair_start_head),
+                            PromptDelivery::Steer,
                         )
                         .await?;
                     match drive {
@@ -3779,6 +3798,30 @@ The answer is applied by the Worker (first two options) or left to you (third)."
             let _ = git
                 .execute(&git.repo_root.clone(), &["worktree", "prune"])
                 .await;
+            return;
+        }
+        // Root-owned leftovers (e.g. a container-written `.pytest_cache`) cannot be deleted by
+        // the Worker user, but leaving the directory in place blocks every future
+        // `git worktree add` at this path. Move the leftover aside so the original path is free
+        // and prune the stale worktree registration.
+        let stale = stale_checkout_sibling(path);
+        match fs::rename(path, &stale) {
+            Ok(()) => {
+                eprintln!(
+                    "panel-worker: moved unremovable checkout `{}` aside to `{}`",
+                    path.display(),
+                    stale.display()
+                );
+                let _ = git
+                    .execute(&git.repo_root.clone(), &["worktree", "prune"])
+                    .await;
+            }
+            Err(error) => {
+                eprintln!(
+                    "panel-worker: could not remove or move checkout `{}`: {error}",
+                    path.display()
+                );
+            }
         }
     }
 
@@ -3894,7 +3937,14 @@ The answer is applied by the Worker (first two options) or left to you (third)."
 // Prompt builder & ledger / events.jsonl / notes.md parsers
 // ---------------------------------------------------------------------------
 
-/// Builds the orchestrator prompt for `/pi-matt-implement-flow`.
+/// The explicit pi skill command that loads the Stage 3 orchestration instructions.
+///
+/// pi's RPC input expansion only recognises `/skill:<name>` (`docs/rpc-commands.md`); sending
+/// the bare `/pi-matt-implement-flow` text leaves the skill unloaded (it is additionally hidden
+/// from model selection by `disable-model-invocation: true`), so the agent never reads SKILL.md.
+const IMPLEMENT_FLOW_SKILL_COMMAND: &str = "/skill:pi-matt-implement-flow";
+
+/// Builds the orchestrator prompt for `/skill:pi-matt-implement-flow`.
 pub fn build_implement_flow_prompt(
     brief_id: &str,
     spec_path: &str,
@@ -3905,7 +3955,7 @@ pub fn build_implement_flow_prompt(
     let zh_rule = crate::stage2_grill_runner::MANDATORY_ZH_CN_PROMPT_RULE;
     match mode {
         ImplementFlowMode::Initial => format!(
-            "/pi-matt-implement-flow\n\n\
+            "{IMPLEMENT_FLOW_SKILL_COMMAND}\n\n\
              {zh_rule}\n\n\
              Execute the implementation flow for brief `{brief_id}` on branch `{integration_branch}`.\n\
              Spec: `{normalized_spec}`\n\
@@ -3928,19 +3978,19 @@ pub fn build_implement_flow_prompt(
                 format!("\nCommander note: {note}")
             };
             format!(
-                "/pi-matt-implement-flow\n\n\
+                "{IMPLEMENT_FLOW_SKILL_COMMAND}\n\n\
                  {zh_rule}\n\n\
                  Cold Resume for brief `{brief_id}` on branch `{integration_branch}`.\n\
                  Spec: `{normalized_spec}`\n\
                  Ledger directory: `.pi/matt-implement/{brief_id}/`\n\n\
                  Commander decision (card `{}`): `{chosen}`{note_section}\n\n\
-                 Resume `/pi-matt-implement-flow` from `.pi/matt-implement/{brief_id}/ledger.md` \
+                 Resume `/skill:pi-matt-implement-flow` from `.pi/matt-implement/{brief_id}/ledger.md` \
                  and complete all remaining work until `state: complete` and `final: ready`.",
                 resolution.card_id
             )
         }
         ImplementFlowMode::Stage4Rework { feedback } => format!(
-            "/pi-matt-implement-flow\n\n\
+            "{IMPLEMENT_FLOW_SKILL_COMMAND}\n\n\
              {zh_rule}\n\n\
              Stage 4 Reject & Rework for brief `{brief_id}` on branch `{integration_branch}`.\n\
              Spec: `{normalized_spec}`\n\
@@ -3958,7 +4008,7 @@ pub fn build_implement_flow_prompt(
     }
 }
 
-/// Builds the in-place wake prompt injected into a kept-alive (idle) `/pi-matt-implement-flow`
+/// Builds the in-place wake prompt injected into a kept-alive (idle) `/skill:pi-matt-implement-flow`
 /// orchestrator session when a Commander decision arrives via `DecisionReply` while no IPC ask
 /// waiter is registered (the Stage 3 fallback card path). The session keeps its full conversation
 /// context, so unlike [`build_implement_flow_prompt`] this is not a cold start: it tells the
@@ -3973,12 +4023,12 @@ pub fn build_live_commander_prompt(brief_id: &str, resolution: &AttentionResolut
         format!("\nCommander note: {note}")
     };
     format!(
-        "/pi-matt-implement-flow\n\n\
+        "{IMPLEMENT_FLOW_SKILL_COMMAND}\n\n\
          {zh_rule}\n\n\
          Commander decision on your fallback pause card (card `{}`): `{chosen}`{note_section}\n\n\
          Spec: `.scratch/{brief_id}/spec.md`\n\
          Ledger directory: `.pi/matt-implement/{brief_id}/`\n\n\
-         Resume `/pi-matt-implement-flow` from `.pi/matt-implement/{brief_id}/ledger.md` in this \
+         Resume `/skill:pi-matt-implement-flow` from `.pi/matt-implement/{brief_id}/ledger.md` in this \
          session and complete all remaining work until the ledger reaches `state: complete` and \
          `final: ready`.",
         resolution.card_id
@@ -4894,6 +4944,22 @@ fn contract_signature(line: &str) -> Option<String> {
         return None;
     }
     Some(trimmed.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
+fn stale_checkout_sibling(path: &Path) -> PathBuf {
+    let stamp = now_unix_millis();
+    let base = path
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|| "checkout".to_string());
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let mut candidate = parent.join(format!(".stale-{base}-{stamp}"));
+    let mut suffix = 1u32;
+    while candidate.exists() {
+        candidate = parent.join(format!(".stale-{base}-{stamp}-{suffix}"));
+        suffix += 1;
+    }
+    candidate
 }
 
 fn tail_of(text: &str, max_lines: usize, max_bytes: usize) -> String {
@@ -7225,6 +7291,7 @@ mod tests {
         identity: StdMutex<PiSessionIdentity>,
         events: broadcast::Sender<AgentTelemetryEvent>,
         prompts: StdMutex<Vec<String>>,
+        steered_prompts: StdMutex<Vec<String>>,
         rounds: StdMutex<VecDeque<ControlledRound>>,
         dropped: StdMutex<bool>,
     }
@@ -7238,6 +7305,21 @@ mod tests {
         /// way a native pi wake (`sendUserMessage`) would: a prompt that starts the next round.
         fn run_prompt(&self, message: &str) {
             self.prompts.lock().unwrap().push(message.to_string());
+            self.run_round();
+        }
+
+        /// Mirrors `inject_feedback` (`streamingBehavior: "steer"`): records the steering
+        /// delivery and still drives the queued test round.
+        fn run_steered_prompt(&self, message: &str) {
+            self.prompts.lock().unwrap().push(message.to_string());
+            self.steered_prompts
+                .lock()
+                .unwrap()
+                .push(message.to_string());
+            self.run_round();
+        }
+
+        fn run_round(&self) {
             self.send(AgentTelemetryEvent::SessionStarted {
                 session_id: self.session_id.lock().unwrap().clone(),
             });
@@ -7270,6 +7352,7 @@ mod tests {
                     identity: StdMutex::new(PiSessionIdentity::default()),
                     events,
                     prompts: StdMutex::new(Vec::new()),
+                    steered_prompts: StdMutex::new(Vec::new()),
                     rounds: StdMutex::new(VecDeque::new()),
                     dropped: StdMutex::new(false),
                 }),
@@ -7290,6 +7373,10 @@ mod tests {
 
         fn prompts(&self) -> Vec<String> {
             self.inner.prompts.lock().unwrap().clone()
+        }
+
+        fn steered_prompts(&self) -> Vec<String> {
+            self.inner.steered_prompts.lock().unwrap().clone()
         }
 
         fn dropped(&self) -> bool {
@@ -7318,7 +7405,8 @@ mod tests {
             Ok(())
         }
 
-        async fn inject_feedback(&mut self, _message: &str) -> Result<(), DriverError> {
+        async fn inject_feedback(&mut self, message: &str) -> Result<(), DriverError> {
+            self.inner.run_steered_prompt(message);
             Ok(())
         }
 
@@ -7932,7 +8020,7 @@ mod tests {
     fn build_live_commander_prompt_carries_decision_note_and_resume_contract() {
         let prompt = build_live_commander_prompt("brief-wake", &wake_resolution("Ship wave 2."));
 
-        assert!(prompt.contains("/pi-matt-implement-flow"));
+        assert!(prompt.starts_with("/skill:pi-matt-implement-flow\n"));
         assert!(prompt.contains(crate::stage2_grill_runner::MANDATORY_ZH_CN_PROMPT_RULE));
         assert!(prompt.contains("card-live-wake"), "must name the card id");
         assert!(prompt.contains("Acknowledge & Resume"));
@@ -7952,6 +8040,38 @@ mod tests {
 
         assert!(!prompt.contains("Commander note:"), "empty note is dropped");
         assert!(prompt.contains("`continue`"));
+    }
+
+    #[test]
+    fn all_implement_flow_prompts_start_with_the_explicit_skill_command() {
+        let spec = ".scratch/brief-x/spec.md";
+        let branch = "panel/brief-x/integration";
+        let initial =
+            build_implement_flow_prompt("brief-x", spec, branch, &ImplementFlowMode::Initial);
+        let cold = build_implement_flow_prompt(
+            "brief-x",
+            spec,
+            branch,
+            &ImplementFlowMode::ColdResume(Box::new(wake_resolution("continue"))),
+        );
+        let rework = build_implement_flow_prompt(
+            "brief-x",
+            spec,
+            branch,
+            &ImplementFlowMode::Stage4Rework {
+                feedback: "fix it".to_string(),
+            },
+        );
+        for prompt in [initial, cold, rework] {
+            assert!(
+                prompt.starts_with("/skill:pi-matt-implement-flow\n"),
+                "prompt must use pi's explicit skill command: {prompt:?}"
+            );
+            assert!(
+                !prompt.starts_with("/pi-matt-implement-flow"),
+                "bare slash name is not an RPC skill command: {prompt:?}"
+            );
+        }
     }
 
     // -- Ledger header parsing: the reader must understand the real seal -------------
@@ -8242,6 +8362,17 @@ mod tests {
         let prompts = handle.prompts();
         assert_eq!(prompts.len(), 2);
         assert!(prompts[1].contains("test -f acceptance.ok"));
+        let steered = handle.steered_prompts();
+        assert_eq!(
+            steered.len(),
+            1,
+            "the acceptance-repair prompt must be steered, not a plain prompt"
+        );
+        assert!(steered[0].contains("test -f acceptance.ok"));
+        assert!(
+            !prompts[0].contains("test -f acceptance.ok"),
+            "the initial prompt must stay a fresh plain prompt"
+        );
 
         // Verify coarse gate sequence: Checking(0/2) -> Repairing(1/2) -> Checking(1/2).
         let gate_events: Vec<AcceptanceGateStatus> = sink
@@ -8532,6 +8663,50 @@ mod tests {
         assert_eq!(bundle.head_commit_sha, head_after);
         assert!(bundle.global_verify_report.passed);
         assert!(runner.stage4_offered("proj-1", "brief-rework"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn remove_checkout_frees_the_path_when_leftovers_cannot_be_deleted() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo = tmp.path().join("repo");
+        init_repo(&repo);
+        let sink = Arc::new(RecordingSink::default());
+        let driver = Arc::new(ScriptedDriver::new(vec![]));
+        let runner = make_runner(tmp.path(), &repo, driver, Arc::clone(&sink));
+        let git = runner.git();
+
+        let checkout = tmp.path().join("brief-leftover-acceptance");
+        let locked = checkout.join("locked");
+        std::fs::create_dir_all(&locked).expect("locked dir");
+        std::fs::write(locked.join("cache"), "root-owned-like").expect("cache file");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555))
+            .expect("lock dir");
+
+        ImplementFlowRunner::remove_checkout(&git, &checkout).await;
+        assert!(
+            !checkout.exists(),
+            "unremovable checkout must be moved aside so the path is reusable"
+        );
+
+        // Restore write permission on any moved-aside leftover so tempdir cleanup succeeds.
+        if let Ok(entries) = std::fs::read_dir(tmp.path()) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if name
+                    .to_string_lossy()
+                    .starts_with(".stale-brief-leftover-acceptance-")
+                {
+                    let stale_locked = entry.path().join("locked");
+                    let _ = std::fs::set_permissions(
+                        &stale_locked,
+                        std::fs::Permissions::from_mode(0o755),
+                    );
+                }
+            }
+        }
     }
 
     #[tokio::test]

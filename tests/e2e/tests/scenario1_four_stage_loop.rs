@@ -442,8 +442,8 @@ async fn assert_diamond_landed(stack: &Stack) -> String {
         prompts
             .iter()
             .any(|p| p.profile == "implement_flow_orchestrator"
-                && p.message.contains("/pi-matt-implement-flow")),
-        "orchestrator received /pi-matt-implement-flow prompt: {prompts:?}"
+                && p.message.contains("/skill:pi-matt-implement-flow")),
+        "orchestrator received /skill:pi-matt-implement-flow prompt: {prompts:?}"
     );
 
     let integration = integration_branch();
