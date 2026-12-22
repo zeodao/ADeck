@@ -479,6 +479,15 @@ async fn restart_with_sealed_ledger_auto_completes_stage3_without_recovery_card(
         "---\nstate: complete（封账 2026-12-16 19:59:57）\noutcome: completed\nbranch: panel/b14a/integration\nfinal: ready (d60fcea5)\n---\n\n| Ticket | Title | Status | Wave | Reviewer |\n| :--- | :--- | :--- | :--- | :--- |\n| 01 | adapt | done | 1 | pass |\n",
     )
     .expect("sealed ledger.md");
+    let scratch_dir = integration_worktree(&stack, BRIEF_SEALED)
+        .join(".scratch")
+        .join(BRIEF_SEALED);
+    fs::create_dir_all(&scratch_dir).expect("scratch dir");
+    fs::write(
+        scratch_dir.join("acceptance-guide.md"),
+        "## 模块：重启自动补齐\n- [ ] 封账需求直接进入 Accept\n",
+    )
+    .expect("acceptance-guide.md");
 
     // 6. Reboot: one reconcile cycle later brief A must be in `Accept`, with NO
     //    `Stage 3 需要故障恢复` card, while brief B keeps the recovery-card path.

@@ -105,7 +105,19 @@ impl ManagedAgentSession for ScriptedSession {
         'life1: 'async_trait,
         Self: 'async_trait,
     {
-        Box::pin(async move { Ok(()) })
+        Box::pin(async move {
+            let _ = self.events.send(AgentTelemetryEvent::SessionStarted {
+                session_id: self.session_id.clone(),
+            });
+            if let Some(turn) = self.turns.lock().unwrap().pop_front() {
+                (turn.action)(&self.cwd);
+            }
+            let _ = self.events.send(AgentTelemetryEvent::SessionSettled {
+                session_id: self.session_id.clone(),
+                aborted: false,
+            });
+            Ok(())
+        })
     }
 
     fn abort<'life0, 'async_trait>(
@@ -231,6 +243,12 @@ async fn scenario_a_and_b_stage3_acceptance_self_repair_and_circuit_breaker() {
                     fs::write(cwd.join("gate_ok.txt"), "ok\n").unwrap();
                     git_in(cwd, &["add", "gate_ok.txt"]);
                     git_in(cwd, &["commit", "-m", "fix gate"]);
+                    let flow_dir = cwd.join(".pi/matt-implement/brief-wh-a");
+                    fs::write(
+                        flow_dir.join("ledger.md"),
+                        "---\nstate: complete\nfinal: ready (r2)\n---\n\n| Ticket | Status |\n| :--- | :--- |\n| 01 | done |\n",
+                    )
+                    .unwrap();
                 }),
             },
         ])),
@@ -320,6 +338,12 @@ async fn scenario_a_and_b_stage3_acceptance_self_repair_and_circuit_breaker() {
                     fs::write(cwd.join("still_red.txt"), "1\n").unwrap();
                     git_in(cwd, &["add", "still_red.txt"]);
                     git_in(cwd, &["commit", "-m", "attempt 1"]);
+                    let flow_dir = cwd.join(".pi/matt-implement/brief-wh-b");
+                    fs::write(
+                        flow_dir.join("ledger.md"),
+                        "---\nstate: complete\nfinal: ready (r2)\n---\n\n| Ticket | Status |\n| :--- | :--- |\n| 01 | done |\n",
+                    )
+                    .unwrap();
                 }),
             },
         ])),

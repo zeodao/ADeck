@@ -448,6 +448,15 @@ async fn reconcile_after_head_change_reoffers_the_bundle_and_re_signs() {
         "---\nstate: complete（封账 2026-12-16 19:59:57）\noutcome: completed\nbranch: panel/b15a/integration\nfinal: ready (d60fcea5)\n---\n\n| Ticket | Title | Status | Wave | Reviewer |\n| :--- | :--- | :--- | :--- | :--- |\n| 01 | adapt | done | 1 | pass |\n",
     )
     .expect("sealed ledger.md");
+    let scratch_dir = integration_worktree(&stack, BRIEF)
+        .join(".scratch")
+        .join(BRIEF);
+    fs::create_dir_all(&scratch_dir).expect("scratch dir");
+    fs::write(
+        scratch_dir.join("acceptance-guide.md"),
+        "## 模块：重新签收\n- [ ] 验收指南已就绪\n",
+    )
+    .expect("acceptance-guide.md");
     stack.start_worker_with(wcfg.clone()).await;
 
     wait_for(
