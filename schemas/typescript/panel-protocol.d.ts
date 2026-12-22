@@ -440,6 +440,7 @@ export interface ImplementFlowFailedEvent {
 
 export interface ImplementFlowLedgerSnapshot {
   acceptance_gate?: AcceptanceGateStatus | null;
+  acceptance_guide_excerpt?: string;
   active_summary?: string;
   brief_id: string;
   final_review_status?: string | null;

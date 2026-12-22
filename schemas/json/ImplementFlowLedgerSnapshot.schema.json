@@ -128,6 +128,11 @@
       ],
       "description": "Coarse Stage 3 global acceptance self-repair status, when the gate is active."
     },
+    "acceptance_guide_excerpt": {
+      "default": "",
+      "description": "Verbatim Markdown excerpt (head-capped at 16 KB) from `.scratch/<brief_id>/acceptance-guide.md`.",
+      "type": "string"
+    },
     "active_summary": {
       "default": "",
       "description": "Human-readable summary of currently active or blocked work.",

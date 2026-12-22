@@ -1548,6 +1548,7 @@ mod tests {
             tickets: vec![],
             active_summary: "Running wave 1".to_string(),
             notes_excerpt: String::new(),
+            acceptance_guide_excerpt: "## 模块：协议\n- [ ] 序列化往返正常\n".to_string(),
             acceptance_gate: None,
             updated_at_ms: 1_732_000_000_000,
         }

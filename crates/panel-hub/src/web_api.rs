@@ -6210,6 +6210,7 @@ mod tests {
             tickets: vec![],
             active_summary: "Running wave 1".to_string(),
             notes_excerpt: String::new(),
+            acceptance_guide_excerpt: String::new(),
             acceptance_gate: None,
             updated_at_ms: now_ms(),
         };
@@ -8207,6 +8208,8 @@ mod tests {
             }],
             active_summary: "All waves complete".to_string(),
             notes_excerpt: String::new(),
+            acceptance_guide_excerpt: "## 模块：验收\n- [ ] 打开 http://127.0.0.1:8080\n"
+                .to_string(),
             acceptance_gate: None,
             updated_at_ms: now_ms(),
         };
@@ -8223,6 +8226,10 @@ mod tests {
 
         let frames = collect_frames(&mut stream, &["implement_flow_completed"]).await;
         assert_eq!(frames[0].1["data"]["head_commit_sha"], json!("abc1234"));
+        assert_eq!(
+            frames[0].1["data"]["snapshot"]["acceptance_guide_excerpt"],
+            json!("## 模块：验收\n- [ ] 打开 http://127.0.0.1:8080\n")
+        );
 
         let (status, detail) = h
             .get_json(&format!("/api/v1/briefs/{}", h.brief.brief_id))
@@ -8235,6 +8242,10 @@ mod tests {
         assert_eq!(
             detail["implement_flow_ledger"]["tickets"][0]["ticket_id"],
             json!("T1")
+        );
+        assert_eq!(
+            detail["implement_flow_ledger"]["acceptance_guide_excerpt"],
+            json!("## 模块：验收\n- [ ] 打开 http://127.0.0.1:8080\n")
         );
     }
 
@@ -8416,6 +8427,7 @@ mod tests {
                     tickets: vec![],
                     active_summary: "Wave 1".to_string(),
                     notes_excerpt: String::new(),
+                    acceptance_guide_excerpt: "## 模块：实时账本\n- [ ] 保持原样\n".to_string(),
                     acceptance_gate: None,
                     updated_at_ms: now_ms(),
                 },
@@ -9108,6 +9120,7 @@ mod tests {
             }],
             active_summary: String::new(),
             notes_excerpt: String::new(),
+            acceptance_guide_excerpt: String::new(),
             acceptance_gate: None,
             updated_at_ms: now_ms(),
         }
@@ -10126,6 +10139,7 @@ mod tests {
                     }],
                     active_summary: String::new(),
                     notes_excerpt: String::new(),
+                    acceptance_guide_excerpt: "## 模块：实时账本\n- [ ] 保持原样\n".to_string(),
                     acceptance_gate: None,
                     updated_at_ms: now_ms(),
                 },
@@ -10140,6 +10154,10 @@ mod tests {
             detail["tickets"][0]["status"],
             json!("succeeded"),
             "the ledger status drives the projected ticket: {detail}"
+        );
+        assert_eq!(
+            detail["implement_flow_ledger"]["acceptance_guide_excerpt"],
+            json!("## 模块：实时账本\n- [ ] 保持原样\n")
         );
     }
 
@@ -10333,6 +10351,7 @@ mod tests {
             }],
             active_summary: "All waves complete".to_string(),
             notes_excerpt: String::new(),
+            acceptance_guide_excerpt: String::new(),
             acceptance_gate: None,
             updated_at_ms: now_ms(),
         }
@@ -10775,6 +10794,7 @@ mod tests {
             tickets: vec![],
             active_summary: "Running global acceptance".to_string(),
             notes_excerpt: String::new(),
+            acceptance_guide_excerpt: String::new(),
             acceptance_gate: Some(AcceptanceGateStatus {
                 phase: AcceptanceGatePhase::Repairing,
                 repair_attempt: 1,

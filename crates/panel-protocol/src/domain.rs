@@ -6,7 +6,9 @@
 //! always carried as `<REPO_ROOT>/...` after the three-layer sanitizer.
 //!
 //! No payload may carry private implementation source code: file diffs are statistics only and
-//! public contract diffs are bodiless signatures.
+//! public contract diffs are bodiless signatures. Exceptions for verbatim Commander-facing
+//! Markdown projections are `Stage2SpecSnapshot.spec_markdown` and
+//! `ImplementFlowLedgerSnapshot.acceptance_guide_excerpt` (ADR-0023).
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -679,6 +681,9 @@ pub struct ImplementFlowLedgerSnapshot {
     /// Sanitized excerpt from `.pi/matt-implement/<brief_id>/notes.md`.
     #[serde(default)]
     pub notes_excerpt: String,
+    /// Verbatim Markdown excerpt (head-capped at 16 KB) from `.scratch/<brief_id>/acceptance-guide.md`.
+    #[serde(default)]
+    pub acceptance_guide_excerpt: String,
     /// Coarse Stage 3 global acceptance self-repair status, when the gate is active.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acceptance_gate: Option<AcceptanceGateStatus>,
@@ -1739,11 +1744,17 @@ mod tests {
             }],
             active_summary: "Waiting on decision".to_string(),
             notes_excerpt: "Need clarification".to_string(),
+            acceptance_guide_excerpt: "## 模块：验收指南\n- [ ] 执行验证\n```sh\ncargo test\n```\n"
+                .to_string(),
             acceptance_gate: None,
             updated_at_ms: 1_732_000_000_000,
         };
         let snap_json = round_trip(&snapshot);
         assert_eq!(snap_json["state"], "paused");
+        assert_eq!(
+            snap_json["acceptance_guide_excerpt"],
+            "## 模块：验收指南\n- [ ] 执行验证\n```sh\ncargo test\n```\n"
+        );
         assert!(snap_json.get("acceptance_gate").is_none());
 
         let legacy_snap_json = serde_json::json!({
@@ -1758,6 +1769,7 @@ mod tests {
         let parsed_legacy_snap: ImplementFlowLedgerSnapshot =
             serde_json::from_value(legacy_snap_json).expect("legacy snapshot");
         assert_eq!(parsed_legacy_snap.acceptance_gate, None);
+        assert_eq!(parsed_legacy_snap.acceptance_guide_excerpt, "");
 
         let gate_status = AcceptanceGateStatus {
             phase: AcceptanceGatePhase::Repairing,
