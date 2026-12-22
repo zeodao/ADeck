@@ -879,6 +879,7 @@ impl ImplementFlowRunner {
             .join(brief_id);
         if matches!(mode, ImplementFlowMode::Stage4Rework { .. }) {
             let _ = save_acceptance_repair_state(&flow_dir, &AcceptanceRepairState::default());
+            unseal_flow_ledger(&flow_dir, UnsealLevel::RequiresFinalReview)?;
         }
         // A follow-up prompt on an already-sealed ledger (Stage 4 Reject & Rework, or any resume
         // of a sealed run) must not treat that stale `state: complete` as completion of this
@@ -945,9 +946,15 @@ impl ImplementFlowRunner {
                                 bundle: bundle.map(|b| *b),
                             });
                         }
-                        AcceptanceGateStep::Repair { repair_prompt } => {
-                            let repair_start_head =
-                                self.integration_head(integration_branch).await?;
+                        AcceptanceGateStep::Repair {
+                            repair_prompt,
+                            requires_new_commit,
+                        } => {
+                            let followup_start_head = if requires_new_commit {
+                                Some(self.integration_head(integration_branch).await?)
+                            } else {
+                                None
+                            };
                             drive = self
                                 .drive_and_tail(
                                     project_id,
@@ -958,7 +965,7 @@ impl ImplementFlowRunner {
                                     &session,
                                     &session_id,
                                     &repair_prompt,
-                                    Some(repair_start_head),
+                                    followup_start_head,
                                     PromptDelivery::Steer,
                                 )
                                 .await?;
@@ -1448,7 +1455,7 @@ impl ImplementFlowRunner {
             None => true,
         };
         if changed {
-            if sanitizer.scrub_and_validate(&mut snapshot).is_err() {
+            if scrub_ledger_snapshot_preserving_guide(sanitizer, &mut snapshot).is_err() {
                 return None;
             }
             let _ = self.emit(WorkerEvent::ImplementFlowLedgerUpdated(
@@ -1538,7 +1545,7 @@ impl ImplementFlowRunner {
             head_commit_sha: head_commit_sha.clone(),
             snapshot: final_snapshot.clone(),
         };
-        sanitizer.scrub_and_validate(&mut completed_event)?;
+        scrub_implement_flow_completed_preserving_guide(sanitizer, &mut completed_event)?;
         self.emit(WorkerEvent::ImplementFlowCompleted(completed_event))?;
         Ok(head_commit_sha)
     }
@@ -1667,8 +1674,15 @@ impl ImplementFlowRunner {
                         bundle: bundle.map(|b| *b),
                     }));
                 }
-                AcceptanceGateStep::Repair { repair_prompt } => {
-                    let repair_start_head = self.integration_head(&integration_branch).await?;
+                AcceptanceGateStep::Repair {
+                    repair_prompt,
+                    requires_new_commit,
+                } => {
+                    let followup_start_head = if requires_new_commit {
+                        Some(self.integration_head(&integration_branch).await?)
+                    } else {
+                        None
+                    };
                     let session_id = implement_flow_session_id(brief_id);
                     let boxed_session = self
                         .driver
@@ -1699,7 +1713,7 @@ impl ImplementFlowRunner {
                             &session,
                             &session_id,
                             &repair_prompt,
-                            Some(repair_start_head),
+                            followup_start_head,
                             PromptDelivery::Steer,
                         )
                         .await?;
@@ -1883,7 +1897,7 @@ impl ImplementFlowRunner {
             project_id: request.project_id.clone(),
             snapshot: snapshot.clone(),
         };
-        sanitizer.scrub_and_validate(&mut checking_event)?;
+        scrub_ledger_updated_preserving_guide(sanitizer, &mut checking_event)?;
         self.emit(WorkerEvent::ImplementFlowLedgerUpdated(checking_event))?;
 
         let integration_branch = self.worktrees.integration_branch(&request.brief_id)?;
@@ -1921,7 +1935,9 @@ impl ImplementFlowRunner {
             });
         }
 
-        let global_verify_report = if request.global_acceptance_cmds.is_empty() {
+        let global_verify_report = if request.global_acceptance_cmds.is_empty()
+            || repair_state.last_passed_head_sha.as_deref() == Some(integration_head_sha.as_str())
+        {
             VerifyReport {
                 ticket_id: None,
                 phase: VerifyPhase::GlobalAcceptance,
@@ -1930,13 +1946,19 @@ impl ImplementFlowRunner {
                 ran_at_ms: now_unix_millis(),
             }
         } else {
-            self.run_global_acceptance(
-                &request.project_id,
-                &request.brief_id,
-                &integration_head_sha,
-                &request.global_acceptance_cmds,
-            )
-            .await?
+            let report = self
+                .run_global_acceptance(
+                    &request.project_id,
+                    &request.brief_id,
+                    &integration_head_sha,
+                    &request.global_acceptance_cmds,
+                )
+                .await?;
+            if report.passed {
+                repair_state.last_passed_head_sha = Some(integration_head_sha.clone());
+                let _ = save_acceptance_repair_state(flow_dir, &repair_state);
+            }
+            report
         };
 
         let no_new_commit =
@@ -1944,9 +1966,14 @@ impl ImplementFlowRunner {
         let budget_exhausted = repair_state.repair_attempt >= self.max_acceptance_fix_attempts;
 
         if !global_verify_report.passed && !budget_exhausted && !no_new_commit {
+            let missing_guide = snapshot.acceptance_guide_excerpt.trim().is_empty();
             repair_state.repair_attempt += 1;
             repair_state.last_failed_head_sha = Some(integration_head_sha.clone());
+            if missing_guide {
+                repair_state.guide_nudge_attempted = true;
+            }
             let _ = save_acceptance_repair_state(flow_dir, &repair_state);
+            unseal_flow_ledger(flow_dir, UnsealLevel::RequiresFinalReview)?;
 
             snapshot.acceptance_gate = Some(AcceptanceGateStatus {
                 phase: AcceptanceGatePhase::Repairing,
@@ -1957,7 +1984,7 @@ impl ImplementFlowRunner {
                 project_id: request.project_id.clone(),
                 snapshot: snapshot.clone(),
             };
-            sanitizer.scrub_and_validate(&mut repairing_event)?;
+            scrub_ledger_updated_preserving_guide(sanitizer, &mut repairing_event)?;
             self.emit(WorkerEvent::ImplementFlowLedgerUpdated(repairing_event))?;
 
             let repair_prompt = build_acceptance_repair_prompt(
@@ -1968,7 +1995,37 @@ impl ImplementFlowRunner {
                 self.max_acceptance_fix_attempts,
                 sanitizer,
             );
-            return Ok(AcceptanceGateStep::Repair { repair_prompt });
+            return Ok(AcceptanceGateStep::Repair {
+                repair_prompt,
+                requires_new_commit: true,
+            });
+        }
+
+        if snapshot.acceptance_guide_excerpt.trim().is_empty()
+            && !repair_state.guide_nudge_attempted
+        {
+            repair_state.guide_nudge_attempted = true;
+            let _ = save_acceptance_repair_state(flow_dir, &repair_state);
+            unseal_flow_ledger(flow_dir, UnsealLevel::GuideOnly)?;
+
+            snapshot.acceptance_gate = Some(AcceptanceGateStatus {
+                phase: AcceptanceGatePhase::Repairing,
+                repair_attempt: repair_state.repair_attempt,
+                max_repair_attempts: self.max_acceptance_fix_attempts,
+            });
+            let mut repairing_event = ImplementFlowLedgerUpdatedEvent {
+                project_id: request.project_id.clone(),
+                snapshot: snapshot.clone(),
+            };
+            scrub_ledger_updated_preserving_guide(sanitizer, &mut repairing_event)?;
+            self.emit(WorkerEvent::ImplementFlowLedgerUpdated(repairing_event))?;
+
+            let repair_prompt =
+                build_acceptance_guide_nudge_prompt(&request.brief_id, &integration_branch);
+            return Ok(AcceptanceGateStep::Repair {
+                repair_prompt,
+                requires_new_commit: false,
+            });
         }
 
         snapshot.acceptance_gate = None;
@@ -3944,6 +4001,29 @@ The answer is applied by the Worker (first two options) or left to you (third)."
 /// from model selection by `disable-model-invocation: true`), so the agent never reads SKILL.md.
 const IMPLEMENT_FLOW_SKILL_COMMAND: &str = "/skill:pi-matt-implement-flow";
 
+/// Shared Acceptance Guide format rule embedded across every Stage 3 / Rework / Self-Repair /
+/// Guide-nudge prompt (`ADR-0023`).
+fn acceptance_guide_rule(brief_id: &str) -> String {
+    format!(
+        "Acceptance Guide (REQUIRED before sealing the ledger):\n\
+         Write or update `.scratch/{brief_id}/acceptance-guide.md` concisely (avoid verbose prose \
+         or 'unit tests passed' logs). Organize it by feature module as a clear checklist of \
+         feature items + concrete verification steps (commands/actions + expected observations, \
+         with minimal startup prerequisites only if needed).\n\
+         Fixed Markdown format (parsed into an interactive checklist by panel-web):\n\
+         - Do NOT write a top-level `#` heading.\n\
+         - Group modules with `## <模块名>`.\n\
+         - Write each item as a GFM task list item: `- [ ] <功能点> —— <检验方法与预期结果>`.\n\
+         - Put multi-line commands in an indented fenced code block under that list item.\n\
+         Example:\n\
+         ```markdown\n\
+         ## 模块：Stage 4 签收页\n\
+         - [ ] 验收指南默认展开 —— 打开 Accept 标签，应看到“验收指南”卡片\n\
+         - [ ] 复制命令 —— 点击代码块复制按钮，粘贴结果与原文一致\n\
+         ```"
+    )
+}
+
 /// Builds the orchestrator prompt for `/skill:pi-matt-implement-flow`.
 pub fn build_implement_flow_prompt(
     brief_id: &str,
@@ -3953,6 +4033,7 @@ pub fn build_implement_flow_prompt(
 ) -> String {
     let normalized_spec = spec_path.strip_prefix("<REPO_ROOT>/").unwrap_or(spec_path);
     let zh_rule = crate::stage2_grill_runner::MANDATORY_ZH_CN_PROMPT_RULE;
+    let guide_rule = acceptance_guide_rule(brief_id);
     match mode {
         ImplementFlowMode::Initial => format!(
             "{IMPLEMENT_FLOW_SKILL_COMMAND}\n\n\
@@ -3961,6 +4042,7 @@ pub fn build_implement_flow_prompt(
              Spec: `{normalized_spec}`\n\
              Issues: `.scratch/{brief_id}/issues/`\n\
              Ledger directory: `.pi/matt-implement/{brief_id}/`\n\n\
+             {guide_rule}\n\n\
              If you need a human decision, call `ask_human_decision` (or record the blocker in \
              `.pi/matt-implement/{brief_id}/notes.md` and pause). When all tickets and the \
              final-reviewer pass, mark `.pi/matt-implement/{brief_id}/ledger.md` with \
@@ -3984,6 +4066,7 @@ pub fn build_implement_flow_prompt(
                  Spec: `{normalized_spec}`\n\
                  Ledger directory: `.pi/matt-implement/{brief_id}/`\n\n\
                  Commander decision (card `{}`): `{chosen}`{note_section}\n\n\
+                 {guide_rule}\n\n\
                  Resume `/skill:pi-matt-implement-flow` from `.pi/matt-implement/{brief_id}/ledger.md` \
                  and complete all remaining work until `state: complete` and `final: ready`.",
                 resolution.card_id
@@ -3995,15 +4078,14 @@ pub fn build_implement_flow_prompt(
              Stage 4 Reject & Rework for brief `{brief_id}` on branch `{integration_branch}`.\n\
              Spec: `{normalized_spec}`\n\
              Ledger directory: `.pi/matt-implement/{brief_id}/`\n\n\
+             The ledger has been unsealed back to `state: running` (`final: none`).\n\n\
              Commander Git-review feedback:\n{feedback}\n\n\
-             The previous run's ledger is already sealed (`state: complete`): do **not** append to \
-             `.pi/matt-implement/{brief_id}/events.jsonl`, do **not** hand-edit `ledger.md`, and do \
-             not try to re-seal it — the ledger script rejects all writes after `close`. Treat this \
-             as a rework round on `{integration_branch}`: address the Commander feedback, commit \
-             the changes on the branch (leave a clean tree), re-run the project's verification and \
-             the final-reviewer (write findings under `.pi/matt-implement/{brief_id}/findings/` and \
-             update `notes.md`), then end your turn. The Worker re-runs global acceptance and \
-             re-offers the Stage 4 bundle once a new commit lands."
+             {guide_rule}\n\n\
+             Resume `/skill:pi-matt-implement-flow` on `{integration_branch}`, address the feedback, \
+             commit the changes on the branch (leave a clean tree), \
+             update `.scratch/{brief_id}/acceptance-guide.md`, re-run verification and \
+             final-reviewer, and re-seal `.pi/matt-implement/{brief_id}/ledger.md` to \
+             `state: complete` and `final: ready`."
         ),
     }
 }
@@ -4015,6 +4097,7 @@ pub fn build_implement_flow_prompt(
 /// orchestrator to resume from its ledger until the run reaches the terminal state.
 pub fn build_live_commander_prompt(brief_id: &str, resolution: &AttentionResolution) -> String {
     let zh_rule = crate::stage2_grill_runner::MANDATORY_ZH_CN_PROMPT_RULE;
+    let guide_rule = acceptance_guide_rule(brief_id);
     let chosen = resolution.chosen_option_id.as_deref().unwrap_or("continue");
     let note = resolution.note.trim();
     let note_section = if note.is_empty() {
@@ -4028,6 +4111,7 @@ pub fn build_live_commander_prompt(brief_id: &str, resolution: &AttentionResolut
          Commander decision on your fallback pause card (card `{}`): `{chosen}`{note_section}\n\n\
          Spec: `.scratch/{brief_id}/spec.md`\n\
          Ledger directory: `.pi/matt-implement/{brief_id}/`\n\n\
+         {guide_rule}\n\n\
          Resume `/skill:pi-matt-implement-flow` from `.pi/matt-implement/{brief_id}/ledger.md` in this \
          session and complete all remaining work until the ledger reaches `state: complete` and \
          `final: ready`.",
@@ -4080,6 +4164,194 @@ fn snapshots_equivalent(a: &ImplementFlowLedgerSnapshot, b: &ImplementFlowLedger
         && a.tickets == b.tickets
         && a.active_summary == b.active_summary
         && a.notes_excerpt == b.notes_excerpt
+        && a.acceptance_guide_excerpt == b.acceptance_guide_excerpt
+}
+
+/// Head-cap limit for `.scratch/<brief_id>/acceptance-guide.md` (`ADR-0023`).
+pub const MAX_ACCEPTANCE_GUIDE_BYTES: usize = 16 * 1024;
+
+fn floor_char_boundary(s: &str, mut index: usize) -> usize {
+    if index >= s.len() {
+        return s.len();
+    }
+    while index > 0 && !s.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
+fn head_cap_acceptance_guide(raw: &str, brief_id: &str) -> String {
+    if raw.len() <= MAX_ACCEPTANCE_GUIDE_BYTES {
+        return raw.to_string();
+    }
+    let notice = format!(
+        "\n\n> [验收指南超出 16 KB 已截断，完整内容请查看 .scratch/{brief_id}/acceptance-guide.md]"
+    );
+    let budget = MAX_ACCEPTANCE_GUIDE_BYTES.saturating_sub(notice.len());
+    let mut cut = floor_char_boundary(raw, budget);
+    if let Some(nl) = raw[..cut].rfind('\n') {
+        if nl > 0 {
+            cut = nl;
+        }
+    }
+    format!("{}{}", &raw[..cut], notice)
+}
+
+/// Reads `.scratch/<brief_id>/acceptance-guide.md` verbatim (no `Sanitizer` path scrubbing),
+/// allowing `<worktree>/.scratch` to be an `ADR-0020` symlink to `<repo_root>/.scratch` while
+/// rejecting symlink escapes on the guide file itself.
+fn read_acceptance_guide_excerpt(flow_dir: &Path, brief_id: &str) -> String {
+    if spec_materializer::validate_brief_id(brief_id).is_err() {
+        return String::new();
+    }
+    let Some(worktree_root) = flow_dir
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+    else {
+        return String::new();
+    };
+    let scratch_dir = worktree_root.join(".scratch");
+    let Ok(canonical_scratch) = fs::canonicalize(&scratch_dir) else {
+        return String::new();
+    };
+    let guide_path = scratch_dir.join(brief_id).join("acceptance-guide.md");
+    let Ok(meta) = fs::symlink_metadata(&guide_path) else {
+        return String::new();
+    };
+    if !meta.file_type().is_file() || meta.file_type().is_symlink() {
+        return String::new();
+    }
+    let Ok(canonical_guide) = fs::canonicalize(&guide_path) else {
+        return String::new();
+    };
+    if !canonical_guide.starts_with(&canonical_scratch) {
+        return String::new();
+    }
+    let Ok(raw) = fs::read_to_string(&canonical_guide) else {
+        return String::new();
+    };
+    if raw.trim().is_empty() {
+        return String::new();
+    }
+    head_cap_acceptance_guide(&raw, brief_id)
+}
+
+fn scrub_ledger_snapshot_preserving_guide(
+    sanitizer: &Sanitizer,
+    snapshot: &mut ImplementFlowLedgerSnapshot,
+) -> Result<(), crate::sanitizer::SanitizerError> {
+    let guide = std::mem::take(&mut snapshot.acceptance_guide_excerpt);
+    let result = sanitizer.scrub_and_validate(snapshot);
+    snapshot.acceptance_guide_excerpt = guide;
+    result
+}
+
+fn scrub_ledger_updated_preserving_guide(
+    sanitizer: &Sanitizer,
+    event: &mut ImplementFlowLedgerUpdatedEvent,
+) -> Result<(), crate::sanitizer::SanitizerError> {
+    let guide = std::mem::take(&mut event.snapshot.acceptance_guide_excerpt);
+    let result = sanitizer.scrub_and_validate(event);
+    event.snapshot.acceptance_guide_excerpt = guide;
+    result
+}
+
+fn scrub_implement_flow_completed_preserving_guide(
+    sanitizer: &Sanitizer,
+    event: &mut ImplementFlowCompletedEvent,
+) -> Result<(), crate::sanitizer::SanitizerError> {
+    let guide = std::mem::take(&mut event.snapshot.acceptance_guide_excerpt);
+    let result = sanitizer.scrub_and_validate(event);
+    event.snapshot.acceptance_guide_excerpt = guide;
+    result
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnsealLevel {
+    /// Strip trailing `close` and `final` from `events.jsonl`, reset `state: running`,
+    /// `final: none`, and remove `outcome:` in `ledger.md`.
+    RequiresFinalReview,
+    /// Strip only trailing `close` from `events.jsonl`, reset `state: running` and remove
+    /// `outcome:` in `ledger.md`, preserving `final: ready (...)`.
+    GuideOnly,
+}
+
+fn jsonl_event_type(line: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(line).ok()?;
+    value.get("type")?.as_str().map(ToString::to_string)
+}
+
+/// Locally unseals `.pi/matt-implement/<brief_id>/{events.jsonl,ledger.md}` before resuming a
+/// sealed flow (`ADR-0023`), eliminating `0ms` immediate re-completion on the first tick.
+fn unseal_flow_ledger(flow_dir: &Path, level: UnsealLevel) -> Result<(), ImplementFlowError> {
+    let events_path = flow_dir.join("events.jsonl");
+    if let Ok(raw) = fs::read_to_string(&events_path) {
+        let mut lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
+        if lines.last().and_then(|l| jsonl_event_type(l)).as_deref() == Some("close") {
+            lines.pop();
+        }
+        if level == UnsealLevel::RequiresFinalReview
+            && lines.last().and_then(|l| jsonl_event_type(l)).as_deref() == Some("final")
+        {
+            lines.pop();
+        }
+        let rewritten = if lines.is_empty() {
+            String::new()
+        } else {
+            format!("{}\n", lines.join("\n"))
+        };
+        fs::write(&events_path, rewritten)
+            .map_err(|err| ImplementFlowError::io(&events_path, err))?;
+    }
+
+    let ledger_path = flow_dir.join("ledger.md");
+    if let Ok(raw) = fs::read_to_string(&ledger_path) {
+        let mut out_lines: Vec<String> = Vec::new();
+        let mut in_header = true;
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if in_header && (trimmed.starts_with('|') || trimmed.starts_with("## ")) {
+                in_header = false;
+            }
+            if in_header {
+                if let Some((key, _value)) = parse_kv_line(trimmed) {
+                    let key_lower = key.to_ascii_lowercase();
+                    let prefix = if trimmed.starts_with("- ") {
+                        "- "
+                    } else if trimmed.starts_with("* ") {
+                        "* "
+                    } else {
+                        ""
+                    };
+                    match key_lower.as_str() {
+                        "state" => {
+                            out_lines.push(format!("{prefix}state: running"));
+                            continue;
+                        }
+                        "outcome" => {
+                            continue;
+                        }
+                        "final" | "final_review" | "final_review_status"
+                            if level == UnsealLevel::RequiresFinalReview =>
+                        {
+                            out_lines.push(format!("{prefix}final: none"));
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            out_lines.push(line.to_string());
+        }
+        let mut rewritten = out_lines.join("\n");
+        if raw.ends_with('\n') && !rewritten.is_empty() {
+            rewritten.push('\n');
+        }
+        fs::write(&ledger_path, rewritten)
+            .map_err(|err| ImplementFlowError::io(&ledger_path, err))?;
+    }
+    Ok(())
 }
 
 /// Incrementally tails `.pi/matt-implement/<brief_id>/events.jsonl` from `offset`, returning the
@@ -4235,6 +4507,8 @@ pub fn read_ledger_snapshot(
         state = ImplementFlowRunState::Running;
     }
 
+    let acceptance_guide_excerpt = read_acceptance_guide_excerpt(flow_dir, brief_id);
+
     Ok(Some(ImplementFlowLedgerSnapshot {
         brief_id: brief_id.to_string(),
         state,
@@ -4243,6 +4517,7 @@ pub fn read_ledger_snapshot(
         tickets,
         active_summary: sanitizer.scrub_str(active_summary),
         notes_excerpt,
+        acceptance_guide_excerpt,
         acceptance_gate: None,
         updated_at_ms: now_unix_millis(),
     }))
@@ -4585,6 +4860,10 @@ struct AcceptanceRepairState {
     repair_attempt: u32,
     #[serde(default)]
     last_failed_head_sha: Option<String>,
+    #[serde(default)]
+    guide_nudge_attempted: bool,
+    #[serde(default)]
+    last_passed_head_sha: Option<String>,
 }
 
 enum AcceptanceGateStep {
@@ -4594,6 +4873,7 @@ enum AcceptanceGateStep {
     },
     Repair {
         repair_prompt: String,
+        requires_new_commit: bool,
     },
 }
 
@@ -4638,13 +4918,30 @@ fn build_acceptance_repair_prompt(
         details.push_str("- 全局验收命令未通过（无详细输出）。\n");
     }
 
+    let guide_rule = acceptance_guide_rule(brief_id);
     format!(
         "{zh_rule}\n\n\
-         需求 `{brief_id}` 的集成工作区 `{integration_branch}` 在进入 Stage 4 签收前的全局验收检查未通过（第 {repair_attempt}/{max_repair_attempts} 次自动自修）。\n\n\
+         需求 `{brief_id}` 的集成工作区 `{integration_branch}` 在进入 Stage 4 签收前的全局验收检查未通过（第 {repair_attempt}/{max_repair_attempts} 次自动自修）。\n\
+         账本已解封为 `state: running`（`final: none`）。\n\n\
          失败详情：\n{details}\n\
-         请直接修复以上失败原因，在集成分支 `{integration_branch}` 上提交新的修复提交并结束回合；Worker 检测到新提交后会重新运行全局验收。\n\
-         注意：`.pi/matt-implement/{brief_id}/ledger.md` 若已封账请保持只读——不要追加事件流、不要手写或改写 ledger.md（封账后 ledger 脚本拒绝一切写入）。\n\
-         若遇到确实需要人类架构决策或外部权限的阻塞，请通过 `ask_human_decision` 提问；否则不要停下来询问确认，直接完成修复并提交。"
+         {guide_rule}\n\n\
+         请直接修复以上失败原因，在集成分支 `{integration_branch}` 上提交新的修复提交，重新运行全局验收检查与 final-reviewer 确认通过，更新 `.scratch/{brief_id}/acceptance-guide.md`，最后将 `.pi/matt-implement/{brief_id}/ledger.md` 重新封账为 `state: complete`（`final: ready`）。\n\
+         注意：若遇到确实需要人类架构决策或外部权限的阻塞，请通过 `ask_human_decision` 提问；否则不要停下来询问确认，直接完成修复并提交。"
+    )
+}
+
+fn build_acceptance_guide_nudge_prompt(brief_id: &str, integration_branch: &str) -> String {
+    let zh_rule = crate::stage2_grill_runner::MANDATORY_ZH_CN_PROMPT_RULE;
+    let guide_rule = acceptance_guide_rule(brief_id);
+    format!(
+        "{zh_rule}\n\n\
+         需求 `{brief_id}`（集成分支 `{integration_branch}`）的代码实现与全局验收命令均已通过，\
+         且终审结论 `final: ready` 已保留，唯独缺少 `.scratch/{brief_id}/acceptance-guide.md`。\n\
+         账本已按 GuideOnly 级别解封为 `state: running`（保留 `final: ready`）。\n\n\
+         {guide_rule}\n\n\
+         本次**无需**修改业务代码或重跑 `final-reviewer`：只需写好 \
+         `.scratch/{brief_id}/acceptance-guide.md`，然后执行 `ledger.js add close --outcome completed` \
+         与 `ledger.js build` 将 `.pi/matt-implement/{brief_id}/ledger.md` 重新封账回 `state: complete`。"
     )
 }
 
@@ -5242,6 +5539,12 @@ mod tests {
             "---\nstate: complete（封账 2026-12-16 19:59:57）\noutcome: completed\nfinal: ready (d60fcea5)\n---\n\n| Ticket | Title | Status | Wave | Reviewer |\n| :--- | :--- | :--- | :--- | :--- |\n| 01 | Add widget | done | 1 | pass |\n",
         )
         .expect("sealed ledger.md");
+        std::fs::create_dir_all(wt.join(".scratch/brief-restart")).expect("scratch");
+        std::fs::write(
+            wt.join(".scratch/brief-restart/acceptance-guide.md"),
+            "## 模块：重启恢复\n- [ ] widget 存在 —— 执行 grep\n",
+        )
+        .expect("guide");
 
         // The restart reconcile scan finds the brief and reports it for the snapshot.
         assert_eq!(
@@ -5298,6 +5601,12 @@ mod tests {
             "---\nstate: complete\nfinal: ready\n---\n\n| Ticket | Status |\n| :--- | :--- |\n| 01 | done |\n",
         )
         .expect("sealed ledger.md");
+        std::fs::create_dir_all(wt.join(".scratch/brief-restart")).expect("scratch");
+        std::fs::write(
+            wt.join(".scratch/brief-restart/acceptance-guide.md"),
+            "## 模块：幂等\n- [ ] 不重复发包\n",
+        )
+        .expect("guide");
 
         let request = ("proj-1", "brief-restart", "main");
         let first = runner
@@ -6571,6 +6880,12 @@ mod tests {
             "---\nstate: complete\nfinal: ready\n---\n\n| Ticket | Status |\n| :--- | :--- |\n| 01 | done |\n",
         )
         .expect("sealed ledger.md");
+        std::fs::create_dir_all(wt.join(".scratch/brief-restart")).expect("scratch");
+        std::fs::write(
+            wt.join(".scratch/brief-restart/acceptance-guide.md"),
+            "## 模块：同步\n- [ ] growth.rs 存在\n",
+        )
+        .expect("guide");
         std::fs::write(wt.join("src/feature.rs"), "pub fn feature() -> u32 { 1 }\n")
             .expect("feature");
         git_out(&wt, &["add", "-A"]);
@@ -6781,6 +7096,12 @@ mod tests {
                 "---\nstate: complete\nfinal: ready\n---\n\n| Ticket | Title | Status | Wave | Reviewer |\n| :--- | :--- | :--- | :--- | :--- |\n| 01 | Add widget | done | 1 | pass |\n",
             )
             .expect("ledger.md");
+            std::fs::create_dir_all(cwd.join(".scratch/brief-flow")).expect("scratch");
+            std::fs::write(
+                cwd.join(".scratch/brief-flow/acceptance-guide.md"),
+                "## 模块：Widget\n- [ ] widget 返回正确值\n",
+            )
+            .expect("guide");
         });
 
         // Action 3 (Stage4Rework): updates widget to 99, commits, marks complete again.
@@ -7778,6 +8099,14 @@ mod tests {
         let brief_id = "brief-wake".to_string();
         round2.action = Some(Box::new(move |cwd| {
             write_complete_ledger(cwd, &brief_id);
+            std::fs::create_dir_all(cwd.join(".scratch").join(&brief_id)).unwrap();
+            std::fs::write(
+                cwd.join(".scratch")
+                    .join(&brief_id)
+                    .join("acceptance-guide.md"),
+                "## 模块：唤醒\n- [ ] 账本已完成\n",
+            )
+            .unwrap();
         }));
         handle.push_round(round2);
         handle.send_prompt("wake: continue to completion").await;
@@ -7898,6 +8227,12 @@ mod tests {
         // The ledger is sealed (all tickets `done`) with no settle ever delivered: the next
         // poll cycle must enter the completion path on its own.
         let integration = tmp.path().join("worktrees/proj-1/brief-tick-integration");
+        std::fs::create_dir_all(integration.join(".scratch/brief-tick")).unwrap();
+        std::fs::write(
+            integration.join(".scratch/brief-tick/acceptance-guide.md"),
+            "## 模块：轮询完成\n- [ ] 无 settle 自动完成\n",
+        )
+        .unwrap();
         write_sealed_ledger_with_tickets(&integration, "brief-tick", "done");
 
         tokio::time::timeout(Duration::from_secs(5), task)
@@ -8311,6 +8646,12 @@ mod tests {
                 std::fs::write(cwd.join("acceptance.ok"), "ok\n").unwrap();
                 git_out(cwd, &["add", "acceptance.ok"]);
                 git_out(cwd, &["commit", "-m", "fix acceptance"]);
+                let flow_dir = cwd.join(".pi/matt-implement/brief-repair");
+                std::fs::write(
+                    flow_dir.join("ledger.md"),
+                    "---\nstate: complete\nfinal: ready (r2)\n---\n\n| Ticket | Status |\n| :--- | :--- |\n| 01 | done |\n",
+                )
+                .unwrap();
             })),
             events: vec![AgentTelemetryEvent::SessionSettled {
                 session_id: String::new(),
@@ -8441,6 +8782,12 @@ mod tests {
                 std::fs::write(cwd.join("attempt1.txt"), "1\n").unwrap();
                 git_out(cwd, &["add", "attempt1.txt"]);
                 git_out(cwd, &["commit", "-m", "attempt 1"]);
+                let flow_dir = cwd.join(".pi/matt-implement/brief-cb");
+                std::fs::write(
+                    flow_dir.join("ledger.md"),
+                    "---\nstate: complete\nfinal: ready (r2)\n---\n\n| Ticket | Status |\n| :--- | :--- |\n| 01 | done |\n",
+                )
+                .unwrap();
             })),
             events: vec![AgentTelemetryEvent::SessionSettled {
                 session_id: String::new(),
@@ -8454,9 +8801,27 @@ mod tests {
         let handle2 = ControlledHandle::new(&session_id);
         let mut r_rework = ControlledRound {
             action: Some(Box::new(|cwd| {
+                let flow_dir = cwd.join(".pi/matt-implement/brief-cb");
+                let lg = std::fs::read_to_string(flow_dir.join("ledger.md")).unwrap();
+                assert!(
+                    lg.contains("state: running"),
+                    "rework must unseal ledger: {lg}"
+                );
+                assert!(lg.contains("final: none"), "rework must reset final: {lg}");
                 std::fs::write(cwd.join("rework.txt"), "reworked\n").unwrap();
                 git_out(cwd, &["add", "rework.txt"]);
                 git_out(cwd, &["commit", "-m", "rework commit"]);
+                std::fs::write(
+                    flow_dir.join("ledger.md"),
+                    "---\nstate: complete\nfinal: ready (r3)\n---\n\n| Ticket | Status |\n| :--- | :--- |\n| 01 | done |\n",
+                )
+                .unwrap();
+                std::fs::create_dir_all(cwd.join(".scratch/brief-cb")).unwrap();
+                std::fs::write(
+                    cwd.join(".scratch/brief-cb/acceptance-guide.md"),
+                    "## 模块：返工\n- [ ] 验收通过\n",
+                )
+                .unwrap();
             })),
             events: vec![AgentTelemetryEvent::SessionSettled {
                 session_id: String::new(),
@@ -8551,6 +8916,13 @@ mod tests {
                 std::fs::write(cwd.join("rework.txt"), "reworked\n").unwrap();
                 git_out(cwd, &["add", "rework.txt"]);
                 git_out(cwd, &["commit", "-m", "fix: address stage4 review"]);
+                write_sealed_ledger_with_tickets(cwd, "brief-rework", "done");
+                std::fs::create_dir_all(cwd.join(".scratch/brief-rework")).unwrap();
+                std::fs::write(
+                    cwd.join(".scratch/brief-rework/acceptance-guide.md"),
+                    "## 模块：返工\n- [ ] rework.txt 已提交\n",
+                )
+                .unwrap();
             })),
             events: vec![
                 AgentTelemetryEvent::SessionEnded {
@@ -8722,6 +9094,18 @@ mod tests {
                 std::fs::write(cwd.join("repaired.ok"), "yes\n").unwrap();
                 git_out(cwd, &["add", "repaired.ok"]);
                 git_out(cwd, &["commit", "-m", "cold resume fix"]);
+                let flow_dir = cwd.join(".pi/matt-implement/brief-cold");
+                std::fs::write(
+                    flow_dir.join("ledger.md"),
+                    "---\nstate: complete\nfinal: ready (r2)\n---\n\n| Ticket | Status |\n| :--- | :--- |\n| 01 | done |\n",
+                )
+                .unwrap();
+                std::fs::create_dir_all(cwd.join(".scratch/brief-cold")).unwrap();
+                std::fs::write(
+                    cwd.join(".scratch/brief-cold/acceptance-guide.md"),
+                    "## 模块：冷启动修复\n- [ ] repaired.ok 存在 —— 执行 `test -f repaired.ok`\n",
+                )
+                .unwrap();
             })),
             events: vec![AgentTelemetryEvent::SessionSettled {
                 session_id: String::new(),
@@ -8762,5 +9146,331 @@ mod tests {
             .expect("complete_sealed_run")
             .expect("some outcome");
         assert!(outcome.bundle.expect("bundle").global_verify_report.passed);
+    }
+
+    #[test]
+    fn acceptance_guide_reads_via_scratch_symlink_and_head_caps_utf8() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path().join("repo");
+        let wt = dir.path().join("wt");
+        let brief_id = "brief-guide";
+        let real_scratch = repo.join(".scratch").join(brief_id);
+        let flow_dir = wt.join(".pi/matt-implement").join(brief_id);
+        std::fs::create_dir_all(&real_scratch).unwrap();
+        std::fs::create_dir_all(&flow_dir).unwrap();
+        std::os::unix::fs::symlink(repo.join(".scratch"), wt.join(".scratch")).unwrap();
+
+        std::fs::write(
+            flow_dir.join("ledger.md"),
+            "---\nstate: running\n---\n\n| Ticket | Status |\n| :--- | :--- |\n| 01 | doing |\n",
+        )
+        .unwrap();
+        std::fs::write(flow_dir.join("notes.md"), "some notes").unwrap();
+        std::fs::write(real_scratch.join("acceptance.md"), "do not fallback").unwrap();
+
+        let sanitizer = Sanitizer::new(SanitizerConfig::new(repo.clone(), dir.path()));
+        // Missing acceptance-guide.md must return empty string (no fallback).
+        let snap = read_ledger_snapshot(
+            &flow_dir,
+            brief_id,
+            "panel/brief-guide/integration",
+            "",
+            &sanitizer,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(snap.acceptance_guide_excerpt, "");
+
+        // Whitespace-only guide also returns empty string.
+        std::fs::write(real_scratch.join("acceptance-guide.md"), "   \n\t\n").unwrap();
+        let snap_ws = read_ledger_snapshot(
+            &flow_dir,
+            brief_id,
+            "panel/brief-guide/integration",
+            "",
+            &sanitizer,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(snap_ws.acceptance_guide_excerpt, "");
+
+        // Oversized multi-byte UTF-8 content is safely head-capped <= 16 KB with notice.
+        let mut big = String::new();
+        for i in 0..400 {
+            big.push_str(&format!("- [ ] 功能点 {i} —— 验证中文多字节字符截断边界\n"));
+        }
+        assert!(big.len() > MAX_ACCEPTANCE_GUIDE_BYTES);
+        std::fs::write(real_scratch.join("acceptance-guide.md"), &big).unwrap();
+        let snap_big = read_ledger_snapshot(
+            &flow_dir,
+            brief_id,
+            "panel/brief-guide/integration",
+            "",
+            &sanitizer,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(snap_big.acceptance_guide_excerpt.len() <= MAX_ACCEPTANCE_GUIDE_BYTES);
+        assert!(snap_big
+            .acceptance_guide_excerpt
+            .contains("超出 16 KB 已截断"));
+        assert!(snap_big
+            .acceptance_guide_excerpt
+            .contains(".scratch/brief-guide/acceptance-guide.md"));
+        assert!(snap_big
+            .acceptance_guide_excerpt
+            .starts_with("- [ ] 功能点 0"));
+    }
+
+    #[test]
+    fn sanitizer_exempts_acceptance_guide_while_scrubbing_notes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path().join("repo");
+        let wt = dir.path().join("wt");
+        let brief_id = "brief-san";
+        let scratch = wt.join(".scratch").join(brief_id);
+        let flow_dir = wt.join(".pi/matt-implement").join(brief_id);
+        std::fs::create_dir_all(&scratch).unwrap();
+        std::fs::create_dir_all(&flow_dir).unwrap();
+
+        let mut cfg = SanitizerConfig::new(repo.clone(), dir.path());
+        cfg.enabled = true;
+        let sanitizer = Sanitizer::new(cfg);
+
+        let mut guide =
+            String::from("## 模块：本机验收\n- [ ] 打开 http://127.0.0.1:8080\n```sh\n");
+        for i in 0..30 {
+            guide.push_str(&format!("echo \"step {i} path={}\"\n", repo.display()));
+        }
+        guide.push_str("```\n");
+        std::fs::write(scratch.join("acceptance-guide.md"), &guide).unwrap();
+        std::fs::write(
+            flow_dir.join("notes.md"),
+            format!("repo is at {}", repo.display()),
+        )
+        .unwrap();
+        std::fs::write(flow_dir.join("ledger.md"), "---\nstate: running\n---\n").unwrap();
+
+        let mut snap = read_ledger_snapshot(
+            &flow_dir,
+            brief_id,
+            "panel/brief-san/integration",
+            "",
+            &sanitizer,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(snap.acceptance_guide_excerpt, guide);
+        assert!(snap.notes_excerpt.contains("<REPO_ROOT>"));
+        scrub_ledger_snapshot_preserving_guide(&sanitizer, &mut snap)
+            .expect("must not block guide");
+        assert_eq!(snap.acceptance_guide_excerpt, guide);
+        assert!(snap.notes_excerpt.contains("<REPO_ROOT>"));
+    }
+
+    #[test]
+    fn unseal_flow_ledger_respects_requires_final_review_and_guide_only() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let flow_dir = dir.path().join("flow");
+        std::fs::create_dir_all(&flow_dir).unwrap();
+
+        let events = concat!(
+            "{\"seq\":1,\"type\":\"ticket\",\"ticket\":\"01\"}\n",
+            "{\"seq\":2,\"type\":\"final\",\"payload\":{\"finalVerdict\":\"ready\"}}\n",
+            "{\"seq\":3,\"type\":\"close\",\"outcome\":\"completed\"}\n"
+        );
+        let ledger = "---\nstate: complete（封账 2026-12-22 09:00:00）\nfinal: ready (abc123)\noutcome: completed\n---\n\n| Ticket | Status |\n| :--- | :--- |\n| 01 | done |\n";
+
+        // GuideOnly preserves `final` event & header line.
+        std::fs::write(flow_dir.join("events.jsonl"), events).unwrap();
+        std::fs::write(flow_dir.join("ledger.md"), ledger).unwrap();
+        unseal_flow_ledger(&flow_dir, UnsealLevel::GuideOnly).unwrap();
+        let ev_go = std::fs::read_to_string(flow_dir.join("events.jsonl")).unwrap();
+        assert!(!ev_go.contains("\"type\":\"close\""));
+        assert!(ev_go.contains("\"type\":\"final\""));
+        let lg_go = std::fs::read_to_string(flow_dir.join("ledger.md")).unwrap();
+        assert!(lg_go.contains("state: running"));
+        assert!(lg_go.contains("final: ready (abc123)"));
+        assert!(!lg_go.contains("outcome:"));
+
+        // RequiresFinalReview strips both `close` and `final` and resets `final: none`.
+        std::fs::write(flow_dir.join("events.jsonl"), events).unwrap();
+        std::fs::write(flow_dir.join("ledger.md"), ledger).unwrap();
+        unseal_flow_ledger(&flow_dir, UnsealLevel::RequiresFinalReview).unwrap();
+        let ev_fr = std::fs::read_to_string(flow_dir.join("events.jsonl")).unwrap();
+        assert!(!ev_fr.contains("\"type\":\"close\""));
+        assert!(!ev_fr.contains("\"type\":\"final\""));
+        assert!(ev_fr.contains("\"type\":\"ticket\""));
+        let lg_fr = std::fs::read_to_string(flow_dir.join("ledger.md")).unwrap();
+        assert!(lg_fr.contains("state: running"));
+        assert!(lg_fr.contains("final: none"));
+        assert!(!lg_fr.contains("outcome:"));
+    }
+
+    #[test]
+    fn all_implement_flow_prompts_embed_acceptance_guide_format_rule() {
+        let resolution = wake_resolution("");
+        let report = VerifyReport {
+            ticket_id: None,
+            phase: VerifyPhase::GlobalAcceptance,
+            passed: false,
+            results: vec![],
+            ran_at_ms: 0,
+        };
+        let sanitizer = Sanitizer::new(SanitizerConfig::new("/tmp/repo", "/tmp/home"));
+        let prompts = vec![
+            build_implement_flow_prompt(
+                "b1",
+                ".scratch/b1/spec.md",
+                "panel/b1/integration",
+                &ImplementFlowMode::Initial,
+            ),
+            build_implement_flow_prompt(
+                "b1",
+                ".scratch/b1/spec.md",
+                "panel/b1/integration",
+                &ImplementFlowMode::ColdResume(Box::new(resolution.clone())),
+            ),
+            build_implement_flow_prompt(
+                "b1",
+                ".scratch/b1/spec.md",
+                "panel/b1/integration",
+                &ImplementFlowMode::Stage4Rework {
+                    feedback: "fix".to_string(),
+                },
+            ),
+            build_live_commander_prompt("b1", &resolution),
+            build_acceptance_repair_prompt("b1", "panel/b1/integration", &report, 1, 2, &sanitizer),
+            build_acceptance_guide_nudge_prompt("b1", "panel/b1/integration"),
+        ];
+        for prompt in prompts {
+            assert!(
+                prompt.contains(".scratch/b1/acceptance-guide.md"),
+                "{prompt}"
+            );
+            assert!(prompt.contains("## <模块名>"), "{prompt}");
+            assert!(prompt.contains("- [ ]"), "{prompt}");
+            assert!(
+                prompt.contains("Do NOT write a top-level `#` heading"),
+                "{prompt}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn complete_sealed_run_nudge_guide_only_once_and_reuses_passed_head() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path().join("repo");
+        init_repo(&repo);
+        let brief_id = "brief-nudge";
+        let session_id = implement_flow_session_id(brief_id);
+
+        // Nudge round intentionally does NOT write acceptance-guide.md (verifies non-blocking!).
+        let handle = ControlledHandle::new(&session_id);
+        let mut r_nudge = ControlledRound {
+            action: Some(Box::new(|cwd| {
+                let flow_dir = cwd.join(".pi/matt-implement/brief-nudge");
+                // Confirm GuideOnly unseal preserved final: ready before re-sealing.
+                let lg = std::fs::read_to_string(flow_dir.join("ledger.md")).unwrap();
+                assert!(lg.contains("state: running"), "{lg}");
+                assert!(lg.contains("final: ready (r1)"), "{lg}");
+                std::fs::write(
+                    flow_dir.join("ledger.md"),
+                    "---\nstate: complete\nfinal: ready (r1)\n---\n\n| Ticket | Status |\n| :--- | :--- |\n| 01 | done |\n",
+                )
+                .unwrap();
+            })),
+            events: vec![AgentTelemetryEvent::SessionSettled {
+                session_id: String::new(),
+                aborted: false,
+            }],
+        };
+        stamp_round(&mut r_nudge, &session_id);
+        handle.push_round(r_nudge);
+
+        let driver = Arc::new(ControlledDriver::new(vec![handle]));
+        let sink = Arc::new(RecordingSink::default());
+        let runner = make_runner(dir.path(), &repo, driver.clone(), Arc::clone(&sink))
+            .with_ledger_poll_interval(Duration::from_millis(5))
+            .with_agent_turn_timeout(Duration::from_secs(5))
+            .with_max_acceptance_fix_attempts(2);
+
+        let integration_wt = runner
+            .worktrees
+            .ensure_integration_worktree("proj-1", brief_id, "main", None)
+            .await
+            .expect("prepare integration worktree");
+        let flow_dir = integration_wt.join(".pi/matt-implement").join(brief_id);
+        std::fs::create_dir_all(&flow_dir).unwrap();
+        std::fs::write(
+            flow_dir.join("ledger.md"),
+            "---\nstate: complete\nfinal: ready (r1)\noutcome: completed\n---\n\n| Ticket | Status |\n| :--- | :--- |\n| 01 | done |\n",
+        )
+        .unwrap();
+
+        let count_file = dir.path().join("cmd_count");
+        let cmd = format!("echo x >> '{}' && test -f src/lib.rs", count_file.display(),);
+        let outcome = runner
+            .complete_sealed_run("proj-1", brief_id, "main", &[cmd])
+            .await
+            .expect("complete_sealed_run")
+            .expect("some outcome");
+        assert!(outcome.bundle.expect("bundle").global_verify_report.passed);
+        // Command ran exactly ONCE (cached on head SHA across GuideOnly nudge).
+        let runs = std::fs::read_to_string(&count_file).unwrap();
+        assert_eq!(
+            runs.lines().count(),
+            1,
+            "global cmd should not re-run: {runs}"
+        );
+        let state = load_acceptance_repair_state(&flow_dir);
+        assert!(state.guide_nudge_attempted);
+        assert_eq!(state.repair_attempt, 0);
+    }
+
+    #[tokio::test]
+    async fn complete_sealed_run_reemits_guide_without_spawning_when_stage4_offered() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path().join("repo");
+        init_repo(&repo);
+        let brief_id = "brief-offered";
+
+        let driver = Arc::new(ControlledDriver::new(vec![]));
+        let sink = Arc::new(RecordingSink::default());
+        let runner = make_runner(dir.path(), &repo, driver.clone(), Arc::clone(&sink));
+
+        let integration_wt = runner
+            .worktrees
+            .ensure_integration_worktree("proj-1", brief_id, "main", None)
+            .await
+            .expect("prepare integration worktree");
+        let flow_dir = integration_wt.join(".pi/matt-implement").join(brief_id);
+        let scratch = integration_wt.join(".scratch").join(brief_id);
+        std::fs::create_dir_all(&flow_dir).unwrap();
+        std::fs::create_dir_all(&scratch).unwrap();
+        std::fs::write(
+            flow_dir.join("ledger.md"),
+            "---\nstate: complete\nfinal: ready (r1)\n---\n\n| Ticket | Status |\n| :--- | :--- |\n| 01 | done |\n",
+        )
+        .unwrap();
+        std::fs::write(
+            scratch.join("acceptance-guide.md"),
+            "## 模块：存量需求\n- [ ] 直接回填 —— 无须唤醒会话\n",
+        )
+        .unwrap();
+        runner
+            .record_stage4_offer("proj-1", brief_id, "deadbeef")
+            .unwrap();
+
+        let outcome = runner
+            .complete_sealed_run("proj-1", brief_id, "main", &[])
+            .await
+            .expect("complete_sealed_run")
+            .expect("some outcome");
+        assert!(outcome.bundle.is_none());
+        assert_eq!(
+            outcome.snapshot.acceptance_guide_excerpt,
+            "## 模块：存量需求\n- [ ] 直接回填 —— 无须唤醒会话\n"
+        );
     }
 }
