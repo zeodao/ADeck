@@ -15,7 +15,13 @@ import { useEffect, useState } from "react";
 import type { ReactElement } from "react";
 import { useTranslation } from "react-i18next";
 
-import type { AcceptanceBundle, AttentionCard, AttentionOption, VerifyReport } from "../../api/client";
+import type {
+  AcceptanceBundle,
+  AttentionCard,
+  AttentionOption,
+  ImplementFlowLedgerSnapshot,
+  VerifyReport,
+} from "../../api/client";
 import type { PanelClient } from "../../api/client";
 import {
   CARD_OPTION_ACCEPT_AND_MERGE,
@@ -25,12 +31,14 @@ import {
 } from "../../api/hub_rest";
 import { messageOf } from "../../lib/format";
 import { AlertBanner, Badge, Button, Card, EmptyState } from "../ui";
+import { AcceptanceGuideCard } from "./AcceptanceGuideCard";
 
 export interface Stage4ReviewProps {
   card: AttentionCard | undefined;
   bundle: AcceptanceBundle | null;
   client: PanelClient | undefined;
   defaultTargetBranch?: string;
+  ledger?: ImplementFlowLedgerSnapshot | null | undefined;
 }
 
 /** The Stage 4 review: the sanitized `AcceptanceBundle`, target branch, and acceptance actions. */
@@ -39,6 +47,7 @@ export function Stage4Review({
   bundle,
   client,
   defaultTargetBranch,
+  ledger,
 }: Stage4ReviewProps): ReactElement | null {
   const { t } = useTranslation();
   const briefId = card?.brief_id;
@@ -75,6 +84,25 @@ export function Stage4Review({
 
   const signOffCard = card;
   const readOnly = signOffCard === undefined;
+  const acceptanceGuide = (ledger?.acceptance_guide_excerpt ?? "").trim();
+  const guideHeadKey = bundle?.head_commit_sha ?? ledger?.integration_branch ?? "";
+  const guideBriefId = signOffCard?.brief_id ?? bundle?.brief_id ?? "";
+  const showEmptyGuideNotice =
+    ledger != null && ledger.state === "complete" && acceptanceGuide === "" && !readOnly;
+  const acceptanceGuideNode =
+    acceptanceGuide !== "" ? (
+      <AcceptanceGuideCard
+        content={acceptanceGuide}
+        briefId={guideBriefId || "unknown"}
+        headKey={guideHeadKey}
+        defaultOpen
+        testId="stage4-acceptance-guide"
+      />
+    ) : showEmptyGuideNotice ? (
+      <AlertBanner tone="info" data-testid="stage4-acceptance-guide-empty">
+        {t("dag.acceptanceGuide.missingNotice", { briefId: guideBriefId || "<brief_id>" })}
+      </AlertBanner>
+    ) : null;
 
   const mergeOption = signOffCard?.options.find(
     (option) => option.option_id === CARD_OPTION_ACCEPT_AND_MERGE,
@@ -148,15 +176,18 @@ export function Stage4Review({
       </div>
 
       {bundle === null ? (
-        <div
-          data-testid="bundle-pending"
-          className="rounded-md border border-border-subtle bg-subtle/60 p-4 space-y-1.5"
-        >
-          <p className="text-sm text-ink m-0">{signOffCard?.question ?? ""}</p>
-          <p className="text-xs text-ink-secondary m-0">{t("dag.stage4.pendingNote")}</p>
-        </div>
+        <>
+          <div
+            data-testid="bundle-pending"
+            className="rounded-md border border-border-subtle bg-subtle/60 p-4 space-y-1.5"
+          >
+            <p className="text-sm text-ink m-0">{signOffCard?.question ?? ""}</p>
+            <p className="text-xs text-ink-secondary m-0">{t("dag.stage4.pendingNote")}</p>
+          </div>
+          {acceptanceGuideNode}
+        </>
       ) : (
-        <BundleReview bundle={bundle} />
+        <BundleReview bundle={bundle} acceptanceGuideNode={acceptanceGuideNode} />
       )}
 
       <div
@@ -325,7 +356,13 @@ export function Stage4Review({
 }
 
 /** The sanitized bundle: files changed with diff bars, public contract diffs, and verification reports. */
-function BundleReview({ bundle }: { bundle: AcceptanceBundle }): ReactElement {
+function BundleReview({
+  bundle,
+  acceptanceGuideNode,
+}: {
+  bundle: AcceptanceBundle;
+  acceptanceGuideNode: ReactElement | null;
+}): ReactElement {
   const { t } = useTranslation();
   const maxLines = Math.max(
     1,
@@ -351,6 +388,8 @@ function BundleReview({ bundle }: { bundle: AcceptanceBundle }): ReactElement {
           })}
         </span>
       </div>
+
+      {acceptanceGuideNode}
 
       {/* Files changed */}
       <div className="space-y-2">

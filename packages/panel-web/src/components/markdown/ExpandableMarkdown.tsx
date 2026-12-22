@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ReactElement } from "react";
 import { useTranslation } from "react-i18next";
+import type { Components } from "react-markdown";
 import { MarkdownContent } from "./MarkdownContent";
 
 export interface ExpandableMarkdownProps {
@@ -7,7 +8,9 @@ export interface ExpandableMarkdownProps {
   maxCollapsedHeightPx?: number;
   compact?: boolean;
   className?: string;
+  markdownClassName?: string;
   testId?: string;
+  components?: Components;
 }
 
 function fallbackNeedsExpand(content: string, maxCollapsedHeightPx: number): boolean {
@@ -25,7 +28,9 @@ export function ExpandableMarkdown({
   maxCollapsedHeightPx = 192,
   compact = false,
   className = "",
+  markdownClassName,
   testId,
+  components,
 }: ExpandableMarkdownProps): ReactElement {
   const { t } = useTranslation();
   const [expanded, setExpanded] = useState(false);
@@ -70,7 +75,12 @@ export function ExpandableMarkdown({
         style={isCollapsed ? { maxBlockSize: `${maxCollapsedHeightPx}px` } : undefined}
         className={isCollapsed ? "panel-md-expandable__body--collapsed" : undefined}
       >
-        <MarkdownContent content={content} compact={compact} />
+        <MarkdownContent
+          content={content}
+          compact={compact}
+          {...(markdownClassName !== undefined ? { className: markdownClassName } : {})}
+          {...(components !== undefined ? { components } : {})}
+        />
         {isCollapsed && <div className="panel-md-expandable__fade" aria-hidden="true" />}
       </div>
       {overflows && (

@@ -346,7 +346,20 @@ export function PipelineDagBoard({
         ledger={ledger}
         sessions={managedSessions}
         client={client}
-        stage={brief?.requirement.project_id !== undefined ? project?.current_stage : undefined}
+        stage={brief?.stage}
+        briefId={activeBriefId}
+        onOpenAccept={
+          projectId !== undefined && activeBriefId !== undefined
+            ? () =>
+                navigate({
+                  kind: "brief-workspace",
+                  projectId,
+                  briefId: activeBriefId,
+                  stage: "accept",
+                  round: null,
+                })
+            : undefined
+        }
       />
 
       {!hideStage4 && (
@@ -355,6 +368,7 @@ export function PipelineDagBoard({
           card={signOffCardFor(state, activeBriefId)}
           bundle={bundle}
           client={client}
+          ledger={ledger}
           defaultTargetBranch={project?.default_target_branch}
         />
       )}

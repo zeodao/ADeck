@@ -706,6 +706,13 @@ export const en = {
         repairing: "Global acceptance failed; agent is running auto-repair {{attempt}}/{{max}}…",
       },
     },
+    acceptanceGuide: {
+      title: "Acceptance Guide",
+      progress: "Verified {{done}}/{{total}}",
+      openAcceptTab: "Open Accept tab",
+      missingNotice:
+        "No .scratch/{{briefId}}/acceptance-guide.md was detected. You can still inspect the integration branch with the local Git commands below and Accept & Merge / Accept & Tag, or use Reject & Rework to request one.",
+    },
     stage4: {
       title: "Stage 4 acceptance",
       pendingNote:

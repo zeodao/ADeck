@@ -354,6 +354,27 @@ test.describe("Agent Fleet Monitor", () => {
         }),
       ],
       acceptanceBundles: { "brief-1": bundle },
+      ledgers: {
+        "brief-1": {
+          brief_id: "brief-1",
+          updated_at_ms: fixedNow,
+          state: "complete",
+          integration_branch: "panel/brief-1/integration",
+          tickets: [],
+          final_review_status: "ready",
+          active_summary: "",
+          notes_excerpt: "",
+          acceptance_gate: null,
+          acceptance_guide_excerpt: [
+            "## Module: Stage 4 Review",
+            "- [ ] Verify acceptance guide card expands cleanly without inner scroll box",
+            "- [ ] Run smoke check command and verify exit code 0",
+            "```sh",
+            "pnpm --filter panel-web test:unit",
+            "```",
+          ].join("\n"),
+        },
+      },
       sessions: [
         {
           session_id: "sess-managed-1",
@@ -400,5 +421,80 @@ test.describe("Agent Fleet Monitor", () => {
     });
     await expect(page.getByTestId("wsl-warning")).toBeVisible();
     await expect(page).toHaveScreenshot("fleet-wsl-warning-dark-desktop.png");
+  });
+
+  test("Stage 4 acceptance guide renders cleanly on mobile without nested scroll box", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    const fixedNow = Date.parse("2026-12-01T12:00:00.000Z");
+    await page.clock.install({ time: fixedNow });
+    await page.clock.pauseAt(fixedNow);
+
+    const project = projectResponse({
+      project_id: "proj-1",
+      name: "Panel",
+      current_stage: "accept",
+    });
+    const brief = briefSummary({
+      brief_id: "brief-1",
+      project_id: "proj-1",
+      stage: "accept",
+      stage2_substate: "spec_frozen",
+    });
+    const signOffCard = attentionCard({
+      card_id: "card-stage4-mobile",
+      brief_id: "brief-1",
+      project_id: "proj-1",
+      kind: "stage4_sign_off",
+      title: "Stage 4 sign-off: panel/brief-1/integration",
+      options: [
+        { option_id: "accept_and_merge", label: "Sign-off & Merge", description: "merge to main" },
+        { option_id: "accept_and_tag", label: "Accept & Tag", description: "archive as tag" },
+      ],
+    });
+    const bundle = acceptanceBundle({ brief_id: "brief-1", project_id: "proj-1" });
+
+    await MockHub.install(page, {
+      projects: [project],
+      briefs: [brief],
+      tickets: { "brief-1": [ticketResponse({ ticket_id: "T1", status: "succeeded" })] },
+      cards: [signOffCard],
+      acceptanceBundles: { "brief-1": bundle },
+      ledgers: {
+        "brief-1": {
+          brief_id: "brief-1",
+          updated_at_ms: fixedNow,
+          state: "complete",
+          integration_branch: "panel/brief-1/integration",
+          tickets: [],
+          final_review_status: "ready",
+          active_summary: "",
+          notes_excerpt: "",
+          acceptance_gate: null,
+          acceptance_guide_excerpt: [
+            "## Module: Stage 4 Review",
+            "- [ ] Verify acceptance guide card expands cleanly on mobile",
+            "- [ ] Confirm sign-off action remains reachable",
+            "```sh",
+            "pnpm --filter panel-web test:unit",
+            "```",
+          ].join("\n"),
+        },
+      },
+    });
+
+    await page.goto("/");
+    await goToBrief(page, "brief-1");
+    await page.getByTestId("stage-tab-accept").click();
+
+    const guideCard = page.getByTestId("stage4-acceptance-guide");
+    await expect(guideCard).toBeVisible();
+    await expect(page.getByTestId("stage4-acceptance-guide-progress")).toHaveText("Verified 0/2");
+    await page.getByTestId("stage4-acceptance-guide-checkbox-0").click();
+    await expect(page.getByTestId("stage4-acceptance-guide-progress")).toHaveText("Verified 1/2");
+    await expect(page.getByRole("button", { name: "Sign-off & Merge" })).toBeVisible();
+
+    await expect(page).toHaveScreenshot("dag-stage4-acceptance-guide-dark-mobile.png");
   });
 });

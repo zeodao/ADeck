@@ -11,6 +11,7 @@ import type { Page, Route } from "@playwright/test";
 import type {
   AcceptanceBundle,
   AttentionCard,
+  ImplementFlowLedgerSnapshot,
   RequirementBrief,
 } from "../../src/api/client";
 import type {
@@ -54,6 +55,7 @@ export interface MockHubOptions {
   cards?: AttentionCard[];
   batches?: QuickBatch[];
   acceptanceBundles?: Record<string, AcceptanceBundle | null>;
+  ledgers?: Record<string, ImplementFlowLedgerSnapshot | null>;
   sessions?: AgentSessionResponse[];
 }
 
@@ -81,6 +83,7 @@ export class MockHub {
   cards: AttentionCard[];
   batches: QuickBatch[];
   acceptanceBundles: Record<string, AcceptanceBundle | null>;
+  ledgers: Record<string, ImplementFlowLedgerSnapshot | null>;
   sessions: AgentSessionResponse[];
   readonly requests: RecordedRequest[] = [];
   private nextWorkerSeq = 100;
@@ -109,6 +112,7 @@ export class MockHub {
     this.cards = [...(options.cards ?? [])];
     this.batches = [...(options.batches ?? [])];
     this.acceptanceBundles = { ...(options.acceptanceBundles ?? {}) };
+    this.ledgers = { ...(options.ledgers ?? {}) };
     this.sessions = [...(options.sessions ?? [])];
   }
 
@@ -513,6 +517,7 @@ export class MockHub {
         round: this.rounds[briefId] ?? null,
         tickets: this.tickets[briefId] ?? [],
         open_cards: this.cards.filter((c) => c.brief_id === briefId && c.status === "open"),
+        implement_flow_ledger: this.ledgers[briefId] ?? null,
       });
     }
 

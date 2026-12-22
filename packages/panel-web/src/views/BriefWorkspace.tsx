@@ -281,6 +281,7 @@ export function BriefWorkspace({
             card={signOffCard}
             bundle={bundle}
             client={client}
+            ledger={ledger}
             {...(project?.default_target_branch !== undefined
               ? { defaultTargetBranch: project.default_target_branch }
               : {})}

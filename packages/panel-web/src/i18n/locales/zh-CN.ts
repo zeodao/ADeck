@@ -692,6 +692,13 @@ export const zhCN: TranslationSchema = {
         repairing: "全局验收未通过，智能体正在执行第 {{attempt}}/{{max}} 次自动自修…",
       },
     },
+    acceptanceGuide: {
+      title: "验收指南",
+      progress: "已验 {{done}}/{{total}}",
+      openAcceptTab: "去验收页",
+      missingNotice:
+        "未检测到 .scratch/{{briefId}}/acceptance-guide.md。您仍可按下方本地 Git 命令验收并执行合入或打 Tag 归档，或通过 Reject & Rework 要求补充验收指南。",
+    },
     stage4: {
       title: "Stage 4 终验签收",
       pendingNote:

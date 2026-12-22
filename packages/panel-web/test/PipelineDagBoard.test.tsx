@@ -477,10 +477,10 @@ describe("PipelineDagBoard", () => {
       .reply("GET", PROJECTS_PATH, [projectResponse({ current_stage: "implement" })])
       .reply("GET", PROJECT_PATH, {
         project: projectResponse({ current_stage: "implement" }),
-        briefs: [briefSummary()],
+        briefs: [briefSummary({ stage: "implement" })],
       })
       .reply("GET", BRIEF_PATH, {
-        ...briefDetail(),
+        ...briefDetail({ brief: briefSummary({ stage: "implement" }) }),
         implement_flow_ledger: {
           brief_id: "brief-1",
           integration_branch: "panel/brief-1/integration",
@@ -838,10 +838,10 @@ describe("PipelineDagBoard", () => {
       .reply("GET", PROJECTS_PATH, [projectResponse({ current_stage: "implement" })])
       .reply("GET", PROJECT_PATH, {
         project: projectResponse({ current_stage: "implement" }),
-        briefs: [briefSummary()],
+        briefs: [briefSummary({ stage: "implement" })],
       })
       .reply("GET", BRIEF_PATH, {
-        ...briefDetail(),
+        ...briefDetail({ brief: briefSummary({ stage: "implement" }) }),
         implement_flow_ledger: {
           brief_id: "brief-1",
           state: "running",

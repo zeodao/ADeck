@@ -18,6 +18,7 @@ export interface MarkdownContentProps {
   compact?: boolean;
   constrainMeasure?: boolean;
   testId?: string;
+  components?: Components;
 }
 
 function isSafeHref(href: string | undefined): boolean {
@@ -161,6 +162,7 @@ export function MarkdownContent({
   compact = false,
   constrainMeasure = true,
   testId,
+  components,
 }: MarkdownContentProps): ReactElement {
   const classes = [
     "panel-md",
@@ -171,12 +173,15 @@ export function MarkdownContent({
     .filter(Boolean)
     .join(" ");
 
+  const mergedComponents: Components =
+    components === undefined ? markdownComponents : { ...markdownComponents, ...components };
+
   return (
     <div data-testid={testId} className={classes}>
       <ReactMarkdown
         remarkPlugins={[remarkGfm]}
         urlTransform={safeUrlTransform}
-        components={markdownComponents}
+        components={mergedComponents}
       >
         {content}
       </ReactMarkdown>

@@ -329,3 +329,36 @@
   color: var(--text-secondary);
   border-inline-start: 3px solid transparent;
 }
+
+/* AcceptanceGuideCard local heading downgrade & interactive task-list checkboxes */
+.panel-acceptance-guide h1 {
+  font-size: 1.025em;
+  padding-block-end: 0;
+  border-block-end: 0;
+}
+
+.panel-acceptance-guide h2 {
+  font-size: 0.95em;
+  color: var(--text-secondary);
+}
+
+.panel-acceptance-guide ul.contains-task-list {
+  list-style: none;
+  padding-inline-start: 0.25rem;
+}
+
+.panel-acceptance-guide li.task-list-item {
+  position: relative;
+  padding-inline-start: 1.5rem;
+}
+
+.panel-acceptance-guide__checkbox {
+  position: absolute;
+  inset-inline-start: 0;
+  inset-block-start: 0.28em;
+  inline-size: 0.95rem;
+  block-size: 0.95rem;
+  margin: 0;
+  accent-color: var(--accent-primary);
+  cursor: pointer;
+}

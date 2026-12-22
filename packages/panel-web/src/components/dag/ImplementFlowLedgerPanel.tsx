@@ -13,6 +13,7 @@ import type {
 } from "../../api/client";
 import { messageOf } from "../../lib/format";
 import { MarkdownContent } from "../markdown";
+import { AcceptanceGuideCard } from "./AcceptanceGuideCard";
 import {
   AlertBanner,
   Badge,
@@ -27,7 +28,9 @@ export interface ImplementFlowLedgerPanelProps {
   ledger: ImplementFlowLedgerSnapshot | undefined;
   sessions: AgentHeartbeatEvent[];
   client: PanelClient | undefined;
-  stage?: WorkflowStage;
+  stage?: WorkflowStage | undefined;
+  briefId?: string | undefined;
+  onOpenAccept?: (() => void) | undefined;
 }
 
 function acceptanceGateMessage(gate: AcceptanceGateStatus, t: TFunction): string {
@@ -69,6 +72,8 @@ export function ImplementFlowLedgerPanel({
   sessions,
   client,
   stage,
+  briefId,
+  onOpenAccept,
 }: ImplementFlowLedgerPanelProps): ReactElement | null {
   const { t } = useTranslation();
   const [selectedSessionId, setSelectedSessionId] = useState<string>(
@@ -97,6 +102,9 @@ export function ImplementFlowLedgerPanel({
   const hasSessionControls = client !== undefined && activeSessionId !== "";
   const acceptanceGate =
     (stage === undefined || stage === "implement") ? ledger?.acceptance_gate ?? null : null;
+  const acceptanceGuide = (ledger?.acceptance_guide_excerpt ?? "").trim();
+  const guideDefaultOpen = stage === "implement" && ledger?.state === "complete";
+  const guideAcceptLink = stage === "accept" ? onOpenAccept : undefined;
 
   async function sendFeedback(): Promise<void> {
     if (client === undefined || activeSessionId === "") return;
@@ -199,6 +207,18 @@ export function ImplementFlowLedgerPanel({
             <MarkdownContent compact content={ledger.notes_excerpt} />
           </div>
         </div>
+      )}
+
+      {ledger !== undefined && acceptanceGuide !== "" && (
+        <AcceptanceGuideCard
+          key={`${briefId ?? "unknown"}-${guideDefaultOpen}`}
+          content={acceptanceGuide}
+          briefId={briefId ?? "unknown"}
+          headKey={ledger.integration_branch}
+          defaultOpen={guideDefaultOpen}
+          testId="implement-flow-acceptance-guide"
+          acceptLink={guideAcceptLink}
+        />
       )}
 
       {ledger?.tickets && ledger.tickets.length > 0 && (

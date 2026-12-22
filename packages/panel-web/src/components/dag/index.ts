@@ -1,3 +1,7 @@
+export {
+  AcceptanceGuideCard,
+  type AcceptanceGuideCardProps,
+} from "./AcceptanceGuideCard";
 export { computeConnectedChain, ticketStatusVisual, type ConnectedChain } from "./dag_edges";
 export { DagSwimlanes, type DagSwimlanesProps } from "./DagSwimlanes";
 export {
