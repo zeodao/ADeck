@@ -128,6 +128,48 @@
       ],
       "type": "object"
     },
+    "AcceptanceFinalizedEvent": {
+      "description": "Stage 4 finalization succeeded (`LocalMerge` or `TagArchive`), authorizing Hub auto-archive (`ADR-0024`).",
+      "properties": {
+        "brief_id": {
+          "description": "The accepted requirement.",
+          "type": "string"
+        },
+        "commit_sha": {
+          "description": "Finalized commit SHA.",
+          "type": "string"
+        },
+        "mode": {
+          "$ref": "#/$defs/FinalizeAcceptanceMode",
+          "description": "How acceptance was finalized (`local_merge` or `tag_archive`)."
+        },
+        "project_id": {
+          "description": "Owning project identifier.",
+          "type": "string"
+        },
+        "tag": {
+          "description": "Tag created (for `tag_archive`), if applicable.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "target_branch": {
+          "description": "Target branch merged into (for `local_merge`), if applicable.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "project_id",
+        "brief_id",
+        "mode",
+        "commit_sha"
+      ],
+      "type": "object"
+    },
     "AcceptanceGatePhase": {
       "description": "Coarse phase of Stage 3 global acceptance self-repair (`ADR-0022`).",
       "oneOf": [
@@ -682,6 +724,21 @@
       ],
       "type": "object"
     },
+    "FinalizeAcceptanceMode": {
+      "description": "How a [`FinalizeAcceptanceCommand`] finishes the requirement locally.",
+      "oneOf": [
+        {
+          "const": "local_merge",
+          "description": "Merge the integration branch into the target branch.",
+          "type": "string"
+        },
+        {
+          "const": "tag_archive",
+          "description": "Archive the integration commit as a tag instead of merging.",
+          "type": "string"
+        }
+      ]
+    },
     "GlossaryEntryDraft": {
       "description": "One proposed addition or update to `GLOSSARY.md` produced during Stage 2 `/grill-with-docs`.",
       "properties": {
@@ -1176,6 +1233,11 @@
         {
           "const": "wsl9p_slow_mount",
           "description": "Repository resides on a slow WSL `/mnt/*` 9P mount.",
+          "type": "string"
+        },
+        {
+          "const": "worktree_hygiene",
+          "description": "Stale worktree registrations, `.stale-*` or orphan directories, or dangling managed/subagent branches.",
           "type": "string"
         }
       ]
@@ -3009,6 +3071,40 @@
           "type": "object"
         },
         {
+          "description": "Stage 4 finalization succeeded (`LocalMerge` or `TagArchive`) and local worktrees were reclaimed (`ADR-0024`).",
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/AcceptanceFinalizedEvent"
+            },
+            "type": {
+              "const": "acceptance_finalized",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "One or more worktree paths, symlinks, or branches could not be removed after forced cleanup (`ADR-0024`).",
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/WorktreeCleanupFailedEvent"
+            },
+            "type": {
+              "const": "worktree_cleanup_failed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
           "description": "The Worker's repository lives on a WSL `/mnt/<drive>` 9p mount, which cannot lock files.",
           "properties": {
             "data": {
@@ -3052,6 +3148,47 @@
         "project_id",
         "name",
         "default_target_branch"
+      ],
+      "type": "object"
+    },
+    "WorktreeCleanupFailedEvent": {
+      "description": "Residual worktree paths or managed branches could not be removed after forced cleanup (`ADR-0024`).",
+      "properties": {
+        "brief_id": {
+          "description": "Associated brief identifier, when the failed targets belong to one brief.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "failed_branches": {
+          "default": [],
+          "description": "Residual managed or subagent branch names that could not be deleted.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "failed_paths": {
+          "description": "Sanitized residual paths (including `.stale-*` directories) still present on disk.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "project_id": {
+          "description": "Owning project identifier.",
+          "type": "string"
+        },
+        "reason": {
+          "description": "Sanitized summary of the underlying OS/Git cleanup failure.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "project_id",
+        "failed_paths",
+        "reason"
       ],
       "type": "object"
     },

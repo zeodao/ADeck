@@ -113,6 +113,18 @@ card_options! {
     CARD_OPTION_WRAP_UP_GRILL => "wrap_up_grill",
     /// Stage 2 spec gate: return the spec snapshot to the persistent grill session for revision.
     CARD_OPTION_RETURN_TO_GRILL => "return_to_grill",
+    /// Worktree cleanup alert: retry removing residual worktree directories, symlinks, or branches.
+    CARD_OPTION_RETRY_WORKTREE_CLEANUP => "retry_worktree_cleanup",
+    /// Worktree cleanup alert: dismiss the alert without retrying cleanup.
+    CARD_OPTION_DISMISS_WORKTREE_CLEANUP => "dismiss_worktree_cleanup",
+}
+
+/// Canonical option ids for an [`AttentionKind::WorktreeCleanupFailed`](crate::AttentionKind::WorktreeCleanupFailed) card.
+pub fn worktree_cleanup_failed_options() -> Vec<String> {
+    vec![
+        CARD_OPTION_RETRY_WORKTREE_CLEANUP.to_string(),
+        CARD_OPTION_DISMISS_WORKTREE_CLEANUP.to_string(),
+    ]
 }
 
 #[cfg(test)]
@@ -179,6 +191,14 @@ mod tests {
                 ("CARD_OPTION_REPLY_GRILL", "reply_grill"),
                 ("CARD_OPTION_WRAP_UP_GRILL", "wrap_up_grill"),
                 ("CARD_OPTION_RETURN_TO_GRILL", "return_to_grill"),
+                (
+                    "CARD_OPTION_RETRY_WORKTREE_CLEANUP",
+                    "retry_worktree_cleanup"
+                ),
+                (
+                    "CARD_OPTION_DISMISS_WORKTREE_CLEANUP",
+                    "dismiss_worktree_cleanup"
+                ),
             ]
         );
     }
@@ -218,7 +238,7 @@ mod tests {
             ids.push(option.option_id);
         }
 
-        assert_eq!(names.len(), 28, "the Hub routes twenty-eight card options");
+        assert_eq!(names.len(), 30, "the Hub routes thirty card options");
     }
 
     /// The exported name is the constant's own identifier, so the generated TypeScript cannot drift
@@ -254,6 +274,8 @@ mod tests {
             CARD_OPTION_REPLY_GRILL,
             CARD_OPTION_WRAP_UP_GRILL,
             CARD_OPTION_RETURN_TO_GRILL,
+            CARD_OPTION_RETRY_WORKTREE_CLEANUP,
+            CARD_OPTION_DISMISS_WORKTREE_CLEANUP,
         ]) {
             assert_eq!(option.option_id, constant, "{}", option.name);
         }
@@ -263,7 +285,7 @@ mod tests {
             "the exported identifier is stringified from the constant itself"
         );
         assert_eq!(
-            CARD_OPTION_CONSTANTS[27].name, "CARD_OPTION_RETURN_TO_GRILL",
+            CARD_OPTION_CONSTANTS[29].name, "CARD_OPTION_DISMISS_WORKTREE_CLEANUP",
             "the list ends where the declaration ends"
         );
     }

@@ -59,6 +59,29 @@
       ],
       "type": "object"
     },
+    "ArchiveBriefCommand": {
+      "description": "Archive a brief and reclaim its local worktrees/branches (`ADR-0024`).",
+      "properties": {
+        "already_accepted": {
+          "description": "When `false`, abort live sessions/subagents, delete unmerged integration branch, and mark\n`spec.md` as `Closed (Archived)`. When `true`, idempotently reclaim residual worktrees\nwhile preserving an existing `Merged` / `Accepted (Tagged)` status and tag.",
+          "type": "boolean"
+        },
+        "brief_id": {
+          "description": "The requirement being archived.",
+          "type": "string"
+        },
+        "project_id": {
+          "description": "Owning project identifier.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "project_id",
+        "brief_id",
+        "already_accepted"
+      ],
+      "type": "object"
+    },
     "AssumptionProvenance": {
       "description": "How a proposal premise was established.",
       "oneOf": [
@@ -772,6 +795,40 @@
             "data"
           ],
           "type": "object"
+        },
+        {
+          "description": "Unified archive-driven reclamation (`ADR-0024`).",
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/ArchiveBriefCommand"
+            },
+            "type": {
+              "const": "archive_brief",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Retry cleaning residual worktree paths, symlinks, or branches after a cleanup alert (`ADR-0024`).",
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/RetryWorktreeCleanupCommand"
+            },
+            "type": {
+              "const": "retry_worktree_cleanup",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -1134,6 +1191,42 @@
         "brief_id",
         "integration_branch",
         "target_branch"
+      ],
+      "type": "object"
+    },
+    "RetryWorktreeCleanupCommand": {
+      "description": "Retry removing residual worktree paths, symlinks, or branches reported in a cleanup alert (`ADR-0024`).",
+      "properties": {
+        "brief_id": {
+          "description": "Associated brief identifier, if known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "project_id": {
+          "description": "Owning project identifier.",
+          "type": "string"
+        },
+        "target_branches": {
+          "default": [],
+          "description": "Residual managed/subagent branch names to retry deleting.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "target_paths": {
+          "default": [],
+          "description": "Residual paths to retry removing (validated within project worktree bounds by Worker).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "project_id"
       ],
       "type": "object"
     },
@@ -1642,6 +1735,17 @@
         "type": "integer"
       },
       "type": "array"
+    },
+    "retained_briefs_by_project": {
+      "additionalProperties": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "default": {},
+      "description": "Per-project unarchived `brief_id` allowlist (`archived_at_ms IS NULL`) for bound projects.\nKeys present in the map authorize `panel-worker` to sweep any unretained managed `<brief_id>-*`\nworktrees under `<worktrees_dir>/<project_id>/`.",
+      "type": "object"
     },
     "worker_id": {
       "description": "The Worker the directive is addressed to.",

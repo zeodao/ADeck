@@ -73,6 +73,11 @@
           "const": "wsl9p_slow_mount",
           "description": "Repository resides on a slow WSL `/mnt/*` 9P mount.",
           "type": "string"
+        },
+        {
+          "const": "worktree_hygiene",
+          "description": "Stale worktree registrations, `.stale-*` or orphan directories, or dangling managed/subagent branches.",
+          "type": "string"
         }
       ]
     },

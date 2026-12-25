@@ -78,6 +78,8 @@ pub enum ProjectHealthCode {
     PiBinaryUnavailable,
     /// Repository resides on a slow WSL `/mnt/*` 9P mount.
     Wsl9pSlowMount,
+    /// Stale worktree registrations, `.stale-*` or orphan directories, or dangling managed/subagent branches.
+    WorktreeHygiene,
 }
 
 /// One deterministic repository or workstation health finding.
@@ -866,6 +868,8 @@ pub enum AttentionKind {
     UnmanagedUnexpectedStop,
     /// A `panel-worker` with live sessions stopped polling `panel-hub`.
     WorkerOffline,
+    /// Worktree or managed branch cleanup failed after archive, cancel, finalize, or reconcile GC.
+    WorktreeCleanupFailed,
 }
 
 /// The urgency tier of an [`AttentionCard`].

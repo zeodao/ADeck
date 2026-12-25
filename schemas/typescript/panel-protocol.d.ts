@@ -33,6 +33,8 @@ export const CARD_OPTION_ACK_WORKER_OFFLINE = "ack_worker_offline";
 export const CARD_OPTION_REPLY_GRILL = "reply_grill";
 export const CARD_OPTION_WRAP_UP_GRILL = "wrap_up_grill";
 export const CARD_OPTION_RETURN_TO_GRILL = "return_to_grill";
+export const CARD_OPTION_RETRY_WORKTREE_CLEANUP = "retry_worktree_cleanup";
+export const CARD_OPTION_DISMISS_WORKTREE_CLEANUP = "dismiss_worktree_cleanup";
 
 export interface AbortSessionCommand {
   reason: string;
@@ -63,6 +65,15 @@ export interface AcceptanceFinalizeFailedEvent {
   head_commit_sha: string;
   reason: string;
   target_branch: string;
+}
+
+export interface AcceptanceFinalizedEvent {
+  brief_id: string;
+  commit_sha: string;
+  mode: FinalizeAcceptanceMode;
+  project_id: string;
+  tag?: string | null;
+  target_branch?: string | null;
 }
 
 export type AcceptanceGatePhase =
@@ -125,6 +136,12 @@ export type AgentRuntimeKind =
   | "opencode"
   | "antigravity";
 
+export interface ArchiveBriefCommand {
+  already_accepted: boolean;
+  brief_id: string;
+  project_id: string;
+}
+
 export type AssumptionProvenance =
   | "verified_in_repo"
   | "inferred";
@@ -167,7 +184,8 @@ export type AttentionKind =
   | "unmanaged_interactive_idle"
   | "unmanaged_long_tool"
   | "unmanaged_unexpected_stop"
-  | "worker_offline";
+  | "worker_offline"
+  | "worktree_cleanup_failed";
 
 export interface AttentionOption {
   description: string;
@@ -376,7 +394,9 @@ export type HubCommand =
   | { type: "abort_session"; data: AbortSessionCommand }
   | { type: "finalize_acceptance"; data: FinalizeAcceptanceCommand }
   | { type: "inject_feedback"; data: InjectFeedbackCommand }
-  | { type: "cancel_brief"; data: CancelBriefCommand };
+  | { type: "cancel_brief"; data: CancelBriefCommand }
+  | { type: "archive_brief"; data: ArchiveBriefCommand }
+  | { type: "retry_worktree_cleanup"; data: RetryWorktreeCleanupCommand };
 
 export interface HubCommandEnvelope {
   cmd_id: string;
@@ -549,7 +569,8 @@ export type ProjectHealthCode =
   | "missing_acceptance_cmds"
   | "sandbox_degraded"
   | "pi_binary_unavailable"
-  | "wsl9p_slow_mount";
+  | "wsl9p_slow_mount"
+  | "worktree_hygiene";
 
 export interface ProjectHealthFinding {
   code: ProjectHealthCode;
@@ -609,6 +630,7 @@ export interface ReconcileDirective {
   last_ack_seq_id?: number | null;
   reenqueue_commands: Array<HubCommandEnvelope>;
   replayed_seq_ids?: Array<number>;
+  retained_briefs_by_project?: Record<string, Array<string>>;
   worker_id: string;
 }
 
@@ -674,6 +696,13 @@ export interface ResolveConflictWithAgentCommand {
   integration_branch: string;
   project_id: string;
   target_branch: string;
+}
+
+export interface RetryWorktreeCleanupCommand {
+  brief_id?: string | null;
+  project_id: string;
+  target_branches?: Array<string>;
+  target_paths?: Array<string>;
 }
 
 export interface ReworkStage4Command {
@@ -1135,6 +1164,8 @@ export type WorkerEvent =
   | { type: "session_ended"; data: SessionEndedEvent }
   | { type: "project_sync"; data: ProjectSyncEvent }
   | { type: "acceptance_finalize_failed"; data: AcceptanceFinalizeFailedEvent }
+  | { type: "acceptance_finalized"; data: AcceptanceFinalizedEvent }
+  | { type: "worktree_cleanup_failed"; data: WorktreeCleanupFailedEvent }
   | { type: "wsl_mount_warning"; data: WslMountWarningEvent };
 
 export interface WorkerEventBatch {
@@ -1163,6 +1194,14 @@ export type WorkflowStage =
   | "implement"
   | "accept"
   | "cancelled";
+
+export interface WorktreeCleanupFailedEvent {
+  brief_id?: string | null;
+  failed_branches?: Array<string>;
+  failed_paths: Array<string>;
+  project_id: string;
+  reason: string;
+}
 
 export interface WslMountWarningEvent {
   code: string;

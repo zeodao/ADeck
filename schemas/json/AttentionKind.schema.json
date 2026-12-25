@@ -61,6 +61,11 @@
       "const": "worker_offline",
       "description": "A `panel-worker` with live sessions stopped polling `panel-hub`.",
       "type": "string"
+    },
+    {
+      "const": "worktree_cleanup_failed",
+      "description": "Worktree or managed branch cleanup failed after archive, cancel, finalize, or reconcile GC.",
+      "type": "string"
     }
   ],
   "title": "AttentionKind"

@@ -92,6 +92,10 @@ pub enum HubCommand {
     InjectFeedback(InjectFeedbackCommand),
     /// Requirement cancellation: abort sessions, clean worktrees/branches, and mark `.scratch/`.
     CancelBrief(CancelBriefCommand),
+    /// Unified archive-driven reclamation (`ADR-0024`).
+    ArchiveBrief(ArchiveBriefCommand),
+    /// Retry cleaning residual worktree paths, symlinks, or branches after a cleanup alert (`ADR-0024`).
+    RetryWorktreeCleanup(RetryWorktreeCleanupCommand),
 }
 
 impl HubCommand {
@@ -113,6 +117,8 @@ impl HubCommand {
             HubCommand::FinalizeAcceptance(_) => "finalize_acceptance",
             HubCommand::InjectFeedback(_) => "inject_feedback",
             HubCommand::CancelBrief(_) => "cancel_brief",
+            HubCommand::ArchiveBrief(_) => "archive_brief",
+            HubCommand::RetryWorktreeCleanup(_) => "retry_worktree_cleanup",
         }
     }
 }
@@ -408,6 +414,35 @@ pub struct CancelBriefCommand {
     pub integration_branch: String,
 }
 
+/// Archive a brief and reclaim its local worktrees/branches (`ADR-0024`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ArchiveBriefCommand {
+    /// Owning project identifier.
+    pub project_id: String,
+    /// The requirement being archived.
+    pub brief_id: String,
+    /// When `false`, abort live sessions/subagents, delete unmerged integration branch, and mark
+    /// `spec.md` as `Closed (Archived)`. When `true`, idempotently reclaim residual worktrees
+    /// while preserving an existing `Merged` / `Accepted (Tagged)` status and tag.
+    pub already_accepted: bool,
+}
+
+/// Retry removing residual worktree paths, symlinks, or branches reported in a cleanup alert (`ADR-0024`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RetryWorktreeCleanupCommand {
+    /// Owning project identifier.
+    pub project_id: String,
+    /// Associated brief identifier, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brief_id: Option<String>,
+    /// Residual paths to retry removing (validated within project worktree bounds by Worker).
+    #[serde(default)]
+    pub target_paths: Vec<String>,
+    /// Residual managed/subagent branch names to retry deleting.
+    #[serde(default)]
+    pub target_branches: Vec<String>,
+}
+
 // ---------------------------------------------------------------------------
 // Worker → Hub events
 // ---------------------------------------------------------------------------
@@ -472,6 +507,10 @@ pub enum WorkerEvent {
     /// Stage 4 could not finish: landing the integration commit would have rewritten or clobbered
     /// the target branch, so nothing was changed and the Commander must choose a recovery.
     AcceptanceFinalizeFailed(AcceptanceFinalizeFailedEvent),
+    /// Stage 4 finalization succeeded (`LocalMerge` or `TagArchive`) and local worktrees were reclaimed (`ADR-0024`).
+    AcceptanceFinalized(AcceptanceFinalizedEvent),
+    /// One or more worktree paths, symlinks, or branches could not be removed after forced cleanup (`ADR-0024`).
+    WorktreeCleanupFailed(WorktreeCleanupFailedEvent),
     /// The Worker's repository lives on a WSL `/mnt/<drive>` 9p mount, which cannot lock files.
     WslMountWarning(WslMountWarningEvent),
 }
@@ -507,6 +546,8 @@ impl WorkerEvent {
             WorkerEvent::SessionEnded(_) => "session_ended",
             WorkerEvent::ProjectSync(_) => "project_sync",
             WorkerEvent::AcceptanceFinalizeFailed(_) => "acceptance_finalize_failed",
+            WorkerEvent::AcceptanceFinalized(_) => "acceptance_finalized",
+            WorkerEvent::WorktreeCleanupFailed(_) => "worktree_cleanup_failed",
             WorkerEvent::WslMountWarning(_) => "wsl_mount_warning",
         }
     }
@@ -1037,6 +1078,42 @@ pub struct AcceptanceFinalizeFailedEvent {
     pub conflict_files: Vec<String>,
 }
 
+/// Stage 4 finalization succeeded (`LocalMerge` or `TagArchive`), authorizing Hub auto-archive (`ADR-0024`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AcceptanceFinalizedEvent {
+    /// Owning project identifier.
+    pub project_id: String,
+    /// The accepted requirement.
+    pub brief_id: String,
+    /// How acceptance was finalized (`local_merge` or `tag_archive`).
+    pub mode: FinalizeAcceptanceMode,
+    /// Finalized commit SHA.
+    pub commit_sha: String,
+    /// Target branch merged into (for `local_merge`), if applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_branch: Option<String>,
+    /// Tag created (for `tag_archive`), if applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag: Option<String>,
+}
+
+/// Residual worktree paths or managed branches could not be removed after forced cleanup (`ADR-0024`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorktreeCleanupFailedEvent {
+    /// Owning project identifier.
+    pub project_id: String,
+    /// Associated brief identifier, when the failed targets belong to one brief.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brief_id: Option<String>,
+    /// Sanitized residual paths (including `.stale-*` directories) still present on disk.
+    pub failed_paths: Vec<String>,
+    /// Residual managed or subagent branch names that could not be deleted.
+    #[serde(default)]
+    pub failed_branches: Vec<String>,
+    /// Sanitized summary of the underlying OS/Git cleanup failure.
+    pub reason: String,
+}
+
 /// The Worker's repository sits on a WSL `/mnt/<drive>` 9p mount, where Git cannot lock reliably.
 ///
 /// The fields are the ones `panel-worker`'s local detector already produces, plus the detection
@@ -1149,6 +1226,11 @@ pub struct ReconcileDirective {
     /// point of the applied-event ledger is that this number is observable.
     #[serde(default)]
     pub replayed_seq_ids: Vec<u64>,
+    /// Per-project unarchived `brief_id` allowlist (`archived_at_ms IS NULL`) for bound projects.
+    /// Keys present in the map authorize `panel-worker` to sweep any unretained managed `<brief_id>-*`
+    /// worktrees under `<worktrees_dir>/<project_id>/`.
+    #[serde(default)]
+    pub retained_briefs_by_project: std::collections::BTreeMap<String, Vec<String>>,
     /// When the Hub made the decision, in Unix milliseconds.
     pub decided_at_ms: i64,
 }
@@ -2530,6 +2612,7 @@ mod tests {
             keep_waiting_cmd_ids: vec!["cmd-3".to_string()],
             last_ack_seq_id: Some(3),
             replayed_seq_ids: vec![4],
+            retained_briefs_by_project: std::collections::BTreeMap::new(),
             reenqueue_commands: vec![
                 envelope(4, HubCommand::AbortSession(sample_abort_session())),
                 envelope(
@@ -2788,12 +2871,85 @@ mod tests {
             )],
             last_ack_seq_id: Some(12),
             replayed_seq_ids: vec![],
+            retained_briefs_by_project: std::collections::BTreeMap::from([(
+                "project-7".to_string(),
+                vec!["brief-42".to_string()],
+            )]),
             decided_at_ms: 1_732_000_600_000,
         };
         assert_conforms(
             RECONCILE_DIRECTIVE_SCHEMA,
             &serde_json::to_value(&directive).expect("serialise the directive"),
             "ReconcileDirective",
+        );
+    }
+
+    #[test]
+    fn archive_reclamation_contracts_round_trip_and_default_allowlist() {
+        // Backward compatibility: older JSON without `retained_briefs_by_project` defaults to empty map.
+        let legacy = serde_json::json!({
+            "worker_id": "work-wsl-01",
+            "abort_session_ids": [],
+            "keep_waiting_cmd_ids": [],
+            "reenqueue_commands": [],
+            "decided_at_ms": 1_732_000_600_000i64
+        });
+        let decoded: ReconcileDirective =
+            serde_json::from_value(legacy).expect("legacy ReconcileDirective should deserialize");
+        assert!(decoded.retained_briefs_by_project.is_empty());
+
+        let finalized = WorkerEvent::AcceptanceFinalized(AcceptanceFinalizedEvent {
+            project_id: "project-7".to_string(),
+            brief_id: "brief-42".to_string(),
+            mode: FinalizeAcceptanceMode::TagArchive,
+            commit_sha: "abc1234".to_string(),
+            target_branch: None,
+            tag: Some("refs/tags/panel/brief-42/accepted".to_string()),
+        });
+        assert_eq!(finalized.event_kind(), "acceptance_finalized");
+        assert_conforms(
+            WORKER_EVENT_ENVELOPE_SCHEMA,
+            &serde_json::to_value(event_envelope(1, finalized)).unwrap(),
+            "WorkerEventEnvelope(AcceptanceFinalized)",
+        );
+
+        let cleanup_failed = WorkerEvent::WorktreeCleanupFailed(WorktreeCleanupFailedEvent {
+            project_id: "project-7".to_string(),
+            brief_id: Some("brief-42".to_string()),
+            failed_paths: vec!["<WORKTREES_DIR>/project-7/brief-42-integration.stale-1".to_string()],
+            failed_branches: vec!["panel/brief-42/integration".to_string()],
+            reason: "permission denied".to_string(),
+        });
+        assert_eq!(cleanup_failed.event_kind(), "worktree_cleanup_failed");
+        assert_conforms(
+            WORKER_EVENT_ENVELOPE_SCHEMA,
+            &serde_json::to_value(event_envelope(2, cleanup_failed)).unwrap(),
+            "WorkerEventEnvelope(WorktreeCleanupFailed)",
+        );
+
+        let archive_cmd = HubCommand::ArchiveBrief(ArchiveBriefCommand {
+            project_id: "project-7".to_string(),
+            brief_id: "brief-42".to_string(),
+            already_accepted: false,
+        });
+        assert_eq!(archive_cmd.wire_kind(), "archive_brief");
+        assert_conforms(
+            HUB_COMMAND_ENVELOPE_SCHEMA,
+            &serde_json::to_value(envelope(1, archive_cmd)).unwrap(),
+            "HubCommandEnvelope(ArchiveBrief)",
+        );
+
+        let retry_cmd = HubCommand::RetryWorktreeCleanup(RetryWorktreeCleanupCommand {
+            project_id: "project-7".to_string(),
+            brief_id: Some("brief-42".to_string()),
+            target_paths: vec!["<WORKTREES_DIR>/project-7/brief-42-integration.stale-1".to_string()],
+            target_branches: vec!["panel/brief-42/integration".to_string()],
+        });
+        assert_eq!(retry_cmd.wire_kind(), "retry_worktree_cleanup");
+        assert_conforms(
+            HUB_COMMAND_ENVELOPE_SCHEMA,
+            &serde_json::to_value(envelope(2, retry_cmd)).unwrap(),
+            "HubCommandEnvelope(RetryWorktreeCleanup)",
         );
     }
 
