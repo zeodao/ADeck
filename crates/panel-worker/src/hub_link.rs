@@ -1539,6 +1539,7 @@ mod tests {
                     reenqueue_commands: Vec::new(),
                     last_ack_seq_id: Some(0),
                     replayed_seq_ids: Vec::new(),
+                    retained_briefs_by_project: Default::default(),
                     decided_at_ms: 1_700_000_000_000,
                 };
                 (HttpStatus::OK, Json(directive)).into_response()

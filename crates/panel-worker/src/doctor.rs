@@ -17,7 +17,7 @@ use panel_protocol::{HealthSeverity, ProjectHealthCode, ProjectHealthFinding};
 use regex::Regex;
 
 use crate::sandbox::{SandboxMode, SandboxProbeStatus};
-use crate::sanitizer::REPO_ROOT_PLACEHOLDER;
+use crate::sanitizer::{HOME_PLACEHOLDER, REPO_ROOT_PLACEHOLDER, WORKTREES_DIR_PLACEHOLDER};
 use crate::worktree_mgr::detect_wsl_mnt_path;
 
 /// Maximum line count before `AGENTS.md` / `CLAUDE.md` triggers `AgentsDocBloat`.
@@ -49,6 +49,10 @@ pub struct DoctorConfig {
     /// `AGENTS.md`/`CLAUDE.md` and the repository file tree from that commit rather than dirty
     /// working-tree state.
     pub commit_sha: Option<String>,
+    /// Optional project identifier for inspecting `<worktrees_dir>/<project_id>/`.
+    pub project_id: Option<String>,
+    /// Optional `$HOME` override (used in tests so the real `$HOME` is never inspected).
+    pub home_dir: Option<PathBuf>,
 }
 
 impl DoctorConfig {
@@ -62,6 +66,8 @@ impl DoctorConfig {
             sandbox_probe: None,
             pi_binary_path: None,
             commit_sha: None,
+            project_id: None,
+            home_dir: None,
         }
     }
 }
@@ -162,6 +168,9 @@ pub fn inspect_project_health(cfg: &DoctorConfig) -> Vec<ProjectHealthFinding> {
             });
         }
     }
+
+    // 5: Deterministic Worktree Hygiene inspection (`ADR-0024`).
+    check_worktree_hygiene(cfg, &mut findings);
 
     findings
 }
@@ -464,6 +473,210 @@ fn collect_repo_files(repo_root: &Path, commit_sha: Option<&str>) -> BTreeSet<St
     BTreeSet::new()
 }
 
+fn check_worktree_hygiene(cfg: &DoctorConfig, findings: &mut Vec<ProjectHealthFinding>) {
+    let mut prunable = Vec::new();
+    let mut registered_paths = BTreeSet::new();
+    let mut active_branches = BTreeSet::new();
+
+    if let Ok(output) = Command::new("git")
+        .arg("-C")
+        .arg(&cfg.repo_root)
+        .args(["worktree", "list", "--porcelain"])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+    {
+        if output.status.success() {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let mut cur_path: Option<PathBuf> = None;
+            let mut cur_branch: Option<String> = None;
+            let mut cur_prunable = false;
+
+            let mut flush = |path: &mut Option<PathBuf>,
+                             branch: &mut Option<String>,
+                             is_prunable: &mut bool| {
+                if let Some(p) = path.take() {
+                    let norm = p.canonicalize().unwrap_or_else(|_| p.clone());
+                    if *is_prunable {
+                        prunable.push(sanitize_hygiene_path(&p, cfg));
+                    } else {
+                        registered_paths.insert(norm);
+                        registered_paths.insert(p);
+                        if let Some(b) = branch.take() {
+                            active_branches.insert(b);
+                        }
+                    }
+                }
+                *branch = None;
+                *is_prunable = false;
+            };
+
+            for line in stdout.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    flush(&mut cur_path, &mut cur_branch, &mut cur_prunable);
+                } else if let Some(rest) = trimmed.strip_prefix("worktree ") {
+                    flush(&mut cur_path, &mut cur_branch, &mut cur_prunable);
+                    cur_path = Some(PathBuf::from(rest));
+                } else if let Some(rest) = trimmed.strip_prefix("branch ") {
+                    cur_branch = Some(rest.to_string());
+                } else if trimmed.starts_with("prunable") {
+                    cur_prunable = true;
+                }
+            }
+            flush(&mut cur_path, &mut cur_branch, &mut cur_prunable);
+        }
+    }
+
+    // 2. `.stale-*` or unregistered orphan directories under `<worktrees_dir>/<project_id>/`.
+    let mut stale_or_orphan_dirs = Vec::new();
+    if let (Some(worktrees_dir), Some(project_id)) = (&cfg.worktrees_dir, &cfg.project_id) {
+        let project_wt_dir = worktrees_dir.join(project_id);
+        if project_wt_dir.is_dir() {
+            if let Ok(entries) = fs::read_dir(&project_wt_dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if !path.is_dir() {
+                        continue;
+                    }
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    let is_stale = name.contains(".stale-");
+                    let canon = path.canonicalize().unwrap_or_else(|_| path.clone());
+                    let is_registered =
+                        registered_paths.contains(&path) || registered_paths.contains(&canon);
+                    // Ignore `<brief_id>-subagents` container directory itself when empty or holding managed checkouts.
+                    let is_subagent_container = name.ends_with("-subagents");
+                    if is_stale || (!is_registered && !is_subagent_container) {
+                        stale_or_orphan_dirs.push(sanitize_hygiene_path(&path, cfg));
+                    }
+                }
+            }
+        }
+    }
+    stale_or_orphan_dirs.sort();
+
+    // 3. Unmanaged `$HOME/worktrees/<repo_name>/pi-worktree-*` directories.
+    let mut unmanaged_pi_worktrees = Vec::new();
+    let home_dir = cfg
+        .home_dir
+        .clone()
+        .or_else(|| std::env::var_os("HOME").map(PathBuf::from));
+    if let Some(home) = home_dir {
+        if let Some(repo_name) = cfg.repo_root.file_name().and_then(|n| n.to_str()) {
+            let repo_home_wt = home.join("worktrees").join(repo_name);
+            if repo_home_wt.is_dir() {
+                if let Ok(entries) = fs::read_dir(&repo_home_wt) {
+                    for entry in entries.flatten() {
+                        let name = entry.file_name().to_string_lossy().into_owned();
+                        if name.starts_with("pi-worktree-") && entry.path().is_dir() {
+                            unmanaged_pi_worktrees.push(sanitize_hygiene_path(&entry.path(), cfg));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    unmanaged_pi_worktrees.sort();
+
+    // 4. Dangling `refs/heads/panel/*` and `refs/heads/pi-subagents/*` branches not checked out.
+    let mut dangling_branches = Vec::new();
+    if let Ok(output) = Command::new("git")
+        .arg("-C")
+        .arg(&cfg.repo_root)
+        .args([
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/heads/panel/",
+            "refs/heads/pi-subagents/",
+        ])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+    {
+        if output.status.success() {
+            for line in String::from_utf8_lossy(&output.stdout).lines() {
+                let refname = line.trim();
+                if refname.is_empty() || active_branches.contains(refname) {
+                    continue;
+                }
+                let short = refname.strip_prefix("refs/heads/").unwrap_or(refname);
+                dangling_branches.push(short.to_string());
+            }
+        }
+    }
+    dangling_branches.sort();
+
+    let total = prunable.len()
+        + stale_or_orphan_dirs.len()
+        + unmanaged_pi_worktrees.len()
+        + dangling_branches.len();
+    if total == 0 {
+        return;
+    }
+
+    let mut detail_lines = Vec::new();
+    if !prunable.is_empty() {
+        detail_lines.push(format!("prunable registrations: {}", prunable.join(", ")));
+    }
+    if !stale_or_orphan_dirs.is_empty() {
+        detail_lines.push(format!(
+            "stale/orphan dirs: {}",
+            stale_or_orphan_dirs.join(", ")
+        ));
+    }
+    if !unmanaged_pi_worktrees.is_empty() {
+        detail_lines.push(format!(
+            "unmanaged pi-worktree dirs: {}",
+            unmanaged_pi_worktrees.join(", ")
+        ));
+    }
+    if !dangling_branches.is_empty() {
+        detail_lines.push(format!(
+            "dangling branches: {}",
+            dangling_branches.join(", ")
+        ));
+    }
+
+    findings.push(ProjectHealthFinding {
+        code: ProjectHealthCode::WorktreeHygiene,
+        severity: HealthSeverity::Warning,
+        summary: format!(
+            "Worktree hygiene: {total} residual item(s) ({} prunable, {} stale/orphan, {} unmanaged, {} dangling branch(es))",
+            prunable.len(),
+            stale_or_orphan_dirs.len(),
+            unmanaged_pi_worktrees.len(),
+            dangling_branches.len(),
+        ),
+        detail: Some(detail_lines.join(" | ")),
+        path: None,
+    });
+}
+
+fn sanitize_hygiene_path(path: &Path, cfg: &DoctorConfig) -> String {
+    if let Some(worktrees_dir) = &cfg.worktrees_dir {
+        if let Ok(rel) = path.strip_prefix(worktrees_dir) {
+            return format!("{WORKTREES_DIR_PLACEHOLDER}/{}", rel.display());
+        }
+        if let Ok(wt_canon) = worktrees_dir.canonicalize() {
+            let p_canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+            if let Ok(rel) = p_canon.strip_prefix(&wt_canon) {
+                return format!("{WORKTREES_DIR_PLACEHOLDER}/{}", rel.display());
+            }
+        }
+    }
+    if let Ok(rel) = path.strip_prefix(&cfg.repo_root) {
+        return format!("{REPO_ROOT_PLACEHOLDER}/{}", rel.display());
+    }
+    let home = cfg
+        .home_dir
+        .clone()
+        .or_else(|| std::env::var_os("HOME").map(PathBuf::from));
+    if let Some(home_dir) = home {
+        if let Ok(rel) = path.strip_prefix(&home_dir) {
+            return format!("{HOME_PLACEHOLDER}/{}", rel.display());
+        }
+    }
+    path.display().to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -554,5 +767,78 @@ Ignore flags `--frozen` and commands `cargo test --workspace`.
         assert!(codes.contains(&ProjectHealthCode::SandboxDegraded));
         assert!(codes.contains(&ProjectHealthCode::PiBinaryUnavailable));
         assert!(codes.contains(&ProjectHealthCode::Wsl9pSlowMount));
+    }
+
+    #[test]
+    fn detects_worktree_hygiene_issues_across_all_four_categories() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("my-repo");
+        let worktrees = tmp.path().join("worktrees");
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(worktrees.join("proj-1")).unwrap();
+        fs::create_dir_all(home.join("worktrees/my-repo/pi-worktree-manual")).unwrap();
+
+        let run = |args: &[&str]| {
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@example.com")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@example.com")
+                .status()
+                .expect("git");
+            assert!(status.success(), "git {args:?} failed");
+        };
+        run(&["init", "-b", "main"]);
+        fs::write(repo.join("README.md"), "# hi\n").unwrap();
+        run(&["add", "README.md"]);
+        run(&["commit", "-m", "init"]);
+
+        // 1. Prunable worktree registration.
+        let prunable_path = worktrees.join("proj-1/brief-gone-integration");
+        run(&[
+            "worktree",
+            "add",
+            "-b",
+            "panel/brief-gone/integration",
+            prunable_path.to_str().unwrap(),
+            "HEAD",
+        ]);
+        fs::remove_dir_all(&prunable_path).unwrap();
+
+        // 2. `.stale-*` orphan directory.
+        fs::create_dir_all(worktrees.join("proj-1/brief-old-integration.stale-123")).unwrap();
+
+        // 4. Dangling `pi-subagents/*` branch.
+        run(&["branch", "pi-subagents/dangling-1", "HEAD"]);
+
+        let mut cfg = DoctorConfig::new(&repo);
+        cfg.worktrees_dir = Some(worktrees);
+        cfg.project_id = Some("proj-1".to_string());
+        cfg.home_dir = Some(home);
+        cfg.acceptance_cmds = vec!["cargo test".to_string()];
+        cfg.sandbox_probe = Some(SandboxProbeStatus {
+            supported: true,
+            detail: "ok".to_string(),
+        });
+
+        let findings = inspect_project_health(&cfg);
+        let hygiene: Vec<_> = findings
+            .iter()
+            .filter(|f| f.code == ProjectHealthCode::WorktreeHygiene)
+            .collect();
+        assert_eq!(hygiene.len(), 1, "expected 1 hygiene finding: {findings:?}");
+        assert_eq!(hygiene[0].severity, HealthSeverity::Warning);
+        let detail = hygiene[0].detail.as_deref().unwrap_or_default();
+        assert!(detail.contains("prunable registrations:"), "{detail}");
+        assert!(detail.contains("stale/orphan dirs:"), "{detail}");
+        assert!(detail.contains("unmanaged pi-worktree dirs:"), "{detail}");
+        assert!(detail.contains("dangling branches:"), "{detail}");
+        assert!(detail.contains("pi-subagents/dangling-1"), "{detail}");
+        assert!(detail.contains("<WORKTREES_DIR>"), "{detail}");
+        assert!(detail.contains("<HOME>"), "{detail}");
     }
 }

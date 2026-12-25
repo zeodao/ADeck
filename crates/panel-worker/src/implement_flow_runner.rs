@@ -45,13 +45,14 @@ use std::time::{Duration, Instant};
 
 use panel_protocol::{
     AcceptanceBundle, AcceptanceBundleReadyEvent, AcceptanceFinalizeFailedEvent,
-    AcceptanceGatePhase, AcceptanceGateStatus, AttentionResolution, ContractChange,
-    ContractDiffSummary, FileDiffSummary, FinalizeAcceptanceCommand, FinalizeAcceptanceMode,
-    HumanDecisionRequestedEvent, ImplementFlowCompletedEvent, ImplementFlowFailedEvent,
-    ImplementFlowLedgerSnapshot, ImplementFlowLedgerUpdatedEvent, ImplementFlowRunState,
-    ImplementFlowTicketRow, PreFlightDirtyTreeEvent, PrepareImplementFlowBranchCommand,
-    ReconcileIntegrationCommand, ResolveConflictWithAgentCommand, VerifyCmdResult, VerifyPhase,
-    VerifyReport, WorkerEvent, WorkerEventEnvelope, CONFLICT_RESOLUTION_SESSION_PREFIX,
+    AcceptanceFinalizedEvent, AcceptanceGatePhase, AcceptanceGateStatus, AttentionResolution,
+    ContractChange, ContractDiffSummary, FileDiffSummary, FinalizeAcceptanceCommand,
+    FinalizeAcceptanceMode, HumanDecisionRequestedEvent, ImplementFlowCompletedEvent,
+    ImplementFlowFailedEvent, ImplementFlowLedgerSnapshot, ImplementFlowLedgerUpdatedEvent,
+    ImplementFlowRunState, ImplementFlowTicketRow, PreFlightDirtyTreeEvent,
+    PrepareImplementFlowBranchCommand, ReconcileIntegrationCommand,
+    ResolveConflictWithAgentCommand, VerifyCmdResult, VerifyPhase, VerifyReport, WorkerEvent,
+    WorkerEventEnvelope, WorktreeCleanupFailedEvent, CONFLICT_RESOLUTION_SESSION_PREFIX,
 };
 use serde_json::Value;
 use tokio::process::Command;
@@ -478,6 +479,11 @@ impl ImplementFlowError {
     }
 }
 
+/// Default bounded wait grace period for detached subagents during `FinalizeAcceptance` (`ADR-0024`).
+pub const DEFAULT_SUBAGENT_DRAIN_GRACE: Duration = Duration::from_secs(15);
+/// Default SIGTERM -> SIGKILL grace period when force-draining detached subagents (`ADR-0024`).
+pub const DEFAULT_FORCE_KILL_GRACE: Duration = Duration::from_secs(5);
+
 /// Session-mode Stage 3 `/pi-matt-implement-flow` runner and Stage 4 acceptance handler.
 pub struct ImplementFlowRunner {
     worktrees: WorktreeManager,
@@ -497,6 +503,8 @@ pub struct ImplementFlowRunner {
     sandbox_mode: crate::sandbox::SandboxMode,
     sandbox_writable_paths: Vec<PathBuf>,
     max_acceptance_fix_attempts: u32,
+    subagent_drain_grace: Duration,
+    force_kill_grace: Duration,
 }
 
 impl std::fmt::Debug for ImplementFlowRunner {
@@ -554,7 +562,21 @@ impl ImplementFlowRunner {
             sandbox_mode: crate::sandbox::SandboxMode::Off,
             sandbox_writable_paths: Vec::new(),
             max_acceptance_fix_attempts: 2,
+            subagent_drain_grace: DEFAULT_SUBAGENT_DRAIN_GRACE,
+            force_kill_grace: DEFAULT_FORCE_KILL_GRACE,
         }
+    }
+
+    /// Overrides the bounded wait grace period for detached subagents during `FinalizeAcceptance`.
+    pub fn with_subagent_drain_grace(mut self, grace: Duration) -> Self {
+        self.subagent_drain_grace = grace;
+        self
+    }
+
+    /// Overrides the `SIGTERM -> SIGKILL` grace period when force-killing detached subagents.
+    pub fn with_force_kill_grace(mut self, grace: Duration) -> Self {
+        self.force_kill_grace = grace;
+        self
     }
 
     /// Configures Landlock sandbox mode for managed Stage 3/4 sessions and acceptance commands.
@@ -3490,13 +3512,29 @@ The answer is applied by the Worker (first two options) or left to you (third)."
         };
 
         let merged = matches!(command.mode, FinalizeAcceptanceMode::LocalMerge);
-        self.brief_teardown(
-            &command.project_id,
-            &command.brief_id,
-            if merged { "Merged" } else { "Archived" },
-            merged,
-        )
-        .await;
+        let spec_status = if merged {
+            "Merged"
+        } else {
+            "Accepted (Tagged)"
+        };
+        let _cleanup_outcome = self
+            .brief_teardown(
+                &command.project_id,
+                &command.brief_id,
+                Some(spec_status),
+                merged,
+                self.subagent_drain_grace,
+            )
+            .await;
+
+        let _ = self.emit(WorkerEvent::AcceptanceFinalized(AcceptanceFinalizedEvent {
+            project_id: command.project_id,
+            brief_id: command.brief_id,
+            mode: outcome.mode,
+            commit_sha: outcome.commit_sha.clone(),
+            target_branch: outcome.target_branch.clone(),
+            tag: outcome.tag.clone(),
+        }));
 
         Ok(outcome)
     }
@@ -3586,58 +3624,180 @@ The answer is applied by the Worker (first two options) or left to you (third)."
         &self,
         project_id: &str,
         brief_id: &str,
-        spec_status: &str,
+        spec_status: Option<&str>,
         delete_branch: bool,
-    ) {
-        // Sign-off (`FinalizeAcceptance`) and cancellation end the kept-alive Stage 3 session:
-        // drop the registry's live handle so the managed session terminates (`ADR-0021`).
+        subagent_wait_grace: Duration,
+    ) -> crate::worktree_mgr::WorktreeCleanupOutcome {
+        let mut identities = Vec::new();
+        // Sign-off (`FinalizeAcceptance`), archive, and cancellation end the kept-alive Stage 3
+        // session: gracefully stop it and wait for process exit before deleting directories (`ADR-0024`).
         if let Some(registry) = &self.sessions {
-            registry.detach_live_session(&implement_flow_session_id(brief_id));
+            if let Some(ids) = registry
+                .stop_live_session_and_wait(
+                    &implement_flow_session_id(brief_id),
+                    Duration::from_secs(2),
+                )
+                .await
+            {
+                identities = ids;
+            }
         }
+
+        let mut worktree_roots = Vec::new();
+        if let Ok(wt) = self
+            .worktrees
+            .integration_worktree_path(project_id, brief_id)
+        {
+            worktree_roots.push(wt);
+        }
+        if let Ok(container) = self.worktrees.subagent_container_path(project_id, brief_id) {
+            worktree_roots.push(container);
+        }
+        if let Ok(Some(symlink)) = self.worktrees.managed_subagent_symlink_path(brief_id) {
+            worktree_roots.push(symlink);
+        }
+
+        // Wait (if grace > 0) for detached subagents to finish naturally, then SIGTERM -> grace -> SIGKILL.
+        let _killed = crate::active_subagents::drain_subagent_pids(
+            self.active_subagents.as_ref(),
+            &identities,
+            &worktree_roots,
+            subagent_wait_grace,
+            self.force_kill_grace,
+        )
+        .await;
+
         let repo_root = self.worktrees.repo_root();
         let extra_paths = self.archive_and_collect_subagent_worktrees(project_id, brief_id);
-        if let Err(err) =
-            spec_materializer::mark_scratch_spec_status(repo_root, brief_id, spec_status)
-        {
-            eprintln!(
-                "panel-worker: could not mark .scratch/{brief_id}/spec.md as {spec_status}: {err}"
-            );
+        if let Some(status) = spec_status {
+            let write_res = if status == "Closed (Archived)" {
+                spec_materializer::ensure_scratch_spec_status(repo_root, brief_id, status)
+            } else {
+                spec_materializer::mark_scratch_spec_status(repo_root, brief_id, status)
+            };
+            if let Err(err) = write_res {
+                eprintln!(
+                    "panel-worker: could not mark .scratch/{brief_id}/spec.md as {status}: {err}"
+                );
+            }
         }
-        if let Err(err) = self
+
+        let mut outcome = crate::worktree_mgr::WorktreeCleanupOutcome::default();
+        match self
             .worktrees
             .cleanup_brief_worktrees(project_id, brief_id, &extra_paths, true, delete_branch)
             .await
         {
-            eprintln!(
-                "panel-worker: worktree teardown for {brief_id} ({spec_status}) failed: {err}"
-            );
+            Ok(sub) => outcome.merge(sub),
+            Err(err) => {
+                outcome
+                    .failed_paths
+                    .push((repo_root.to_path_buf(), err.to_string()));
+            }
         }
+
         if let Err(err) = self.clear_stage4_offer(project_id, brief_id) {
             eprintln!("panel-worker: could not clear stage4-offered for {brief_id}: {err}");
         }
+
+        if !outcome.is_clean() {
+            self.emit_cleanup_failed(project_id, Some(brief_id), &outcome);
+        }
+        outcome
     }
 
-    /// Cleans up a requirement on explicit cancellation (`CancelBrief`): archives any
-    /// `.pi/matt-implement/<brief_id>/` trace back to `repo_root`, collects recorded child
-    /// `pi-worktree-*` paths, removes `<brief_id>-*` worktrees and `panel/<brief_id>/integration`,
-    /// clears `stage4-offered`, and marks `repo_root/.scratch/<brief_id>/spec.md` as `Cancelled`.
-    pub async fn cancel_brief(&self, project_id: &str, brief_id: &str) {
-        self.brief_teardown(project_id, brief_id, "Cancelled", true)
-            .await;
+    fn emit_cleanup_failed(
+        &self,
+        project_id: &str,
+        brief_id: Option<&str>,
+        outcome: &crate::worktree_mgr::WorktreeCleanupOutcome,
+    ) {
+        let failed_paths: Vec<String> = outcome
+            .failed_paths
+            .iter()
+            .map(|(p, _)| self.scrubbed_text(&p.display().to_string()))
+            .collect();
+        let failed_branches: Vec<String> = outcome
+            .failed_branches
+            .iter()
+            .map(|(b, _)| b.clone())
+            .collect();
+        let reason = self.scrubbed_text(&outcome.summary_reason());
+        let _ = self.emit(WorkerEvent::WorktreeCleanupFailed(
+            WorktreeCleanupFailedEvent {
+                project_id: project_id.to_string(),
+                brief_id: brief_id.map(str::to_string),
+                failed_paths,
+                failed_branches,
+                reason,
+            },
+        ));
+    }
+
+    /// Cleans up a requirement on explicit cancellation (`CancelBrief`): immediately stops live
+    /// sessions and detached subagents, archives any `.pi/matt-implement/<brief_id>/` trace back to
+    /// `repo_root`, removes `<brief_id>-*` worktrees and `panel/<brief_id>/integration`, clears
+    /// `stage4-offered`, and marks `repo_root/.scratch/<brief_id>/spec.md` as `Closed (Archived)`.
+    pub async fn cancel_brief(
+        &self,
+        project_id: &str,
+        brief_id: &str,
+    ) -> crate::worktree_mgr::WorktreeCleanupOutcome {
+        self.brief_teardown(
+            project_id,
+            brief_id,
+            Some("Closed (Archived)"),
+            true,
+            Duration::ZERO,
+        )
+        .await
+    }
+
+    /// Unified archive reclamation (`HubCommand::ArchiveBrief`, `ADR-0024`).
+    ///
+    /// When `already_accepted == false`, behaves like cancellation (immediate drain, delete
+    /// unmerged integration branch, mark `spec.md` as `Closed (Archived)`).
+    /// When `already_accepted == true`, idempotently reclaims residual worktrees/symlinks without
+    /// overwriting an existing `Merged` / `Accepted (Tagged)` status or tag.
+    pub async fn archive_brief(
+        &self,
+        project_id: &str,
+        brief_id: &str,
+        already_accepted: bool,
+    ) -> crate::worktree_mgr::WorktreeCleanupOutcome {
+        if already_accepted {
+            self.brief_teardown(project_id, brief_id, None, false, Duration::ZERO)
+                .await
+        } else {
+            self.brief_teardown(
+                project_id,
+                brief_id,
+                Some("Closed (Archived)"),
+                true,
+                Duration::ZERO,
+            )
+            .await
+        }
     }
 
     /// Removes transient subagent child `pi-worktree-*` checkouts on `AbortSession` while
     /// preserving `<brief_id>-integration` for Cold Resume (`ADR-0016`).
     pub async fn cleanup_aborted_session_worktrees(&self, project_id: &str, brief_id: &str) {
         let extra_paths = self.collect_flow_subagent_worktrees(project_id, brief_id);
-        if let Err(err) = self
+        match self
             .worktrees
             .cleanup_brief_worktrees(project_id, brief_id, &extra_paths, false, false)
             .await
         {
-            eprintln!(
-                "panel-worker: AbortSession child worktree cleanup for {brief_id} failed: {err}"
-            );
+            Ok(outcome) if !outcome.is_clean() => {
+                self.emit_cleanup_failed(project_id, Some(brief_id), &outcome);
+            }
+            Ok(_) => {}
+            Err(err) => {
+                eprintln!(
+                    "panel-worker: AbortSession child worktree cleanup for {brief_id} failed: {err}"
+                );
+            }
         }
     }
 
@@ -3838,47 +3998,14 @@ The answer is applied by the Worker (first two options) or left to you (third)."
     }
 
     async fn remove_checkout(git: &Git, path: &Path) {
-        let Ok(path_str) = utf8_path(path) else {
-            return;
-        };
-        if git
-            .execute(
-                &git.repo_root.clone(),
-                &["worktree", "remove", "--force", path_str],
-            )
-            .await
-            .is_ok_and(|output| output.status.success())
+        if let Err((failed_path, err)) =
+            crate::worktree_mgr::force_remove_git_worktree(&git.repo_root, &git.program, path).await
         {
-            return;
-        }
-        if fs::remove_dir_all(path).is_ok() || !path.exists() {
-            let _ = git
-                .execute(&git.repo_root.clone(), &["worktree", "prune"])
-                .await;
-            return;
-        }
-        // Root-owned leftovers (e.g. a container-written `.pytest_cache`) cannot be deleted by
-        // the Worker user, but leaving the directory in place blocks every future
-        // `git worktree add` at this path. Move the leftover aside so the original path is free
-        // and prune the stale worktree registration.
-        let stale = stale_checkout_sibling(path);
-        match fs::rename(path, &stale) {
-            Ok(()) => {
-                eprintln!(
-                    "panel-worker: moved unremovable checkout `{}` aside to `{}`",
-                    path.display(),
-                    stale.display()
-                );
-                let _ = git
-                    .execute(&git.repo_root.clone(), &["worktree", "prune"])
-                    .await;
-            }
-            Err(error) => {
-                eprintln!(
-                    "panel-worker: could not remove or move checkout `{}`: {error}",
-                    path.display()
-                );
-            }
+            eprintln!(
+                "panel-worker: could not remove checkout `{}` (residual `{}`): {err}",
+                path.display(),
+                failed_path.display()
+            );
         }
     }
 
@@ -5241,22 +5368,6 @@ fn contract_signature(line: &str) -> Option<String> {
         return None;
     }
     Some(trimmed.split_whitespace().collect::<Vec<_>>().join(" "))
-}
-
-fn stale_checkout_sibling(path: &Path) -> PathBuf {
-    let stamp = now_unix_millis();
-    let base = path
-        .file_name()
-        .map(|name| name.to_string_lossy().to_string())
-        .unwrap_or_else(|| "checkout".to_string());
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let mut candidate = parent.join(format!(".stale-{base}-{stamp}"));
-    let mut suffix = 1u32;
-    while candidate.exists() {
-        candidate = parent.join(format!(".stale-{base}-{stamp}-{suffix}"));
-        suffix += 1;
-    }
-    candidate
 }
 
 fn tail_of(text: &str, max_lines: usize, max_bytes: usize) -> String {

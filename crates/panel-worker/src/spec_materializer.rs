@@ -465,6 +465,29 @@ pub fn mark_scratch_spec_status(
     Ok(true)
 }
 
+/// Updates the `> **Status:** ...` banner in `repo_root/.scratch/<brief_id>/spec.md`, creating
+/// the status-bearing `spec.md` when `.scratch/<brief_id>/` already exists without one (`ADR-0024`).
+/// Returns `Ok(false)` when neither `spec.md` nor `.scratch/<brief_id>/` exists.
+pub fn ensure_scratch_spec_status(
+    repo_root: &Path,
+    brief_id: &str,
+    status: &str,
+) -> Result<bool, MaterializeError> {
+    if mark_scratch_spec_status(repo_root, brief_id, status)? {
+        return Ok(true);
+    }
+    validate_brief_id(brief_id)?;
+    let scratch_root = repo_root.join(".scratch");
+    let brief_dir = ensure_contained_path(&scratch_root, brief_id, "brief_id")?;
+    if !brief_dir.is_dir() {
+        return Ok(false);
+    }
+    let spec_path = ensure_contained_path(&brief_dir, "spec.md", "brief_id")?;
+    let content = format!("# {brief_id}\n\n> **Status:** {}\n", status.trim());
+    fs::write(&spec_path, content)?;
+    Ok(true)
+}
+
 fn render_domain_doc_draft_markdown(brief_id: &str, draft: &DomainDocDraft) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "# Domain Doc Draft (`{brief_id}`)\n");

@@ -195,6 +195,11 @@ pub trait ManagedAgentSession: Send + Sync {
     /// Ask the agent to stop, then guarantee the whole OS process group is gone.
     async fn abort(&mut self) -> Result<(), DriverError>;
 
+    /// The OS process ID of the managed agent leader (also its process-group ID on Unix), if known.
+    fn process_id(&self) -> Option<u32> {
+        None
+    }
+
     /// Subscribe to the session's typed telemetry. Each subscriber gets every event broadcast
     /// after the call, which is why callers subscribe before sending a prompt.
     fn subscribe_events(&self) -> broadcast::Receiver<AgentTelemetryEvent>;

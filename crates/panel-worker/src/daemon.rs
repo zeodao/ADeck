@@ -1523,6 +1523,51 @@ impl SessionRegistry {
         }
     }
 
+    /// Gracefully stop a live managed session handle and wait for its OS process to exit before
+    /// returning (`ADR-0024`). Returns any session identity candidates queried before shutdown so
+    /// the caller can also drain detached subagents belonging to that session.
+    pub async fn stop_live_session_and_wait(
+        &self,
+        session_id: &str,
+        grace: Duration,
+    ) -> Option<Vec<String>> {
+        let live = {
+            let mut running = self.lock();
+            if let Some(entry) = running.get_mut(session_id) {
+                let live = entry.live.take();
+                if entry
+                    .handle
+                    .as_ref()
+                    .is_none_or(|handle| handle.is_finished())
+                {
+                    running.remove(session_id);
+                }
+                live
+            } else {
+                None
+            }
+        }?;
+
+        let mut session = live.lock().await;
+        let identities = session
+            .session_identity()
+            .await
+            .ok()
+            .flatten()
+            .map(|id| id.candidates())
+            .unwrap_or_default();
+        let pid = session.process_id();
+        let _ = tokio::time::timeout(grace, session.abort()).await;
+        drop(session);
+        if let Some(pid) = pid {
+            let _ = tokio::task::spawn_blocking(move || {
+                panel_process::terminate_pid_or_group_graceful(pid, Duration::from_secs(1))
+            })
+            .await;
+        }
+        Some(identities)
+    }
+
     /// Deliver live steering feedback (`RpcCommand::feedback`, `streamingBehavior: "steer"`) to
     /// the running managed session `session_id`.
     ///
@@ -2094,7 +2139,22 @@ impl Daemon {
         let sanitizer = self
             .config
             .sanitizer_for_repo_with_worktrees(&canonical_repo_root, worktrees_dir.to_path_buf());
+        let temp_root = std::env::temp_dir();
+        let env_home = std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        let subagent_home_dir = match env_home {
+            Some(home)
+                if self.config.panel_dir.starts_with(&temp_root)
+                    && !home.starts_with(&temp_root) =>
+            {
+                self.config.panel_dir.parent().map(Path::to_path_buf)
+            }
+            Some(home) => Some(home),
+            None => self.config.panel_dir.parent().map(Path::to_path_buf),
+        };
         let worktrees = WorktreeManager::with_worktrees_dir(&canonical_repo_root, worktrees_dir)
+            .with_home_dir(subagent_home_dir)
             .with_exclude_symlinks(self.config.worktree_exclude_symlinks.clone());
         let extension_paths = self.config.extension_paths();
         let outbound: Arc<dyn OutboundEventSink> =
@@ -2541,7 +2601,8 @@ impl Daemon {
     }
 
     /// Apply a [`ReconcileDirective`] delivered by [`HubLink::run`] upon reconnect: abort any
-    /// sessions the Hub declared orphaned and dispatch every re-enqueued command.
+    /// sessions the Hub declared orphaned, sweep unretained managed worktrees per
+    /// `retained_briefs_by_project` (`ADR-0024`), and dispatch every re-enqueued command.
     pub async fn apply_reconcile(&self, directive: ReconcileDirective) {
         for session_id in directive.abort_session_ids {
             if self.stop_session(&session_id, true).await {
@@ -2550,9 +2611,59 @@ impl Daemon {
                 );
             }
         }
+        if !directive.retained_briefs_by_project.is_empty() {
+            let active_briefs: std::collections::BTreeSet<String> = self
+                .link
+                .active_sessions()
+                .into_iter()
+                .filter_map(|s| s.brief_id)
+                .collect();
+            for (project_id, retained_list) in &directive.retained_briefs_by_project {
+                let Some(project) = self.project_runtime(project_id) else {
+                    continue;
+                };
+                let retained: std::collections::BTreeSet<String> =
+                    retained_list.iter().cloned().collect();
+                let outcome = project
+                    .worktrees
+                    .reconcile_sweep_orphans(project_id, &retained, &active_briefs)
+                    .await;
+                if !outcome.is_clean() {
+                    self.emit_worktree_cleanup_failed(&project, None, &outcome);
+                }
+            }
+        }
         for envelope in directive.reenqueue_commands {
             self.dispatch(envelope).await;
         }
+    }
+
+    fn emit_worktree_cleanup_failed(
+        &self,
+        project: &ProjectRuntime,
+        brief_id: Option<&str>,
+        outcome: &crate::worktree_mgr::WorktreeCleanupOutcome,
+    ) {
+        let failed_paths: Vec<String> = outcome
+            .failed_paths
+            .iter()
+            .map(|(p, _)| p.display().to_string())
+            .collect();
+        let failed_branches: Vec<String> = outcome
+            .failed_branches
+            .iter()
+            .map(|(b, _)| b.clone())
+            .collect();
+        self.emit_with_sanitizer(
+            &project.sanitizer,
+            WorkerEvent::WorktreeCleanupFailed(panel_protocol::WorktreeCleanupFailedEvent {
+                project_id: project.config.project_id.clone(),
+                brief_id: brief_id.map(str::to_string),
+                failed_paths,
+                failed_branches,
+                reason: outcome.summary_reason(),
+            }),
+        );
     }
 
     /// Apply one directive from the Hub, acknowledging `cmd_id` only after its synchronous work
@@ -3146,6 +3257,78 @@ impl Daemon {
                         .implement_flow
                         .cancel_brief(&project.config.project_id, &command.brief_id)
                         .await;
+                }
+                ack_sync(self, ack_cmd_id);
+            }
+            HubCommand::ArchiveBrief(command) => {
+                let mut session_ids: HashSet<String> = self
+                    .link
+                    .active_sessions()
+                    .into_iter()
+                    .filter(|s| s.brief_id.as_deref() == Some(command.brief_id.as_str()))
+                    .map(|s| s.session_id)
+                    .collect();
+                session_ids.insert(implement_flow_session_id(&command.brief_id));
+
+                for sid in session_ids {
+                    let _ = self.stop_session(&sid, true).await;
+                }
+
+                let project = match self.project_runtime(&command.project_id) {
+                    Some(rt) => Some(rt),
+                    None => self.resolve_project_for_brief(&command.brief_id).await,
+                };
+                if let Some(project) = project {
+                    project.stage2_grill.abort_brief(&command.brief_id).await;
+                    let _ = project
+                        .implement_flow
+                        .archive_brief(
+                            &project.config.project_id,
+                            &command.brief_id,
+                            command.already_accepted,
+                        )
+                        .await;
+                }
+                ack_sync(self, ack_cmd_id);
+            }
+            HubCommand::RetryWorktreeCleanup(command) => {
+                if let Some(project) = self.project_runtime(&command.project_id) {
+                    let target_paths: Vec<PathBuf> = command
+                        .target_paths
+                        .iter()
+                        .map(|raw| expand_retry_cleanup_path(raw, &project.worktrees))
+                        .collect();
+                    match project
+                        .worktrees
+                        .retry_cleanup(
+                            &project.config.project_id,
+                            command.brief_id.as_deref(),
+                            &target_paths,
+                            &command.target_branches,
+                        )
+                        .await
+                    {
+                        Ok(outcome) if !outcome.is_clean() => {
+                            self.emit_worktree_cleanup_failed(
+                                &project,
+                                command.brief_id.as_deref(),
+                                &outcome,
+                            );
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            let mut outcome =
+                                crate::worktree_mgr::WorktreeCleanupOutcome::default();
+                            outcome
+                                .failed_paths
+                                .push((project.canonical_repo_root.clone(), err.to_string()));
+                            self.emit_worktree_cleanup_failed(
+                                &project,
+                                command.brief_id.as_deref(),
+                                &outcome,
+                            );
+                        }
+                    }
                 }
                 ack_sync(self, ack_cmd_id);
             }
@@ -4130,6 +4313,37 @@ pub fn stage2_compare_prompt(
         is_fast_track = is_fast_track,
         is_degraded_single = is_degraded_single,
     )
+}
+
+fn expand_retry_cleanup_path(raw: &str, worktrees: &WorktreeManager) -> PathBuf {
+    use crate::sanitizer::{HOME_PLACEHOLDER, REPO_ROOT_PLACEHOLDER, WORKTREES_DIR_PLACEHOLDER};
+    if let Some(rest) = raw.strip_prefix(WORKTREES_DIR_PLACEHOLDER) {
+        let rel = rest.trim_start_matches('/');
+        return if rel.is_empty() {
+            worktrees.worktrees_dir().to_path_buf()
+        } else {
+            worktrees.worktrees_dir().join(rel)
+        };
+    }
+    if let Some(rest) = raw.strip_prefix(HOME_PLACEHOLDER) {
+        if let Some(home) = worktrees.home_dir() {
+            let rel = rest.trim_start_matches('/');
+            return if rel.is_empty() {
+                home.to_path_buf()
+            } else {
+                home.join(rel)
+            };
+        }
+    }
+    if let Some(rest) = raw.strip_prefix(REPO_ROOT_PLACEHOLDER) {
+        let rel = rest.trim_start_matches('/');
+        return if rel.is_empty() {
+            worktrees.repo_root().to_path_buf()
+        } else {
+            worktrees.repo_root().join(rel)
+        };
+    }
+    PathBuf::from(raw)
 }
 
 // ---------------------------------------------------------------------------
@@ -5286,6 +5500,7 @@ mod tests {
                 }],
                 last_ack_seq_id: Some(0),
                 replayed_seq_ids: vec![],
+                retained_briefs_by_project: Default::default(),
                 decided_at_ms: 1_732_000_000_000,
             })
             .await;
@@ -5877,7 +6092,7 @@ repo_root = "{}"
         assert!(
             std::fs::read_to_string(repo.join(".scratch/brief-cancel/spec.md"))
                 .unwrap()
-                .contains("> **Status:** Cancelled")
+                .contains("> **Status:** Closed (Archived)")
         );
     }
 
@@ -6288,5 +6503,114 @@ repo_root = "~/code/proj-b"
         );
         assert_eq!(cfg.projects[0].max_acceptance_fix_attempts, Some(5));
         assert_eq!(cfg.projects[1].max_acceptance_fix_attempts, None);
+    }
+
+    #[tokio::test]
+    async fn archive_brief_retry_cleanup_and_reconcile_allowlist_gc() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (daemon, _link) = queued_daemon(dir.path()).await;
+        let repo = daemon.config().repo_root.clone();
+        let project = daemon.project_runtime("project-7").expect("project");
+
+        // 1. ArchiveBrief(already_accepted=false): cleans worktree + branch + creates Closed (Archived) spec.md.
+        let wt_unaccepted = project
+            .worktrees
+            .ensure_integration_worktree("project-7", "brief-arch-open", "main", None)
+            .await
+            .expect("wt");
+        std::fs::create_dir_all(repo.join(".scratch/brief-arch-open")).unwrap();
+        daemon
+            .execute(HubCommand::ArchiveBrief(
+                panel_protocol::ArchiveBriefCommand {
+                    project_id: "project-7".to_string(),
+                    brief_id: "brief-arch-open".to_string(),
+                    already_accepted: false,
+                },
+            ))
+            .await;
+        assert!(!wt_unaccepted.exists());
+        assert!(!branch_exists(&repo, "panel/brief-arch-open/integration"));
+        assert!(
+            std::fs::read_to_string(repo.join(".scratch/brief-arch-open/spec.md"))
+                .unwrap()
+                .contains("> **Status:** Closed (Archived)")
+        );
+
+        // 2. ArchiveBrief(already_accepted=true): preserves Merged spec status and cleans residual worktree.
+        let wt_accepted = project
+            .worktrees
+            .ensure_integration_worktree("project-7", "brief-arch-done", "main", None)
+            .await
+            .expect("wt");
+        std::fs::create_dir_all(repo.join(".scratch/brief-arch-done")).unwrap();
+        std::fs::write(
+            repo.join(".scratch/brief-arch-done/spec.md"),
+            "# Done\n\n> **Status:** Merged\n",
+        )
+        .unwrap();
+        daemon
+            .execute(HubCommand::ArchiveBrief(
+                panel_protocol::ArchiveBriefCommand {
+                    project_id: "project-7".to_string(),
+                    brief_id: "brief-arch-done".to_string(),
+                    already_accepted: true,
+                },
+            ))
+            .await;
+        assert!(!wt_accepted.exists());
+        assert!(
+            std::fs::read_to_string(repo.join(".scratch/brief-arch-done/spec.md"))
+                .unwrap()
+                .contains("> **Status:** Merged")
+        );
+
+        // 3. RetryWorktreeCleanup expands `<WORKTREES_DIR>` placeholder and cleans stale sibling.
+        let stale_dir = project
+            .worktrees
+            .worktrees_dir()
+            .join("project-7/brief-retry-integration.stale-123");
+        std::fs::create_dir_all(&stale_dir).unwrap();
+        daemon
+            .execute(HubCommand::RetryWorktreeCleanup(
+                panel_protocol::RetryWorktreeCleanupCommand {
+                    project_id: "project-7".to_string(),
+                    brief_id: Some("brief-retry".to_string()),
+                    target_paths: vec![
+                        "<WORKTREES_DIR>/project-7/brief-retry-integration.stale-123".to_string(),
+                    ],
+                    target_branches: vec![],
+                },
+            ))
+            .await;
+        assert!(!stale_dir.exists(), "retry cleanup removed stale dir");
+
+        // 4. ReconcileDirective.retained_briefs_by_project sweeps unretained and preserves retained.
+        let wt_keep = project
+            .worktrees
+            .ensure_integration_worktree("project-7", "brief-keep", "main", None)
+            .await
+            .expect("wt keep");
+        let wt_sweep = project
+            .worktrees
+            .ensure_integration_worktree("project-7", "brief-sweep", "main", None)
+            .await
+            .expect("wt sweep");
+        daemon
+            .apply_reconcile(ReconcileDirective {
+                worker_id: "work-wsl-01".to_string(),
+                abort_session_ids: vec![],
+                keep_waiting_cmd_ids: vec![],
+                reenqueue_commands: vec![],
+                last_ack_seq_id: Some(0),
+                replayed_seq_ids: vec![],
+                retained_briefs_by_project: std::collections::BTreeMap::from([(
+                    "project-7".to_string(),
+                    vec!["brief-keep".to_string()],
+                )]),
+                decided_at_ms: 1_732_000_000_000,
+            })
+            .await;
+        assert!(wt_keep.is_dir(), "retained brief preserved");
+        assert!(!wt_sweep.exists(), "unretained brief swept by reconcile");
     }
 }

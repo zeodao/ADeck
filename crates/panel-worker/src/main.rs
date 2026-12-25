@@ -270,6 +270,8 @@ fn run_doctor_cli(json_mode: bool, explicit_config: Option<PathBuf>) -> Result<(
             sandbox_probe: Some(sandbox_probe.clone()),
             pi_binary_path: Some(pi_binary_path.clone()),
             commit_sha: None,
+            project_id: Some(project_id.clone()),
+            home_dir: None,
         };
         let findings = inspect_project_health(&doc_cfg);
         project_reports.push((project_id.clone(), repo_root.clone(), findings));

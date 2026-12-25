@@ -24,10 +24,55 @@ pub fn terminate_process_group(process_group_id: u32) -> bool {
     killpg(Pid::from_raw(pid), Signal::SIGKILL).is_ok()
 }
 
+/// Gracefully terminate `pid` and its process group (`SIGTERM` -> wait `grace` -> `SIGKILL`).
+///
+/// Returns `true` once `pid` is confirmed dead (or was already dead). Refuses to signal `0` or
+/// the current process itself.
+#[cfg(unix)]
+pub fn terminate_pid_or_group_graceful(pid: u32, grace: std::time::Duration) -> bool {
+    use nix::sys::signal::Signal;
+
+    use crate::{is_process_alive, wait_until_process_dead};
+
+    if pid == 0 || pid == std::process::id() {
+        return false;
+    }
+    if !is_process_alive(pid) {
+        return true;
+    }
+    signal_group_or_pid(pid, Signal::SIGTERM);
+    if wait_until_process_dead(pid, grace) {
+        return true;
+    }
+    signal_group_or_pid(pid, Signal::SIGKILL);
+    wait_until_process_dead(pid, std::time::Duration::from_secs(2))
+}
+
+#[cfg(unix)]
+fn signal_group_or_pid(raw_pid: u32, signal: nix::sys::signal::Signal) -> bool {
+    use nix::sys::signal::{kill, killpg};
+    use nix::unistd::Pid;
+
+    let Ok(pid) = i32::try_from(raw_pid) else {
+        return false;
+    };
+    let pg_ok = killpg(Pid::from_raw(pid), signal).is_ok();
+    if pg_ok {
+        return true;
+    }
+    kill(Pid::from_raw(pid), signal).is_ok()
+}
+
 /// Non-Unix platforms have no process groups to signal; the child is still killed through
 /// `kill_on_drop`, which is the fallback every caller relies on.
 #[cfg(not(unix))]
 pub fn terminate_process_group(_process_group_id: u32) -> bool {
+    false
+}
+
+/// Non-Unix fallback for [`terminate_process_group`].
+#[cfg(not(unix))]
+pub fn terminate_pid_or_group_graceful(_pid: u32, _grace: std::time::Duration) -> bool {
     false
 }
 
@@ -95,5 +140,38 @@ mod tests {
     #[test]
     fn signalling_a_dead_group_reports_false() {
         assert!(!terminate_process_group(u32::MAX));
+    }
+
+    #[test]
+    fn graceful_termination_kills_live_setsid_process_group_and_ignores_invalid() {
+        assert!(!terminate_pid_or_group_graceful(
+            0,
+            Duration::from_millis(50)
+        ));
+        assert!(!terminate_pid_or_group_graceful(
+            std::process::id(),
+            Duration::from_millis(50)
+        ));
+        assert!(terminate_pid_or_group_graceful(
+            u32::MAX,
+            Duration::from_millis(50)
+        ));
+
+        let mut child = Command::new("bash")
+            .arg("-c")
+            .arg("trap '' TERM; sleep 120")
+            .process_group(0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("spawn child");
+        let pid = child.id();
+        assert!(is_process_alive(pid));
+        assert!(terminate_pid_or_group_graceful(
+            pid,
+            Duration::from_millis(100)
+        ));
+        let _ = child.wait();
+        assert!(wait_until_process_dead(pid, TIMEOUT));
     }
 }

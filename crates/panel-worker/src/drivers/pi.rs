@@ -381,6 +381,10 @@ impl ManagedAgentSession for PiManagedSession {
         self.events.subscribe()
     }
 
+    fn process_id(&self) -> Option<u32> {
+        (!self.reaped).then_some(self.pid)
+    }
+
     fn subscribe_diagnostics(&self) -> broadcast::Receiver<AgentDiagnostic> {
         self.diagnostics.subscribe()
     }

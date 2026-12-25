@@ -179,6 +179,8 @@ impl BaselineScanner {
             sandbox_probe: health_ctx.sandbox_probe.clone(),
             pi_binary_path: health_ctx.pi_binary_path.clone(),
             commit_sha: Some(head_commit_sha.clone()),
+            project_id: Some(self.project_id.clone()),
+            home_dir: None,
         };
         let health_findings = inspect_project_health(&doctor_cfg);
 

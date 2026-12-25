@@ -63,6 +63,16 @@ pub trait ActiveSubagentProbe: Send + Sync {
     ///
     /// An empty or all-whitespace identity set returns `false`.
     fn has_active_runs(&self, session_identities: &[String]) -> bool;
+
+    /// Enumerate live detached subagent PIDs associated with any of `session_identities`
+    /// or whose recorded `cwd` sits under any of `worktree_roots` (`ADR-0024`).
+    fn active_run_pids(
+        &self,
+        _session_identities: &[String],
+        _worktree_roots: &[PathBuf],
+    ) -> Vec<u32> {
+        Vec::new()
+    }
 }
 
 /// Probe that always answers "no active subagent runs".
@@ -137,6 +147,52 @@ impl ActiveSubagentProbe for FileActiveSubagentProbe {
             is_active_status(&status_path, &identities)
         })
     }
+
+    fn active_run_pids(
+        &self,
+        session_identities: &[String],
+        worktree_roots: &[PathBuf],
+    ) -> Vec<u32> {
+        let identities: Vec<&str> = session_identities
+            .iter()
+            .map(|id| id.trim())
+            .filter(|id| !id.is_empty())
+            .collect();
+        let normalized_roots: Vec<PathBuf> = worktree_roots
+            .iter()
+            .map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()))
+            .collect();
+        if identities.is_empty() && normalized_roots.is_empty() {
+            return Vec::new();
+        }
+
+        let active_runs_dir = self.runs_dir.join(ACTIVE_RUNS_DIR);
+        let entries = match fs::read_dir(&active_runs_dir) {
+            Ok(entries) => entries,
+            Err(_) => return Vec::new(),
+        };
+
+        let mut pids = std::collections::BTreeSet::new();
+        for entry in entries.flatten() {
+            let marker_path = entry.path();
+            if !marker_path.is_file() {
+                continue;
+            }
+            let Some(run_id) = entry
+                .file_name()
+                .into_string()
+                .ok()
+                .filter(|run_id| !run_id.is_empty())
+            else {
+                continue;
+            };
+            let status_path = self.runs_dir.join(run_id).join("status.json");
+            if let Some(pid) = active_status_pid(&status_path, &identities, &normalized_roots) {
+                pids.insert(pid);
+            }
+        }
+        pids.into_iter().collect()
+    }
 }
 
 /// The pi-subagents temp root: `$PI_SUBAGENTS_TEMP_ROOT` when trimmed non-empty, else
@@ -201,6 +257,8 @@ struct SubagentStatusFile {
     #[serde(default)]
     pid: Option<serde_json::Value>,
     #[serde(default)]
+    cwd: Option<String>,
+    #[serde(default)]
     steps: Option<Vec<WorkflowStep>>,
 }
 
@@ -243,6 +301,99 @@ fn is_active_status(status_path: &Path, identities: &[&str]) -> bool {
         }
         _ => false,
     }
+}
+
+/// Returns the live runner `pid` if `status_path` describes an active run matching either
+/// `identities` (by `sessionId`) or `worktree_roots` (by `cwd` prefix).
+fn active_status_pid(
+    status_path: &Path,
+    identities: &[&str],
+    worktree_roots: &[PathBuf],
+) -> Option<u32> {
+    let raw = fs::read_to_string(status_path).ok()?;
+    let status: SubagentStatusFile = serde_json::from_str(&raw).ok()?;
+
+    let matches_identity = status
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .is_some_and(|id| identities.contains(&id));
+
+    let matches_cwd = status
+        .cwd
+        .as_deref()
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .is_some_and(|raw_cwd| {
+            let cwd_path = Path::new(raw_cwd);
+            let cwd_norm = cwd_path
+                .canonicalize()
+                .unwrap_or_else(|_| cwd_path.to_path_buf());
+            worktree_roots
+                .iter()
+                .any(|root| cwd_norm.starts_with(root) || cwd_path.starts_with(root))
+        });
+
+    if !matches_identity && !matches_cwd {
+        return None;
+    }
+
+    let state = status.state.as_deref().unwrap_or_default();
+    let state_is_live = match state {
+        s if LIVE_STATES.contains(&s) => true,
+        "paused" => status.mode.as_deref() == Some("workflow") && has_live_workflow_step(&status),
+        _ => false,
+    };
+    if !state_is_live {
+        return None;
+    }
+
+    let pid = parse_pid(status.pid.as_ref())?;
+    is_process_alive(pid).then_some(pid)
+}
+
+/// Drain detached subagents owned by `session_identities` or running under `worktree_roots`.
+///
+/// When `wait_grace` is non-zero, polls until the subagents finish naturally or `wait_grace`
+/// expires. Any still-alive PIDs are then terminated with `SIGTERM -> kill_grace -> SIGKILL`
+/// and awaited until dead.
+pub async fn drain_subagent_pids(
+    probe: &dyn ActiveSubagentProbe,
+    session_identities: &[String],
+    worktree_roots: &[PathBuf],
+    wait_grace: Duration,
+    kill_grace: Duration,
+) -> Vec<u32> {
+    if !wait_grace.is_zero() {
+        let deadline = tokio::time::Instant::now() + wait_grace;
+        let poll_step = Duration::from_millis(50).min(wait_grace);
+        loop {
+            let pids = probe.active_run_pids(session_identities, worktree_roots);
+            if pids.is_empty() || tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            tokio::time::sleep(poll_step.min(remaining)).await;
+        }
+    }
+
+    let remaining_pids = probe.active_run_pids(session_identities, worktree_roots);
+    if remaining_pids.is_empty() {
+        return Vec::new();
+    }
+
+    let mut handles = Vec::with_capacity(remaining_pids.len());
+    for pid in &remaining_pids {
+        let pid = *pid;
+        handles.push(tokio::task::spawn_blocking(move || {
+            panel_process::terminate_pid_or_group_graceful(pid, kill_grace)
+        }));
+    }
+    for handle in handles {
+        let _ = handle.await;
+    }
+    remaining_pids
 }
 
 /// Whether a paused workflow still has a `pending`/`queued`/`running` step.
@@ -575,5 +726,80 @@ mod tests {
     fn runs_dir_accessor_exposes_the_scanned_directory() {
         let fixture = Fixture::new();
         assert_eq!(fixture.probe().runs_dir(), fixture.runs_dir.as_path());
+    }
+
+    #[test]
+    fn active_run_pids_matches_by_session_identity_and_cwd_root() {
+        let fixture = Fixture::new();
+        let wt_root = fixture._root.path().join("brief-1-subagents");
+        let child_cwd = wt_root.join("pi-worktree-1");
+        fs::create_dir_all(&child_cwd).unwrap();
+
+        let my_pid = std::process::id();
+        fixture.add_run(
+            "run-by-cwd",
+            &format!(
+                r#"{{"sessionId":"other-session","state":"running","mode":"single","pid":{my_pid},"cwd":"{}"}}"#,
+                child_cwd.display()
+            ),
+        );
+        fixture.add_run(
+            "run-dead",
+            &format!(
+                r#"{{"sessionId":"{SESSION_FILE}","state":"running","mode":"single","pid":{}}}"#,
+                u32::MAX
+            ),
+        );
+
+        let pids = fixture
+            .probe()
+            .active_run_pids(&[], std::slice::from_ref(&wt_root));
+        assert_eq!(pids, vec![my_pid]);
+
+        let pids_by_wrong = fixture.probe().active_run_pids(&["nope".to_string()], &[]);
+        assert!(pids_by_wrong.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn drain_subagent_pids_kills_detached_process_group() {
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+
+        let fixture = Fixture::new();
+        let wt_root = fixture._root.path().join("brief-drain-subagents");
+        fs::create_dir_all(&wt_root).unwrap();
+
+        let mut child = Command::new("sleep")
+            .arg("60")
+            .process_group(0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("spawn detached sleep");
+        let pid = child.id();
+
+        fixture.add_run(
+            "run-drain",
+            &format!(
+                r#"{{"sessionId":"sess-drain","state":"running","mode":"single","pid":{pid},"cwd":"{}"}}"#,
+                wt_root.display()
+            ),
+        );
+
+        let killed = drain_subagent_pids(
+            &fixture.probe(),
+            &["sess-drain".to_string()],
+            &[wt_root],
+            Duration::from_millis(50),
+            Duration::from_millis(100),
+        )
+        .await;
+        assert_eq!(killed, vec![pid]);
+        let _ = child.wait();
+        assert!(panel_process::wait_until_process_dead(
+            pid,
+            Duration::from_secs(2)
+        ));
     }
 }

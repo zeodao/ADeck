@@ -14,5 +14,5 @@ pub mod process_group;
 pub mod shutdown;
 
 pub use liveness::{is_process_alive, wait_until_process_dead};
-pub use process_group::terminate_process_group;
+pub use process_group::{terminate_pid_or_group_graceful, terminate_process_group};
 pub use shutdown::shutdown_signal;
