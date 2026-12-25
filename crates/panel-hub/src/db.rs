@@ -129,7 +129,7 @@ pub const CORE_TABLES: [&str; 11] = [
 /// additive schema change is listed here as `(table, column, ddl)` and [`Db::init`] applies the ones
 /// the file is still missing. A fresh file already has the column from [`SCHEMA_SQL`] and the entry
 /// becomes a no-op, which is what makes the migration idempotent.
-const MIGRATIONS: [(&str, &str, &str); 19] = [
+const MIGRATIONS: [(&str, &str, &str); 21] = [
     (
         "projects",
         "default_target_branch",
@@ -227,6 +227,16 @@ const MIGRATIONS: [(&str, &str, &str); 19] = [
         "session_id",
         "ALTER TABLE attention_cards ADD COLUMN session_id TEXT",
     ),
+    (
+        "briefs",
+        "accepted_at_ms",
+        "ALTER TABLE briefs ADD COLUMN accepted_at_ms INTEGER",
+    ),
+    (
+        "attention_cards",
+        "worktree_cleanup_targets_json",
+        "ALTER TABLE attention_cards ADD COLUMN worktree_cleanup_targets_json TEXT",
+    ),
 ];
 
 /// How long an applied `AgentHeartbeat` ledger row is kept, in milliseconds.
@@ -323,7 +333,8 @@ CREATE TABLE IF NOT EXISTS briefs (
     acceptance_bundle_json     TEXT,
     implement_flow_ledger_json TEXT,
     stage                      TEXT NOT NULL,
-    archived_at_ms             INTEGER
+    archived_at_ms             INTEGER,
+    accepted_at_ms             INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS stage2_rounds (
@@ -443,7 +454,8 @@ CREATE TABLE IF NOT EXISTS attention_cards (
     resolution_json          TEXT,
     status                   TEXT NOT NULL,
     created_at_ms            INTEGER NOT NULL,
-    resolved_at_ms           INTEGER
+    resolved_at_ms           INTEGER,
+    worktree_cleanup_targets_json TEXT
 );
 "#;
 
@@ -647,6 +659,19 @@ pub struct BriefRow {
     pub stage: WorkflowStage,
     /// When this brief was soft-archived, in Unix milliseconds (`None` while active/visible).
     pub archived_at_ms: Option<i64>,
+    /// When Stage 4 `AcceptanceFinalized` completed, in Unix milliseconds (`None` while unaccepted).
+    pub accepted_at_ms: Option<i64>,
+}
+
+/// Persisted verbatim cleanup targets for a [`AttentionKind::WorktreeCleanupFailed`] card.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct WorktreeCleanupTargets {
+    /// Sanitized residual paths to pass verbatim to `HubCommand::RetryWorktreeCleanup`.
+    #[serde(default)]
+    pub target_paths: Vec<String>,
+    /// Residual managed/subagent branches to pass verbatim to `HubCommand::RetryWorktreeCleanup`.
+    #[serde(default)]
+    pub target_branches: Vec<String>,
 }
 
 /// One `(brief_id, round)` Stage 2 round and the artifacts it has produced so far.
@@ -2001,7 +2026,7 @@ impl Db {
     pub async fn brief(&self, brief_id: &str) -> Result<Option<BriefRow>> {
         let row = sqlx::query(
             "SELECT brief_id, project_id, requirement_json, fast_track, stage2_substate, \
-                    active_round, stage, archived_at_ms \
+                    active_round, stage, archived_at_ms, accepted_at_ms \
              FROM briefs WHERE brief_id = ?",
         )
         .bind(brief_id)
@@ -2014,13 +2039,55 @@ impl Db {
     pub async fn briefs(&self, project_id: &str) -> Result<Vec<BriefRow>> {
         let rows = sqlx::query(
             "SELECT brief_id, project_id, requirement_json, fast_track, stage2_substate, \
-                    active_round, stage, archived_at_ms \
+                    active_round, stage, archived_at_ms, accepted_at_ms \
              FROM briefs WHERE project_id = ? AND archived_at_ms IS NULL ORDER BY rowid ASC",
         )
         .bind(project_id)
         .fetch_all(&self.pool)
         .await?;
         rows.iter().map(brief_from_row).collect()
+    }
+
+    /// Per-project unarchived `brief_id` allowlist for all non-anonymous projects bound to `worker_id`.
+    ///
+    /// Every bound non-anonymous project is included as a key even when it currently has zero
+    /// unarchived briefs (`project_id -> vec![]`), authorizing Worker-side orphan GC (`ADR-0024`).
+    pub async fn retained_briefs_by_project(
+        &self,
+        worker_id: &str,
+    ) -> Result<std::collections::BTreeMap<String, Vec<String>>> {
+        let project_ids: Vec<String> = sqlx::query_scalar(
+            "SELECT project_id FROM projects \
+             WHERE worker_id = ? AND is_anonymous = 0 \
+             ORDER BY project_id ASC",
+        )
+        .bind(worker_id)
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut map = std::collections::BTreeMap::new();
+        for project_id in project_ids {
+            map.insert(project_id, Vec::new());
+        }
+
+        let brief_rows = sqlx::query(
+            "SELECT b.project_id, b.brief_id \
+             FROM briefs b \
+             JOIN projects p ON p.project_id = b.project_id \
+             WHERE p.worker_id = ? AND p.is_anonymous = 0 AND b.archived_at_ms IS NULL \
+             ORDER BY b.project_id ASC, b.brief_id ASC",
+        )
+        .bind(worker_id)
+        .fetch_all(&self.pool)
+        .await?;
+
+        for row in brief_rows {
+            let project_id: String = row.get("project_id");
+            let brief_id: String = row.get("brief_id");
+            map.entry(project_id).or_default().push(brief_id);
+        }
+
+        Ok(map)
     }
 
     /// All active Stage 2 briefs in `WorkerExploring` or `WrappingUp` assigned to `worker_id`,
@@ -2031,7 +2098,7 @@ impl Db {
     ) -> Result<Vec<(BriefRow, String)>> {
         let rows = sqlx::query(
             "SELECT b.brief_id, b.project_id, b.requirement_json, b.fast_track, b.stage2_substate, \
-                    b.active_round, b.stage, b.archived_at_ms, p.default_target_branch \
+                    b.active_round, b.stage, b.archived_at_ms, b.accepted_at_ms, p.default_target_branch \
              FROM briefs b \
              JOIN projects p ON p.project_id = b.project_id \
              WHERE p.worker_id = ? \
@@ -2063,6 +2130,46 @@ impl Db {
         Ok(result.rows_affected() > 0)
     }
 
+    /// Record Stage 4 `AcceptanceFinalized` on `brief_id` and soft-archive it if not yet archived.
+    /// Returns `true` when `archived_at_ms` transitioned from `NULL` to `Some(accepted_at_ms)`.
+    pub async fn mark_brief_accepted_and_archive(
+        &self,
+        brief_id: &str,
+        accepted_at_ms: i64,
+    ) -> Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            "UPDATE briefs SET accepted_at_ms = COALESCE(accepted_at_ms, ?) WHERE brief_id = ?",
+        )
+        .bind(accepted_at_ms)
+        .bind(brief_id)
+        .execute(&mut *tx)
+        .await?;
+        let archived = sqlx::query(
+            "UPDATE briefs SET archived_at_ms = ? WHERE brief_id = ? AND archived_at_ms IS NULL",
+        )
+        .bind(accepted_at_ms)
+        .bind(brief_id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(archived.rows_affected() > 0)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn mark_brief_accepted_only(
+        &self,
+        brief_id: &str,
+        accepted_at_ms: i64,
+    ) -> Result<()> {
+        sqlx::query("UPDATE briefs SET accepted_at_ms = ? WHERE brief_id = ?")
+            .bind(accepted_at_ms)
+            .bind(brief_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     /// The `WorkflowStage` `brief_id` owns, or `None` when the identifier is unknown.
     ///
     /// `briefs.stage` is the per-requirement macro stage (`docs/adr/0011-…`), not
@@ -2090,13 +2197,16 @@ impl Db {
         Ok(result.rows_affected() > 0)
     }
 
-    /// Transition `brief_id` to `WorkflowStage::Cancelled` and supersede all `Open` attention
-    /// cards belonging to it in one transaction, returning the superseded cards.
+    /// Transition `brief_id` to `WorkflowStage::Cancelled`, set `archived_at_ms` if unset, and
+    /// supersede all `Open` workflow attention cards belonging to it (keeping any open
+    /// `WorktreeCleanupFailed` alert card open) in one transaction.
+    ///
+    /// Returns `(superseded_cards, newly_archived)`.
     pub async fn cancel_brief(
         &self,
         brief_id: &str,
         cancelled_at_ms: i64,
-    ) -> Result<Vec<AttentionCard>> {
+    ) -> Result<(Vec<AttentionCard>, bool)> {
         let mut tx = self.pool.begin().await?;
         // Acquire the WAL write lock on the first statement so SQLite's busy_timeout applies
         // rather than hitting immediate SQLITE_BUSY on a deferred read->write upgrade.
@@ -2105,12 +2215,29 @@ impl Db {
             .bind(brief_id)
             .execute(&mut *tx)
             .await?;
+        let archive_res = sqlx::query(
+            "UPDATE briefs SET archived_at_ms = ? WHERE brief_id = ? AND archived_at_ms IS NULL",
+        )
+        .bind(cancelled_at_ms)
+        .bind(brief_id)
+        .execute(&mut *tx)
+        .await?;
+        let newly_archived = archive_res.rows_affected() > 0;
+
+        let cleanup_kind_wire = wire(
+            &AttentionKind::WorktreeCleanupFailed,
+            "attention_cards.kind",
+        )?;
+        let open_wire = wire(&AttentionStatus::Open, "attention_cards.status")?;
+        let superseded_wire = wire(&AttentionStatus::Superseded, "attention_cards.status")?;
+
         let open_rows = sqlx::query(
             "SELECT payload_json, status, resolved_at_ms FROM attention_cards \
-             WHERE brief_id = ? AND status = ? ORDER BY created_at_ms ASC, card_id ASC",
+             WHERE brief_id = ? AND status = ? AND kind != ? ORDER BY created_at_ms ASC, card_id ASC",
         )
         .bind(brief_id)
-        .bind(wire(&AttentionStatus::Open, "attention_cards.status")?)
+        .bind(&open_wire)
+        .bind(&cleanup_kind_wire)
         .fetch_all(&mut *tx)
         .await?;
         let cards: Vec<AttentionCard> = open_rows
@@ -2120,20 +2247,18 @@ impl Db {
 
         sqlx::query(
             "UPDATE attention_cards SET status = ?, resolved_at_ms = ? \
-             WHERE brief_id = ? AND status = ?",
+             WHERE brief_id = ? AND status = ? AND kind != ?",
         )
-        .bind(wire(
-            &AttentionStatus::Superseded,
-            "attention_cards.status",
-        )?)
+        .bind(&superseded_wire)
         .bind(cancelled_at_ms)
         .bind(brief_id)
-        .bind(wire(&AttentionStatus::Open, "attention_cards.status")?)
+        .bind(&open_wire)
+        .bind(&cleanup_kind_wire)
         .execute(&mut *tx)
         .await?;
 
         tx.commit().await?;
-        Ok(cards)
+        Ok((cards, newly_archived))
     }
 
     /// Move `brief_id` from `expected` to `next` as a compare-and-set.
@@ -3457,6 +3582,116 @@ impl Db {
         Ok(out)
     }
 
+    /// Replace any `Open` `WorktreeCleanupFailed` alert card for `(project_id, brief_id)` with
+    /// `card`, storing `targets` verbatim for retry dispatch. Returns superseded card IDs.
+    pub async fn replace_worktree_cleanup_failed_card(
+        &self,
+        project_id: &str,
+        brief_id: Option<&str>,
+        card: &AttentionCard,
+        targets: &WorktreeCleanupTargets,
+        superseded_at_ms: i64,
+    ) -> Result<Vec<String>> {
+        let mut tx = self.pool.begin().await?;
+        let kind_wire = wire(
+            &AttentionKind::WorktreeCleanupFailed,
+            "attention_cards.kind",
+        )?;
+        let open_wire = wire(&AttentionStatus::Open, "attention_cards.status")?;
+        let superseded_wire = wire(&AttentionStatus::Superseded, "attention_cards.status")?;
+
+        let superseded_ids: Vec<String> = match brief_id {
+            Some(brief_id) => {
+                sqlx::query_scalar(
+                    "SELECT card_id FROM attention_cards \
+                     WHERE project_id = ? AND brief_id = ? AND kind = ? AND status = ? \
+                     ORDER BY created_at_ms ASC, card_id ASC",
+                )
+                .bind(project_id)
+                .bind(brief_id)
+                .bind(&kind_wire)
+                .bind(&open_wire)
+                .fetch_all(&mut *tx)
+                .await?
+            }
+            None => {
+                sqlx::query_scalar(
+                    "SELECT card_id FROM attention_cards \
+                     WHERE project_id = ? AND brief_id IS NULL AND kind = ? AND status = ? \
+                     ORDER BY created_at_ms ASC, card_id ASC",
+                )
+                .bind(project_id)
+                .bind(&kind_wire)
+                .bind(&open_wire)
+                .fetch_all(&mut *tx)
+                .await?
+            }
+        };
+
+        if !superseded_ids.is_empty() {
+            match brief_id {
+                Some(brief_id) => {
+                    sqlx::query(
+                        "UPDATE attention_cards SET status = ?, resolved_at_ms = ? \
+                         WHERE project_id = ? AND brief_id = ? AND kind = ? AND status = ?",
+                    )
+                    .bind(&superseded_wire)
+                    .bind(superseded_at_ms)
+                    .bind(project_id)
+                    .bind(brief_id)
+                    .bind(&kind_wire)
+                    .bind(&open_wire)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+                None => {
+                    sqlx::query(
+                        "UPDATE attention_cards SET status = ?, resolved_at_ms = ? \
+                         WHERE project_id = ? AND brief_id IS NULL AND kind = ? AND status = ?",
+                    )
+                    .bind(&superseded_wire)
+                    .bind(superseded_at_ms)
+                    .bind(project_id)
+                    .bind(&kind_wire)
+                    .bind(&open_wire)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+            }
+        }
+
+        insert_attention_card_tx(&mut tx, card).await?;
+        let targets_json = serde_json::to_string(targets).map_err(|source| DbError::Json {
+            column: "attention_cards.worktree_cleanup_targets_json",
+            source,
+        })?;
+        sqlx::query(
+            "UPDATE attention_cards SET worktree_cleanup_targets_json = ? WHERE card_id = ?",
+        )
+        .bind(targets_json)
+        .bind(&card.card_id)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        Ok(superseded_ids)
+    }
+
+    /// Load the verbatim cleanup targets persisted for a `WorktreeCleanupFailed` card.
+    pub async fn worktree_cleanup_targets(&self, card_id: &str) -> Result<WorktreeCleanupTargets> {
+        let json: Option<String> = sqlx::query_scalar(
+            "SELECT worktree_cleanup_targets_json FROM attention_cards WHERE card_id = ?",
+        )
+        .bind(card_id)
+        .fetch_optional(&self.pool)
+        .await?
+        .flatten();
+        match json {
+            Some(raw) => json_column("attention_cards.worktree_cleanup_targets_json", &raw),
+            None => Ok(WorktreeCleanupTargets::default()),
+        }
+    }
+
     /// Delete an attention card by `card_id`; returns whether a row was removed.
     pub async fn delete_attention_card(&self, card_id: &str) -> Result<bool> {
         let result = sqlx::query("DELETE FROM attention_cards WHERE card_id = ?")
@@ -4208,6 +4443,7 @@ fn brief_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<BriefRow> {
         active_round: row.get::<i64, _>("active_round").max(0) as u32,
         stage: from_wire("briefs.stage", &row.get::<String, _>("stage"))?,
         archived_at_ms: row.get("archived_at_ms"),
+        accepted_at_ms: row.get("accepted_at_ms"),
     })
 }
 

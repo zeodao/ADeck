@@ -437,7 +437,14 @@ impl WorkerGateway {
                 }
                 None => false,
             };
-            if is_cancelled && !matches!(envelope.command, HubCommand::CancelBrief(_)) {
+            if is_cancelled
+                && !matches!(
+                    envelope.command,
+                    HubCommand::CancelBrief(_)
+                        | HubCommand::ArchiveBrief(_)
+                        | HubCommand::RetryWorktreeCleanup(_)
+                )
+            {
                 retired_cmd_ids.push(row.cmd_id.clone());
                 continue;
             }
@@ -506,6 +513,7 @@ impl WorkerGateway {
                 reenqueue_commands,
                 last_ack_seq_id: self.db.last_ack_seq_id(worker_id).await?,
                 replayed_seq_ids: pending.iter().map(|envelope| envelope.seq_id).collect(),
+                retained_briefs_by_project: self.db.retained_briefs_by_project(worker_id).await?,
                 decided_at_ms: now_ms(),
             },
             lost_stage3_brief_ids,

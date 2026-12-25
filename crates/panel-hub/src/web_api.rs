@@ -136,26 +136,29 @@ use panel_protocol::domain::{
 };
 use panel_protocol::state::{AgentRunState, Stage2SubState, TicketStatus, WorkflowStage};
 use panel_protocol::wire::{
-    AbortSessionCommand, AcceptanceFinalizeFailedEvent, AgentHeartbeatEvent, CancelBriefCommand,
-    DecisionReplyCommand, DispatchImplementFlowCommand, FinalizeAcceptanceCommand,
-    FinalizeAcceptanceMode, HubCommand, HumanDecisionRequestedEvent, ImplementFlowCompletedEvent,
-    ImplementFlowFailedEvent, ImplementFlowLedgerUpdatedEvent, InjectFeedbackCommand,
-    PreFlightDirtyTreeEvent, PrepareImplementFlowBranchCommand, ReconcileIntegrationCommand,
-    ResolveConflictWithAgentCommand, ReworkStage4Command, RunSpecQueryCommand, ScanBaselineCommand,
-    SessionEndedEvent, SpecQueryAnsweredEvent, UnmanagedInteractiveIdleReportedEvent,
-    UnmanagedLongToolDetectedEvent, UnmanagedNotificationRequestedEvent,
-    UnmanagedToolCompletedEvent, UnmanagedUnexpectedStopDetectedEvent, WorkerEvent,
-    WorkerEventEnvelope, WslMountWarningEvent,
+    AbortSessionCommand, AcceptanceFinalizeFailedEvent, AcceptanceFinalizedEvent,
+    AgentHeartbeatEvent, ArchiveBriefCommand, CancelBriefCommand, DecisionReplyCommand,
+    DispatchImplementFlowCommand, FinalizeAcceptanceCommand, FinalizeAcceptanceMode, HubCommand,
+    HumanDecisionRequestedEvent, ImplementFlowCompletedEvent, ImplementFlowFailedEvent,
+    ImplementFlowLedgerUpdatedEvent, InjectFeedbackCommand, PreFlightDirtyTreeEvent,
+    PrepareImplementFlowBranchCommand, ReconcileIntegrationCommand,
+    ResolveConflictWithAgentCommand, RetryWorktreeCleanupCommand, ReworkStage4Command,
+    RunSpecQueryCommand, ScanBaselineCommand, SessionEndedEvent, SpecQueryAnsweredEvent,
+    UnmanagedInteractiveIdleReportedEvent, UnmanagedLongToolDetectedEvent,
+    UnmanagedNotificationRequestedEvent, UnmanagedToolCompletedEvent,
+    UnmanagedUnexpectedStopDetectedEvent, WorkerEvent, WorkerEventEnvelope,
+    WorktreeCleanupFailedEvent, WslMountWarningEvent,
 };
 pub use panel_protocol::{
-    CARD_OPTION_ACCEPT_AND_MERGE, CARD_OPTION_ACCEPT_AND_TAG, CARD_OPTION_ACK_UNEXPECTED_STOP,
-    CARD_OPTION_ACK_WORKER_OFFLINE, CARD_OPTION_CANCEL_BRIEF, CARD_OPTION_CONFLICT_RESOLVED_RETRY,
-    CARD_OPTION_DISMISS_NOTICE, CARD_OPTION_PREFLIGHT_COMMIT_ALL,
+    worktree_cleanup_failed_options, CARD_OPTION_ACCEPT_AND_MERGE, CARD_OPTION_ACCEPT_AND_TAG,
+    CARD_OPTION_ACK_UNEXPECTED_STOP, CARD_OPTION_ACK_WORKER_OFFLINE, CARD_OPTION_CANCEL_BRIEF,
+    CARD_OPTION_CONFLICT_RESOLVED_RETRY, CARD_OPTION_DISMISS_NOTICE,
+    CARD_OPTION_DISMISS_WORKTREE_CLEANUP, CARD_OPTION_PREFLIGHT_COMMIT_ALL,
     CARD_OPTION_PREFLIGHT_RETRY_AFTER_MANUAL_CLEANUP,
     CARD_OPTION_PREFLIGHT_STASH_UNRELATED_AND_COMMIT_DOCS, CARD_OPTION_REPLY_UNMANAGED_PI,
-    CARD_OPTION_RESOLVE_CONFLICT_WITH_AGENT, CARD_OPTION_SNOOZE_LONG_TOOL,
-    CARD_OPTION_STAGE3_COLD_RESUME, CARD_OPTION_STAGE4_REJECT_AND_REWORK,
-    CARD_OPTION_TIER2_APPROVE, CARD_OPTION_TIER2_DENY,
+    CARD_OPTION_RESOLVE_CONFLICT_WITH_AGENT, CARD_OPTION_RETRY_WORKTREE_CLEANUP,
+    CARD_OPTION_SNOOZE_LONG_TOOL, CARD_OPTION_STAGE3_COLD_RESUME,
+    CARD_OPTION_STAGE4_REJECT_AND_REWORK, CARD_OPTION_TIER2_APPROVE, CARD_OPTION_TIER2_DENY,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -167,7 +170,7 @@ use crate::attention_ranker::{AttentionInbox, AttentionRanker, QuickBatch, Ticke
 use crate::auth::WebSession;
 use crate::db::{
     AgentSessionRow, AgentSessionUpsert, BriefRow, Db, DbError, EnterAcceptStage, Stage2Freeze,
-    Stage2RoundRow, TicketTransition,
+    Stage2RoundRow, TicketTransition, WorktreeCleanupTargets,
 };
 use crate::mcp_client::McpJobTicket;
 use crate::worker_gateway::WorkerGateway;
@@ -869,6 +872,10 @@ impl ImplementFlowScheduler {
             }
             WorkerEvent::AcceptanceFinalizeFailed(event) => {
                 self.on_acceptance_finalize_failed(event).await
+            }
+            WorkerEvent::AcceptanceFinalized(event) => self.on_acceptance_finalized(event).await,
+            WorkerEvent::WorktreeCleanupFailed(event) => {
+                self.on_worktree_cleanup_failed(event).await
             }
             _ => Ok(Vec::new()),
         }
@@ -1888,6 +1895,74 @@ impl ImplementFlowScheduler {
                 brief_id: Some(brief.brief_id.clone()),
                 proposal_round: None,
                 superseded_at_ms,
+            })
+            .collect();
+        events.push(HubEvent::AttentionCardCreated { card });
+        Ok(events)
+    }
+
+    /// Stage 4 finalization completed (`LocalMerge` or `TagArchive`): record acceptance and
+    /// auto-archive the brief (`ADR-0024`).
+    async fn on_acceptance_finalized(
+        &self,
+        event: &AcceptanceFinalizedEvent,
+    ) -> Result<Vec<HubEvent>, HubError> {
+        let brief = self
+            .db
+            .brief(&event.brief_id)
+            .await?
+            .ok_or_else(|| HubError::UnknownBrief(event.brief_id.clone()))?;
+        if brief.project_id != event.project_id {
+            return Err(HubError::BundleMismatch {
+                brief_id: event.brief_id.clone(),
+                project_id: event.project_id.clone(),
+            });
+        }
+        let accepted_at_ms = now_ms();
+        let newly_archived = self
+            .db
+            .mark_brief_accepted_and_archive(&brief.brief_id, accepted_at_ms)
+            .await?;
+        if newly_archived {
+            Ok(vec![HubEvent::BriefArchived {
+                project_id: brief.project_id,
+                brief_id: brief.brief_id,
+                archived_at_ms: accepted_at_ms,
+            }])
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
+    /// Open (or refresh per `(project_id, brief_id)`) a `TierOne` `WorktreeCleanupFailed` alert
+    /// card persisting the exact failed paths and branches for retry dispatch (`ADR-0024`).
+    async fn on_worktree_cleanup_failed(
+        &self,
+        event: &WorktreeCleanupFailedEvent,
+    ) -> Result<Vec<HubEvent>, HubError> {
+        let created_at_ms = now_ms();
+        let card = worktree_cleanup_failed_card(event, created_at_ms);
+        let targets = WorktreeCleanupTargets {
+            target_paths: event.failed_paths.clone(),
+            target_branches: event.failed_branches.clone(),
+        };
+        let superseded = self
+            .db
+            .replace_worktree_cleanup_failed_card(
+                &event.project_id,
+                event.brief_id.as_deref(),
+                &card,
+                &targets,
+                created_at_ms,
+            )
+            .await?;
+        let mut events: Vec<HubEvent> = superseded
+            .into_iter()
+            .map(|card_id| HubEvent::AttentionCardSuperseded {
+                card_id,
+                brief_id: event.brief_id.clone(),
+                proposal_round: None,
+                superseded_at_ms: created_at_ms,
             })
             .collect();
         events.push(HubEvent::AttentionCardCreated { card });
@@ -2990,6 +3065,80 @@ fn worker_offline_card(
     }
 }
 
+/// Build an archive-exempt `TierOne` alert card for a `WorktreeCleanupFailed` event (`ADR-0024`).
+fn worktree_cleanup_failed_card(
+    event: &WorktreeCleanupFailedEvent,
+    created_at_ms: i64,
+) -> AttentionCard {
+    let target_label = event
+        .brief_id
+        .as_deref()
+        .unwrap_or(event.project_id.as_str());
+    let path_count = event.failed_paths.len();
+    let branch_count = event.failed_branches.len();
+    let mut details = vec![format!("Reason: {}", event.reason)];
+    if !event.failed_paths.is_empty() {
+        details.push(format!("Paths:\n{}", event.failed_paths.join("\n")));
+    }
+    if !event.failed_branches.is_empty() {
+        details.push(format!("Branches:\n{}", event.failed_branches.join("\n")));
+    }
+    let options = worktree_cleanup_failed_options()
+        .into_iter()
+        .map(|option_id| match option_id.as_str() {
+            CARD_OPTION_RETRY_WORKTREE_CLEANUP => AttentionOption {
+                option_id,
+                label: "Retry Cleanup".to_string(),
+                description: "Re-run forced removal on the residual worktree paths and branches."
+                    .to_string(),
+            },
+            CARD_OPTION_DISMISS_WORKTREE_CLEANUP => AttentionOption {
+                option_id,
+                label: "Dismiss".to_string(),
+                description: "Close this alert without retrying worktree cleanup.".to_string(),
+            },
+            _ => AttentionOption {
+                option_id: option_id.clone(),
+                label: option_id,
+                description: String::new(),
+            },
+        })
+        .collect();
+    AttentionCard {
+        integration_head_commit_sha: None,
+        card_id: format!("card_{}", random_hex(8)),
+        project_id: event.project_id.clone(),
+        brief_id: event.brief_id.clone(),
+        answer_to: None,
+        tier2_approval: None,
+        proposal_round: None,
+        ticket_id: None,
+        session_id: None,
+        agent_kind: None,
+        session_cwd: None,
+        session_label: None,
+        kind: AttentionKind::WorktreeCleanupFailed,
+        tier: AttentionTier::TierOne,
+        status: AttentionStatus::Open,
+        title: format!(
+            "Worktree cleanup failed for `{target_label}` ({path_count} path(s), {branch_count} branch(es))"
+        ),
+        question: details.join("\n\n"),
+        options,
+        priority: AttentionPriorityFactors {
+            downstream_blocked_count: 0,
+            stage_weight: 2.0,
+            quick_win_speed: 1.0,
+            business_priority: 0.0,
+            wait_age_ms: 0,
+        },
+        priority_score: 0.0,
+        batch_group_id: None,
+        created_at_ms,
+        resolved_at_ms: None,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Web runtime: decisions, the inbox and the event stream
 // ---------------------------------------------------------------------------
@@ -3020,6 +3169,10 @@ enum ResolveRoute {
     CancelBrief,
     /// `reply_unmanaged_pi` on an `UnmanagedInteractiveIdle` card: send a remote reply via `InjectFeedback`.
     ReplyUnmanagedPi,
+    /// `retry_worktree_cleanup` on a `WorktreeCleanupFailed` card: dispatch `RetryWorktreeCleanup`.
+    RetryWorktreeCleanup,
+    /// `dismiss_worktree_cleanup` on a `WorktreeCleanupFailed` card: resolve without dispatching.
+    DismissWorktreeCleanup,
     /// Anything else: record the answer — and reply to the Worker when the card carries an ask,
     /// and/or cold-resume `DispatchImplementFlow` for `Stage3BlockedQuestion`.
     DecisionReply,
@@ -3034,6 +3187,14 @@ fn resolve_route(card: &AttentionCard, option_id: &str) -> ResolveRoute {
         && option_id == CARD_OPTION_REPLY_UNMANAGED_PI
     {
         return ResolveRoute::ReplyUnmanagedPi;
+    }
+    if card.kind == AttentionKind::WorktreeCleanupFailed {
+        if option_id == CARD_OPTION_RETRY_WORKTREE_CLEANUP {
+            return ResolveRoute::RetryWorktreeCleanup;
+        }
+        if option_id == CARD_OPTION_DISMISS_WORKTREE_CLEANUP {
+            return ResolveRoute::DismissWorktreeCleanup;
+        }
     }
     if card.kind == AttentionKind::DegradedRecovery && option_id == CARD_OPTION_STAGE3_COLD_RESUME {
         return ResolveRoute::Stage3ColdResume;
@@ -4181,6 +4342,12 @@ impl WebRuntime {
             }
             ResolveRoute::Stage2 => self.decide_stage2(&card, &resolution).await?,
             ResolveRoute::ReplyUnmanagedPi => self.reply_unmanaged_pi(&card, &resolution).await?,
+            ResolveRoute::RetryWorktreeCleanup => {
+                self.retry_worktree_cleanup(&card, &resolution).await?
+            }
+            ResolveRoute::DismissWorktreeCleanup => {
+                self.dismiss_worktree_cleanup(&card, &resolution).await?
+            }
             ResolveRoute::DecisionReply => self.reply(&card, &resolution).await?,
         };
 
@@ -4264,8 +4431,9 @@ impl WebRuntime {
     }
 
     /// Cancel an in-flight requirement (`POST /api/v1/briefs/{brief_id}/cancel`): transition
-    /// `briefs.stage` to `Cancelled`, close all open cards for the brief, abort active sessions,
-    /// and enqueue `HubCommand::CancelBrief`.
+    /// `briefs.stage` to `Cancelled`, archive (`archived_at_ms`), close open workflow cards
+    /// (keeping any open `WorktreeCleanupFailed` alert open), abort active sessions, and enqueue
+    /// `HubCommand::CancelBrief`. Idempotent when already cancelled/archived.
     pub async fn cancel_brief(&self, brief_id: &str) -> Result<CancelBriefReply, HubError> {
         let (reply, events) = self.cancel_brief_inner(brief_id).await?;
         self.publish(events).await;
@@ -4281,13 +4449,16 @@ impl WebRuntime {
             .brief(brief_id)
             .await?
             .ok_or_else(|| HubError::UnknownBrief(brief_id.to_string()))?;
-        brief
-            .stage
-            .can_transition_to(WorkflowStage::Cancelled)
-            .map_err(HubError::Transition)?;
+        let was_cancelled = brief.stage == WorkflowStage::Cancelled;
+        if !was_cancelled {
+            brief
+                .stage
+                .can_transition_to(WorkflowStage::Cancelled)
+                .map_err(HubError::Transition)?;
+        }
 
         let cancelled_at_ms = now_ms();
-        let closed_cards = self
+        let (closed_cards, newly_archived) = self
             .db
             .cancel_brief(&brief.brief_id, cancelled_at_ms)
             .await?;
@@ -4298,32 +4469,13 @@ impl WebRuntime {
 
         if let Some(project) = self.db.project(&brief.project_id).await? {
             if let Some(worker_id) = project.worker_id {
-                let mut aborted_sessions = BTreeSet::new();
-                for card in &closed_cards {
-                    if let Some(ask) = &card.answer_to {
-                        if !ask.session_id.is_empty()
-                            && aborted_sessions.insert(ask.session_id.clone())
-                        {
-                            if let Some(session) = self.db.agent_session(&ask.session_id).await? {
-                                if session.ended_at_ms.is_none() {
-                                    self.gateway
-                                        .enqueue_command(
-                                            &worker_id,
-                                            Some(&brief.project_id),
-                                            HubCommand::AbortSession(AbortSessionCommand {
-                                                session_id: ask.session_id.clone(),
-                                                reason: format!(
-                                                    "requirement `{}` cancelled",
-                                                    brief.brief_id
-                                                ),
-                                            }),
-                                        )
-                                        .await?;
-                                }
-                            }
-                        }
-                    }
-                }
+                self.abort_active_card_sessions(
+                    &worker_id,
+                    &brief.project_id,
+                    &brief.brief_id,
+                    &closed_cards,
+                )
+                .await?;
                 self.gateway
                     .enqueue_command(
                         &worker_id,
@@ -4338,18 +4490,28 @@ impl WebRuntime {
             }
         }
 
-        let mut events = vec![HubEvent::ProjectStageChanged {
-            project_id: brief.project_id,
-            brief_id: Some(brief.brief_id.clone()),
-            from: brief.stage,
-            to: WorkflowStage::Cancelled,
-        }];
+        let mut events = Vec::new();
+        if !was_cancelled {
+            events.push(HubEvent::ProjectStageChanged {
+                project_id: brief.project_id.clone(),
+                brief_id: Some(brief.brief_id.clone()),
+                from: brief.stage,
+                to: WorkflowStage::Cancelled,
+            });
+        }
         for card in closed_cards {
             events.push(HubEvent::AttentionCardSuperseded {
                 card_id: card.card_id,
                 brief_id: card.brief_id,
                 proposal_round: card.proposal_round,
                 superseded_at_ms: cancelled_at_ms,
+            });
+        }
+        if newly_archived {
+            events.push(HubEvent::BriefArchived {
+                project_id: brief.project_id,
+                brief_id: brief.brief_id.clone(),
+                archived_at_ms: cancelled_at_ms,
             });
         }
         Ok((
@@ -4362,10 +4524,47 @@ impl WebRuntime {
         ))
     }
 
-    /// Soft-archive a stopped requirement (`POST /api/v1/briefs/{brief_id}/archive`).
+    async fn abort_active_card_sessions(
+        &self,
+        worker_id: &str,
+        project_id: &str,
+        brief_id: &str,
+        closed_cards: &[AttentionCard],
+    ) -> Result<(), HubError> {
+        let mut aborted_sessions = BTreeSet::new();
+        for card in closed_cards {
+            if let Some(ask) = &card.answer_to {
+                if !ask.session_id.is_empty() && aborted_sessions.insert(ask.session_id.clone()) {
+                    if let Some(session) = self.db.agent_session(&ask.session_id).await? {
+                        if session.ended_at_ms.is_none() {
+                            self.gateway
+                                .enqueue_command(
+                                    worker_id,
+                                    Some(project_id),
+                                    HubCommand::AbortSession(AbortSessionCommand {
+                                        session_id: ask.session_id.clone(),
+                                        reason: format!("requirement `{brief_id}` archived"),
+                                    }),
+                                )
+                                .await?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Unified archive-driven worktree reclamation (`POST /api/v1/briefs/{brief_id}/archive`, `ADR-0024`).
     ///
-    /// Allowed only when the brief is not already archived, has zero open `AttentionCard`s in the
-    /// Attention Inbox, and has no running Stage 2 or Stage 3 execution.
+    /// - If already archived, returns `BriefNotArchivable("already archived")`.
+    /// - If Stage 4 `AcceptanceFinalized` was received (`accepted_at_ms.is_some()`), sets
+    ///   `archived_at_ms`, enqueues `HubCommand::ArchiveBrief { already_accepted: true }`, and
+    ///   broadcasts `HubEvent::BriefArchived`.
+    /// - Otherwise, supersedes all open workflow cards (keeping any open `WorktreeCleanupFailed`
+    ///   card open), aborts active sessions, transitions `stage` to `WorkflowStage::Cancelled`,
+    ///   sets `archived_at_ms`, enqueues `HubCommand::ArchiveBrief { already_accepted: false }`,
+    ///   and broadcasts state changes + `HubEvent::BriefArchived`.
     pub async fn archive_brief(&self, brief_id: &str) -> Result<ArchiveBriefReply, HubError> {
         let brief = self
             .db
@@ -4378,78 +4577,168 @@ impl WebRuntime {
                 reason: "already archived",
             });
         }
-        let has_open_cards = self
-            .db
-            .brief_attention_cards(brief_id)
-            .await?
-            .into_iter()
-            .any(|card| card.status == AttentionStatus::Open);
-        if has_open_cards {
-            return Err(HubError::BriefNotArchivable {
-                brief_id: brief.brief_id,
-                reason: "has open attention cards in Attention Inbox",
-            });
-        }
-        match brief.stage {
-            WorkflowStage::Specify
-                if matches!(
-                    brief.stage2_substate,
-                    Stage2SubState::WorkerExploring
-                        | Stage2SubState::McpSolving
-                        | Stage2SubState::WorkerComparing
-                ) =>
-            {
-                return Err(HubError::BriefNotArchivable {
-                    brief_id: brief.brief_id,
-                    reason: "Stage 2 execution is still running",
-                });
-            }
-            WorkflowStage::Implement => {
-                let ledger = self.db.implement_flow_ledger(brief_id).await?;
-                let tickets = self.db.tickets(brief_id).await?;
-                let any_ticket_running = tickets.iter().any(|t| {
-                    matches!(
-                        t.status,
-                        TicketStatus::Running
-                            | TicketStatus::VerifyingTicket
-                            | TicketStatus::MergingIntegration
-                    )
-                });
-                let flow_running = ledger.is_none()
-                    || ledger.is_some_and(|l| {
-                        l.state == panel_protocol::domain::ImplementFlowRunState::Running
-                    });
-                if any_ticket_running || flow_running {
-                    return Err(HubError::BriefNotArchivable {
-                        brief_id: brief.brief_id,
-                        reason: "Stage 3 implementation is still running",
-                    });
-                }
-            }
-            _ => {}
-        }
 
         let archived_at_ms = now_ms();
-        let updated = self
-            .db
-            .archive_brief(&brief.brief_id, archived_at_ms)
-            .await?;
-        if !updated {
-            return Err(HubError::BriefNotArchivable {
+        let already_accepted = brief.accepted_at_ms.is_some();
+
+        if already_accepted {
+            let updated = self
+                .db
+                .archive_brief(&brief.brief_id, archived_at_ms)
+                .await?;
+            if !updated {
+                return Err(HubError::BriefNotArchivable {
+                    brief_id: brief.brief_id,
+                    reason: "already archived",
+                });
+            }
+            if let Some(project) = self.db.project(&brief.project_id).await? {
+                if let Some(worker_id) = project.worker_id {
+                    self.gateway
+                        .enqueue_command(
+                            &worker_id,
+                            Some(&brief.project_id),
+                            HubCommand::ArchiveBrief(ArchiveBriefCommand {
+                                project_id: brief.project_id.clone(),
+                                brief_id: brief.brief_id.clone(),
+                                already_accepted: true,
+                            }),
+                        )
+                        .await?;
+                }
+            }
+            self.publish(vec![HubEvent::BriefArchived {
+                project_id: brief.project_id,
+                brief_id: brief.brief_id.clone(),
+                archived_at_ms,
+            }])
+            .await;
+            return Ok(ArchiveBriefReply {
                 brief_id: brief.brief_id,
-                reason: "already archived",
+                archived_at_ms,
             });
         }
-        self.publish(vec![HubEvent::BriefArchived {
-            project_id: brief.project_id,
-            brief_id: brief.brief_id.clone(),
-            archived_at_ms,
-        }])
-        .await;
+
+        let was_cancelled = brief.stage == WorkflowStage::Cancelled;
+        let (closed_cards, newly_archived) = self
+            .db
+            .cancel_brief(&brief.brief_id, archived_at_ms)
+            .await?;
+        if let Some(project) = self.db.project(&brief.project_id).await? {
+            if let Some(worker_id) = project.worker_id {
+                self.abort_active_card_sessions(
+                    &worker_id,
+                    &brief.project_id,
+                    &brief.brief_id,
+                    &closed_cards,
+                )
+                .await?;
+                self.gateway
+                    .enqueue_command(
+                        &worker_id,
+                        Some(&brief.project_id),
+                        HubCommand::ArchiveBrief(ArchiveBriefCommand {
+                            project_id: brief.project_id.clone(),
+                            brief_id: brief.brief_id.clone(),
+                            already_accepted: false,
+                        }),
+                    )
+                    .await?;
+            }
+        }
+
+        let mut events = Vec::new();
+        if !was_cancelled {
+            events.push(HubEvent::ProjectStageChanged {
+                project_id: brief.project_id.clone(),
+                brief_id: Some(brief.brief_id.clone()),
+                from: brief.stage,
+                to: WorkflowStage::Cancelled,
+            });
+        }
+        for card in closed_cards {
+            events.push(HubEvent::AttentionCardSuperseded {
+                card_id: card.card_id,
+                brief_id: card.brief_id,
+                proposal_round: card.proposal_round,
+                superseded_at_ms: archived_at_ms,
+            });
+        }
+        if newly_archived {
+            events.push(HubEvent::BriefArchived {
+                project_id: brief.project_id,
+                brief_id: brief.brief_id.clone(),
+                archived_at_ms,
+            });
+        }
+        self.publish(events).await;
         Ok(ArchiveBriefReply {
             brief_id: brief.brief_id,
             archived_at_ms,
         })
+    }
+
+    async fn retry_worktree_cleanup(
+        &self,
+        card: &AttentionCard,
+        resolution: &AttentionResolution,
+    ) -> Result<Vec<HubEvent>, HubError> {
+        let targets = self.db.worktree_cleanup_targets(&card.card_id).await?;
+        let resolved_at_ms = now_ms();
+        let resolved = self
+            .db
+            .resolve_attention_card(resolution, resolved_at_ms)
+            .await?;
+        if !resolved {
+            return Err(HubError::CardNotOpen {
+                card_id: card.card_id.clone(),
+                status: status_name(AttentionStatus::Resolved),
+            });
+        }
+        if let Some(project) = self.db.project(&card.project_id).await? {
+            if let Some(worker_id) = project.worker_id {
+                self.gateway
+                    .enqueue_command(
+                        &worker_id,
+                        Some(&card.project_id),
+                        HubCommand::RetryWorktreeCleanup(RetryWorktreeCleanupCommand {
+                            project_id: card.project_id.clone(),
+                            brief_id: card.brief_id.clone(),
+                            target_paths: targets.target_paths,
+                            target_branches: targets.target_branches,
+                        }),
+                    )
+                    .await?;
+            }
+        }
+        Ok(vec![HubEvent::AttentionCardResolved {
+            card_id: card.card_id.clone(),
+            card_kind: card.kind,
+            resolution: resolution.clone(),
+        }])
+    }
+
+    async fn dismiss_worktree_cleanup(
+        &self,
+        card: &AttentionCard,
+        resolution: &AttentionResolution,
+    ) -> Result<Vec<HubEvent>, HubError> {
+        let resolved_at_ms = now_ms();
+        let resolved = self
+            .db
+            .resolve_attention_card(resolution, resolved_at_ms)
+            .await?;
+        if !resolved {
+            return Err(HubError::CardNotOpen {
+                card_id: card.card_id.clone(),
+                status: status_name(AttentionStatus::Resolved),
+            });
+        }
+        Ok(vec![HubEvent::AttentionCardResolved {
+            card_id: card.card_id.clone(),
+            card_kind: card.kind,
+            resolution: resolution.clone(),
+        }])
     }
 
     /// Resolve every selected card of one Quick Batch, in one transaction.
@@ -5518,6 +5807,7 @@ mod tests {
 
     struct Harness {
         _dir: tempfile::TempDir,
+        state: AppState,
         app: Router,
         worker_id: String,
         node_token: String,
@@ -5550,6 +5840,7 @@ mod tests {
 
         let mut harness = Harness {
             _dir: dir,
+            state,
             app,
             worker_id: String::new(),
             node_token: String::new(),
@@ -8640,6 +8931,7 @@ mod tests {
 
         let mut h = Harness {
             _dir: dir,
+            state,
             app,
             worker_id: String::new(),
             node_token: String::new(),
@@ -9146,10 +9438,21 @@ mod tests {
         let inbox = h.inbox().await;
         assert!(inbox["cards"].as_array().unwrap().is_empty());
 
-        let (_, detail) = h
+        let brief_after = h
+            .state
+            .db
+            .brief(&h.brief.brief_id)
+            .await
+            .unwrap()
+            .expect("brief row remains in DB");
+        assert_eq!(brief_after.stage, WorkflowStage::Cancelled);
+        assert!(brief_after.archived_at_ms.is_some());
+
+        // Detail endpoint hides archived briefs.
+        let (detail_status, _) = h
             .get_json(&format!("/api/v1/briefs/{}", h.brief.brief_id))
             .await;
-        assert_eq!(detail["brief"]["stage"], "cancelled");
+        assert_eq!(detail_status, StatusCode::NOT_FOUND);
 
         let commands = h.poll().await;
         assert!(commands.iter().any(|c| matches!(
@@ -9159,33 +9462,44 @@ mod tests {
                     && cancel.project_id == h.project_id
                     && cancel.integration_branch == integration_branch(&h.brief.brief_id)
         )));
-    }
 
-    #[tokio::test]
-    async fn archive_brief_requires_stopped_empty_inbox_and_hides_from_lists() {
-        let h = harness().await;
-        let card_id = h.reach_spec_gate(&h.brief).await;
-        assert!(!card_id.is_empty());
-
-        // Cannot archive while an open AttentionCard exists in the inbox.
-        let (status, err) = h
-            .post_json(
-                &format!("/api/v1/briefs/{}/archive", h.brief.brief_id),
-                &json!({}),
-            )
-            .await;
-        assert_eq!(status, StatusCode::CONFLICT, "{err}");
-
-        // Cancel the brief so it is stopped with zero open cards.
-        let (status, _) = h
+        // Re-cancelling is idempotent.
+        let (again_status, again_body) = h
             .post_json(
                 &format!("/api/v1/briefs/{}/cancel", h.brief.brief_id),
                 &json!({}),
             )
             .await;
-        assert_eq!(status, StatusCode::OK);
+        assert_eq!(again_status, StatusCode::OK, "{again_body}");
+        assert_eq!(again_body["stage"], "cancelled");
+    }
 
-        // Now archiving succeeds.
+    #[tokio::test]
+    async fn archive_brief_unaccepted_with_open_cards_converges_and_keeps_cleanup_alerts() {
+        let h = harness().await;
+        let card_id = h.reach_spec_gate(&h.brief).await;
+        assert!(!card_id.is_empty());
+
+        // Also open a WorktreeCleanupFailed alert card on the same brief.
+        h.publish(vec![WorkerEvent::WorktreeCleanupFailed(
+            WorktreeCleanupFailedEvent {
+                project_id: h.project_id.clone(),
+                brief_id: Some(h.brief.brief_id.clone()),
+                failed_paths: vec![format!(
+                    "<WORKTREES_DIR>/{}/{}-integration",
+                    h.project_id, h.brief.brief_id
+                )],
+                failed_branches: vec![integration_branch(&h.brief.brief_id)],
+                reason: "busy mount".to_string(),
+            },
+        )])
+        .await;
+
+        let mut events_rx = h.state.web.events.subscribe();
+
+        // Archiving an unaccepted brief with open workflow cards succeeds, supersedes workflow
+        // cards, keeps WorktreeCleanupFailed open, transitions to Cancelled, sets archived_at_ms,
+        // and enqueues HubCommand::ArchiveBrief { already_accepted: false }.
         let (status, body) = h
             .post_json(
                 &format!("/api/v1/briefs/{}/archive", h.brief.brief_id),
@@ -9195,6 +9509,46 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["brief_id"], h.brief.brief_id);
         assert!(body["archived_at_ms"].as_i64().is_some());
+
+        let mut saw_stage_changed = false;
+        let mut saw_brief_archived = false;
+        let mut saw_workflow_superseded = false;
+        while let Ok(event) = events_rx.try_recv() {
+            match event {
+                HubEvent::ProjectStageChanged {
+                    brief_id: Some(bid),
+                    to: WorkflowStage::Cancelled,
+                    ..
+                } if bid == h.brief.brief_id => saw_stage_changed = true,
+                HubEvent::BriefArchived { brief_id, .. } if brief_id == h.brief.brief_id => {
+                    saw_brief_archived = true;
+                }
+                HubEvent::AttentionCardSuperseded { card_id: cid, .. } if cid == card_id => {
+                    saw_workflow_superseded = true
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_stage_changed);
+        assert!(saw_brief_archived);
+        assert!(saw_workflow_superseded);
+
+        // Workflow card is superseded, WorktreeCleanupFailed alert remains open in inbox.
+        let inbox = h.inbox().await;
+        let cards = inbox["cards"].as_array().unwrap();
+        assert_eq!(cards.len(), 1, "{inbox}");
+        assert_eq!(cards[0]["kind"], "worktree_cleanup_failed");
+        assert_eq!(cards[0]["tier"], "tier_1");
+
+        // Command enqueued is ArchiveBrief { already_accepted: false }.
+        let commands = h.poll().await;
+        assert!(commands.iter().any(|c| matches!(
+            c,
+            HubCommand::ArchiveBrief(cmd)
+                if cmd.brief_id == h.brief.brief_id
+                    && cmd.project_id == h.project_id
+                    && !cmd.already_accepted
+        )));
 
         // Excluded from project brief list and detail returns 404.
         let (list_status, list_body) = h
@@ -9216,6 +9570,290 @@ mod tests {
             )
             .await;
         assert_eq!(again_status, StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn acceptance_finalized_auto_archives_and_failed_keeps_unarchived() {
+        let h = harness().await;
+        h.reach_spec_gate(&h.brief).await;
+
+        // AcceptanceFinalizeFailed keeps the brief unaccepted and unarchived.
+        h.publish(vec![WorkerEvent::AcceptanceFinalizeFailed(
+            AcceptanceFinalizeFailedEvent {
+                brief_id: h.brief.brief_id.clone(),
+                target_branch: "main".to_string(),
+                head_commit_sha: "2222222".to_string(),
+                reason: "CONFLICT (content): Merge conflict in src/lib.rs".to_string(),
+                conflict_files: vec!["src/lib.rs".to_string()],
+            },
+        )])
+        .await;
+        let row = h.state.db.brief(&h.brief.brief_id).await.unwrap().unwrap();
+        assert!(row.accepted_at_ms.is_none());
+        assert!(row.archived_at_ms.is_none());
+
+        // AcceptanceFinalized (TagArchive) records accepted_at_ms, auto-archives, and emits BriefArchived.
+        let mut events_rx = h.state.web.events.subscribe();
+        h.publish(vec![WorkerEvent::AcceptanceFinalized(
+            AcceptanceFinalizedEvent {
+                project_id: h.project_id.clone(),
+                brief_id: h.brief.brief_id.clone(),
+                mode: FinalizeAcceptanceMode::TagArchive,
+                commit_sha: "2222222".to_string(),
+                target_branch: None,
+                tag: Some(format!("refs/tags/panel/{}/accepted", h.brief.brief_id)),
+            },
+        )])
+        .await;
+        let row = h.state.db.brief(&h.brief.brief_id).await.unwrap().unwrap();
+        assert!(row.accepted_at_ms.is_some());
+        assert!(row.archived_at_ms.is_some());
+
+        let mut saw_brief_archived = false;
+        while let Ok(event) = events_rx.try_recv() {
+            if matches!(
+                event,
+                HubEvent::BriefArchived { brief_id, .. } if brief_id == h.brief.brief_id
+            ) {
+                saw_brief_archived = true;
+            }
+        }
+        assert!(saw_brief_archived);
+
+        // Archiving a legacy accepted-but-not-yet-archived brief sets already_accepted: true.
+        let mut legacy_brief = h.brief.clone();
+        legacy_brief.brief_id = "brief-legacy-accepted".to_string();
+        legacy_brief.project_id = h.project_id.clone();
+        h.state
+            .db
+            .insert_brief(&legacy_brief, &Stage2SubState::SpecFrozen, HEAD_COMMIT)
+            .await
+            .unwrap();
+        h.state
+            .db
+            .mark_brief_accepted_only(&legacy_brief.brief_id, now_ms())
+            .await
+            .unwrap();
+        let (status, body) = h
+            .post_json(
+                &format!("/api/v1/briefs/{}/archive", legacy_brief.brief_id),
+                &json!({}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let commands = h.poll().await;
+        assert!(commands.iter().any(|c| matches!(
+            c,
+            HubCommand::ArchiveBrief(cmd)
+                if cmd.brief_id == legacy_brief.brief_id && cmd.already_accepted
+        )));
+    }
+
+    #[tokio::test]
+    async fn reconcile_allowlist_includes_empty_projects_and_preserves_cleanup_commands() {
+        let h = harness().await;
+        h.freeze(&h.brief).await;
+        // Second non-anonymous project bound to the same worker with zero unarchived briefs.
+        let empty_project_id = h
+            .state
+            .db
+            .insert_project("empty-proj", &h.worker_id)
+            .await
+            .unwrap();
+        // Anonymous project should be excluded from the allowlist.
+        let anon_project_id = h
+            .state
+            .db
+            .ensure_anonymous_project(&h.worker_id)
+            .await
+            .unwrap();
+        // Archive one brief so only active briefs appear.
+        let mut archived_brief = h.brief.clone();
+        archived_brief.brief_id = "brief-archived-only".to_string();
+        archived_brief.project_id = h.project_id.clone();
+        let archived_brief_id = archived_brief.brief_id.clone();
+        h.state
+            .db
+            .insert_brief(
+                &archived_brief,
+                &Stage2SubState::WorkerExploring,
+                HEAD_COMMIT,
+            )
+            .await
+            .unwrap();
+        h.state
+            .db
+            .archive_brief(&archived_brief_id, now_ms())
+            .await
+            .unwrap();
+        h.state
+            .db
+            .set_brief_stage(&archived_brief_id, WorkflowStage::Cancelled)
+            .await
+            .unwrap();
+
+        // Enqueue CancelBrief, ArchiveBrief, and RetryWorktreeCleanup for the cancelled brief.
+        h.state
+            .gateway
+            .enqueue_command(
+                &h.worker_id,
+                Some(&h.project_id),
+                HubCommand::CancelBrief(CancelBriefCommand {
+                    project_id: h.project_id.clone(),
+                    brief_id: archived_brief_id.clone(),
+                    integration_branch: integration_branch(&archived_brief_id),
+                }),
+            )
+            .await
+            .unwrap();
+        h.state
+            .gateway
+            .enqueue_command(
+                &h.worker_id,
+                Some(&h.project_id),
+                HubCommand::ArchiveBrief(ArchiveBriefCommand {
+                    project_id: h.project_id.clone(),
+                    brief_id: archived_brief_id.clone(),
+                    already_accepted: false,
+                }),
+            )
+            .await
+            .unwrap();
+        h.state
+            .gateway
+            .enqueue_command(
+                &h.worker_id,
+                Some(&h.project_id),
+                HubCommand::RetryWorktreeCleanup(RetryWorktreeCleanupCommand {
+                    project_id: h.project_id.clone(),
+                    brief_id: Some(archived_brief_id.clone()),
+                    target_paths: vec!["<WORKTREES_DIR>/p/stale".to_string()],
+                    target_branches: vec![integration_branch(&archived_brief_id)],
+                }),
+            )
+            .await
+            .unwrap();
+
+        let (status, directive) = h.reconcile().await;
+        assert_eq!(status, StatusCode::OK, "{directive}");
+
+        let allowlist = directive["retained_briefs_by_project"].as_object().unwrap();
+        assert_eq!(
+            allowlist.get(&h.project_id),
+            Some(&json!([h.brief.brief_id]))
+        );
+        assert_eq!(allowlist.get(&empty_project_id), Some(&json!([])));
+        assert!(!allowlist.contains_key(&anon_project_id));
+
+        // None of the three cleanup/archive/cancel commands should be dropped by reconcile.
+        let commands = h.poll().await;
+        assert!(commands
+            .iter()
+            .any(|c| matches!(c, HubCommand::CancelBrief(_))));
+        assert!(commands
+            .iter()
+            .any(|c| matches!(c, HubCommand::ArchiveBrief(_))));
+        assert!(commands
+            .iter()
+            .any(|c| matches!(c, HubCommand::RetryWorktreeCleanup(_))));
+    }
+
+    #[tokio::test]
+    async fn worktree_cleanup_failed_alert_dedups_survives_archive_and_routes_retry_and_dismiss() {
+        let h = harness().await;
+        h.freeze(&h.brief).await;
+        // Cancel and archive the brief first.
+        let (status, _) = h
+            .post_json(
+                &format!("/api/v1/briefs/{}/cancel", h.brief.brief_id),
+                &json!({}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let _ = h.poll().await;
+
+        let path_v1 = format!(
+            "<WORKTREES_DIR>/{}/{}-integration.stale-1",
+            h.project_id, h.brief.brief_id
+        );
+        let path_v2 = format!(
+            "<WORKTREES_DIR>/{}/{}-integration.stale-2",
+            h.project_id, h.brief.brief_id
+        );
+        let branch_v2 = integration_branch(&h.brief.brief_id);
+
+        h.publish(vec![WorkerEvent::WorktreeCleanupFailed(
+            WorktreeCleanupFailedEvent {
+                project_id: h.project_id.clone(),
+                brief_id: Some(h.brief.brief_id.clone()),
+                failed_paths: vec![path_v1],
+                failed_branches: vec![],
+                reason: "EACCES v1".to_string(),
+            },
+        )])
+        .await;
+        h.publish(vec![WorkerEvent::WorktreeCleanupFailed(
+            WorktreeCleanupFailedEvent {
+                project_id: h.project_id.clone(),
+                brief_id: Some(h.brief.brief_id.clone()),
+                failed_paths: vec![path_v2.clone()],
+                failed_branches: vec![branch_v2.clone()],
+                reason: "EACCES v2".to_string(),
+            },
+        )])
+        .await;
+
+        // Only the refreshed open alert card should remain in the inbox.
+        let inbox = h.inbox().await;
+        let cards = inbox["cards"].as_array().unwrap();
+        assert_eq!(cards.len(), 1, "{inbox}");
+        let card_id = cards[0]["card_id"].as_str().unwrap().to_string();
+        assert_eq!(cards[0]["kind"], "worktree_cleanup_failed");
+        assert!(cards[0]["question"].as_str().unwrap().contains("EACCES v2"));
+
+        // Retry resolves the card and enqueues RetryWorktreeCleanup with verbatim targets.
+        let (status, body) = h
+            .post_json(
+                &format!("/api/v1/attention-inbox/{card_id}/resolve"),
+                &json!({ "chosen_option_id": CARD_OPTION_RETRY_WORKTREE_CLEANUP }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["resolved_card_ids"], json!([card_id]));
+
+        let commands = h.poll().await;
+        assert!(commands.iter().any(|c| matches!(
+            c,
+            HubCommand::RetryWorktreeCleanup(cmd)
+                if cmd.project_id == h.project_id
+                    && cmd.brief_id.as_deref() == Some(h.brief.brief_id.as_str())
+                    && cmd.target_paths == vec![path_v2.clone()]
+                    && cmd.target_branches == vec![branch_v2.clone()]
+        )));
+
+        // Re-open alert and dismiss: resolves without dispatching any command.
+        h.publish(vec![WorkerEvent::WorktreeCleanupFailed(
+            WorktreeCleanupFailedEvent {
+                project_id: h.project_id.clone(),
+                brief_id: Some(h.brief.brief_id.clone()),
+                failed_paths: vec![path_v2],
+                failed_branches: vec![branch_v2],
+                reason: "still busy".to_string(),
+            },
+        )])
+        .await;
+        let inbox = h.inbox().await;
+        let card_id_2 = inbox["cards"][0]["card_id"].as_str().unwrap().to_string();
+        let (status, body) = h
+            .post_json(
+                &format!("/api/v1/attention-inbox/{card_id_2}/resolve"),
+                &json!({ "chosen_option_id": CARD_OPTION_DISMISS_WORKTREE_CLEANUP }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["resolved_card_ids"], json!([card_id_2]));
+        assert!(h.inbox().await["cards"].as_array().unwrap().is_empty());
+        assert!(h.poll().await.is_empty());
     }
 
     #[tokio::test]
@@ -9339,6 +9977,7 @@ mod tests {
 
         let mut h = Harness {
             _dir: dir,
+            state: state.clone(),
             app,
             worker_id: String::new(),
             node_token: String::new(),
