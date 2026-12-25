@@ -1,59 +1,56 @@
 /**
- * The Attention Inbox: the console's landing view.
+ * Action Decks — the console's landing view.
  *
- * Ranks open `AttentionCard` items strictly by the Hub's `selectOpenCards` order (descending
- * `priority_score`), presents a prominent Quick Batch bar for homogeneous `Tier 1` groups, and
- * highlights the recommended option and downstream unblock leverage on every card.
+ * Refactors open `AttentionCard` items into four deterministic physical card decks:
+ * - `grant` (`--c-grant`): all `tier_2` cards (two-step `<dialog>` confirmation)
+ * - `spec` (`--c-spec`): Stage 2 grill & spec gate (`stage2_grill` swipe-disabled, click -> Stage 2)
+ * - `reply` (`--c-reply`): unmanaged interactive idle (header-only drag, non-empty reply guard)
+ * - `batch` (`--c-batch`): remaining `tier_1` cards + homogeneous `QuickBatch` (excluding `stage4_sign_off`)
  *
- * @see docs/specs/m5-panel-web.md §"Implementation Decisions §2. View Component Contracts"
- * @see docs/specs/panel-web-ui-redesign.md §6.2
+ * @see docs/specs/panel-web-action-decks.md
  */
 import "../i18n";
 import {
-  ArrowUpRight,
   CheckCircle2,
-  Inbox,
-  Keyboard,
-  Sparkles,
-  Trash2,
-  X,
-  Zap,
+  ChevronDown,
+  ChevronUp,
+  FileCode2,
+  Maximize2,
+  MessageSquare,
+  Minimize2,
+  ShieldAlert,
 } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
-import type { ReactElement } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import type { CSSProperties, ReactElement } from "react";
 import { useTranslation } from "react-i18next";
 
-import type { PanelClient } from "../api/client";
-import type { AttentionCard, AttentionKind, AttentionOption } from "../api/client";
-import { ExpandableMarkdown } from "../components/markdown";
-import { countGrillQuestions } from "../lib/grill_composer";
+import type {
+  AttentionCard,
+  AttentionKind,
+  AttentionOption,
+  PanelClient,
+} from "../api/client";
 import {
   CARD_OPTION_ACCEPT_AND_MERGE,
   CARD_OPTION_ACCEPT_AND_TAG,
-  CARD_OPTION_REPLY_GRILL,
   CARD_OPTION_REPLY_UNMANAGED_PI,
   CARD_OPTION_STAGE3_COLD_RESUME,
 } from "../api/hub_rest";
 import type { PanelState } from "../api/sse_store";
 import { selectOpenCards } from "../api/sse_store";
+import { ActionDeckCard } from "../components/inbox/ActionDeckCard";
+import { DeckContextDrawer } from "../components/inbox/DeckContextDrawer";
+import { AlertBanner, ConfirmDialog } from "../components/ui";
 import {
-  AlertBanner,
-  Badge,
-  Button,
-  Card,
-  ConfirmDialog,
-  EmptyState,
-  HeadingTooltip,
-  type BadgeTone,
-} from "../components/ui";
+  ACTION_DECK_ORDER,
+  applySkipToBack,
+  bucketOpenCards,
+  extractQuickBatchGroups,
+  type ActionDeckId,
+} from "../lib/deck_buckets";
 import { formatWaitAge, messageOf } from "../lib/format";
-import {
-  hasModifierKey,
-  prefersReducedMotion,
-  shouldSuppressKeyboardShortcut,
-} from "../lib/keyboard";
-import { navigate, useRoute } from "../lib/router";
-import { agentRuntimeLabel } from "../lib/enum_labels";
+import { hasModifierKey, shouldSuppressKeyboardShortcut } from "../lib/keyboard";
+import { useRoute } from "../lib/router";
 import { useAgeTick } from "../lib/use_age_tick";
 
 /** Detail stages an AttentionCard's "Inspect" action can jump to. */
@@ -84,36 +81,6 @@ export function isStage3RecoveryCard(card: AttentionCard): boolean {
 
 export type InboxCategory = "all" | "blocking" | "alerts_and_notices";
 
-function matchesInboxCategory(card: AttentionCard, category: InboxCategory): boolean {
-  if (category === "all") return true;
-  const isAlertOrNotice =
-    card.kind === "unmanaged_long_tool" ||
-    card.kind === "unmanaged_notification" ||
-    card.kind === "unmanaged_interactive_idle";
-  return category === "alerts_and_notices" ? isAlertOrNotice : !isAlertOrNotice;
-}
-
-/** Whether deleting `card` affects an active requirement gate that can also cancel its brief. */
-function isGateCardWithBrief(card: AttentionCard): boolean {
-  if (!card.brief_id || card.brief_id.trim() === "") return false;
-  switch (card.kind) {
-    case "stage2_grill":
-    case "stage2_spec_gate":
-    case "stage3_blocked_question":
-    case "stage4_sign_off":
-    case "degraded_recovery":
-      return true;
-    case "pre_flight_dirty_tree":
-    case "unmanaged_human_question":
-    case "unmanaged_notification":
-    case "unmanaged_interactive_idle":
-    case "unmanaged_long_tool":
-    case "unmanaged_unexpected_stop":
-    case "worker_offline":
-      return false;
-  }
-}
-
 /** Which Brief Workspace stage a card's "Inspect" action opens. */
 export function targetStageForCard(card: AttentionCard): InspectTargetStage {
   if (isStage4OfferCard(card)) return "accept";
@@ -133,6 +100,7 @@ export function targetStageForCard(card: AttentionCard): InspectTargetStage {
     case "unmanaged_long_tool":
     case "unmanaged_unexpected_stop":
     case "worker_offline":
+    case "worktree_cleanup_failed":
       return "specify";
   }
 }
@@ -144,21 +112,16 @@ export function targetPaneForCard(card: AttentionCard): InspectTargetPane {
 
 /** The one batch a Commander may resolve in a single click. */
 export interface QuickBatchGroup {
-  /** The `batch_group_id` the Hub grouped these cards under. */
   batchGroupId: string;
-  /** The group's members that are still open, in the Hub's inbox (priority) order. */
   cards: AttentionCard[];
 }
 
 /** What the inbox needs. */
 export interface AttentionInboxProps {
-  /** The live snapshot the shell reads from the state store. */
   state: PanelState;
-  /** The REST client the Quick Batch decision goes through. */
   client: PanelClient;
-  /** Clock for the wait ages, injected so a test reads a fixed "now". */
   now?: () => number;
-  /** Jump from a brief/ticket-scoped card to its owning project, brief, and stage. */
+  projectFilterId?: string | null;
   onInspectCard?: (
     projectId: string,
     briefId: string | null,
@@ -166,7 +129,6 @@ export interface AttentionInboxProps {
   ) => void;
 }
 
-/** The human name of each card kind, which is the stage the decision belongs to. */
 const STAGE_TAGS: Record<AttentionKind, string> = {
   stage2_grill: "Stage 2 · Grill",
   stage2_spec_gate: "Stage 2 · Spec gate",
@@ -180,28 +142,20 @@ const STAGE_TAGS: Record<AttentionKind, string> = {
   unmanaged_long_tool: "Unmanaged · Long tool",
   unmanaged_unexpected_stop: "Unmanaged · Crash",
   worker_offline: "Worker · Offline",
+  worktree_cleanup_failed: "Worktree · Cleanup failed",
 };
 
-/** The stage tag a card renders. */
 export function stageTag(kind: AttentionKind): string {
   return STAGE_TAGS[kind];
 }
 
-/**
- * The unlock-leverage badge: the `N_downstream` the decision unblocks, which is also the dominant
- * term of the card's `priority_score`.
- */
 export function unlockBadge(card: AttentionCard): string {
   const count = card.priority.downstream_blocked_count;
   return `Unlocks ${count} downstream ${count === 1 ? "ticket" : "tickets"}`;
 }
 
-/** The recommendation the Hub wrote into a card's question, e.g. ``agent recommends `Bulk insert` ``. */
 const NAMED_RECOMMENDATION = /recommends?\s+`([^`]+)`/i;
 
-/**
- * The option the inbox highlights for `card`.
- */
 export function recommendedOption(card: AttentionCard): AttentionOption | null {
   const fallback = card.options[0];
   if (fallback === undefined) return null;
@@ -214,7 +168,6 @@ export function recommendedOption(card: AttentionCard): AttentionOption | null {
   return match ?? fallback;
 }
 
-/** Options shared across every card in a homogeneous Quick Batch, preserving the first card's order. */
 export function sharedBatchOptions(cards: readonly AttentionCard[]): AttentionOption[] {
   const first = cards[0];
   if (first === undefined) return [];
@@ -234,9 +187,6 @@ export function sharedBatchOptions(cards: readonly AttentionCard[]): AttentionOp
   return intersection.length > 0 ? intersection : firstBatchable;
 }
 
-/**
- * The Hub's Quick Batches, joined to the open cards each one names.
- */
 export function quickBatchGroups(state: PanelState): QuickBatchGroup[] {
   const byCardId = new Map(selectOpenCards(state).map((card) => [card.card_id, card]));
   const groups: QuickBatchGroup[] = [];
@@ -252,1151 +202,557 @@ export function quickBatchGroups(state: PanelState): QuickBatchGroup[] {
   return groups;
 }
 
-/** Left semantic accent bar & stage badge tone by card urgency/kind. */
-function cardAccentStyle(card: AttentionCard): { borderClass: string; stageTone: BadgeTone } {
-  if (card.tier === "tier_2") {
-    return { borderClass: "border-l-[3px] border-l-warning", stageTone: "warning" };
+const DECK_META: Record<
+  ActionDeckId,
+  {
+    accent: string;
+    icon: typeof ShieldAlert;
+    labelKey:
+      | "inbox.decks.grant"
+      | "inbox.decks.spec"
+      | "inbox.decks.reply"
+      | "inbox.decks.batch";
   }
-  switch (card.kind) {
-    case "stage4_sign_off":
-      return { borderClass: "border-l-[3px] border-l-merge", stageTone: "merge" };
-    case "stage2_grill":
-    case "stage2_spec_gate":
-      return { borderClass: "border-l-[3px] border-l-accent", stageTone: "accent" };
-    case "pre_flight_dirty_tree":
-      return { borderClass: "border-l-[3px] border-l-warning", stageTone: "warning" };
-    case "stage3_blocked_question":
-    case "unmanaged_human_question":
-      return { borderClass: "border-l-[3px] border-l-info", stageTone: "info" };
-    case "degraded_recovery":
-    case "unmanaged_unexpected_stop":
-    case "worker_offline":
-      return { borderClass: "border-l-[3px] border-l-danger", stageTone: "danger" };
-    case "unmanaged_long_tool":
-      return { borderClass: "border-l-[3px] border-l-warning", stageTone: "warning" };
-    case "unmanaged_notification":
-    case "unmanaged_interactive_idle":
-      return { borderClass: "border-l-[3px] border-l-border-strong", stageTone: "neutral" };
-  }
-}
+> = {
+  grant: { accent: "var(--c-grant)", icon: ShieldAlert, labelKey: "inbox.decks.grant" },
+  spec: { accent: "var(--c-spec)", icon: FileCode2, labelKey: "inbox.decks.spec" },
+  reply: { accent: "var(--c-reply)", icon: MessageSquare, labelKey: "inbox.decks.reply" },
+  batch: { accent: "var(--c-batch)", icon: CheckCircle2, labelKey: "inbox.decks.batch" },
+};
 
-/** The Attention Inbox. */
 export function AttentionInbox({
   state,
   client,
-  now = () => Date.now(),
+  now,
+  projectFilterId = null,
   onInspectCard,
 }: AttentionInboxProps): ReactElement {
   const { t } = useTranslation();
   const route = useRoute();
   useAgeTick();
+  const currentTimeMs = now !== undefined ? now() : Date.now();
+
+  const [focusedDeck, setFocusedDeck] = useState<ActionDeckId>("grant");
+  const [mobileDeck, setMobileDeck] = useState<ActionDeckId>("grant");
+  const [zenDeck, setZenDeck] = useState<ActionDeckId | null>(null);
+  const [expandedDecks, setExpandedDecks] = useState<Record<ActionDeckId, boolean>>({
+    grant: false,
+    spec: false,
+    reply: false,
+    batch: false,
+  });
+  const [skippedByDeck, setSkippedByDeck] = useState<Record<ActionDeckId, string[]>>({
+    grant: [],
+    spec: [],
+    reply: [],
+    batch: [],
+  });
+  const [drawerCardId, setDrawerCardId] = useState<string | null>(null);
+  const [busyCardIds, setBusyCardIds] = useState<ReadonlySet<string>>(new Set());
+  const [shockwaveCardId, setShockwaveCardId] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+
+  const [pendingTier2, setPendingTier2] = useState<{
+    card: AttentionCard;
+    option: AttentionOption;
+    textReply?: string;
+  } | null>(null);
+  const [pendingDeleteCard, setPendingDeleteCard] = useState<AttentionCard | null>(null);
 
   const filterBriefId = route.kind === "inbox" ? route.filterBriefId : null;
 
-  const [excludedCardIds, setExcludedCardIds] = useState<readonly string[]>([]);
-  const [batchOptionById, setBatchOptionById] = useState<Record<string, string>>({});
-  const [pendingBatchId, setPendingBatchId] = useState<string | null>(null);
-  const [pendingDecision, setPendingDecision] = useState<{
-    cardId: string;
-    optionId: string;
-  } | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [outcome, setOutcome] = useState<string | null>(null);
-  const [activeIndex, setActiveIndex] = useState(-1);
-  const [tier2PendingConfirm, setTier2PendingConfirm] = useState<{
-    card: AttentionCard;
-    option: AttentionOption;
-  } | null>(null);
-  const [fallbackPopoverOpen, setFallbackPopoverOpen] = useState(false);
-  const [pendingDeleteCard, setPendingDeleteCard] = useState<AttentionCard | null>(null);
-  const [deletingCardId, setDeletingCardId] = useState<string | null>(null);
-  const [category, setCategory] = useState<InboxCategory>("all");
+  const openCards = useMemo(() => {
+    const raw = selectOpenCards(state);
+    return raw.filter((card) => {
+      if (projectFilterId !== null && card.project_id !== projectFilterId) return false;
+      if (filterBriefId !== null && card.brief_id !== filterBriefId) return false;
+      return true;
+    });
+  }, [state, projectFilterId, filterBriefId]);
 
-  const popoverRef = useRef<HTMLDivElement | null>(null);
-  const cardRefs = useRef(new Map<string, HTMLLIElement>());
+  const deckBuckets = useMemo(() => {
+    const raw = bucketOpenCards(openCards);
+    return {
+      grant: applySkipToBack(raw.grant, skippedByDeck.grant),
+      spec: applySkipToBack(raw.spec, skippedByDeck.spec),
+      reply: applySkipToBack(raw.reply, skippedByDeck.reply),
+      batch: applySkipToBack(raw.batch, skippedByDeck.batch),
+    };
+  }, [openCards, skippedByDeck]);
 
-  const nowMs = now();
-  const allOpenCards = selectOpenCards(state);
-  const cards = allOpenCards.filter(
-    (card) =>
-      (filterBriefId === null || card.brief_id === filterBriefId) &&
-      matchesInboxCategory(card, category),
+  const batchSubgroups = useMemo(
+    () => extractQuickBatchGroups(deckBuckets.batch),
+    [deckBuckets.batch],
   );
-  const allGroups = quickBatchGroups(state);
-  const groups = allGroups
-    .map((group) => {
-      const visibleGroupCards = group.cards.filter(
-        (card) =>
-          (filterBriefId === null || card.brief_id === filterBriefId) &&
-          matchesInboxCategory(card, category),
-      );
-      const hiddenCardIds = group.cards
-        .filter(
-          (card) =>
-            !(
-              (filterBriefId === null || card.brief_id === filterBriefId) &&
-              matchesInboxCategory(card, category)
-            ),
-        )
-        .map((card) => card.card_id);
-      return { batchGroupId: group.batchGroupId, cards: visibleGroupCards, hiddenCardIds };
-    })
-    .filter((group) => group.cards.length > 0);
-  const filteredBriefTitle =
-    filterBriefId !== null
-      ? (state.briefsById[filterBriefId]?.requirement.title ?? filterBriefId)
-      : null;
-  const batchedCardIds = new Set(groups.flatMap((group) => group.cards.map((card) => card.card_id)));
-  const deciding = pendingDecision !== null || pendingBatchId !== null || deletingCardId !== null;
-  const supportsNativePopover =
-    typeof HTMLElement !== "undefined" && "popover" in HTMLElement.prototype;
 
-  // Reset keyboard focus index when switching brief filter.
+  // If the mobile selected deck becomes empty, smoothly fall back to the first non-empty deck.
   useEffect(() => {
-    setActiveIndex(-1);
-  }, [filterBriefId]);
-
-  // Keep keyboard focus index in bounds as cards arrive or resolve over SSE.
-  useEffect(() => {
-    if (cards.length === 0) {
-      setActiveIndex(-1);
-      return;
+    if (deckBuckets[mobileDeck].length > 0) return;
+    const next = ACTION_DECK_ORDER.find((id) => deckBuckets[id].length > 0);
+    if (next !== undefined && next !== mobileDeck) {
+      setMobileDeck(next);
     }
-    setActiveIndex((current) => (current >= cards.length ? cards.length - 1 : current));
-  }, [cards.length]);
+  }, [deckBuckets, mobileDeck]);
 
-  const toggleShortcutPopover = useCallback(() => {
-    const el = popoverRef.current;
-    if (el !== null && typeof el.togglePopover === "function") {
-      el.togglePopover();
-    } else {
-      setFallbackPopoverOpen((open) => !open);
-    }
+  const drawerCard = useMemo(() => {
+    if (drawerCardId === null) return null;
+    return openCards.find((c) => c.card_id === drawerCardId) ?? null;
+  }, [drawerCardId, openCards]);
+
+  const setCardBusy = useCallback((cardId: string, busy: boolean) => {
+    setBusyCardIds((prev) => {
+      const next = new Set(prev);
+      if (busy) next.add(cardId);
+      else next.delete(cardId);
+      return next;
+    });
   }, []);
 
-  function toggleMember(cardId: string, included: boolean): void {
-    setExcludedCardIds((current) => {
-      if (included) return current.filter((id) => id !== cardId);
-      return current.includes(cardId) ? current : [...current, cardId];
-    });
-  }
-
-  async function applyBatch(
-    group: QuickBatchGroup & { hiddenCardIds: string[] },
-    choice: AttentionOption | null,
-    isDefaultOption: boolean,
-  ): Promise<void> {
-    if (choice === null) return;
-    const excludedVisible = group.cards
-      .filter((card) => excludedCardIds.includes(card.card_id))
-      .map((card) => card.card_id);
-    const excluded = Array.from(new Set([...excludedVisible, ...group.hiddenCardIds]));
-
-    setPendingBatchId(group.batchGroupId);
-    setError(null);
-    setOutcome(null);
-    try {
-      const reply = await client.resolveBatch({
-        batch_group_id: group.batchGroupId,
-        chosen_option_id: choice.option_id,
-        exclude_card_ids: excluded,
-      });
-      const count = reply.resolved_card_ids.length;
-      setOutcome(
-        isDefaultOption
-          ? t("inbox.outcome.batchDefault", { count })
-          : t("inbox.outcome.batchCustom", { label: choice.label, count }),
-      );
-    } catch (failure) {
-      setError(messageOf(failure));
-    } finally {
-      setPendingBatchId(null);
-    }
-  }
-
-  const decide = useCallback(
-    async (card: AttentionCard, option: AttentionOption, note?: string): Promise<void> => {
-      setPendingDecision({ cardId: card.card_id, optionId: option.option_id });
-      setError(null);
-      setOutcome(null);
+  const executeResolve = useCallback(
+    async (card: AttentionCard, option: AttentionOption, textReply?: string): Promise<void> => {
+      setActionError(null);
+      setCardBusy(card.card_id, true);
+      if (card.tier === "tier_2") {
+        setShockwaveCardId(card.card_id);
+      }
       try {
-        const reply = await client.resolveCard(card.card_id, {
+        await client.resolveCard(card.card_id, {
           chosen_option_id: option.option_id,
-          ...(note === undefined ? {} : { note }),
+          ...(textReply === undefined ? {} : { note: textReply }),
         });
-        const dispatched = reply.dispatched_ticket_ids.length;
-        setOutcome(
-          dispatched > 0
-            ? t("inbox.outcome.decideDispatched", { label: option.label, count: dispatched })
-            : t("inbox.outcome.decideSimple", { label: option.label }),
-        );
       } catch (failure) {
-        setError(messageOf(failure));
+        setActionError(messageOf(failure));
       } finally {
-        setPendingDecision(null);
+        setCardBusy(card.card_id, false);
+        window.setTimeout(() => {
+          setShockwaveCardId((curr) => (curr === card.card_id ? null : curr));
+        }, 520);
       }
     },
-    [client, t],
+    [client, setCardBusy],
   );
 
-  const deleteCard = useCallback(
-    async (card: AttentionCard, options?: { cancelBrief?: boolean }) => {
-      setError(null);
-      setOutcome(null);
-      setDeletingCardId(card.card_id);
+  const handleTriggerOption = useCallback(
+    (card: AttentionCard, option: AttentionOption, textReply?: string): void => {
+      // ALL tier_2 decisions strictly require Step 1 native <dialog> confirmation first.
+      if (card.tier === "tier_2") {
+        setPendingTier2(
+          textReply === undefined ? { card, option } : { card, option, textReply },
+        );
+        return;
+      }
+      void executeResolve(card, option, textReply);
+    },
+    [executeResolve],
+  );
+
+  const handleSkipToBack = useCallback((deck: ActionDeckId, card: AttentionCard): void => {
+    setSkippedByDeck((prev) => ({
+      ...prev,
+      [deck]: [...prev[deck].filter((id) => id !== card.card_id), card.card_id],
+    }));
+  }, []);
+
+  const handleInspect = useCallback(
+    (card: AttentionCard): void => {
+      if (!card.brief_id && card.session_id) {
+        window.location.hash = `#/fleet?session=${encodeURIComponent(card.session_id)}`;
+        return;
+      }
+      onInspectCard?.(card.project_id, card.brief_id ?? null, targetStageForCard(card));
+    },
+    [onInspectCard],
+  );
+
+  const handleQuickBatch = useCallback(
+    async (group: QuickBatchGroup): Promise<void> => {
+      const options = sharedBatchOptions(group.cards);
+      const firstOption = options[0];
+      if (firstOption === undefined) return;
+      setActionError(null);
+      for (const card of group.cards) {
+        setCardBusy(card.card_id, true);
+      }
       try {
-        await client.deleteCard(card.card_id, options);
-        setOutcome(
-          options?.cancelBrief === true
-            ? t("inbox.deletedAndBriefCancelledOutcome", { title: card.title })
-            : t("inbox.deletedOutcome", { title: card.title }),
-        );
+        await client.resolveBatch({
+          batch_group_id: group.batchGroupId,
+          chosen_option_id: firstOption.option_id,
+        });
       } catch (failure) {
-        setError(messageOf(failure));
+        setActionError(messageOf(failure));
       } finally {
-        setDeletingCardId(null);
+        for (const card of group.cards) {
+          setCardBusy(card.card_id, false);
+        }
       }
     },
-    [client, t],
+    [client, setCardBusy],
   );
 
-  // Scroll newly activated card into view when navigating with j/k or ArrowUp/ArrowDown.
-  useEffect(() => {
-    if (activeIndex < 0 || activeIndex >= cards.length) return;
-    const activeCard = cards[activeIndex];
-    if (activeCard === undefined) return;
-    const node = cardRefs.current.get(activeCard.card_id);
-    if (node !== undefined && typeof node.scrollIntoView === "function") {
-      node.scrollIntoView({
-        block: "nearest",
-        behavior: prefersReducedMotion() ? "auto" : "smooth",
-      });
+  const handleConfirmDelete = useCallback(async (): Promise<void> => {
+    const target = pendingDeleteCard;
+    setPendingDeleteCard(null);
+    if (target === null) return;
+    setActionError(null);
+    setCardBusy(target.card_id, true);
+    try {
+      await client.deleteCard(target.card_id);
+    } catch (failure) {
+      setActionError(messageOf(failure));
+    } finally {
+      setCardBusy(target.card_id, false);
     }
-  }, [activeIndex, cards]);
+  }, [client, pendingDeleteCard, setCardBusy]);
 
-  // Inbox keyboard decision flow: j/k (or ↓/↑), 1–9 options (Tier 2 guarded), Enter Inspect, ? help.
+  // Keyboard shortcuts: 1-4 focus deck, E skip-to-back, Space toggle drawer, Enter primary action.
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
-      if (hasModifierKey(event)) return;
-      if (tier2PendingConfirm !== null || pendingDeleteCard !== null) return;
-      if (shouldSuppressKeyboardShortcut(event.target)) return;
+      if (hasModifierKey(event) || shouldSuppressKeyboardShortcut(event.target)) return;
 
-      if (event.key === "?" || (event.key === "/" && event.shiftKey)) {
-        event.preventDefault();
-        toggleShortcutPopover();
-        return;
-      }
-
-      if (cards.length === 0) return;
-
-      if (event.key === "j" || event.key === "ArrowDown") {
-        event.preventDefault();
-        setActiveIndex((current) =>
-          current < 0 ? 0 : Math.min(current + 1, cards.length - 1),
-        );
-        return;
-      }
-
-      if (event.key === "k" || event.key === "ArrowUp") {
-        event.preventDefault();
-        setActiveIndex((current) => (current < 0 ? 0 : Math.max(current - 1, 0)));
-        return;
-      }
-
-      const activeCard = activeIndex >= 0 ? cards[activeIndex] : undefined;
-      if (activeCard === undefined) return;
-
-      if (/^[1-9]$/.test(event.key)) {
-        if (deciding) return;
-        const option = activeCard.options[Number(event.key) - 1];
-        if (option === undefined) return;
-        event.preventDefault();
-        if (activeCard.tier === "tier_2") {
-          setTier2PendingConfirm({ card: activeCard, option });
-        } else {
-          void decide(activeCard, option);
+      if (event.key === "1" || event.key === "2" || event.key === "3" || event.key === "4") {
+        const idx = Number(event.key) - 1;
+        const target = ACTION_DECK_ORDER[idx];
+        if (target !== undefined) {
+          event.preventDefault();
+          setFocusedDeck(target);
+          setMobileDeck(target);
         }
+        return;
+      }
+
+      const activeCards = deckBuckets[focusedDeck];
+      const topCard = activeCards[0];
+      if (topCard === undefined) return;
+
+      if (event.key.toLowerCase() === "e") {
+        if (topCard.kind === "stage2_grill") return;
+        event.preventDefault();
+        handleSkipToBack(focusedDeck, topCard);
+        return;
+      }
+
+      if (event.key === " ") {
+        event.preventDefault();
+        setDrawerCardId((curr) => (curr === topCard.card_id ? null : topCard.card_id));
         return;
       }
 
       if (event.key === "Enter") {
-        if (
-          event.target instanceof HTMLButtonElement ||
-          event.target instanceof HTMLAnchorElement ||
-          (event.target instanceof HTMLElement && event.target.tagName === "SUMMARY")
-        ) {
+        event.preventDefault();
+        if (topCard.kind === "stage2_grill") {
+          handleInspect(topCard);
           return;
         }
-        const briefId = activeCard.brief_id?.trim() ? activeCard.brief_id : null;
-        const hasTicket = activeCard.ticket_id != null && activeCard.ticket_id.trim() !== "";
-        if (onInspectCard !== undefined && (briefId !== null || hasTicket)) {
-          event.preventDefault();
-          onInspectCard(
-            activeCard.project_id,
-            briefId,
-            targetStageForCard(activeCard),
-          );
-        } else if (activeCard.kind.startsWith("unmanaged_") || activeCard.kind === "worker_offline") {
-          event.preventDefault();
-          navigate(
-            activeCard.session_id && activeCard.kind !== "worker_offline"
-              ? { kind: "fleet", sessionId: activeCard.session_id }
-              : { kind: "fleet" },
-          );
+        if (focusedDeck === "reply") return;
+        const rec = recommendedOption(topCard);
+        if (rec !== null) {
+          handleTriggerOption(topCard, rec);
         }
       }
     };
 
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [
-    activeIndex,
-    cards,
-    deciding,
-    decide,
-    onInspectCard,
-    tier2PendingConfirm,
-    toggleShortcutPopover,
-  ]);
+  }, [deckBuckets, focusedDeck, handleInspect, handleSkipToBack, handleTriggerOption]);
+
+  const projectNameFor = (projectId: string): string =>
+    state.projectsById[projectId]?.name ?? projectId;
+
+  const isCardBriefArchived = (card: AttentionCard): boolean => {
+    if (!card.brief_id) return false;
+    const active = state.briefsById[card.brief_id];
+    if (active !== undefined) return Boolean(active.archived_at_ms);
+    return true;
+  };
+
+  const visibleDecks: readonly ActionDeckId[] =
+    zenDeck !== null ? [zenDeck] : ACTION_DECK_ORDER;
 
   return (
-    <section className="space-y-5" aria-labelledby="inbox-title">
-      <header className="flex flex-wrap items-end justify-between gap-3">
-        <div className="space-y-1">
-          <div className="flex items-center gap-2">
-            <Inbox className="size-5 text-accent" strokeWidth={1.75} aria-hidden="true" />
-            <HeadingTooltip content={t("inbox.subtitle")}>
-              <h1 id="inbox-title" className="text-xl font-semibold tracking-tight text-ink m-0">
-                {t("inbox.title")}
-              </h1>
-            </HeadingTooltip>
-            {cards.length > 0 && (
-              <Badge tone="accent" mono>
-                {cards.length}
-              </Badge>
-            )}
-          </div>
-        </div>
-
-        <div className="relative hidden md:block">
-          <Button
-            variant="ghost"
-            size="sm"
-            data-testid="inbox-shortcuts-trigger"
-            {...(supportsNativePopover
-              ? { popoverTarget: "inbox-shortcuts-popover" }
-              : { onClick: toggleShortcutPopover })}
-          >
-            <Keyboard className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
-            <span>{t("shortcuts.triggerLabel")}</span>
-            <kbd className="rounded border border-border-subtle bg-elevated px-1 py-0.5 font-mono-tabular text-2xs text-ink-secondary">
-              ?
-            </kbd>
-          </Button>
-
-          <div
-            ref={popoverRef}
-            id="inbox-shortcuts-popover"
-            data-testid="inbox-shortcuts-popover"
-            {...(supportsNativePopover
-              ? ({ popover: "auto" } as Record<string, string>)
-              : { hidden: !fallbackPopoverOpen })}
-            className="m-auto w-80 rounded-lg border border-border-strong bg-panel p-4 text-ink shadow-[var(--shadow-elevated)] space-y-3"
-          >
-            <div className="flex items-center justify-between gap-2 border-b border-border-subtle pb-2">
-              <div className="flex items-center gap-2">
-                <Keyboard className="size-4 text-accent" strokeWidth={1.75} aria-hidden="true" />
-                <h2 className="text-sm font-semibold text-ink m-0">
-                  {t("shortcuts.popoverTitle")}
-                </h2>
-              </div>
-              <kbd className="rounded border border-border-subtle bg-elevated px-1.5 py-0.5 font-mono-tabular text-2xs text-ink-muted">
-                ?
-              </kbd>
-            </div>
-            <dl className="space-y-2 text-xs m-0">
-              <div className="flex items-center justify-between gap-3">
-                <dt className="text-ink-secondary">{t("shortcuts.moveSelection")}</dt>
-                <dd className="flex items-center gap-1 m-0 font-mono-tabular">
-                  <kbd className="rounded border border-border-subtle bg-elevated px-1.5 py-0.5">
-                    j
-                  </kbd>
-                  <span>/</span>
-                  <kbd className="rounded border border-border-subtle bg-elevated px-1.5 py-0.5">
-                    k
-                  </kbd>
-                </dd>
-              </div>
-              <div className="flex items-center justify-between gap-3">
-                <dt className="text-ink-secondary">{t("shortcuts.chooseOption")}</dt>
-                <dd className="m-0 font-mono-tabular">
-                  <kbd className="rounded border border-border-subtle bg-elevated px-1.5 py-0.5">
-                    1
-                  </kbd>{" "}
-                  –{" "}
-                  <kbd className="rounded border border-border-subtle bg-elevated px-1.5 py-0.5">
-                    9
-                  </kbd>
-                </dd>
-              </div>
-              <div className="flex items-center justify-between gap-3">
-                <dt className="text-ink-secondary">{t("shortcuts.inspectCard")}</dt>
-                <dd className="m-0 font-mono-tabular">
-                  <kbd className="rounded border border-border-subtle bg-elevated px-1.5 py-0.5">
-                    Enter
-                  </kbd>
-                </dd>
-              </div>
-              <div className="flex items-center justify-between gap-3">
-                <dt className="text-ink-secondary">{t("shortcuts.commandPalette")}</dt>
-                <dd className="m-0 font-mono-tabular">
-                  <kbd className="rounded border border-border-subtle bg-elevated px-1.5 py-0.5">
-                    ⌘K
-                  </kbd>
-                </dd>
-              </div>
-              <div className="flex items-center justify-between gap-3">
-                <dt className="text-ink-secondary">{t("shortcuts.toggleHelp")}</dt>
-                <dd className="m-0 font-mono-tabular">
-                  <kbd className="rounded border border-border-subtle bg-elevated px-1.5 py-0.5">
-                    ?
-                  </kbd>
-                </dd>
-              </div>
-            </dl>
-          </div>
-        </div>
-      </header>
-
-      {state.quickBatchesStale && (
-        <AlertBanner tone="warning" liveRole="status">
-          {t("inbox.staleWarning")}
+    <section className="space-y-4" data-testid="action-decks-view">
+      {actionError !== null && (
+        <AlertBanner tone="danger" liveRole="alert">
+          {actionError}
         </AlertBanner>
       )}
 
+      {/* Mobile (< 768px) horizontal scrollable category pills */}
       <div
-        className="flex flex-wrap items-center gap-1.5"
-        role="group"
-        aria-label="Inbox category filter"
-        data-testid="inbox-category-filters"
+        role="tablist"
+        aria-label={t("shell.views.inbox")}
+        data-testid="mobile-deck-pills"
+        className="flex items-center gap-2 overflow-x-auto pb-1 md:hidden"
       >
-        {(["all", "blocking", "alerts_and_notices"] as const).map((cat) => {
-          const active = category === cat;
+        {ACTION_DECK_ORDER.map((deckId) => {
+          const meta = DECK_META[deckId];
+          const count = deckBuckets[deckId].length;
+          const active = mobileDeck === deckId;
           return (
             <button
-              key={cat}
+              key={deckId}
               type="button"
-              aria-pressed={active}
-              data-testid={`inbox-category-${cat}`}
-              onClick={() => setCategory(cat)}
-              className={`rounded-full border px-3 py-1 text-xs font-medium transition-colors cursor-pointer ${
+              role="tab"
+              data-testid={`mobile-deck-pill-${deckId}`}
+              aria-selected={active}
+              onClick={() => {
+                setMobileDeck(deckId);
+                setFocusedDeck(deckId);
+              }}
+              className={`inline-flex min-h-[44px] shrink-0 items-center gap-1.5 rounded-full border px-3.5 text-xs font-semibold whitespace-nowrap transition-colors cursor-pointer ${
                 active
-                  ? "border-accent-border bg-accent-soft text-accent"
-                  : "border-border-subtle bg-panel text-ink-secondary hover:border-border-strong hover:text-ink"
+                  ? "bg-elevated text-ink border-border-strong shadow-xs"
+                  : "bg-panel/70 text-ink-secondary border-border-subtle"
               }`}
+              style={active ? { borderColor: meta.accent } : undefined}
             >
-              {t(`inbox.categories.${cat}`)}
+              <span
+                className="size-2 rounded-full"
+                style={{ backgroundColor: meta.accent }}
+                aria-hidden="true"
+              />
+              <span>{t(meta.labelKey)}</span>
+              <span className="font-mono-tabular text-[11px] text-ink-muted">{count}</span>
             </button>
           );
         })}
       </div>
 
-      {filterBriefId !== null && (
-        <div
-          data-testid="inbox-brief-filter-bar"
-          className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-accent-border bg-accent-soft px-3 py-2 text-sm text-ink"
-        >
-          <span className="min-w-0 truncate font-medium">
-            {t("inbox.filteringByBrief", { title: filteredBriefTitle })}
-          </span>
-          <Button
-            variant="ghost"
-            size="sm"
-            data-testid="inbox-clear-filter"
-            onClick={() => navigate({ kind: "inbox", filterBriefId: null })}
-          >
-            <X className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
-            <span>{t("inbox.clearFilter")}</span>
-          </Button>
-        </div>
-      )}
+      {/* Desktop 4-col (Tablet 2-col) / Zen Focus 1-col / Mobile single active deck */}
+      <div
+        className={`grid gap-5 items-start ${
+          zenDeck !== null ? "grid-cols-1 max-w-2xl mx-auto" : "grid-cols-1 md:grid-cols-2 xl:grid-cols-4"
+        }`}
+      >
+        {visibleDecks.map((deckId) => {
+          const meta = DECK_META[deckId];
+          const Icon = meta.icon;
+          const cards = deckBuckets[deckId];
+          const expanded = expandedDecks[deckId];
+          const isFocused = focusedDeck === deckId;
+          const hiddenOnMobile = zenDeck === null && mobileDeck !== deckId;
 
-      {groups.map((group) => {
-        const selected = group.cards.filter((card) => !excludedCardIds.includes(card.card_id));
-        const sharedOptions = sharedBatchOptions(group.cards);
-        const member = group.cards[0];
-        const defaultChoice = member === undefined ? null : recommendedOption(member);
-        const pickedId = batchOptionById[group.batchGroupId];
-        const choice =
-          sharedOptions.find((option) => option.option_id === pickedId) ??
-          (defaultChoice !== null &&
-          sharedOptions.some((option) => option.option_id === defaultChoice.option_id)
-            ? defaultChoice
-            : sharedOptions[0]) ??
-          null;
-        const isDefaultOption =
-          choice !== null &&
-          defaultChoice !== null &&
-          choice.option_id === defaultChoice.option_id;
-        const pending = pendingBatchId === group.batchGroupId;
-        const optionSelectId = `quick-batch-option-${group.batchGroupId}`;
-        return (
-          <Card
-            key={group.batchGroupId}
-            className="border-accent-border bg-accent-soft space-y-3.5"
-            data-testid={`quick-batch-${group.batchGroupId}`}
-            aria-labelledby={`quick-batch-title-${group.batchGroupId}`}
-          >
-            <div className="flex flex-col gap-3 @lg:flex-row @lg:items-center @lg:justify-between">
-              <div className="flex items-center gap-2">
-                <span className="flex size-7 shrink-0 items-center justify-center rounded-sm bg-accent text-accent-fg">
-                  <Zap className="size-4" strokeWidth={2} aria-hidden="true" />
-                </span>
-                <h2
-                  id={`quick-batch-title-${group.batchGroupId}`}
-                  className="text-sm font-semibold text-ink m-0"
-                >
-                  {t("inbox.quickBatch.heading", { count: group.cards.length })}
-                </h2>
+          return (
+            <div
+              key={deckId}
+              data-testid={`action-deck-${deckId}`}
+              onClick={() => setFocusedDeck(deckId)}
+              className={`space-y-3 min-w-0 ${hiddenOnMobile ? "hidden md:block" : "block"}`}
+              style={{ "--deck-accent": meta.accent } as CSSProperties}
+            >
+              {/* Single-row deck header: [icon] title [count] + expand/zen controls */}
+              <div className="flex items-center justify-between gap-2 px-1">
+                <div className="flex min-w-0 items-center gap-2">
+                  <Icon
+                    className="size-4 shrink-0"
+                    style={{ color: meta.accent }}
+                    strokeWidth={1.9}
+                    aria-hidden="true"
+                  />
+                  <h2 className="m-0 truncate text-sm font-semibold text-ink">
+                    {t(meta.labelKey)}
+                  </h2>
+                  <span
+                    className="inline-flex min-w-[22px] items-center justify-center rounded-full border border-border-subtle bg-elevated/80 px-1.5 py-0.5 font-mono-tabular text-[11px] font-semibold text-ink"
+                    data-testid={`deck-count-${deckId}`}
+                  >
+                    {cards.length}
+                  </span>
+                </div>
+
+                <div className="flex shrink-0 items-center gap-1">
+                  {cards.length > 1 && (
+                    <button
+                      type="button"
+                      data-testid={`deck-expand-${deckId}`}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        setExpandedDecks((prev) => ({ ...prev, [deckId]: !prev[deckId] }));
+                      }}
+                      className="inline-flex h-7 items-center gap-1 rounded-full border border-border-subtle bg-panel/80 px-2 text-[11px] font-medium text-ink-secondary hover:border-border-strong hover:text-ink cursor-pointer whitespace-nowrap"
+                    >
+                      {expanded ? (
+                        <>
+                          <ChevronUp className="size-3" strokeWidth={2} aria-hidden="true" />
+                          <span>{t("inbox.decks.collapse")}</span>
+                        </>
+                      ) : (
+                        <>
+                          <ChevronDown className="size-3" strokeWidth={2} aria-hidden="true" />
+                          <span>{t("inbox.decks.expand", { count: cards.length })}</span>
+                        </>
+                      )}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    data-testid={`deck-zen-${deckId}`}
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      setFocusedDeck(deckId);
+                      setZenDeck((curr) => (curr === deckId ? null : deckId));
+                    }}
+                    title={
+                      zenDeck === deckId ? t("inbox.decks.exitZen") : t("inbox.decks.zenFocus")
+                    }
+                    aria-label={
+                      zenDeck === deckId ? t("inbox.decks.exitZen") : t("inbox.decks.zenFocus")
+                    }
+                    className="inline-flex size-7 items-center justify-center rounded-full border border-border-subtle bg-panel/80 text-ink-secondary hover:border-border-strong hover:text-ink cursor-pointer"
+                  >
+                    {zenDeck === deckId ? (
+                      <Minimize2 className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+                    ) : (
+                      <Maximize2 className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+                    )}
+                  </button>
+                </div>
               </div>
 
-              {sharedOptions.length > 0 && (
-                <div className="flex items-center gap-2">
-                  <label
-                    htmlFor={optionSelectId}
-                    className="text-xs font-medium text-ink-secondary shrink-0"
-                  >
-                    {t("inbox.quickBatch.optionLabel")}
-                  </label>
-                  <select
-                    id={optionSelectId}
-                    value={choice?.option_id ?? ""}
-                    disabled={pending}
-                    onChange={(event) =>
-                      setBatchOptionById((current) => ({
-                        ...current,
-                        [group.batchGroupId]: event.target.value,
-                      }))
-                    }
-                    className="h-8 rounded-sm border border-border-strong bg-panel px-2.5 text-xs font-medium text-ink focus-visible:border-accent"
-                  >
-                    {sharedOptions.map((option) => (
-                      <option key={option.option_id} value={option.option_id}>
-                        {option.label}
-                      </option>
-                    ))}
-                  </select>
+              {/* Homogeneous QuickBatch button strictly inside `batch` deck */}
+              {deckId === "batch" && batchSubgroups.length > 0 && (
+                <div className="flex flex-wrap gap-1.5 px-1">
+                  {batchSubgroups.map((group) => (
+                    <button
+                      key={group.batchGroupId}
+                      type="button"
+                      data-testid={`quick-batch-${group.batchGroupId}`}
+                      onClick={() => void handleQuickBatch(group)}
+                      className="inline-flex min-h-[36px] items-center gap-1.5 rounded-full border border-[var(--c-batch)]/40 bg-[var(--c-batch)]/14 px-3 text-xs font-semibold text-[var(--c-batch)] hover:bg-[var(--c-batch)]/24 cursor-pointer"
+                    >
+                      <CheckCircle2 className="size-3.5" strokeWidth={2} aria-hidden="true" />
+                      <span>
+                        {t("inbox.decks.quickBatchButton", { count: group.cards.length })}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {/* Deck body: empty well / stacked physical pile / staggered fan */}
+              {cards.length === 0 ? (
+                <div className="flex h-36 items-center justify-center rounded-2xl border border-dashed border-border-subtle bg-well/40 text-xs font-medium text-ink-muted">
+                  {t("inbox.decks.empty")}
+                </div>
+              ) : expanded ? (
+                <div className="space-y-3" data-testid={`deck-fan-${deckId}`}>
+                  {cards.map((card, index) => (
+                    <div
+                      key={card.card_id}
+                      className="deck-fan-item"
+                      style={{ animationDelay: `${Math.min(index, 12) * 45}ms` }}
+                    >
+                      <ActionDeckCard
+                        card={card}
+                        deck={deckId}
+                        accentColor={meta.accent}
+                        projectName={projectNameFor(card.project_id)}
+                        isBriefArchived={isCardBriefArchived(card)}
+                        waitAge={formatWaitAge(card.created_at_ms, currentTimeMs)}
+                        isTop={index === 0}
+                        isFocusedDeck={isFocused && index === 0}
+                        shockwave={shockwaveCardId === card.card_id}
+                        busy={busyCardIds.has(card.card_id)}
+                        recommendedOption={recommendedOption(card)}
+                        onSkipToBack={(c) => handleSkipToBack(deckId, c)}
+                        onOpenDrawer={(c) => setDrawerCardId(c.card_id)}
+                        onInspect={handleInspect}
+                        onDelete={setPendingDeleteCard}
+                        onTriggerOption={handleTriggerOption}
+                      />
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <div className="group relative pb-6">
+                  {/* Under-stack card edge 2 */}
+                  {cards.length >= 3 && (
+                    <div
+                      aria-hidden="true"
+                      className="pointer-events-none absolute inset-x-0 top-0 h-full rounded-2xl border border-border-subtle bg-panel/45 transition-transform duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none group-hover:translate-y-[18px]"
+                      style={{ transform: "translateY(23px) scale(0.916)" }}
+                    />
+                  )}
+                  {/* Under-stack card edge 1 */}
+                  {cards.length >= 2 && (
+                    <div
+                      aria-hidden="true"
+                      className="pointer-events-none absolute inset-x-0 top-0 h-full rounded-2xl border border-border-subtle bg-panel/65 transition-transform duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none group-hover:translate-y-[9px]"
+                      style={{ transform: "translateY(12px) scale(0.958)" }}
+                    />
+                  )}
+                  {/* Top active card */}
+                  <div className="relative z-10 deck-card-rise" key={cards[0]!.card_id}>
+                    <ActionDeckCard
+                      card={cards[0]!}
+                      deck={deckId}
+                      accentColor={meta.accent}
+                      projectName={projectNameFor(cards[0]!.project_id)}
+                      isBriefArchived={isCardBriefArchived(cards[0]!)}
+                      waitAge={formatWaitAge(cards[0]!.created_at_ms, currentTimeMs)}
+                      isTop
+                      isFocusedDeck={isFocused}
+                      shockwave={shockwaveCardId === cards[0]!.card_id}
+                      busy={busyCardIds.has(cards[0]!.card_id)}
+                      recommendedOption={recommendedOption(cards[0]!)}
+                      onSkipToBack={(c) => handleSkipToBack(deckId, c)}
+                      onOpenDrawer={(c) => setDrawerCardId(c.card_id)}
+                      onInspect={handleInspect}
+                      onDelete={setPendingDeleteCard}
+                      onTriggerOption={handleTriggerOption}
+                    />
+                  </div>
                 </div>
               )}
             </div>
-
-            <p className="text-xs text-ink-secondary m-0">
-              {t("inbox.quickBatch.note", {
-                option: choice?.label ?? t("inbox.quickBatch.recommendedFallback"),
-                count: selected.length,
-              })}
-            </p>
-
-            <ul className="space-y-2 m-0 p-0 list-none">
-              {group.cards.map((card) => (
-                <li
-                  key={card.card_id}
-                  className="rounded-sm border border-border-subtle bg-panel/90 px-3 py-2"
-                >
-                  <label className="flex items-center gap-2.5 cursor-pointer text-sm font-medium text-ink">
-                    <input
-                      type="checkbox"
-                      checked={!excludedCardIds.includes(card.card_id)}
-                      onChange={(event) => toggleMember(card.card_id, event.target.checked)}
-                      className="size-4 rounded border-border-strong accent-accent"
-                    />
-                    <span className="quick-batch-item-title">{card.title}</span>
-                  </label>
-                  {card.question.trim() !== "" && (
-                    <p
-                      className="mt-1 pl-6 text-xs text-ink-secondary m-0"
-                      data-testid={`quick-batch-summary-${card.card_id}`}
-                    >
-                      {card.question}
-                    </p>
-                  )}
-                </li>
-              ))}
-            </ul>
-
-            <div className="flex flex-wrap items-center justify-end gap-2">
-              <Button
-                variant="primary"
-                className="w-full @md:w-auto"
-                disabled={pending || selected.length === 0 || choice === null}
-                onClick={() => void applyBatch(group, choice, isDefaultOption)}
-              >
-                {pending
-                  ? t("inbox.quickBatch.approving")
-                  : isDefaultOption || choice === null
-                    ? t("inbox.quickBatch.approveCount", { count: selected.length })
-                    : t("inbox.quickBatch.applyOptionCount", {
-                        label: choice.label,
-                        count: selected.length,
-                      })}
-              </Button>
-            </div>
-          </Card>
-        );
-      })}
-
-      {error !== null && <AlertBanner tone="danger">{error}</AlertBanner>}
-      {outcome !== null && (
-        <AlertBanner tone="success" liveRole="status">
-          {outcome}
-        </AlertBanner>
-      )}
-
-      {cards.length === 0 ? (
-        <EmptyState
-          className="inbox-empty"
-          icon={<CheckCircle2 className="size-5" strokeWidth={1.75} aria-hidden="true" />}
-          title={t("inbox.emptyTitle")}
-          description={t("inbox.empty")}
-        />
-      ) : (
-        <ol className="inbox-cards space-y-3 m-0 p-0 list-none" data-testid="inbox-cards">
-          {cards.map((card, index) => (
-            <CardItem
-              key={card.card_id}
-              refCallback={(node) => {
-                if (node === null) {
-                  cardRefs.current.delete(card.card_id);
-                } else {
-                  cardRefs.current.set(card.card_id, node);
-                }
-              }}
-              card={card}
-              projectName={
-                state.projectsById[card.project_id]?.is_anonymous
-                  ? t("inbox.anonymousProject")
-                  : (state.projectsById[card.project_id]?.name ?? t("inbox.unknownProject"))
-              }
-              briefTitle={
-                card.brief_id && card.brief_id.trim() !== ""
-                  ? (state.briefsById[card.brief_id]?.requirement.title ?? t("inbox.unknownBrief"))
-                  : null
-              }
-              nowMs={nowMs}
-              batched={batchedCardIds.has(card.card_id)}
-              keyboardActive={index === activeIndex}
-              pendingOptionId={
-                pendingDecision !== null && pendingDecision.cardId === card.card_id
-                  ? pendingDecision.optionId
-                  : null
-              }
-              deciding={deciding}
-              onDecide={(option, note) => void decide(card, option, note)}
-              onDelete={() => setPendingDeleteCard(card)}
-              {...(onInspectCard === undefined ? {} : { onInspectCard })}
-            />
-          ))}
-        </ol>
-      )}
-
-      <ConfirmDialog
-        open={tier2PendingConfirm !== null}
-        title={t("shortcuts.tier2ConfirmTitle")}
-        description={
-          tier2PendingConfirm === null
-            ? ""
-            : t("shortcuts.tier2ConfirmPrompt", {
-                option: tier2PendingConfirm.option.label,
-                title: tier2PendingConfirm.card.title,
-              })
-        }
-        confirmLabel={t("shortcuts.tier2ConfirmButton", {
-          option: tier2PendingConfirm?.option.label ?? "",
+          );
         })}
-        cancelLabel={t("common.cancel")}
-        destructive
-        busy={deciding}
-        testId="tier2-keyboard-confirm"
-        onConfirm={() => {
-          const pending = tier2PendingConfirm;
-          setTier2PendingConfirm(null);
-          if (pending !== null) {
-            void decide(pending.card, pending.option);
-          }
-        }}
-        onCancel={() => setTier2PendingConfirm(null)}
+      </div>
+
+      {/* Right Context Drawer (Desktop) / Bottom Sheet (Mobile) */}
+      <DeckContextDrawer
+        card={drawerCard}
+        projectName={drawerCard !== null ? projectNameFor(drawerCard.project_id) : undefined}
+        isBriefArchived={drawerCard !== null ? isCardBriefArchived(drawerCard) : false}
+        deckAccent={drawerCard !== null ? DECK_META[focusedDeck].accent : "var(--accent-primary)"}
+        waitAge={drawerCard !== null ? formatWaitAge(drawerCard.created_at_ms, currentTimeMs) : ""}
+        onClose={() => setDrawerCardId(null)}
+        onInspect={handleInspect}
+        onSelectOption={handleTriggerOption}
       />
 
+      {/* Native <dialog> confirmation for ALL tier_2 authorizations */}
+      <ConfirmDialog
+        open={pendingTier2 !== null}
+        testId="tier2-confirm-dialog"
+        title={t("inbox.decks.confirmTier2Title")}
+        description={t("inbox.decks.confirmTier2Prompt", {
+          option: pendingTier2?.option.label ?? "",
+        })}
+        confirmLabel={t("inbox.decks.confirmTier2Action")}
+        cancelLabel={t("common.cancel")}
+        destructive={false}
+        onCancel={() => setPendingTier2(null)}
+        onConfirm={() => {
+          const target = pendingTier2;
+          setPendingTier2(null);
+          if (target !== null) {
+            void executeResolve(target.card, target.option, target.textReply);
+          }
+        }}
+      />
+
+      {/* Native <dialog> confirmation for card deletion */}
       <ConfirmDialog
         open={pendingDeleteCard !== null}
-        title={t("inbox.deleteTitle")}
-        description={
-          pendingDeleteCard === null
-            ? ""
-            : isGateCardWithBrief(pendingDeleteCard)
-              ? t("inbox.deleteGatePrompt", { title: pendingDeleteCard.title })
-              : t("inbox.deletePrompt", { title: pendingDeleteCard.title })
-        }
-        confirmLabel={
-          deletingCardId !== null ? t("inbox.deleting") : t("inbox.deleteConfirm")
-        }
+        testId="delete-card-dialog"
+        title={t("inbox.decks.deleteCardTitle")}
+        description={t("inbox.decks.deleteCardPrompt")}
+        confirmLabel={t("inbox.decks.deleteCardConfirm")}
         cancelLabel={t("common.cancel")}
-        secondaryLabel={
-          pendingDeleteCard !== null && isGateCardWithBrief(pendingDeleteCard)
-            ? t("inbox.deleteCancelBrief")
-            : undefined
-        }
-        secondaryTestId="delete-card-cancel-brief"
         destructive
-        busy={deletingCardId !== null}
-        testId="delete-card-confirm"
-        onConfirm={() => {
-          const target = pendingDeleteCard;
-          setPendingDeleteCard(null);
-          if (target !== null) {
-            void deleteCard(target);
-          }
-        }}
-        onSecondary={() => {
-          const target = pendingDeleteCard;
-          setPendingDeleteCard(null);
-          if (target !== null) {
-            void deleteCard(target, { cancelBrief: true });
-          }
-        }}
         onCancel={() => setPendingDeleteCard(null)}
+        onConfirm={() => void handleConfirmDelete()}
       />
     </section>
-  );
-}
-
-/** One card of the ranked feed, with the controls that decide or inspect it. */
-function CardItem({
-  refCallback,
-  card,
-  projectName,
-  briefTitle,
-  nowMs,
-  batched,
-  keyboardActive,
-  pendingOptionId,
-  deciding,
-  onDecide,
-  onDelete,
-  onInspectCard,
-}: {
-  refCallback: (node: HTMLLIElement | null) => void;
-  card: AttentionCard;
-  projectName: string;
-  briefTitle: string | null;
-  nowMs: number;
-  batched: boolean;
-  keyboardActive: boolean;
-  pendingOptionId: string | null;
-  deciding: boolean;
-  onDecide: (option: AttentionOption, note?: string) => void;
-  onDelete: () => void;
-  onInspectCard?: (
-    projectId: string,
-    briefId: string | null,
-    targetStage: InspectTargetStage,
-  ) => void;
-}): ReactElement {
-  const { t } = useTranslation();
-  const [piReplyDraft, setPiReplyDraft] = useState("");
-  const [grillReplyDraft, setGrillReplyDraft] = useState("");
-  const recommended = recommendedOption(card);
-  const briefId = card.brief_id?.trim() ? card.brief_id : null;
-  const hasBrief = briefId !== null;
-  const hasTicket = card.ticket_id != null && card.ticket_id.trim() !== "";
-  const isUnmanaged = card.kind.startsWith("unmanaged_") || card.kind === "worker_offline";
-  const inspectable = (onInspectCard !== undefined && (hasBrief || hasTicket)) || isUnmanaged;
-  const targetStage = targetStageForCard(card);
-  const { borderClass, stageTone } = cardAccentStyle(card);
-  const downstreamCount = card.priority.downstream_blocked_count;
-  const chipLabel = briefTitle !== null ? `${projectName} / ${briefTitle}` : projectName;
-
-  return (
-    <li
-      ref={refCallback}
-      className={`@container rounded-md border bg-panel p-4 shadow-[var(--shadow-card)] space-y-3 transition-colors hover:border-border-strong ${borderClass} ${
-        keyboardActive
-          ? "border-accent ring-2 ring-accent/50"
-          : "border-border-subtle"
-      }`}
-      data-testid={`card-${card.card_id}`}
-      data-priority-score={card.priority_score}
-      data-keyboard-active={keyboardActive ? "true" : "false"}
-    >
-      <div className="flex flex-wrap items-start justify-between gap-2">
-        <h3 className="text-base font-semibold text-ink m-0 leading-snug">{card.title}</h3>
-        <div className="flex items-center gap-1.5">
-          {inspectable && (
-            <>
-              <Button
-                variant="secondary"
-                size="sm"
-                data-testid={`inspect-card-${card.card_id}`}
-                title={
-                  targetStage === "specify"
-                    ? t("inbox.inspectSpecTitle")
-                    : t("inbox.inspectDagTitle")
-                }
-                onClick={() => {
-                  if (hasBrief || hasTicket) {
-                    onInspectCard?.(card.project_id, briefId, targetStage);
-                  } else if (isUnmanaged) {
-                    navigate(
-                      card.session_id && card.kind !== "worker_offline"
-                        ? { kind: "fleet", sessionId: card.session_id }
-                        : { kind: "fleet" },
-                    );
-                  }
-                }}
-              >
-                <span>{t("inbox.inspect")}</span>
-                <ArrowUpRight className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
-              </Button>
-              <kbd
-                aria-hidden="true"
-                className="hidden md:inline-flex [@media(pointer:coarse)]:hidden rounded border border-border-subtle bg-elevated px-1.5 py-0.5 font-mono-tabular text-2xs text-ink-muted"
-              >
-                ↵
-              </kbd>
-            </>
-          )}
-          <Button
-            variant="ghost"
-            size="sm"
-            data-testid={`delete-card-${card.card_id}`}
-            aria-label={`${t("inbox.delete")} ${card.title}`}
-            title={t("inbox.delete")}
-            disabled={deciding}
-            onClick={onDelete}
-          >
-            <Trash2 className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
-            <span>{t("inbox.delete")}</span>
-          </Button>
-        </div>
-      </div>
-
-      <div className="min-w-0">
-        {hasBrief ? (
-          <button
-            type="button"
-            data-testid={`card-brief-chip-${card.card_id}`}
-            title={chipLabel}
-            aria-label={`${t("inbox.filterByBrief")}: ${chipLabel}`}
-            onClick={() => navigate({ kind: "inbox", filterBriefId: briefId })}
-            className="inline-flex max-w-full items-center gap-1 rounded-full border border-border-subtle bg-subtle px-2.5 py-0.5 text-xs font-medium text-ink-secondary transition-colors hover:border-accent-border hover:bg-accent-soft hover:text-accent focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent cursor-pointer"
-          >
-            <span className="truncate">{chipLabel}</span>
-          </button>
-        ) : (
-          <span
-            data-testid={`card-brief-chip-${card.card_id}`}
-            title={chipLabel}
-            className="inline-flex max-w-full items-center gap-1 rounded-full border border-border-subtle bg-subtle px-2.5 py-0.5 text-xs font-medium text-ink-secondary"
-          >
-            <span className="truncate">{chipLabel}</span>
-          </span>
-        )}
-      </div>
-
-      <div className="flex flex-wrap items-center gap-1.5">
-        <Badge tone={stageTone}>{t(`inbox.stageTags.${card.kind}`)}</Badge>
-        {isUnmanaged && card.agent_kind && (
-          <Badge tone="accent" data-testid={`card-runtime-${card.card_id}`}>
-            {agentRuntimeLabel(card.agent_kind, t)}
-          </Badge>
-        )}
-        {isUnmanaged && card.session_cwd && (
-          <Badge tone="neutral" mono data-testid={`card-cwd-${card.card_id}`}>
-            {card.session_cwd}
-          </Badge>
-        )}
-        {isUnmanaged && card.session_label && (
-          <Badge tone="neutral" data-testid={`card-label-${card.card_id}`}>
-            {card.session_label}
-          </Badge>
-        )}
-        <Badge tone={card.tier === "tier_2" ? "warning" : "neutral"}>
-          {card.tier === "tier_1" ? t("inbox.tier1") : t("inbox.tier2")}
-        </Badge>
-        <Badge tone={downstreamCount > 0 ? "accent" : "neutral"} mono>
-          {t("inbox.unlocks", { count: downstreamCount })}
-        </Badge>
-        <Badge tone="neutral" mono>
-          {t("inbox.priorityLabel")} {Math.round(card.priority_score)}
-        </Badge>
-        <Badge tone="neutral" mono>
-          {formatWaitAge(card.created_at_ms, nowMs)}
-        </Badge>
-        {batched && <Badge tone="info">{t("inbox.quickBatchBadge")}</Badge>}
-      </div>
-
-      <ExpandableMarkdown
-        content={card.question}
-        compact
-        testId={`card-question-${card.card_id}`}
-      />
-
-      {card.kind === "stage2_grill" || card.kind === "stage2_spec_gate" ? (
-        <div
-          className="space-y-2 rounded-sm border border-border-subtle bg-subtle/70 p-2.5"
-          data-testid={`stage2-inbox-guard-${card.card_id}`}
-        >
-          {(() => {
-            const grillQuestionCount =
-              card.kind === "stage2_grill" ? countGrillQuestions(card.question) : 0;
-            const hasReplyOption =
-              card.kind === "stage2_grill" &&
-              card.options.some((o) => o.option_id === CARD_OPTION_REPLY_GRILL);
-
-            if (hasReplyOption && grillQuestionCount > 0) {
-              return (
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-xs text-ink-secondary">
-                    {t("inbox.stage2MultiQuestionPrompt", { count: grillQuestionCount })}
-                  </span>
-                  {onInspectCard && (
-                    <Button
-                      variant="primary"
-                      size="sm"
-                      data-testid={`stage2-go-specify-${card.card_id}`}
-                      onClick={() => onInspectCard(card.project_id, briefId, targetStage)}
-                    >
-                      {t("inbox.stage2GoToSpecifyQuestions")}
-                    </Button>
-                  )}
-                </div>
-              );
-            }
-
-            if (hasReplyOption) {
-              return (
-                <>
-                  <textarea
-                    rows={2}
-                    value={grillReplyDraft}
-                    disabled={deciding}
-                    onChange={(event) => setGrillReplyDraft(event.target.value)}
-                    onKeyDown={(event) => {
-                      if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
-                        event.preventDefault();
-                        if (event.nativeEvent.isComposing || event.keyCode === 229) return;
-                        const trimmed = grillReplyDraft.trim();
-                        const replyOption = card.options.find(
-                          (o) => o.option_id === CARD_OPTION_REPLY_GRILL,
-                        );
-                        if (trimmed && replyOption && !deciding) {
-                          onDecide(replyOption, trimmed);
-                        }
-                      }
-                    }}
-                    placeholder={t("inbox.stage2GrillReplyPlaceholder")}
-                    aria-label={t("inbox.stage2GrillReplyPlaceholder")}
-                    data-testid={`stage2-grill-reply-input-${card.card_id}`}
-                    className="w-full rounded-sm border border-border-subtle bg-panel px-2.5 py-1.5 text-sm text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none"
-                  />
-                  <div className="flex flex-wrap items-center gap-2">
-                    {(() => {
-                      const replyOption = card.options.find(
-                        (o) => o.option_id === CARD_OPTION_REPLY_GRILL,
-                      );
-                      const replyPending = pendingOptionId === CARD_OPTION_REPLY_GRILL;
-                      return (
-                        <>
-                          {replyOption && (
-                            <Button
-                              variant="primary"
-                              size="sm"
-                              disabled={deciding || grillReplyDraft.trim() === ""}
-                              aria-busy={replyPending}
-                              data-testid={`stage2-grill-reply-send-${card.card_id}`}
-                              onClick={() => {
-                                const trimmed = grillReplyDraft.trim();
-                                if (trimmed) {
-                                  onDecide(replyOption, trimmed);
-                                }
-                              }}
-                            >
-                              {replyPending
-                                ? t("inbox.stage2GrillSending")
-                                : t("inbox.stage2GrillSendReply")}
-                            </Button>
-                          )}
-                          {onInspectCard && (
-                            <Button
-                              variant="secondary"
-                              size="sm"
-                              data-testid={`stage2-go-specify-${card.card_id}`}
-                              onClick={() => onInspectCard(card.project_id, briefId, targetStage)}
-                            >
-                              {t("inbox.stage2GoToSpecify")}
-                            </Button>
-                          )}
-                        </>
-                      );
-                    })()}
-                  </div>
-                </>
-              );
-            }
-
-            return (
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-xs text-ink-secondary">{t("inbox.stage2InspectPrompt")}</span>
-                {onInspectCard && (
-                  <Button
-                    variant="primary"
-                    size="sm"
-                    data-testid={`stage2-go-specify-${card.card_id}`}
-                    onClick={() => onInspectCard(card.project_id, briefId, targetStage)}
-                  >
-                    {t("inbox.stage2GoToSpecify")}
-                  </Button>
-                )}
-              </div>
-            );
-          })()}
-        </div>
-      ) : card.kind === "unmanaged_interactive_idle" &&
-      card.options.some((o) => o.option_id === CARD_OPTION_REPLY_UNMANAGED_PI) ? (
-        <div
-          className="space-y-2 rounded-sm border border-border-subtle bg-subtle/70 p-2.5"
-          data-testid={`unmanaged-pi-reply-composer-${card.card_id}`}
-        >
-          <textarea
-            rows={2}
-            value={piReplyDraft}
-            disabled={deciding}
-            onChange={(event) => setPiReplyDraft(event.target.value)}
-            onKeyDown={(event) => {
-              if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
-                event.preventDefault();
-                const trimmed = piReplyDraft.trim();
-                const replyOption = card.options.find(
-                  (o) => o.option_id === CARD_OPTION_REPLY_UNMANAGED_PI,
-                );
-                if (trimmed && replyOption && !deciding) {
-                  onDecide(replyOption, trimmed);
-                }
-              }
-            }}
-            placeholder={t("inbox.unmanagedPiReplyPlaceholder")}
-            aria-label={t("inbox.unmanagedPiReplyPlaceholder")}
-            data-testid={`unmanaged-pi-reply-input-${card.card_id}`}
-            className="w-full rounded-sm border border-border-subtle bg-panel px-2.5 py-1.5 text-sm text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none"
-          />
-          <div className="flex flex-wrap items-center gap-2">
-            {(() => {
-              const replyOption = card.options.find(
-                (o) => o.option_id === CARD_OPTION_REPLY_UNMANAGED_PI,
-              );
-              const dismissOption = card.options.find(
-                (o) => o.option_id !== CARD_OPTION_REPLY_UNMANAGED_PI,
-              );
-              const replyPending = pendingOptionId === CARD_OPTION_REPLY_UNMANAGED_PI;
-              const dismissPending =
-                dismissOption !== undefined && pendingOptionId === dismissOption.option_id;
-              return (
-                <>
-                  {replyOption && (
-                    <Button
-                      variant="primary"
-                      size="sm"
-                      disabled={deciding || piReplyDraft.trim() === ""}
-                      aria-busy={replyPending}
-                      data-testid={`unmanaged-pi-reply-send-${card.card_id}`}
-                      onClick={() => {
-                        const trimmed = piReplyDraft.trim();
-                        if (trimmed) {
-                          onDecide(replyOption, trimmed);
-                        }
-                      }}
-                    >
-                      {replyPending
-                        ? t("inbox.unmanagedPiSending")
-                        : t("inbox.unmanagedPiSendReply")}
-                    </Button>
-                  )}
-                  {dismissOption && (
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      disabled={deciding}
-                      aria-busy={dismissPending}
-                      data-testid={`unmanaged-pi-dismiss-${card.card_id}`}
-                      onClick={() => onDecide(dismissOption)}
-                    >
-                      {dismissPending
-                        ? t("inbox.decidingOption", { label: dismissOption.label })
-                        : dismissOption.label}
-                    </Button>
-                  )}
-                </>
-              );
-            })()}
-          </div>
-        </div>
-      ) : (
-        <ul className="grid grid-cols-1 gap-2 @md:flex @md:flex-wrap m-0 p-0 list-none">
-          {card.options.map((option, optionIndex) => {
-            const highlighted = recommended !== null && option.option_id === recommended.option_id;
-            const pending = pendingOptionId === option.option_id;
-            return (
-              <li
-                key={option.option_id}
-                data-option-id={option.option_id}
-                data-recommended={highlighted ? "true" : "false"}
-                className={`flex flex-col gap-1.5 rounded-sm border p-2.5 @md:min-w-[210px] @md:flex-1 ${
-                  highlighted
-                    ? "border-accent-border bg-accent-soft"
-                    : "border-border-subtle bg-subtle/70"
-                }`}
-              >
-                <div className="flex flex-wrap items-center gap-2">
-                  {optionIndex < 9 && (
-                    <kbd
-                      aria-hidden="true"
-                      className="hidden md:inline-flex [@media(pointer:coarse)]:hidden rounded border border-border-subtle bg-panel px-1.5 py-0.5 font-mono-tabular text-2xs text-ink-muted"
-                    >
-                      {optionIndex + 1}
-                    </kbd>
-                  )}
-                  <Button
-                    variant={highlighted ? "primary" : "secondary"}
-                    size="sm"
-                    className="w-full @md:w-auto min-h-[40px] @md:min-h-[32px]"
-                    disabled={deciding}
-                    aria-busy={pending}
-                    onClick={() => onDecide(option)}
-                  >
-                    {pending
-                      ? t("inbox.decidingOption", { label: option.label })
-                      : option.label}
-                  </Button>
-                  {highlighted && (
-                    <Badge tone="accent">
-                      <Sparkles className="size-3" strokeWidth={1.75} aria-hidden="true" />
-                      <span>{t("inbox.recommended")}</span>
-                    </Badge>
-                  )}
-                </div>
-                {option.description.trim() !== "" && (
-                  <ExpandableMarkdown
-                    content={option.description}
-                    compact
-                    maxCollapsedHeightPx={120}
-                    testId={`card-option-desc-${card.card_id}-${option.option_id}`}
-                  />
-                )}
-              </li>
-            );
-          })}
-        </ul>
-      )}
-    </li>
   );
 }

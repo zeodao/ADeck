@@ -3,7 +3,7 @@
  * two — "`401 Unauthorized` responses redirect cleanly to the login screen" — plus the session
  * bootstrap and logout that make the login screen reachable in the first place.
  */
-import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, test } from "vitest";
 
@@ -65,7 +65,7 @@ describe("App", () => {
     const { hub, streams } = renderApp(scriptedHub());
 
     expect(screen.getByText(/loading/i)).toBeTruthy();
-    expect(await screen.findByRole("button", { name: /log out/i })).toBeTruthy();
+    expect(await screen.findByTestId("topbar-menu-trigger")).toBeTruthy();
     await waitFor(() => expect(hub.requestsTo("GET", SESSION_PATH)).toHaveLength(1));
     // The bootstrap's CSRF token is what the next mutation carries.
     expect(streams.instances).toHaveLength(1);
@@ -108,9 +108,9 @@ describe("App", () => {
     });
     renderApp(hub);
 
-    // The console lands on the Attention Inbox (m5 US1), so the token list is one click away.
-    const nav = await screen.findByRole("navigation", { name: /views/i });
-    await user.click(within(nav).getByRole("button", { name: /worker tokens/i }));
+    // The console lands on Action Decks (m5 US1), so Worker tokens live in the topbar compact menu.
+    await user.click(await screen.findByTestId("topbar-menu-trigger"));
+    await user.click(await screen.findByTestId("menu-open-tokens"));
 
     expect(await screen.findByText("work-wsl-01")).toBeTruthy();
     await waitFor(() => expect(screen.getByTestId("connection")).toHaveTextContent("live"));
@@ -119,9 +119,8 @@ describe("App", () => {
   test("logging out posts with the CSRF token and returns to the login screen", async () => {
     const user = userEvent.setup();
     const { hub, streams, store } = renderApp(scriptedHub());
-    await screen.findByRole("button", { name: /log out/i });
-
-    await user.click(screen.getByRole("button", { name: /log out/i }));
+    await user.click(await screen.findByTestId("topbar-menu-trigger"));
+    await user.click(await screen.findByTestId("menu-logout"));
 
     expect(await screen.findByRole("button", { name: /log in/i })).toBeTruthy();
     const [request] = hub.requestsTo("POST", LOGOUT_PATH);
@@ -141,7 +140,7 @@ describe("App", () => {
     const hub = scriptedHub();
     hub.fail("POST", `${TOKENS_PATH}`, 401, "unauthenticated");
     const { client } = renderApp(hub);
-    await screen.findByRole("button", { name: /log out/i });
+    await screen.findByTestId("topbar-menu-trigger");
 
     // Expire the session the way the Hub does: the next mutation answers `401`.
     client.setCsrfToken("csrf-1");

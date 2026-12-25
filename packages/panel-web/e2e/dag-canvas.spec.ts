@@ -10,6 +10,7 @@ import {
   ticketSpec,
 } from "../test/support/fixtures";
 import { MockHub } from "./support/mock_hub";
+import { goToBrief, selectTheme } from "./support/nav";
 
 test.describe("Phase 2: Interactive Zoom/Pan DAG Canvas", () => {
   test("switches to Canvas mode, updates live via SSE without resetting zoom, supports controls & Dark/Light themes, and snapshots", async ({
@@ -80,7 +81,7 @@ test.describe("Phase 2: Interactive Zoom/Pan DAG Canvas", () => {
 
     await page.goto("/");
     await expect(page.getByTestId("connection")).toHaveText("live");
-    await page.getByTestId("brief-tree-item-brief-1").click();
+    await goToBrief(page, "brief-1");
     await page.getByTestId("stage-tab-implement").click();
 
     // Defaults to Swimlanes.
@@ -127,7 +128,8 @@ test.describe("Phase 2: Interactive Zoom/Pan DAG Canvas", () => {
     await expect(zoomReadout).toHaveText(zoomedText ?? "");
 
     // Light theme legibility check + reload persistence of Canvas mode + deep link.
-    await page.getByTestId("workbench-sidebar").getByRole("button", { name: "Light" }).click();
+    await selectTheme(page, "Light");
+    await page.keyboard.press("Escape");
     await expect(page.locator('meta[name="color-scheme"]')).toHaveAttribute("content", "light");
     await page.reload();
     await expect(page.getByTestId("dag-canvas")).toBeVisible();

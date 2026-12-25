@@ -60,7 +60,7 @@ describe("i18n localization", () => {
   test("switches locale, updates <html lang>, persists to localStorage, and keeps GLOSSARY terms", () => {
     render(createElement(LocaleProbe));
     expect(screen.getByTestId("locale")).toHaveTextContent("en");
-    expect(screen.getByTestId("nav-inbox")).toHaveTextContent("Attention Inbox");
+    expect(screen.getByTestId("nav-inbox")).toHaveTextContent("Action Decks");
     expect(document.documentElement.lang).toBe("en");
 
     act(() => {
@@ -69,7 +69,7 @@ describe("i18n localization", () => {
 
     expect(i18n.language).toBe("zh-CN");
     expect(screen.getByTestId("locale")).toHaveTextContent("zh-CN");
-    expect(screen.getByTestId("nav-inbox")).toHaveTextContent("决策收件箱");
+    expect(screen.getByTestId("nav-inbox")).toHaveTextContent("决策卡台");
     expect(screen.getByTestId("fast-track")).toHaveTextContent("Fast-Track");
     expect(document.documentElement.lang).toBe("zh-CN");
     expect(localStorage.getItem(LOCALE_STORAGE_KEY)).toBe("zh-CN");
@@ -78,6 +78,12 @@ describe("i18n localization", () => {
   test("zh-CN preserves canonical GLOSSARY.md domain terms", () => {
     expect(zhCN.spec.stage1.fastTrackLabel).toBe("Fast-Track");
     expect(zhCN.inbox.quickBatchBadge).toBe("Quick Batch");
+    expect(zhCN.inbox.worktreeCleanup.retry).toBe("重试清理");
+    expect(zhCN.inbox.worktreeCleanup.dismiss).toBe("忽略");
+    expect(en.inbox.worktreeCleanup.retry).toBe("Retry Cleanup");
+    expect(en.inbox.worktreeCleanup.dismiss).toBe("Dismiss");
+    expect(zhCN.spec.stage1.healthCodes.worktree_hygiene).toBe("工作树与分支残留");
+    expect(en.spec.stage1.healthCodes.worktree_hygiene).toBe("Worktree & Branch Hygiene");
     expect(zhCN.dag.mergeLockLabel).toBe("IntegrationMergeLock");
     expect(zhCN.dag.stage4.phaseA).toBe("Phase A");
     expect(zhCN.dag.stage4.phaseB).toBe("Phase B");
@@ -86,6 +92,6 @@ describe("i18n localization", () => {
     expect(zhCN.fleet.colSessionId).toBe("PANEL_SESSION_ID");
     expect(zhCN.spec.stage2.rawProposals.workerTitle).toBe("WorkerProposal");
     expect(zhCN.spec.stage2.rawProposals.mcpTitle).toBe("McpProposal");
-    expect(en.shell.views.inbox).toBe("Attention Inbox");
+    expect(en.shell.views.inbox).toBe("Action Decks");
   });
 });

@@ -59,6 +59,7 @@ export {
   CARD_OPTION_CONTINUE_GRILL,
   CARD_OPTION_DEGRADE_TO_SINGLE_PROPOSAL,
   CARD_OPTION_DISMISS_NOTICE,
+  CARD_OPTION_DISMISS_WORKTREE_CLEANUP,
   CARD_OPTION_FINISH_GRILL,
   CARD_OPTION_PREFLIGHT_COMMIT_ALL,
   CARD_OPTION_PREFLIGHT_RETRY_AFTER_MANUAL_CLEANUP,
@@ -70,6 +71,7 @@ export {
   CARD_OPTION_RESOLVE_CONFLICT_WITH_AGENT,
   CARD_OPTION_RETRY_MCP,
   CARD_OPTION_RETRY_STAGE2_SESSION,
+  CARD_OPTION_RETRY_WORKTREE_CLEANUP,
   CARD_OPTION_RETURN_TO_GRILL,
   CARD_OPTION_SNOOZE_LONG_TOOL,
   CARD_OPTION_STAGE3_COLD_RESUME,
@@ -125,6 +127,8 @@ export interface BriefSummary {
   active_round: number;
   /** The macro `WorkflowStage` this brief owns (ADR-0011). */
   stage?: WorkflowStage;
+  /** Unix ms timestamp when the brief was archived and its local worktrees reclaimed. */
+  archived_at_ms?: number | null;
 }
 
 /** `GET /api/v1/projects/{project_id}`: one project plus the briefs frozen against it. */

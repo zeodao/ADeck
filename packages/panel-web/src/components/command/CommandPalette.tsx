@@ -15,7 +15,7 @@ import { useTranslation } from "react-i18next";
 
 import type { BriefSummary, ProjectResponse } from "../../api/hub_rest";
 import { setLocale } from "../../i18n";
-import { setThemePreference } from "../../lib/theme";
+import { setThemePreference, setThemePreset } from "../../lib/theme";
 import type { ShellPaneId } from "../layout";
 
 export interface CommandPaletteProps {
@@ -268,6 +268,30 @@ export function CommandPalette({
             >
               <Monitor className="size-4 text-ink-muted" strokeWidth={1.75} aria-hidden="true" />
               <span>{t("command.actions.themeSystem")}</span>
+            </Command.Item>
+            <Command.Item
+              value={`theme preset obsidian ${t("theme.presets.obsidian")}`}
+              onSelect={() => runAndClose(() => setThemePreset("obsidian"))}
+              className={ITEM_CLASS}
+            >
+              <span className="size-3.5 rounded-full border border-border-strong bg-[#05070d]" aria-hidden="true" />
+              <span>{t("theme.presets.obsidian")}</span>
+            </Command.Item>
+            <Command.Item
+              value={`theme preset porcelain ${t("theme.presets.porcelain")}`}
+              onSelect={() => runAndClose(() => setThemePreset("porcelain"))}
+              className={ITEM_CLASS}
+            >
+              <span className="size-3.5 rounded-full border border-border-strong bg-[#eef2f8]" aria-hidden="true" />
+              <span>{t("theme.presets.porcelain")}</span>
+            </Command.Item>
+            <Command.Item
+              value={`theme preset carbon ${t("theme.presets.carbon")}`}
+              onSelect={() => runAndClose(() => setThemePreset("carbon"))}
+              className={ITEM_CLASS}
+            >
+              <span className="size-3.5 rounded-full border border-border-strong bg-[#090807]" aria-hidden="true" />
+              <span>{t("theme.presets.carbon")}</span>
             </Command.Item>
             <Command.Item
               value={`language english Language: English ${t("command.actions.localeEn")}`}

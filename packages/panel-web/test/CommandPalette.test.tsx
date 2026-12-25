@@ -112,7 +112,7 @@ describe("Global Cmd+K Command Palette", () => {
     });
 
     render(<App client={client} store={store} now={() => 10_000} />);
-    await screen.findByRole("button", { name: /log out/i });
+    await screen.findByTestId("topbar-menu-trigger");
     await waitFor(() => expect(store.getState().connection).toBe("live"));
 
     // Open with Ctrl+K

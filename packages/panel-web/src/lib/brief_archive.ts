@@ -2,25 +2,16 @@ import type { ImplementFlowLedgerSnapshot } from "../api/client";
 import type { BriefSummary } from "../api/hub_rest";
 
 /**
- * Whether `brief` is stopped, has zero open `AttentionCard`s in the Attention Inbox, and has no
- * actively running Stage 2 or Stage 3 execution so it can be safely archived.
+ * Whether `brief` can be archived right now.
+ *
+ * Any unarchived brief (`!archived_at_ms`) can be archived directly: archiving an unfinished
+ * brief aborts active sessions, closes the brief, and reclaims local Git worktrees and unmerged
+ * branches (Stage 4 sign-off/tag auto-archives it).
  */
 export function isBriefArchivable(
   brief: BriefSummary,
-  openCardCount: number,
-  implementFlowLedger?: ImplementFlowLedgerSnapshot | null,
+  _openCardCount?: number,
+  _implementFlowLedger?: ImplementFlowLedgerSnapshot | null,
 ): boolean {
-  if (openCardCount > 0) return false;
-  const stage = brief.stage ?? "discuss";
-  if (stage === "specify") {
-    return (
-      brief.stage2_substate !== "worker_exploring" &&
-      brief.stage2_substate !== "mcp_solving" &&
-      brief.stage2_substate !== "worker_comparing"
-    );
-  }
-  if (stage === "implement") {
-    return implementFlowLedger != null && implementFlowLedger.state !== "running";
-  }
-  return true;
+  return !brief.archived_at_ms;
 }

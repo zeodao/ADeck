@@ -5,7 +5,7 @@
  * @see docs/specs/panel-web-ui-redesign.md §6.4
  */
 import "../i18n";
-import { Columns3, GitBranch, Lock, Network, ShieldAlert, Unlock } from "lucide-react";
+import { Columns3, GitBranch, Lock, Network, ShieldAlert, Unlock, X } from "lucide-react";
 import { useEffect, useState } from "react";
 import type { ReactElement } from "react";
 import { useTranslation } from "react-i18next";
@@ -36,6 +36,7 @@ import {
 } from "../components/ui";
 import { workflowStageLabel } from "../lib/enum_labels";
 import { messageOf } from "../lib/format";
+import { navigate } from "../lib/router";
 
 /**
  * Re-exported M1-generated Stage 4 option constants (`panel_protocol::CARD_OPTION_CONSTANTS`,
@@ -89,6 +90,7 @@ export function PipelineDagBoard({
   const [pendingRecoveryCardCancel, setPendingRecoveryCardCancel] = useState<AttentionCard | null>(
     null,
   );
+  const [selectedMobileTicket, setSelectedMobileTicket] = useState<TicketResponse | null>(null);
 
   function switchViewMode(next: DagViewMode): void {
     setViewMode(next);
@@ -332,14 +334,125 @@ export function PipelineDagBoard({
           icon={<GitBranch className="size-5" strokeWidth={1.75} aria-hidden="true" />}
           description={t("dag.empty")}
         />
-      ) : viewMode === "canvas" ? (
-        <DagCanvas tickets={tickets} lockHolderId={lockHolder?.ticket_id} />
       ) : (
-        <DagSwimlanes
-          layers={layers}
-          tickets={tickets}
-          lockHolderId={lockHolder?.ticket_id}
-        />
+        <>
+          {/* Mobile (< 768px) vertical topological phase ticket flow */}
+          <div className="space-y-4 md:hidden" data-testid="dag-mobile-list">
+            {layers.map((layerTickets, layerIdx) => (
+              <div key={layerIdx} className="space-y-2">
+                <div className="flex items-center gap-2 px-1">
+                  <span className="inline-flex size-5 items-center justify-center rounded-full border border-border-strong bg-elevated font-mono-tabular text-[11px] font-semibold text-ink">
+                    {layerIdx + 1}
+                  </span>
+                  <span className="text-xs font-semibold text-ink-secondary">
+                    {`Phase ${layerIdx + 1}`}
+                  </span>
+                </div>
+                <div className="space-y-2">
+                  {layerTickets.map((ticket) => {
+                    const isLockHolder = lockHolder?.ticket_id === ticket.ticket_id;
+                    return (
+                      <button
+                        key={ticket.ticket_id}
+                        type="button"
+                        data-testid={`dag-mobile-ticket-${ticket.ticket_id}`}
+                        onClick={() => setSelectedMobileTicket(ticket)}
+                        className="flex min-h-[56px] w-full flex-col gap-1.5 rounded-2xl border border-border-subtle bg-panel/85 p-3.5 text-left backdrop-blur-md active:bg-elevated cursor-pointer"
+                      >
+                        <div className="flex items-center justify-between gap-2 w-full">
+                          <code className="font-mono-tabular text-xs font-semibold text-ink">
+                            {ticket.ticket_id}
+                          </code>
+                          <div className="flex items-center gap-1.5">
+                            {isLockHolder && <Lock className="size-3.5 text-merge" aria-hidden="true" />}
+                            <Badge
+                              tone={
+                                ticket.status === "succeeded"
+                                  ? "success"
+                                  : ticket.status === "failed"
+                                    ? "danger"
+                                    : ticket.status === "merging_integration"
+                                      ? "merge"
+                                      : "info"
+                              }
+                            >
+                              {ticket.status}
+                            </Badge>
+                          </div>
+                        </div>
+                        <span className="text-sm font-medium text-ink line-clamp-2">
+                          {ticket.spec.title}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            ))}
+          </div>
+
+          {/* Desktop (>= 768px) swimlanes / interactive canvas */}
+          <div className="hidden md:block">
+            {viewMode === "canvas" ? (
+              <DagCanvas tickets={tickets} lockHolderId={lockHolder?.ticket_id} />
+            ) : (
+              <DagSwimlanes
+                layers={layers}
+                tickets={tickets}
+                lockHolderId={lockHolder?.ticket_id}
+              />
+            )}
+          </div>
+
+          {/* Mobile ticket detail bottom sheet */}
+          {selectedMobileTicket !== null && (
+            <div
+              className="fixed inset-0 z-40 flex items-end md:hidden"
+              data-testid="dag-mobile-ticket-sheet"
+              role="dialog"
+              aria-modal="false"
+            >
+              <div
+                className="absolute inset-0 bg-black/45 backdrop-blur-[2px]"
+                aria-hidden="true"
+                onClick={() => setSelectedMobileTicket(null)}
+              />
+              <div className="relative z-10 w-full max-h-[75dvh] overflow-y-auto rounded-t-2xl border-t border-border-strong bg-panel/95 p-4 space-y-3 shadow-elevated backdrop-blur-xl">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0 space-y-1">
+                    <code className="font-mono-tabular text-xs font-semibold text-accent">
+                      {selectedMobileTicket.ticket_id}
+                    </code>
+                    <h3 className="m-0 text-base font-semibold text-ink">
+                      {selectedMobileTicket.spec.title}
+                    </h3>
+                  </div>
+                  <button
+                    type="button"
+                    aria-label={t("common.close")}
+                    onClick={() => setSelectedMobileTicket(null)}
+                    className="inline-flex size-9 shrink-0 items-center justify-center rounded-lg text-ink-secondary hover:bg-elevated cursor-pointer"
+                  >
+                    <X className="size-4" strokeWidth={1.75} aria-hidden="true" />
+                  </button>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  <Badge tone="info">{selectedMobileTicket.status}</Badge>
+                  {selectedMobileTicket.spec.depends_on.length > 0 && (
+                    <Badge tone="neutral">
+                      {`Deps: ${selectedMobileTicket.spec.depends_on.join(", ")}`}
+                    </Badge>
+                  )}
+                </div>
+                {selectedMobileTicket.spec.objective && (
+                  <p className="m-0 text-sm text-ink-secondary leading-relaxed">
+                    {selectedMobileTicket.spec.objective}
+                  </p>
+                )}
+              </div>
+            </div>
+          )}
+        </>
       )}
 
       <ImplementFlowLedgerPanel

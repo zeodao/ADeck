@@ -238,11 +238,17 @@ export function Stage1Form({
                     {(facts.health_findings ?? []).map((finding, idx) => (
                       <li
                         key={`${finding.code}-${idx}`}
+                        data-testid={`health-finding-${finding.code}`}
                         className="rounded-md border border-border-subtle bg-canvas p-2.5 space-y-1 text-xs"
                       >
                         <div className="flex flex-wrap items-center gap-1.5">
                           <Badge tone={finding.severity === "warning" ? "warning" : "info"}>
                             {finding.severity}
+                          </Badge>
+                          <Badge tone="neutral">
+                            {t(`spec.stage1.healthCodes.${finding.code}`, {
+                              defaultValue: finding.code,
+                            })}
                           </Badge>
                           <span className="font-medium text-ink">{finding.summary}</span>
                         </div>
@@ -252,7 +258,9 @@ export function Stage1Form({
                           </code>
                         )}
                         {finding.detail !== undefined && finding.detail !== null && (
-                          <p className="text-ink-secondary m-0">{finding.detail}</p>
+                          <p className="whitespace-pre-line text-ink-secondary m-0">
+                            {finding.detail}
+                          </p>
                         )}
                       </li>
                     ))}

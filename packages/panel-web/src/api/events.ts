@@ -353,6 +353,8 @@ export interface PanelData {
   quickBatchesStale: boolean;
   projectsById: Record<string, ProjectResponse>;
   briefsById: Record<string, BriefSummary>;
+  /** Archived briefs retained for read-only viewing when "Show archived" is enabled. */
+  archivedBriefsById?: Record<string, BriefSummary>;
   /** A brief's Stage 2 round — `round` number, head commit and `comparison_report`. */
   roundsByBriefId: Record<string, RoundResponse>;
   ticketsByBriefId: Record<string, Record<string, TicketResponse>>;
@@ -374,6 +376,7 @@ export function emptyPanelData(): PanelData {
     quickBatchesStale: false,
     projectsById: {},
     briefsById: {},
+    archivedBriefsById: {},
     roundsByBriefId: {},
     ticketsByBriefId: {},
     agentFleetById: {},
@@ -566,9 +569,14 @@ export function applyEvent(data: PanelData, event: HubEvent): PanelData {
     }
     case "brief_archived": {
       const briefId = event.data.brief_id;
-      if (data.briefsById[briefId] === undefined) return data;
+      const existing = data.briefsById[briefId];
+      if (existing === undefined) return data;
       const briefsById = { ...data.briefsById };
       delete briefsById[briefId];
+      const archivedBriefsById = {
+        ...(data.archivedBriefsById ?? {}),
+        [briefId]: { ...existing, archived_at_ms: event.data.archived_at_ms },
+      };
       const roundsByBriefId = { ...data.roundsByBriefId };
       delete roundsByBriefId[briefId];
       const implementFlowLedgersByBriefId = { ...data.implementFlowLedgersByBriefId };
@@ -578,6 +586,7 @@ export function applyEvent(data: PanelData, event: HubEvent): PanelData {
       return {
         ...data,
         briefsById,
+        archivedBriefsById,
         roundsByBriefId,
         implementFlowLedgersByBriefId,
         specQueriesByBriefId,

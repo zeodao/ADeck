@@ -158,6 +158,232 @@
   --radius-lg: 12px;
   --shadow-sm: var(--shadow-card);
   --shadow-md: var(--shadow-elevated);
+
+  /* Action Deck semantic accent tokens */
+  --c-grant: #fbbf24;
+  --c-spec: #38bdf8;
+  --c-reply: #a78bfa;
+  --c-batch: #34d399;
+
+  /* Preset glass & well defaults */
+  --surface-well: var(--surface-elevated);
+  --silk-radial-a: color-mix(in oklab, var(--c-spec) 10%, transparent);
+  --silk-radial-b: color-mix(in oklab, var(--c-reply) 9%, transparent);
+  --silk-radial-c: color-mix(in oklab, var(--c-grant) 6%, transparent);
+}
+
+/* Additive tactile theme presets (preserving existing light-dark() polarity) */
+:root[data-theme="obsidian"] {
+  --surface-canvas: #05070d;
+  --surface-panel: rgba(14, 18, 29, 0.82);
+  --surface-elevated: rgba(20, 26, 41, 0.86);
+  --surface-subtle: rgba(12, 16, 26, 0.72);
+  --surface-well: rgba(8, 11, 19, 0.65);
+  --border-subtle: rgba(255, 255, 255, 0.085);
+  --border-strong: rgba(255, 255, 255, 0.16);
+  --text-primary: #f5f7fb;
+  --text-secondary: #9aa5bc;
+  --text-muted: #6f7c96;
+  --shadow-card: 0 10px 28px rgb(0 0 0 / 0.36), 0 0 0 1px rgb(255 255 255 / 0.04);
+  --shadow-elevated: 0 20px 50px rgb(0 0 0 / 0.55), 0 0 0 1px rgb(255 255 255 / 0.08);
+  --silk-radial-a: rgba(56, 189, 248, 0.12);
+  --silk-radial-b: rgba(167, 139, 250, 0.10);
+  --silk-radial-c: rgba(251, 191, 36, 0.06);
+}
+
+:root[data-theme="porcelain"] {
+  --surface-canvas: #eef2f8;
+  --surface-panel: rgba(255, 255, 255, 0.86);
+  --surface-elevated: rgba(244, 247, 252, 0.92);
+  --surface-subtle: rgba(232, 238, 247, 0.72);
+  --surface-well: rgba(232, 238, 247, 0.72);
+  --border-subtle: rgba(15, 23, 42, 0.08);
+  --border-strong: rgba(15, 23, 42, 0.16);
+  --text-primary: #0b1220;
+  --text-secondary: #475569;
+  --text-muted: #64748b;
+  --shadow-card: 0 6px 20px rgb(15 23 42 / 0.06), 0 0 0 1px rgb(15 23 42 / 0.04);
+  --shadow-elevated: 0 18px 40px rgb(15 23 42 / 0.12), 0 0 0 1px rgb(15 23 42 / 0.06);
+  --silk-radial-a: rgba(56, 189, 248, 0.14);
+  --silk-radial-b: rgba(167, 139, 250, 0.10);
+  --silk-radial-c: rgba(52, 211, 153, 0.08);
+}
+
+:root[data-theme="carbon"] {
+  --surface-canvas: #090807;
+  --surface-panel: rgba(22, 19, 16, 0.84);
+  --surface-elevated: rgba(31, 27, 23, 0.88);
+  --surface-subtle: rgba(18, 15, 13, 0.76);
+  --surface-well: rgba(13, 11, 9, 0.72);
+  --border-subtle: rgba(253, 224, 71, 0.09);
+  --border-strong: rgba(253, 224, 71, 0.20);
+  --text-primary: #faf6ee;
+  --text-secondary: #c5b8a3;
+  --text-muted: #8f826f;
+  --shadow-card: 0 10px 28px rgb(0 0 0 / 0.42), 0 0 0 1px rgb(253 224 71 / 0.05);
+  --shadow-elevated: 0 22px 52px rgb(0 0 0 / 0.6), 0 0 0 1px rgb(253 224 71 / 0.10);
+  --silk-radial-a: rgba(251, 191, 36, 0.11);
+  --silk-radial-b: rgba(167, 139, 250, 0.07);
+  --silk-radial-c: rgba(52, 211, 153, 0.05);
+}
+
+/* Rotatable beam angle for focused deck top-card prism border */
+@property --beam-angle {
+  syntax: "<angle>";
+  initial-value: 0deg;
+  inherits: false;
+}
+
+@keyframes beamSpin {
+  to {
+    --beam-angle: 360deg;
+  }
+}
+
+@keyframes deckRise {
+  0% {
+    transform: translateY(14px) scale(0.96);
+    opacity: 0.72;
+  }
+  100% {
+    transform: translateY(0) scale(1);
+    opacity: 1;
+  }
+}
+
+@keyframes cardDropIn {
+  0% {
+    transform: translateY(-20px) scale(0.97);
+    opacity: 0;
+  }
+  100% {
+    transform: translateY(0) scale(1);
+    opacity: 1;
+  }
+}
+
+@keyframes fanCardIn {
+  0% {
+    transform: translateY(10px) scale(0.985);
+    opacity: 0;
+  }
+  100% {
+    transform: translateY(0) scale(1);
+    opacity: 1;
+  }
+}
+
+@keyframes shockwaveRing {
+  0% {
+    transform: scale(0.45);
+    opacity: 0.9;
+  }
+  100% {
+    transform: scale(1.9);
+    opacity: 0;
+  }
+}
+
+.silk-backdrop {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 0;
+  background:
+    radial-gradient(60rem 40rem at 12% 8%, var(--silk-radial-a), transparent 62%),
+    radial-gradient(52rem 36rem at 86% 14%, var(--silk-radial-b), transparent 64%),
+    radial-gradient(48rem 34rem at 52% 92%, var(--silk-radial-c), transparent 68%);
+}
+
+.grain-layer {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 0;
+  opacity: 0.032;
+  background-image: radial-gradient(currentColor 0.55px, transparent 0.55px);
+  background-size: 4px 4px;
+}
+
+.deck-beam-border {
+  position: relative;
+}
+
+.deck-beam-border::before {
+  content: "";
+  position: absolute;
+  inset: -1px;
+  border-radius: inherit;
+  padding: 1.5px;
+  pointer-events: none;
+  background: conic-gradient(
+    from var(--beam-angle),
+    transparent 0deg,
+    var(--deck-accent, var(--accent-primary)) 42deg,
+    transparent 108deg,
+    transparent 360deg
+  );
+  -webkit-mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+  animation: beamSpin 3.6s linear infinite;
+}
+
+.deck-card-rise {
+  animation: deckRise 0.34s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.deck-card-drop {
+  animation: cardDropIn 0.36s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.deck-fan-item {
+  animation: fanCardIn 0.28s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.shockwave-ring {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  border: 2px solid var(--deck-accent, var(--c-grant));
+  animation: shockwaveRing 0.52s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.deck-card-glare {
+  position: relative;
+  overflow: hidden;
+}
+
+.deck-card-glare::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  opacity: var(--glare-opacity, 0);
+  background: radial-gradient(
+    260px circle at var(--mx, 50%) var(--my, 50%),
+    color-mix(in oklab, var(--deck-accent, var(--accent-primary)) 16%, transparent),
+    transparent 65%
+  );
+  transition: opacity 0.2s ease;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .deck-beam-border::before,
+  .deck-card-rise,
+  .deck-card-drop,
+  .deck-fan-item,
+  .shockwave-ring {
+    animation: none !important;
+  }
+
+  .deck-card-glare::after {
+    display: none;
+  }
 }
 
 @supports not (scrollbar-color: auto) {
@@ -209,6 +435,11 @@
   --color-merge: var(--status-merge);
   --color-merge-bg: var(--merge-bg);
   --color-merge-border: var(--merge-border);
+  --color-well: var(--surface-well);
+  --color-grant: var(--c-grant);
+  --color-spec: var(--c-spec);
+  --color-reply: var(--c-reply);
+  --color-batch: var(--c-batch);
   --radius-xs: var(--radius-xs);
   --radius-sm: var(--radius-sm);
   --radius-md: var(--radius-md);

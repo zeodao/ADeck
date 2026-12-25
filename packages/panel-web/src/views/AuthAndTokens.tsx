@@ -880,15 +880,31 @@ function TokenConsole({
                         <td colSpan={6} className="px-4 py-3">
                           <ul className="space-y-1.5 m-0 p-0 list-none text-xs">
                             {findings.map((finding, idx) => (
-                              <li key={`${finding.code}-${idx}`} className="flex flex-wrap items-center gap-2">
-                                <Badge tone={finding.severity === "warning" ? "warning" : "info"}>
-                                  {finding.severity}
-                                </Badge>
-                                <span className="font-medium text-ink">{finding.summary}</span>
+                              <li
+                                key={`${finding.code}-${idx}`}
+                                data-testid={`project-health-finding-${finding.code}`}
+                                className="space-y-1 rounded-md border border-border-subtle bg-canvas p-2"
+                              >
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <Badge tone={finding.severity === "warning" ? "warning" : "info"}>
+                                    {finding.severity}
+                                  </Badge>
+                                  <Badge tone="neutral">
+                                    {t(`spec.stage1.healthCodes.${finding.code}`, {
+                                      defaultValue: finding.code,
+                                    })}
+                                  </Badge>
+                                  <span className="font-medium text-ink">{finding.summary}</span>
+                                </div>
                                 {finding.path !== undefined && finding.path !== null && (
-                                  <code className="font-mono-tabular text-[11px] text-ink-muted">
+                                  <code className="font-mono-tabular block text-[11px] text-ink-muted">
                                     {finding.path}
                                   </code>
+                                )}
+                                {finding.detail !== undefined && finding.detail !== null && (
+                                  <p className="whitespace-pre-line text-ink-secondary m-0">
+                                    {finding.detail}
+                                  </p>
                                 )}
                               </li>
                             ))}

@@ -12,6 +12,7 @@ import {
   wslMountWarning,
 } from "../test/support/fixtures";
 import { MockHub } from "./support/mock_hub";
+import { goToBrief, goToFleet } from "./support/nav";
 
 test.describe("Pipeline DAG Board & Stage 4 Acceptance", () => {
   test("renders layered DAG, live SSE ticket status & merge lock updates, and Stage 4 sign-off", async ({
@@ -71,7 +72,7 @@ test.describe("Pipeline DAG Board & Stage 4 Acceptance", () => {
     });
 
     await page.goto("/");
-    await page.getByTestId("brief-tree-item-brief-1").click();
+    await goToBrief(page, "brief-1");
     await page.getByTestId("stage-tab-implement").click();
 
     // Verify 3 dependency layers and retry count.
@@ -162,7 +163,7 @@ test.describe("Pipeline DAG Board & Stage 4 Acceptance", () => {
     });
 
     await page.goto("/");
-    await page.getByTestId("brief-tree-item-brief-1").click();
+    await goToBrief(page, "brief-1");
 
     // Stage 4 sign-off lives in Accept tab.
     await page.getByTestId("stage-tab-accept").click();
@@ -194,7 +195,7 @@ test.describe("Agent Fleet Monitor", () => {
     const hub = await MockHub.install(page, { cards: [blockedCard] });
 
     await page.goto("/");
-    await page.getByRole("button", { name: "Fleet Monitor" }).click();
+    await goToFleet(page);
 
     await expect(page.getByText("No agent session is reporting.")).toBeVisible();
     await expect(page.getByTestId("fleet-actions-unavailable")).toBeHidden();
@@ -398,7 +399,7 @@ test.describe("Agent Fleet Monitor", () => {
     });
 
     await page.goto("/");
-    await page.getByTestId("brief-tree-item-brief-1").click();
+    await goToBrief(page, "brief-1");
     await page.getByTestId("stage-tab-implement").click();
     await expect(page.getByTestId("dag-edges")).toBeVisible();
 
@@ -414,7 +415,7 @@ test.describe("Agent Fleet Monitor", () => {
     await expect(page).toHaveScreenshot("dag-stage3-stage4-dark-desktop.png");
 
     // Switch to Fleet Monitor, emit WSL 9P warning, and snapshot.
-    await page.getByRole("button", { name: "Fleet Monitor" }).click();
+    await goToFleet(page);
     await hub.emit("worker_warning", {
       worker_id: "worker-1",
       warning: wslMountWarning({ repo_path: "/mnt/c/work/panel" }),

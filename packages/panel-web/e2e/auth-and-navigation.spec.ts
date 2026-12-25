@@ -6,6 +6,15 @@ import {
   requirementBrief,
 } from "../test/support/fixtures";
 import { MockHub } from "./support/mock_hub";
+import {
+  goToBrief,
+  goToDecks,
+  goToFleet,
+  goToTokens,
+  openTopbarMenu,
+  selectTheme,
+  toggleLocale,
+} from "./support/nav";
 
 test.describe("Auth, shell navigation, and Worker Tokens", () => {
   test("login flow: rejects bad password, signs in, lands on Attention Inbox, and logs out", async ({
@@ -26,11 +35,12 @@ test.describe("Auth, shell navigation, and Worker Tokens", () => {
     await page.getByLabel("Password").fill("secret-password");
     await page.getByRole("button", { name: "Log in" }).click();
 
-    await expect(page.getByText("Signed in as commander")).toBeVisible();
     await expect(page.getByTestId("connection")).toHaveText("live");
     await expect(page.getByTestId("pane-inbox")).toBeVisible();
 
-    await page.getByRole("button", { name: "Log out" }).click();
+    await openTopbarMenu(page);
+    await expect(page.getByText("Signed in as: commander")).toBeVisible();
+    await page.getByTestId("menu-logout").click();
     await expect(page.getByRole("heading", { name: "Administrator login" })).toBeVisible();
 
     const logoutReqs = hub.recorded("POST", "/api/v1/auth/logout");
@@ -56,8 +66,9 @@ test.describe("Auth, shell navigation, and Worker Tokens", () => {
     hub.bootstrapError = null;
     await page.getByRole("button", { name: "Try again" }).click();
 
-    await expect(page.getByText("Signed in as commander")).toBeVisible();
     await expect(page.getByTestId("pane-inbox")).toBeVisible();
+    await openTopbarMenu(page);
+    await expect(page.getByText("Signed in as: commander")).toBeVisible();
   });
 
   test("navigates across all five panes and switches projects/briefs via RequirementPicker", async ({
@@ -90,26 +101,26 @@ test.describe("Auth, shell navigation, and Worker Tokens", () => {
     await page.goto("/");
     await expect(page.getByTestId("connection")).toHaveText("live");
 
-    // Navigate via the Project -> Brief tree in the sidebar.
-    await page.getByTestId("brief-tree-item-brief-a1").click();
+    // Navigate via the Workspace brief switcher dropdown.
+    await goToBrief(page, "brief-a1");
     await expect(page.getByTestId("pane-brief-workspace")).toBeVisible();
     await expect(page).toHaveURL(/#\/p\/proj-a\/b\/brief-a1\/specify$/);
 
-    await page.getByTestId("brief-tree-item-brief-a2").click();
+    await goToBrief(page, "brief-a2");
     await expect(page).toHaveURL(/#\/p\/proj-a\/b\/brief-a2\/specify$/);
 
-    await page.getByTestId("brief-tree-item-brief-b1").click();
+    await goToBrief(page, "brief-b1");
     await expect(page.getByTestId("pane-brief-workspace")).toBeVisible();
     await expect(page).toHaveURL(/#\/p\/proj-b\/b\/brief-b1\/implement$/);
     await expect(page.getByTestId("pane-brief-workspace")).toContainText("Beta Search");
 
-    await page.getByRole("button", { name: "Fleet Monitor" }).click();
+    await goToFleet(page);
     await expect(page.getByTestId("pane-fleet")).toBeVisible();
 
-    await page.getByRole("button", { name: "Worker Tokens", exact: true }).click();
+    await page.getByTestId("fleet-subtab-tokens").click();
     await expect(page.getByTestId("pane-tokens")).toBeVisible();
 
-    await page.getByRole("button", { name: "Attention Inbox" }).click();
+    await goToDecks(page);
     await expect(page.getByTestId("pane-inbox")).toBeVisible();
   });
 
@@ -130,7 +141,7 @@ test.describe("Auth, shell navigation, and Worker Tokens", () => {
     });
 
     await page.goto("/");
-    await page.getByRole("button", { name: "Worker Tokens", exact: true }).click();
+    await goToTokens(page);
 
     await expect(page.getByRole("cell", { name: "work-wsl-01" })).toBeVisible();
 
@@ -176,12 +187,11 @@ test.describe("Auth, shell navigation, and Worker Tokens", () => {
     const hub = await MockHub.install(page);
 
     await page.goto("/");
-    await expect(page.getByText("Signed in as commander")).toBeVisible();
     await expect(page.getByTestId("connection")).toHaveText("live");
 
     // Expire session server-side, then open Worker Tokens which triggers GET /api/v1/admin/worker-tokens.
     hub.session = null;
-    await page.getByRole("button", { name: "Worker Tokens", exact: true }).click();
+    await goToTokens(page);
 
     await expect(page.getByRole("heading", { name: "Administrator login" })).toBeVisible();
   });
@@ -212,16 +222,17 @@ test.describe("Auth, shell navigation, and Worker Tokens", () => {
     });
 
     await page.goto("/");
-    await expect(page.getByTestId("sidebar-empty-projects")).toBeVisible();
-    await page.getByTestId("sidebar-empty-projects").getByRole("button", { name: /open worker tokens/i }).click();
+    await expect(page.getByTestId("topbar-new-brief")).toBeDisabled();
+    await goToTokens(page);
     await expect(page.getByTestId("pane-tokens")).toBeVisible();
 
     await page.getByLabel("Project name").fill("Panel E2E");
     await page.getByLabel("Assigned worker").selectOption("worker-1");
     await page.getByRole("button", { name: "Register project" }).click();
 
-    // Click `+ New Brief` on the newly registered project in the sidebar tree.
-    await page.getByTestId("new-brief-link-proj-101").click();
+    // Click `+ New Brief` in the topbar after registering the project.
+    await expect(page.getByTestId("topbar-new-brief")).toBeEnabled();
+    await page.getByTestId("topbar-new-brief").click();
     await expect(page).toHaveURL(/#\/p\/proj-101\/new$/);
     await expect(page.getByRole("heading", { name: "Stage 1 · Requirement brief" })).toBeVisible();
 
@@ -231,7 +242,7 @@ test.describe("Auth, shell navigation, and Worker Tokens", () => {
     expect(createReqs[0]?.body).toEqual({ name: "Panel E2E", worker_id: "worker-1" });
 
     // Rebind the project to worker-2 from Worker Tokens -> Projects & Worker bindings.
-    await page.getByRole("button", { name: "Worker Tokens", exact: true }).click();
+    await goToTokens(page);
     const projectRow = page.getByTestId("project-row-proj-101");
     await expect(projectRow).toBeVisible();
     await projectRow.getByLabel("Worker for Panel E2E").selectOption("worker-2");
@@ -267,27 +278,17 @@ test.describe("Auth, shell navigation, and Worker Tokens", () => {
     await expect(page.locator('meta[name="color-scheme"]')).toHaveAttribute("content", "dark");
 
     // Switch to Light and reload to verify persistence.
-    const sidebar = page.getByTestId("workbench-sidebar");
-    await sidebar.getByRole("button", { name: "Light" }).click();
+    await selectTheme(page, "Light");
     await expect(page.locator('meta[name="color-scheme"]')).toHaveAttribute("content", "light");
     await page.reload();
     await expect(page.locator('meta[name="color-scheme"]')).toHaveAttribute("content", "light");
 
-    // Switch locale to zh-CN and verify <html lang> and translated nav before collapsing.
-    await page.getByTestId("workbench-sidebar").getByRole("button", { name: "中文" }).click();
+    // Switch locale to zh-CN and verify <html lang> and translated nav.
+    await toggleLocale(page);
     await expect(page.locator("html")).toHaveAttribute("lang", "zh-CN");
-    await expect(page.getByRole("button", { name: "决策收件箱" })).toBeVisible();
-    await page
-      .getByTestId("workbench-sidebar")
-      .getByRole("button", { name: "EN", exact: true })
-      .click();
+    await expect(page.getByTestId("nav-seg-decks")).toContainText(/决策|卡台/);
+    await toggleLocale(page);
     await expect(page.locator("html")).toHaveAttribute("lang", "en");
-
-    // Collapse sidebar and verify attribute persists across reload.
-    await page.getByTestId("sidebar-collapse-toggle").click();
-    await expect(sidebar).toHaveAttribute("data-collapsed", "true");
-    await page.reload();
-    await expect(page.getByTestId("workbench-sidebar")).toHaveAttribute("data-collapsed", "true");
 
     // Verify mobile 390x844 has zero horizontal overflow.
     await page.setViewportSize({ width: 390, height: 844 });
@@ -323,7 +324,7 @@ test.describe("Auth, shell navigation, and Worker Tokens", () => {
     });
     await page.goto("/");
     await expect(page.getByTestId("connection")).toHaveText("live");
-    await page.getByRole("button", { name: "Worker Tokens", exact: true }).click();
+    await goToTokens(page);
     await page.getByLabel("Worker name").fill("work-linux-02");
     await page.getByRole("button", { name: "Issue Node Token" }).click();
     await expect(page.getByRole("status")).toContainText("pnt_live_secret_");

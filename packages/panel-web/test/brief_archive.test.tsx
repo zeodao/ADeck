@@ -28,38 +28,24 @@ function makeBrief(overrides: Partial<BriefSummary> = {}): BriefSummary {
 }
 
 describe("isBriefArchivable", () => {
-  it("allows stopped briefs with zero open cards", () => {
+  it("allows any unarchived brief regardless of stage, open cards, or running ledger", () => {
     expect(isBriefArchivable(makeBrief({ stage: "cancelled" }), 0)).toBe(true);
     expect(isBriefArchivable(makeBrief({ stage: "discuss" }), 0)).toBe(true);
     expect(isBriefArchivable(makeBrief({ stage: "accept" }), 0)).toBe(true);
     expect(
       isBriefArchivable(makeBrief({ stage: "specify", stage2_substate: "failed_degraded" }), 0),
     ).toBe(true);
-    expect(
-      isBriefArchivable(makeBrief({ stage: "implement" }), 0, {
-        brief_id: "brief-1",
-        state: "paused",
-        integration_branch: "panel/brief-1/integration",
-        tickets: [],
-        active_summary: "",
-        notes_excerpt: "",
-        updated_at_ms: 2000,
-      }),
-    ).toBe(true);
-  });
-
-  it("rejects briefs with open cards or running stages", () => {
-    expect(isBriefArchivable(makeBrief({ stage: "cancelled" }), 1)).toBe(false);
+    expect(isBriefArchivable(makeBrief({ stage: "cancelled" }), 1)).toBe(true);
     expect(
       isBriefArchivable(makeBrief({ stage: "specify", stage2_substate: "worker_exploring" }), 0),
-    ).toBe(false);
+    ).toBe(true);
     expect(
       isBriefArchivable(makeBrief({ stage: "specify", stage2_substate: "mcp_solving" }), 0),
-    ).toBe(false);
+    ).toBe(true);
     expect(
       isBriefArchivable(makeBrief({ stage: "specify", stage2_substate: "worker_comparing" }), 0),
-    ).toBe(false);
-    expect(isBriefArchivable(makeBrief({ stage: "implement" }), 0, null)).toBe(false);
+    ).toBe(true);
+    expect(isBriefArchivable(makeBrief({ stage: "implement" }), 0, null)).toBe(true);
     expect(
       isBriefArchivable(makeBrief({ stage: "implement" }), 0, {
         brief_id: "brief-1",
@@ -70,12 +56,19 @@ describe("isBriefArchivable", () => {
         notes_excerpt: "",
         updated_at_ms: 2000,
       }),
-    ).toBe(false);
+    ).toBe(true);
+  });
+
+  it("rejects briefs that are already archived", () => {
+    expect(isBriefArchivable(makeBrief({ archived_at_ms: 12345 }), 0)).toBe(false);
+    expect(isBriefArchivable(makeBrief({ stage: "cancelled", archived_at_ms: 99999 }), 0)).toBe(
+      false,
+    );
   });
 });
 
 describe("brief_archived SSE event", () => {
-  it("parses brief_archived and removes the brief from PanelData", () => {
+  it("parses brief_archived, removes the brief from active briefsById, and retains it in archivedBriefsById", () => {
     const brief = makeBrief();
     const initial = {
       ...emptyPanelData(),
@@ -91,6 +84,7 @@ describe("brief_archived SSE event", () => {
     expect(parsed).not.toBeNull();
     const next = applyEvent(initial, parsed!);
     expect(next.briefsById["brief-1"]).toBeUndefined();
+    expect(next.archivedBriefsById?.["brief-1"]?.archived_at_ms).toBe(5000);
   });
 });
 
@@ -99,13 +93,18 @@ describe("Sidebar brief archive action", () => {
     cleanup();
   });
 
-  it("shows archive button only for archivable briefs and confirms before calling onArchiveBrief", async () => {
+  it("shows archive button for unarchived active and stopped briefs, hides for archived, and explains worktree reclamation", async () => {
     const onArchiveBrief = vi.fn().mockResolvedValue(undefined);
     const stoppedBrief = makeBrief({ brief_id: "brief-stopped", stage: "cancelled" });
     const busyBrief = makeBrief({
       brief_id: "brief-busy",
       stage: "specify",
       stage2_substate: "worker_exploring",
+    });
+    const archivedBrief = makeBrief({
+      brief_id: "brief-archived",
+      stage: "accept",
+      archived_at_ms: 10000,
     });
 
     render(
@@ -123,7 +122,7 @@ describe("Sidebar brief archive action", () => {
             baseline_facts: null,
           },
         ]}
-        briefs={[stoppedBrief, busyBrief]}
+        briefs={[stoppedBrief, busyBrief, archivedBrief]}
         openCardsByBriefId={{}}
         openCardCount={0}
         hasTier2Open={false}
@@ -137,9 +136,11 @@ describe("Sidebar brief archive action", () => {
     );
 
     const archiveBtn = screen.getByTestId("archive-brief-brief-stopped");
-    expect(screen.queryByTestId("archive-brief-brief-busy")).toBeNull();
+    expect(screen.getByTestId("archive-brief-brief-busy")).toBeTruthy();
+    expect(screen.queryByTestId("archive-brief-brief-archived")).toBeNull();
 
     fireEvent.click(archiveBtn);
+    expect(screen.getByText(/reclaimed|回收/)).toBeTruthy();
     const confirmBtn = screen.getByRole("button", { name: /Confirm Archive|确认归档/ });
     fireEvent.click(confirmBtn);
 

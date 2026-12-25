@@ -173,18 +173,19 @@ export function BriefWorkspace({
     ticketCount,
   });
 
+  const isArchived = Boolean(brief.archived_at_ms);
   const isCancelled = cancelBrief.isCancelled || briefStage === "cancelled";
   const isAcceptSignedOff =
     stage === "accept" && bundle !== null && signOffCard === undefined;
   const isHistoricalRound =
     stage === "specify" && round !== null && round !== undefined && round !== brief.active_round;
-  const showCancelButton = !isCancelled && !isAcceptSignedOff && !isHistoricalRound;
+  const showCancelButton = !isArchived && !isCancelled && !isAcceptSignedOff && !isHistoricalRound;
   const ledger = state.implementFlowLedgersByBriefId[briefId] ?? null;
   const showArchiveButton =
-    !isHistoricalRound && isBriefArchivable(brief, openCards.length, ledger);
+    !isArchived && !isHistoricalRound && isBriefArchivable(brief, openCards.length, ledger);
 
   const isSpecifyReadOnly =
-    isCancelled || stageIndex(lastReached) > stageIndex("specify");
+    isArchived || isCancelled || stageIndex(lastReached) > stageIndex("specify");
 
   return (
     <section className="space-y-5" data-testid="brief-workspace">

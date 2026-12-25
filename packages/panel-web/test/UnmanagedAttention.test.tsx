@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -89,7 +89,7 @@ describe("Unmanaged AttentionInbox, Anonymous Project & FleetMonitor", () => {
     window.location.hash = "";
   });
 
-  it("renders brief-less unmanaged cards, filters by category, and inspects to #/fleet?session=...", async () => {
+  it("renders brief-less unmanaged cards in batch deck and inspects to #/fleet?session=...", async () => {
     const qCard = unmanagedCard({
       card_id: "card-q",
       kind: "unmanaged_human_question",
@@ -119,20 +119,13 @@ describe("Unmanaged AttentionInbox, Anonymous Project & FleetMonitor", () => {
 
     render(<AttentionInbox state={state} client={client} now={() => 1_732_000_010_000} />);
 
-    expect(screen.getByTestId("card-runtime-card-q")).toHaveTextContent("Antigravity");
-    expect(screen.getByTestId("card-cwd-card-q")).toHaveTextContent("<HOME>/scratch-demo");
-    expect(screen.getByTestId("card-label-card-q")).toHaveTextContent("scratch-demo");
-    expect(screen.getByTestId("card-brief-chip-card-q")).toHaveTextContent("Anonymous Project");
+    // Both cards are in the `batch` deck; top card is `card-q` (higher priority_score).
+    expect(screen.getByTestId("deck-count-batch")).toHaveTextContent("2");
+    expect(screen.getByTestId("deck-card-card-q")).toBeInTheDocument();
 
-    // Filter to Blocking Decisions -> hides notification card
-    fireEvent.click(screen.getByTestId("inbox-category-blocking"));
-    expect(screen.getByTestId("card-card-q")).toBeInTheDocument();
-    expect(screen.queryByTestId("card-card-n")).not.toBeInTheDocument();
-
-    // Filter to Alerts & Notices -> hides question card
-    fireEvent.click(screen.getByTestId("inbox-category-alerts_and_notices"));
-    expect(screen.queryByTestId("card-card-q")).not.toBeInTheDocument();
-    expect(screen.getByTestId("card-card-n")).toBeInTheDocument();
+    // Expand the deck to inspect the lower-priority notification card.
+    fireEvent.click(screen.getByTestId("deck-expand-batch"));
+    expect(screen.getByTestId("deck-card-card-n")).toBeInTheDocument();
 
     // Inspect brief-less card routes to #/fleet?session=unm-sess-1
     fireEvent.click(screen.getByTestId("inspect-card-card-n"));
@@ -294,29 +287,21 @@ describe("Unmanaged AttentionInbox, Anonymous Project & FleetMonitor", () => {
     const client = { resolveCard, resolveBatch } as unknown as PanelClient;
     render(<AttentionInbox state={state} client={client} now={() => 1_732_000_010_000} />);
 
-    // Markdown formatting is rendered via .panel-md.
-    const questionEl = screen.getByTestId("card-question-card-pi");
-    expect(questionEl.querySelector(".panel-md")).not.toBeNull();
+    // Expand reply deck so all cards in it (pi + opencode) are rendered.
+    await user.click(screen.getByTestId("deck-expand-reply"));
 
-    // pi card has inline reply composer; opencode card does not.
-    const input = screen.getByTestId("unmanaged-pi-reply-input-card-pi");
-    expect(screen.queryByTestId("unmanaged-pi-reply-input-card-oc")).not.toBeInTheDocument();
+    // pi card has inline reply composer; opencode card (no reply_unmanaged_pi option) does not.
+    const input = screen.getByTestId("reply-input-card-pi");
+    expect(screen.queryByTestId("reply-input-card-oc")).not.toBeInTheDocument();
 
     await user.type(input, "Proceed with plan A");
-    await user.click(screen.getByTestId("unmanaged-pi-reply-send-card-pi"));
+    await user.click(screen.getByTestId("reply-send-card-pi"));
     expect(resolveCard).toHaveBeenCalledWith("card-pi", {
       chosen_option_id: "reply_unmanaged_pi",
       note: "Proceed with plan A",
     });
 
-    // QuickBatch defaults to dismiss_notice (never reply_unmanaged_pi).
-    const batchCard = screen.getByTestId("quick-batch-batch-idle");
-    await user.click(within(batchCard).getByRole("button", { name: /apply/i }));
-    expect(resolveBatch).toHaveBeenCalledWith(
-      expect.objectContaining({
-        batch_group_id: "batch-idle",
-        chosen_option_id: "dismiss_notice",
-      }),
-    );
+    // Unmanaged interactive idle cards live in the `reply` deck, never in `batch` QuickBatch.
+    expect(screen.queryByTestId("quick-batch-batch-idle")).not.toBeInTheDocument();
   });
 });

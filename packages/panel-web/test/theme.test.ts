@@ -3,10 +3,13 @@ import { createElement } from "react";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import {
+  THEME_PRESET_STORAGE_KEY,
   THEME_STORAGE_KEY,
   getThemePreference,
+  getThemePreset,
   initTheme,
   setThemePreference,
+  setThemePreset,
   useTheme,
 } from "../src/lib/theme";
 
@@ -109,5 +112,36 @@ describe("theme controller", () => {
     });
     expect(screen.getByTestId("resolved")).toHaveTextContent("dark");
     expect(localStorage.getItem(THEME_STORAGE_KEY)).toBe("light dark");
+  });
+
+  test("applies and persists tactile theme presets synced with color-scheme polarity", () => {
+    delete document.documentElement.dataset.theme;
+    expect(getThemePreset()).toBe("default");
+
+    setThemePreset("obsidian");
+    expect(localStorage.getItem(THEME_PRESET_STORAGE_KEY)).toBe("obsidian");
+    expect(document.documentElement.dataset.theme).toBe("obsidian");
+    expect(
+      document.head.querySelector<HTMLMetaElement>('meta[name="color-scheme"]')?.content,
+    ).toBe("dark");
+
+    setThemePreset("porcelain");
+    expect(localStorage.getItem(THEME_PRESET_STORAGE_KEY)).toBe("porcelain");
+    expect(document.documentElement.dataset.theme).toBe("porcelain");
+    expect(
+      document.head.querySelector<HTMLMetaElement>('meta[name="color-scheme"]')?.content,
+    ).toBe("light");
+
+    setThemePreset("carbon");
+    expect(document.documentElement.dataset.theme).toBe("carbon");
+    expect(
+      document.head.querySelector<HTMLMetaElement>('meta[name="color-scheme"]')?.content,
+    ).toBe("dark");
+
+    initTheme();
+    expect(document.documentElement.dataset.theme).toBe("carbon");
+
+    setThemePreset("default");
+    expect(document.documentElement.dataset.theme).toBeUndefined();
   });
 });

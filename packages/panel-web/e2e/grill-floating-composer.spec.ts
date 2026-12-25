@@ -297,11 +297,12 @@ test.describe("Grill reading, per-question reply, and floating dock", () => {
       cards: [multiQGrillCard, gateCard],
     });
 
-    // Check AttentionInbox multi-question routing
+    // Check Action Decks `spec` deck multi-question routing (expand spec deck if multiple cards)
     await page.goto("/");
-    await expect(page.getByTestId("stage2-inbox-guard-card-grill-multi")).toContainText("2 questions");
-    await expect(page.getByTestId("stage2-grill-reply-input-card-grill-multi")).toHaveCount(0);
-    await page.getByTestId("stage2-go-specify-card-grill-multi").click();
+    await page.getByTestId("deck-expand-spec").click();
+    await expect(page.getByTestId("deck-card-card-grill-multi")).toBeVisible();
+    await expect(page.getByTestId("reply-input-card-grill-multi")).toHaveCount(0);
+    await page.getByTestId("inspect-card-card-grill-multi").click();
 
     // Check SpecSnapshotGatePanel jump nav, unified diff, and floating decision bar
     await expect(page.getByTestId("snapshot-jump-nav")).toBeVisible();

@@ -14,11 +14,62 @@ import { useCallback, useEffect, useState } from "react";
 
 export type ThemePreference = "dark" | "light" | "system";
 export type ResolvedTheme = "dark" | "light";
+export type ThemePreset = "default" | "obsidian" | "porcelain" | "carbon";
 
 export const THEME_STORAGE_KEY = "panel-color-scheme";
+export const THEME_PRESET_STORAGE_KEY = "panel-theme-preset";
 
 type ThemeListener = (preference: ThemePreference) => void;
+type PresetListener = (preset: ThemePreset) => void;
 const listeners = new Set<ThemeListener>();
+const presetListeners = new Set<PresetListener>();
+
+const PRESET_POLARITY: Record<Exclude<ThemePreset, "default">, ThemePreference> = {
+  obsidian: "dark",
+  porcelain: "light",
+  carbon: "dark",
+};
+
+/** Map a stored preset string to a typed `ThemePreset`. */
+export function parseStoredPreset(raw: string | null): ThemePreset {
+  if (raw === "obsidian" || raw === "porcelain" || raw === "carbon") return raw;
+  return "default";
+}
+
+/** Read the current persisted tactile preset (`"default"` when unset). */
+export function getThemePreset(): ThemePreset {
+  try {
+    return parseStoredPreset(globalThis.localStorage?.getItem(THEME_PRESET_STORAGE_KEY) ?? null);
+  } catch {
+    return "default";
+  }
+}
+
+/** Apply `preset` to `<html data-theme>` without removing existing color-scheme rules. */
+export function applyThemePreset(preset: ThemePreset): void {
+  if (typeof document === "undefined" || document.documentElement === null) return;
+  if (preset === "default") {
+    delete document.documentElement.dataset.theme;
+  } else {
+    document.documentElement.dataset.theme = preset;
+  }
+}
+
+/** Persist `preset`, apply `<html data-theme>`, sync `<meta name="color-scheme">` polarity, and notify hooks. */
+export function setThemePreset(preset: ThemePreset): void {
+  try {
+    globalThis.localStorage?.setItem(THEME_PRESET_STORAGE_KEY, preset);
+  } catch {
+    // Continue applying in-memory even if storage is blocked.
+  }
+  applyThemePreset(preset);
+  if (preset !== "default") {
+    setThemePreference(PRESET_POLARITY[preset]);
+  }
+  for (const listener of presetListeners) {
+    listener(preset);
+  }
+}
 
 /** Map a stored `<meta name="color-scheme">` string to a typed preference. */
 export function parseStoredTheme(raw: string | null): ThemePreference {
@@ -86,23 +137,28 @@ export function setThemePreference(preference: ThemePreference): void {
   }
 }
 
-/** Initialize `<meta name="color-scheme">` from `localStorage` on bootstrap. */
+/** Initialize `<meta name="color-scheme">` and `<html data-theme>` from `localStorage` on bootstrap. */
 export function initTheme(): ThemePreference {
   const preference = getThemePreference();
+  const preset = getThemePreset();
   applyTheme(preference);
+  applyThemePreset(preset);
   return preference;
 }
 
-/** React hook exposing the active theme preference, resolved polarity, and setter. */
+/** React hook exposing the active theme preference, resolved polarity, tactile preset, and setters. */
 export function useTheme(): {
   preference: ThemePreference;
   resolvedTheme: ResolvedTheme;
   setTheme: (next: ThemePreference) => void;
+  preset: ThemePreset;
+  setPreset: (next: ThemePreset) => void;
 } {
   const [preference, setPreference] = useState<ThemePreference>(() => getThemePreference());
   const [resolvedTheme, setResolvedTheme] = useState<ResolvedTheme>(() =>
     resolveTheme(getThemePreference()),
   );
+  const [preset, setPresetState] = useState<ThemePreset>(() => getThemePreset());
 
   useEffect(() => {
     const syncFromPreference = (next: ThemePreference): void => {
@@ -111,9 +167,19 @@ export function useTheme(): {
       applyTheme(next);
     };
 
+    const syncFromPreset = (next: ThemePreset): void => {
+      setPresetState(next);
+      applyThemePreset(next);
+    };
+
     listeners.add(syncFromPreference);
+    presetListeners.add(syncFromPreset);
 
     const onStorage = (event: StorageEvent): void => {
+      if (event.key === THEME_PRESET_STORAGE_KEY) {
+        syncFromPreset(parseStoredPreset(event.newValue));
+        return;
+      }
       if (event.key !== null && event.key !== THEME_STORAGE_KEY) return;
       syncFromPreference(parseStoredTheme(event.newValue));
     };
@@ -135,6 +201,7 @@ export function useTheme(): {
 
     return () => {
       listeners.delete(syncFromPreference);
+      presetListeners.delete(syncFromPreset);
       globalThis.removeEventListener?.("storage", onStorage);
       mediaQuery?.removeEventListener?.("change", onMediaChange);
     };
@@ -144,5 +211,9 @@ export function useTheme(): {
     setThemePreference(next);
   }, []);
 
-  return { preference, resolvedTheme, setTheme };
+  const setPreset = useCallback((next: ThemePreset) => {
+    setThemePreset(next);
+  }, []);
+
+  return { preference, resolvedTheme, setTheme, preset, setPreset };
 }

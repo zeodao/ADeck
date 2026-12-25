@@ -2,7 +2,7 @@
  * Shell navigation seam: hash routing, Project -> Brief tree, Topbar breadcrumb,
  * Attention Inbox Inspect deep-linking, and route redirection rules.
  */
-import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, test } from "vitest";
 
@@ -74,35 +74,32 @@ async function renderApp(hub: MockHub = scriptedHub()): Promise<{
     now: () => 10_000,
   });
   render(<App client={client} store={store} now={() => 10_000} />);
-  await screen.findByRole("button", { name: /log out/i });
+  await screen.findByTestId("topbar-menu-trigger");
   await waitFor(() => expect(store.getState().connection).toBe("live"));
   return { store, streams };
 }
 
 describe("App navigation & hash routing", () => {
-  test("global views (Inbox, Fleet, Tokens) and Project -> Brief tree are reachable", async () => {
+  test("global views (Decks, Workspace, Fleet, Tokens) and brief switcher are reachable", async () => {
     const user = userEvent.setup();
     await renderApp();
 
-    const nav = screen.getByRole("navigation", { name: /views/i });
-    expect(within(nav).getByRole("button", { name: /attention inbox/i })).toBeTruthy();
-    expect(within(nav).getByRole("button", { name: /fleet monitor/i })).toBeTruthy();
-    expect(within(nav).getByRole("button", { name: /worker tokens/i })).toBeTruthy();
+    expect(screen.getByTestId("nav-seg-decks")).toBeTruthy();
+    expect(screen.getByTestId("nav-seg-workspace")).toBeTruthy();
+    expect(screen.getByTestId("nav-seg-fleet")).toBeTruthy();
 
-    await user.click(within(nav).getByRole("button", { name: /fleet monitor/i }));
+    await user.click(screen.getByTestId("nav-seg-fleet"));
     expect(await screen.findByTestId("pane-fleet")).toBeTruthy();
     expect(window.location.hash).toBe("#/fleet");
 
-    await user.click(within(nav).getByRole("button", { name: /worker tokens/i }));
+    await user.click(screen.getByTestId("fleet-subtab-tokens"));
     expect(await screen.findByTestId("pane-tokens")).toBeTruthy();
     expect(window.location.hash).toBe("#/tokens");
 
-    const treeItem = screen.getByTestId("brief-tree-item-brief-1");
-    await user.click(treeItem);
+    await user.click(screen.getByTestId("nav-seg-workspace"));
     expect(await screen.findByTestId("pane-brief-workspace")).toBeTruthy();
     expect(window.location.hash).toBe("#/p/project-1/b/brief-1/specify");
-    expect(treeItem.getAttribute("aria-current")).toBe("page");
-    expect(screen.getByTestId("topbar-breadcrumb").textContent).toContain("panel");
+    expect(screen.getByTestId("workspace-brief-switcher")).toBeTruthy();
   });
 
   test("keeps deep link on initial render when hash points to a valid brief stage", async () => {
@@ -129,7 +126,7 @@ describe("App navigation & hash routing", () => {
     const user = userEvent.setup();
     const { streams } = await renderApp();
 
-    await user.click(screen.getByTestId("new-brief-link-project-1"));
+    await user.click(screen.getByTestId("topbar-new-brief"));
     expect(window.location.hash).toBe("#/p/project-1/new");
     expect(await screen.findByTestId("pane-new-brief")).toBeTruthy();
 
@@ -196,7 +193,7 @@ describe("App navigation & hash routing", () => {
     await waitFor(() => expect(window.location.hash).toBe("#/p/project-1/b/brief-1/accept"));
   });
 
-  test("shows empty-project guidance in sidebar when no projects exist", async () => {
+  test("disables new brief action when no projects exist", async () => {
     const emptyHub = new MockHub()
       .reply("GET", SESSION_PATH, {
         user_id: "user-1",
@@ -210,6 +207,6 @@ describe("App navigation & hash routing", () => {
       .reply("GET", TOKENS_PATH, { workers: [] });
 
     await renderApp(emptyHub);
-    expect(screen.getByTestId("sidebar-empty-projects")).toBeTruthy();
+    expect(screen.getByTestId("topbar-new-brief")).toBeDisabled();
   });
 });

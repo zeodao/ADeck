@@ -56,7 +56,7 @@ test.describe("Phase 2: Global Cmd+K Command Palette & Inbox Keyboard Flow", () 
     await page.getByTestId("command-palette-input").fill("Beta");
     await page.getByRole("option", { name: /Beta\s+proj-b/i }).click();
     await expect(page).toHaveURL(/#\/p\/proj-b\//);
-    await expect(page.getByTestId("topbar-breadcrumb")).toContainText("Beta");
+    await expect(page.getByTestId("workspace-brief-switcher")).toBeVisible();
 
     // Re-open with Control+k and navigate to Fleet Monitor.
     await page.keyboard.press("Control+k");
@@ -128,28 +128,26 @@ test.describe("Phase 2: Global Cmd+K Command Palette & Inbox Keyboard Flow", () 
     await expect(page).toHaveScreenshot("command-palette-dark-desktop.png");
     await page.keyboard.press("Escape");
 
-    // Navigate with j and press ? to open native popover cheat sheet -> snapshot.
-    await page.keyboard.press("j");
-    await expect(page.getByTestId("card-card-t2")).toHaveAttribute("data-keyboard-active", "true");
-    await page.keyboard.press("?");
-    await expect(page.getByTestId("inbox-shortcuts-popover")).toBeVisible();
-    await expect(page).toHaveScreenshot("inbox-shortcuts-popover-dark.png");
-    await page.keyboard.press("?");
-    await expect(page.getByTestId("inbox-shortcuts-popover")).toBeHidden();
-
-    // Pressing "1" on Tier 2 opens native <dialog> confirmation without resolving yet.
+    // Focus deck 1 (`grant`) and open context drawer with Space.
     await page.keyboard.press("1");
-    const confirmDialog = page.getByTestId("tier2-keyboard-confirm");
+    await page.keyboard.press(" ");
+    await expect(page.getByTestId("deck-context-drawer")).toBeVisible();
+    await page.getByTestId("drawer-close-btn").click();
+    await expect(page.getByTestId("deck-context-drawer")).toBeHidden();
+
+    // Pressing Enter on Tier 2 opens native <dialog> confirmation without resolving yet.
+    await page.keyboard.press("Enter");
+    const confirmDialog = page.getByTestId("tier2-confirm-dialog");
     await expect(confirmDialog).toBeVisible();
     expect(hub.recorded("POST", "/api/v1/attention-inbox/card-t2/resolve")).toHaveLength(0);
     await confirmDialog.getByRole("button", { name: "Cancel" }).click();
     await expect(confirmDialog).toBeHidden();
 
-    // Move to Tier 1 card and press "1" -> resolves immediately.
-    await page.keyboard.press("j");
-    await expect(page.getByTestId("card-card-t1")).toHaveAttribute("data-keyboard-active", "true");
-    await page.keyboard.press("1");
-    await expect(page.getByRole("status")).toContainText("Decided “LRU”.");
-    expect(hub.recorded("POST", "/api/v1/attention-inbox/card-t1/resolve")).toHaveLength(1);
+    // Focus deck 4 (`batch`) and press Enter -> resolves Tier 1 immediately.
+    await page.keyboard.press("4");
+    await page.keyboard.press("Enter");
+    await expect
+      .poll(() => hub.recorded("POST", "/api/v1/attention-inbox/card-t1/resolve").length)
+      .toBe(1);
   });
 });

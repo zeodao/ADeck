@@ -11,6 +11,7 @@ import {
   roundResponse,
 } from "../test/support/fixtures";
 import { MockHub } from "./support/mock_hub";
+import { goToBrief, selectTheme } from "./support/nav";
 
 test.describe("Discuss & Spec Studio", () => {
   test("Stage 1: displays baseline facts, scopes modules & Fast-Track, and freezes brief into Stage 2", async ({
@@ -34,7 +35,7 @@ test.describe("Discuss & Spec Studio", () => {
     const hub = await MockHub.install(page, { projects: [project], briefs: [] });
 
     await page.goto("/");
-    await page.getByTestId("new-brief-link-proj-1").click();
+    await page.getByTestId("topbar-new-brief").click();
 
     await expect(page.getByRole("heading", { name: "Stage 1 · Requirement brief" })).toBeVisible();
     await expect(page.getByLabel("Tech stack")).toContainText("rust");
@@ -104,7 +105,8 @@ test.describe("Discuss & Spec Studio", () => {
     });
 
     await page.goto("/");
-    await page.getByTestId("brief-tree-item-brief-1").click();
+    await expect(page.getByTestId("connection")).toHaveText("live");
+    await goToBrief(page, "brief-1");
 
     await expect(page.getByTestId("stage2-round-badge")).toHaveText("Round 1");
     await expect(page.getByTestId("stage2-step-wait_decision")).toHaveAttribute(
@@ -192,7 +194,8 @@ test.describe("Discuss & Spec Studio", () => {
     });
 
     await page.goto("/");
-    await page.getByTestId("brief-tree-item-brief-1").click();
+    await expect(page.getByTestId("connection")).toHaveText("live");
+    await goToBrief(page, "brief-1");
 
     const rejectBtn = page.getByRole("button", { name: "Reject & Re-Explore (Round + 1)" });
     await expect(rejectBtn).toBeDisabled();
@@ -240,7 +243,8 @@ test.describe("Discuss & Spec Studio", () => {
     });
 
     await page.goto("/");
-    await page.getByTestId("brief-tree-item-brief-1").click();
+    await expect(page.getByTestId("connection")).toHaveText("live");
+    await goToBrief(page, "brief-1");
 
     await expect(page.getByRole("heading", { name: "Degraded recovery" })).toBeVisible();
     await expect(page.getByText("solution-mcp timed out after 180s")).toBeVisible();
@@ -290,7 +294,8 @@ test.describe("Discuss & Spec Studio", () => {
     });
 
     await page.goto("/");
-    await page.getByTestId("brief-tree-item-brief-1").click();
+    await expect(page.getByTestId("connection")).toHaveText("live");
+    await goToBrief(page, "brief-1");
 
     await expect(page.getByTestId("stage2-session-recovery")).toBeVisible();
     await expect(page.getByTestId("stage2-session-recovery")).toContainText(
@@ -349,7 +354,8 @@ test.describe("Discuss & Spec Studio", () => {
     });
 
     await page.goto("/");
-    await page.getByTestId("brief-tree-item-brief-1").click();
+    await expect(page.getByTestId("connection")).toHaveText("live");
+    await goToBrief(page, "brief-1");
 
     const approveBtn = page.getByRole("button", { name: "Approve & Freeze Spec" });
     await expect(approveBtn).toBeDisabled();
@@ -387,7 +393,7 @@ test.describe("Discuss & Spec Studio", () => {
     });
     await MockHub.install(page, { projects: [project], briefs: [] });
     await page.goto("/");
-    await page.getByTestId("new-brief-link-proj-1").click();
+    await page.getByTestId("topbar-new-brief").click();
     await expect(page.getByRole("heading", { name: "Stage 1 · Requirement brief" })).toBeVisible();
     await expect(page).toHaveScreenshot("spec-stage1-dark-desktop.png");
 
@@ -414,7 +420,8 @@ test.describe("Discuss & Spec Studio", () => {
       cards: [gateCard],
     });
     await page.goto("/");
-    await page.getByTestId("brief-tree-item-brief-1").click();
+    await expect(page.getByTestId("connection")).toHaveText("live");
+    await goToBrief(page, "brief-1");
     await expect(page.getByTestId("stage2-round-badge")).toHaveText("Round 1");
     await expect(page.getByTestId("stage2-step-wait_decision")).toHaveAttribute(
       "data-step-state",
@@ -422,7 +429,8 @@ test.describe("Discuss & Spec Studio", () => {
     );
     await expect(page).toHaveScreenshot("spec-stage2-dark-desktop.png");
 
-    await page.getByTestId("workbench-sidebar").getByRole("button", { name: "Light" }).click();
+    await selectTheme(page, "Light");
+    await page.keyboard.press("Escape");
     await expect(page.locator('meta[name="color-scheme"]')).toHaveAttribute("content", "light");
     await expect(page).toHaveScreenshot("spec-stage2-light-desktop.png");
   });

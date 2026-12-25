@@ -6,7 +6,15 @@
  * @see docs/specs/panel-web-ui-redesign.md §6.1
  */
 import "./i18n";
-import { AlertCircle, Command, FolderGit2, Loader2 } from "lucide-react";
+import {
+  Activity,
+  AlertCircle,
+  FolderGit2,
+  FolderKanban,
+  KeyRound,
+  Layers,
+  Loader2,
+} from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactElement } from "react";
 import { useTranslation } from "react-i18next";
@@ -18,14 +26,14 @@ import type { BriefSummary, ProjectResponse, SessionResponse } from "./api/hub_r
 import { SseStore, selectAgentFleet, selectOpenCards } from "./api/sse_store";
 import type { PanelState } from "./api/sse_store";
 import { CommandPalette } from "./components/command";
-import { Sidebar, type ShellPaneId, Topbar } from "./components/layout";
+import { type ShellPaneId, Topbar, type TopbarSegmentId } from "./components/layout";
 import { AlertBanner, Button, Card } from "./components/ui";
+import { useBrowserNotifications } from "./lib/browser_notifications";
 import { messageOf } from "./lib/format";
 import {
   lastReachedStage,
   navigate,
   parseHash,
-  serializeRoute,
   stageIndex,
   useRoute,
   type Route,
@@ -55,16 +63,6 @@ export interface AppProps {
   now?: () => number;
   /** Clipboard forwarded to the token console. */
   clipboard?: ClipboardWriter;
-}
-
-const SIDEBAR_COLLAPSED_KEY = "panel-sidebar-collapsed";
-
-function readSidebarCollapsed(): boolean {
-  try {
-    return globalThis.localStorage?.getItem(SIDEBAR_COLLAPSED_KEY) === "true";
-  } catch {
-    return false;
-  }
 }
 
 /** Callback for cross-view navigation from an AttentionCard to its owning stage. */
@@ -101,25 +99,14 @@ export function App({ client, store, now, clipboard }: AppProps): ReactElement {
   const [bootstrapping, setBootstrapping] = useState(true);
   const [bootstrapError, setBootstrapError] = useState<string | null>(null);
   const [bootstrapAttempt, setBootstrapAttempt] = useState(0);
-  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => readSidebarCollapsed());
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [selectedProjectFilter, setSelectedProjectFilter] = useState<string | null>(null);
+  const [showArchived, setShowArchived] = useState(false);
   const [localProjects, setLocalProjects] = useState<Record<string, ProjectResponse>>({});
   const [localBriefs, setLocalBriefs] = useState<Record<string, BriefSummary>>({});
   const [bundle, setBundle] = useState<AcceptanceBundle | null>(null);
   const [routeNotice, setRouteNotice] = useState<string | null>(null);
   const knownBriefsForNewRef = useRef<{ projectId: string; ids: ReadonlySet<string> } | null>(null);
-
-  const toggleSidebar = useCallback(() => {
-    setSidebarCollapsed((current) => {
-      const next = !current;
-      try {
-        globalThis.localStorage?.setItem(SIDEBAR_COLLAPSED_KEY, String(next));
-      } catch {
-        // Ignore storage write failure.
-      }
-      return next;
-    });
-  }, []);
 
   useEffect(() => {
     client.onUnauthorized = () => setSession(null);
@@ -180,6 +167,7 @@ export function App({ client, store, now, clipboard }: AppProps): ReactElement {
   }, [store, session]);
 
   const state = usePanelState(store);
+  const notifications = useBrowserNotifications(state, t);
 
   useEffect(() => {
     if (state === null || state.snapshotAtMs === null) return;
@@ -257,16 +245,6 @@ export function App({ client, store, now, clipboard }: AppProps): ReactElement {
   const hasTier2Open = openCards.some((card) => card.tier === "tier_2");
   const activeSessionCount = state === null ? 0 : selectAgentFleet(state).length;
 
-  const openCardsByBriefId = useMemo(() => {
-    const counts: Record<string, number> = {};
-    for (const card of openCards) {
-      if (card.brief_id && card.brief_id.trim() !== "") {
-        counts[card.brief_id] = (counts[card.brief_id] ?? 0) + 1;
-      }
-    }
-    return counts;
-  }, [openCards]);
-
   const routeProjectId =
     route.kind === "new-brief" ||
     route.kind === "brief-redirect" ||
@@ -277,7 +255,9 @@ export function App({ client, store, now, clipboard }: AppProps): ReactElement {
     route.kind === "brief-redirect" || route.kind === "brief-workspace" ? route.briefId : null;
 
   const activeBrief =
-    routeBriefId !== null ? mergedBriefsById[routeBriefId] : undefined;
+    routeBriefId !== null
+      ? (mergedBriefsById[routeBriefId] ?? state?.archivedBriefsById?.[routeBriefId])
+      : undefined;
 
   // Snapshot known briefs when entering `#/p/{project_id}/new` so a newly frozen brief opens live.
   useEffect(() => {
@@ -479,6 +459,54 @@ export function App({ client, store, now, clipboard }: AppProps): ReactElement {
     [client, handleBriefArchivedLocally, routeBriefId],
   );
 
+  const isArchivedBrief = useCallback(
+    (brief: BriefSummary): boolean => Boolean(brief.archived_at_ms),
+    [],
+  );
+
+  const handleSelectSegment = useCallback(
+    (segment: TopbarSegmentId): void => {
+      if (segment === "decks") {
+        navigate({ kind: "inbox", filterBriefId: null });
+        return;
+      }
+      if (segment === "fleet") {
+        navigate({ kind: "fleet" });
+        return;
+      }
+      const targetProjectId =
+        selectedProjectFilter ?? routeProjectId ?? projects[0]?.project_id ?? null;
+      if (targetProjectId === null) {
+        navigate({ kind: "inbox", filterBriefId: null });
+        return;
+      }
+      const firstBrief =
+        allBriefs.find((b) => b.project_id === targetProjectId && !isArchivedBrief(b)) ??
+        allBriefs.find((b) => b.project_id === targetProjectId);
+      if (firstBrief !== undefined) {
+        navigate({
+          kind: "brief-redirect",
+          projectId: targetProjectId,
+          briefId: firstBrief.brief_id,
+        });
+      } else {
+        navigate({ kind: "new-brief", projectId: targetProjectId });
+      }
+    },
+    [allBriefs, isArchivedBrief, projects, routeProjectId, selectedProjectFilter],
+  );
+
+  const visibleBriefsForSwitcher = useMemo(() => {
+    const active = allBriefs.filter((b) => !isArchivedBrief(b));
+    if (!showArchived) return active;
+    const byId = new Map<string, BriefSummary>();
+    for (const b of allBriefs) byId.set(b.brief_id, b);
+    for (const b of Object.values(state?.archivedBriefsById ?? {})) {
+      if (!byId.has(b.brief_id)) byId.set(b.brief_id, b);
+    }
+    return [...byId.values()].sort((a, b) => a.brief_id.localeCompare(b.brief_id));
+  }, [allBriefs, isArchivedBrief, showArchived, state]);
+
   const viewProps: ViewProps & {
     activeBrief?: BriefSummary | undefined;
     onBriefCreated?: (brief: BriefSummary) => void;
@@ -562,63 +590,49 @@ export function App({ client, store, now, clipboard }: AppProps): ReactElement {
     );
   }
 
-  const activeProject = routeProjectId !== null ? mergedProjectsById[routeProjectId] : undefined;
-  const activeProjectForNew = routeProjectId ?? projects[0]?.project_id ?? null;
+  const activeProjectForNew =
+    selectedProjectFilter ?? routeProjectId ?? projects[0]?.project_id ?? null;
+
+  const activeSegment: TopbarSegmentId =
+    route.kind === "inbox"
+      ? "decks"
+      : route.kind === "fleet" || route.kind === "tokens"
+        ? "fleet"
+        : "workspace";
+
+  void handleArchiveBrief;
 
   return (
-    <div className="min-h-dvh flex flex-col md:flex-row bg-canvas text-ink">
-      <Sidebar
-        route={route}
-        projects={projects}
-        briefs={allBriefs}
-        openCardsByBriefId={openCardsByBriefId}
-        openCardCount={openCardCount}
-        hasTier2Open={hasTier2Open}
-        activeSessionCount={activeSessionCount}
-        collapsed={sidebarCollapsed}
-        onToggleCollapse={toggleSidebar}
-        username={session.username}
-        onLogout={() => void logout()}
-        {...(state?.implementFlowLedgersByBriefId === undefined
-          ? {}
-          : { implementFlowLedgersByBriefId: state.implementFlowLedgersByBriefId })}
-        onArchiveBrief={handleArchiveBrief}
-      />
+    <div className="relative min-h-dvh flex flex-col bg-canvas text-ink">
+      <div className="silk-backdrop" aria-hidden="true" />
+      <div className="grain-layer" aria-hidden="true" />
 
-      <div className="flex min-w-0 flex-1 flex-col pb-[calc(64px+env(safe-area-inset-bottom))] md:pb-0">
+      <div className="relative z-10 flex min-h-dvh flex-col">
         <Topbar
           connection={state?.connection ?? null}
-          commandSlot={
-            <button
-              type="button"
-              data-testid="command-palette-trigger"
-              onClick={() => setPaletteOpen(true)}
-              title={t("shell.openCommandPalette")}
-              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border-subtle bg-elevated px-2.5 text-xs text-ink-secondary hover:border-border-strong hover:text-ink cursor-pointer"
-            >
-              <Command className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
-              <span>{t("shell.commandShortcutHint")}</span>
-              <kbd className="rounded border border-border-subtle bg-panel px-1 py-0.5 font-mono-tabular text-2xs text-ink-secondary">
-                ⌘K
-              </kbd>
-            </button>
-          }
-          breadcrumb={
-            <TopbarBreadcrumb
-              route={route}
-              project={activeProject}
-              brief={activeBrief}
-              filteredBrief={
-                route.kind === "inbox" && route.filterBriefId !== null && state !== null
-                  ? state.briefsById[route.filterBriefId]
-                  : undefined
-              }
-            />
-          }
+          activeSegment={activeSegment}
+          onSelectSegment={handleSelectSegment}
+          projects={projects}
+          selectedProjectId={selectedProjectFilter}
+          onSelectProjectFilter={setSelectedProjectFilter}
+          onNewBrief={() => {
+            if (activeProjectForNew !== null) {
+              navigate({ kind: "new-brief", projectId: activeProjectForNew });
+            }
+          }}
+          hasProjects={activeProjectForNew !== null}
+          openCardCount={openCardCount}
+          hasTier2Open={hasTier2Open}
+          activeSessionCount={activeSessionCount}
+          onOpenCommandPalette={() => setPaletteOpen(true)}
+          onOpenTokens={() => navigate({ kind: "tokens" })}
+          notifications={notifications}
+          username={session.username}
+          onLogout={() => void logout()}
         />
 
         <main
-          className="mx-auto w-full max-w-[1360px] min-w-0 flex-1 px-3 py-4 md:px-6 md:py-6"
+          className="mx-auto w-full max-w-[1600px] min-w-0 flex-1 px-3 py-4 pb-24 md:px-6 md:py-5 md:pb-8"
           data-testid={`pane-${route.kind}`}
         >
           {routeNotice !== null && (
@@ -637,8 +651,166 @@ export function App({ client, store, now, clipboard }: AppProps): ReactElement {
               </AlertBanner>
             </div>
           )}
-          <RouteView route={route} view={viewProps} />
+
+          {/* Secondary sub-tabs for Fleet & Nodes */}
+          {(route.kind === "fleet" || route.kind === "tokens") && (
+            <div
+              role="tablist"
+              aria-label={t("shell.views.fleet")}
+              className="mb-4 inline-flex items-center gap-1 rounded-full border border-border-subtle bg-panel/75 p-1 backdrop-blur-md"
+            >
+              <button
+                type="button"
+                role="tab"
+                data-testid="fleet-subtab-monitor"
+                aria-selected={route.kind === "fleet"}
+                onClick={() => navigate({ kind: "fleet" })}
+                className={`inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
+                  route.kind === "fleet"
+                    ? "bg-elevated text-ink border border-border-strong shadow-xs"
+                    : "text-ink-secondary hover:text-ink border border-transparent"
+                }`}
+              >
+                <Activity className="size-3.5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                <span>{t("shell.views.fleetTab")}</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                data-testid="fleet-subtab-tokens"
+                aria-selected={route.kind === "tokens"}
+                onClick={() => navigate({ kind: "tokens" })}
+                className={`inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
+                  route.kind === "tokens"
+                    ? "bg-elevated text-ink border border-border-strong shadow-xs"
+                    : "text-ink-secondary hover:text-ink border border-transparent"
+                }`}
+              >
+                <KeyRound className="size-3.5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                <span>{t("shell.views.tokens")}</span>
+              </button>
+            </div>
+          )}
+
+          {/* Compact Project / Brief switcher + Show archived for Brief Workspace */}
+          {(route.kind === "new-brief" ||
+            route.kind === "brief-redirect" ||
+            route.kind === "brief-workspace") && (
+            <div className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border-subtle bg-panel/70 px-3 py-2 backdrop-blur-md">
+              <div className="flex flex-wrap items-center gap-2 min-w-0">
+                <label className="sr-only" htmlFor="workspace-brief-switcher">
+                  {t("shell.topbar.briefSwitcherAria")}
+                </label>
+                <select
+                  id="workspace-brief-switcher"
+                  data-testid="workspace-brief-switcher"
+                  value={
+                    route.kind === "new-brief"
+                      ? `new:${route.projectId}`
+                      : `${route.projectId}:${route.briefId}`
+                  }
+                  onChange={(event) => {
+                    const value = event.target.value;
+                    if (value.startsWith("new:")) {
+                      navigate({ kind: "new-brief", projectId: value.slice(4) });
+                      return;
+                    }
+                    const [pId, bId] = value.split(":");
+                    if (pId && bId) {
+                      navigate({ kind: "brief-redirect", projectId: pId, briefId: bId });
+                    }
+                  }}
+                  className="h-8 max-w-[320px] rounded-lg border border-border-subtle bg-elevated px-2.5 text-xs font-medium text-ink cursor-pointer"
+                >
+                  {projects.map((project) => {
+                    const pBriefs = visibleBriefsForSwitcher.filter(
+                      (b) => b.project_id === project.project_id,
+                    );
+                    return (
+                      <optgroup key={project.project_id} label={project.name}>
+                        {pBriefs.map((b) => (
+                          <option
+                            key={b.brief_id}
+                            value={`${project.project_id}:${b.brief_id}`}
+                          >
+                            {b.requirement.title}
+                            {isArchivedBrief(b) ? " (archived)" : ""}
+                          </option>
+                        ))}
+                        {!project.is_anonymous && (
+                          <option value={`new:${project.project_id}`}>
+                            {t("shell.picker.newBriefOption")}
+                          </option>
+                        )}
+                      </optgroup>
+                    );
+                  })}
+                </select>
+              </div>
+
+              <label className="inline-flex items-center gap-1.5 text-xs text-ink-secondary cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  data-testid="workspace-show-archived"
+                  checked={showArchived}
+                  onChange={(event) => setShowArchived(event.target.checked)}
+                  className="rounded border-border-strong"
+                />
+                <span>{t("shell.topbar.showArchived")}</span>
+              </label>
+            </div>
+          )}
+
+          <RouteView
+            route={route}
+            view={viewProps}
+            projectFilterId={selectedProjectFilter}
+          />
         </main>
+
+        {/* Mobile (< 768px) fixed bottom floating navigation */}
+        <nav
+          aria-label={t("shell.nav.mobileBriefs")}
+          data-testid="mobile-bottom-nav"
+          className="fixed inset-x-0 bottom-0 z-30 flex items-center justify-around border-t border-border-subtle bg-panel/88 px-2 pt-2 backdrop-blur-xl md:hidden"
+          style={{ paddingBottom: "max(12px, env(safe-area-inset-bottom))" }}
+        >
+          {(
+            [
+              { id: "decks", label: t("shell.views.inbox"), icon: Layers, count: openCardCount },
+              { id: "workspace", label: t("shell.views.workspace"), icon: FolderKanban },
+              {
+                id: "fleet",
+                label: t("shell.views.fleet"),
+                icon: Activity,
+                count: activeSessionCount,
+              },
+            ] as const
+          ).map(({ id, label, icon: Icon, ...rest }) => {
+            const active = activeSegment === id;
+            const count = "count" in rest ? rest.count : 0;
+            return (
+              <button
+                key={id}
+                type="button"
+                data-testid={`mobile-nav-${id}`}
+                aria-current={active ? "page" : undefined}
+                onClick={() => handleSelectSegment(id)}
+                className={`relative inline-flex min-h-[44px] min-w-[72px] flex-col items-center justify-center gap-0.5 rounded-xl px-3 py-1 text-[11px] font-medium transition-colors cursor-pointer ${
+                  active ? "text-accent bg-accent-soft/70" : "text-ink-secondary"
+                }`}
+              >
+                <Icon className="size-4.5" strokeWidth={1.75} aria-hidden="true" />
+                <span className="truncate">{label}</span>
+                {count > 0 && (
+                  <span className="absolute top-1 right-2 inline-flex min-w-[16px] items-center justify-center rounded-full bg-elevated px-1 font-mono-tabular text-[10px] leading-tight text-ink border border-border-subtle">
+                    {count}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </nav>
       </div>
 
       <CommandPalette
@@ -676,116 +848,17 @@ export function App({ client, store, now, clipboard }: AppProps): ReactElement {
             navigate({ kind: "new-brief", projectId: activeProjectForNew });
           }
         }}
-        onToggleSidebar={toggleSidebar}
+        onToggleSidebar={() => handleSelectSegment("decks")}
       />
     </div>
   );
 }
 
-function TopbarBreadcrumb({
-  route,
-  project,
-  brief,
-  filteredBrief,
-}: {
-  route: Route;
-  project: ProjectResponse | undefined;
-  brief: BriefSummary | undefined;
-  filteredBrief: BriefSummary | undefined;
-}): ReactElement {
-  const { t } = useTranslation();
-
-  return (
-    <nav
-      aria-label={t("shell.breadcrumb.ariaLabel")}
-      data-testid="topbar-breadcrumb"
-      className="flex min-w-0 items-center gap-1.5 text-xs text-ink-secondary"
-    >
-      {route.kind === "inbox" && (
-        <>
-          <span className="font-medium text-ink truncate">{t("shell.views.inbox")}</span>
-          {route.filterBriefId !== null && (
-            <>
-              <span className="text-border-strong" aria-hidden="true">
-                /
-              </span>
-              <span className="truncate text-accent">
-                {t("shell.breadcrumb.filteredByBrief", {
-                  title: filteredBrief?.requirement.title ?? route.filterBriefId,
-                })}
-              </span>
-            </>
-          )}
-        </>
-      )}
-      {route.kind === "fleet" && (
-        <span className="font-medium text-ink truncate">{t("shell.views.fleet")}</span>
-      )}
-      {route.kind === "tokens" && (
-        <span className="font-medium text-ink truncate">{t("shell.views.tokens")}</span>
-      )}
-      {route.kind === "new-brief" && (
-        <>
-          <span className="truncate font-medium text-ink">
-            {project?.name ?? route.projectId}
-          </span>
-          <span className="text-border-strong" aria-hidden="true">
-            /
-          </span>
-          <span className="truncate text-ink-secondary">{t("shell.breadcrumb.newBrief")}</span>
-        </>
-      )}
-      {(route.kind === "brief-redirect" || route.kind === "brief-workspace") && (
-        <>
-          <span className="truncate text-ink-secondary">{project?.name ?? route.projectId}</span>
-          <span className="text-border-strong" aria-hidden="true">
-            /
-          </span>
-          <a
-            href={serializeRoute({
-              kind: "brief-redirect",
-              projectId: route.projectId,
-              briefId: route.briefId,
-            })}
-            onClick={(event) => {
-              event.preventDefault();
-              navigate({
-                kind: "brief-redirect",
-                projectId: route.projectId,
-                briefId: route.briefId,
-              });
-            }}
-            className="truncate font-medium text-ink hover:text-accent"
-            title={brief?.requirement.title ?? route.briefId}
-          >
-            {brief?.requirement.title ?? route.briefId}
-          </a>
-          {route.kind === "brief-workspace" && (
-            <>
-              <span className="text-border-strong" aria-hidden="true">
-                /
-              </span>
-              <span className="shrink-0 font-medium text-accent">
-                {route.stage === "discuss"
-                  ? t("shell.stages.discuss")
-                  : route.stage === "specify"
-                    ? t("shell.stages.specify")
-                    : route.stage === "implement"
-                      ? t("shell.stages.implement")
-                      : t("shell.stages.accept")}
-              </span>
-            </>
-          )}
-        </>
-      )}
-    </nav>
-  );
-}
-
-/** Route view switcher (Ticket 02 replaces brief-workspace branches with `BriefWorkspace`). */
+/** Route view switcher. */
 function RouteView({
   route,
   view,
+  projectFilterId,
 }: {
   route: Route;
   view: ViewProps & {
@@ -793,6 +866,7 @@ function RouteView({
     onBriefCreated?: (brief: BriefSummary) => void;
     onBriefArchived?: (briefId: string) => void;
   };
+  projectFilterId: string | null;
 }): ReactElement {
   const { t } = useTranslation();
   const { client, session, state, store, now, clipboard, projectId, briefId, bundle } = view;
@@ -825,6 +899,7 @@ function RouteView({
           state={state}
           client={client}
           onInspectCard={view.onInspectCard}
+          projectFilterId={projectFilterId}
           {...(now === undefined ? {} : { now })}
         />
       );

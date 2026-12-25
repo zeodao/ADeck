@@ -19,6 +19,7 @@ import {
   wslMountWarning,
 } from "../test/support/fixtures";
 import { MockHub } from "./support/mock_hub";
+import { goToBrief, goToFleet, goToTokens, toggleLocale } from "./support/nav";
 
 test.describe("Preset User Workflows (End-to-End Realistic Journeys)", () => {
   test("Workflow 1: Cold-start Admin onboarding -> Token -> Project -> Stage 1 -> Stage 2 -> Stage 3/4 Sign-off", async ({
@@ -57,7 +58,7 @@ test.describe("Preset User Workflows (End-to-End Realistic Journeys)", () => {
     await expect(page.getByTestId("pane-inbox")).toBeVisible();
 
     // 2. Navigate to Worker Tokens, issue token, copy it, confirm stored, and register project.
-    await page.getByRole("button", { name: "Worker Tokens", exact: true }).click();
+    await goToTokens(page);
     await page.getByLabel("Worker name").fill("work-dev-01");
     await page.getByRole("button", { name: "Issue Node Token" }).click();
 
@@ -94,7 +95,7 @@ test.describe("Preset User Workflows (End-to-End Realistic Journeys)", () => {
     await expect(page.getByTestId("connection")).toHaveText("live", { timeout: 5_000 });
 
     // 3. Author & freeze Brief in Brief Workspace Stage 1.
-    await page.getByTestId("new-brief-link-proj-101").click();
+    await page.getByTestId("topbar-new-brief").click();
     await expect(page.getByRole("heading", { name: "Stage 1 · Requirement brief" })).toBeVisible();
     await page.getByLabel(/packages\/panel-web/).check();
     await page.getByLabel("Title").fill("Mission Control Onboarding");
@@ -248,6 +249,7 @@ test.describe("Preset User Workflows (End-to-End Realistic Journeys)", () => {
       card_id: "card-b1",
       tier: "tier_1",
       kind: "stage3_blocked_question",
+      batch_group_id: "batch-1",
       priority_score: 65,
       title: "Approve helper 1",
     });
@@ -255,6 +257,7 @@ test.describe("Preset User Workflows (End-to-End Realistic Journeys)", () => {
       card_id: "card-b2",
       tier: "tier_1",
       kind: "stage3_blocked_question",
+      batch_group_id: "batch-1",
       priority_score: 60,
       title: "Approve helper 2",
     });
@@ -273,35 +276,32 @@ test.describe("Preset User Workflows (End-to-End Realistic Journeys)", () => {
     await page.goto("/");
     await expect(page.getByTestId("connection")).toHaveText("live");
 
-    // 1. Open shortcut popover with `?`, then close it.
-    await page.keyboard.press("?");
-    await expect(page.getByTestId("inbox-shortcuts-popover")).toBeVisible();
-    await page.keyboard.press("?");
-    await expect(page.getByTestId("inbox-shortcuts-popover")).toBeHidden();
-
-    // 2. Navigate with `j` to Tier 2 card, press `1`, verify safe Cancel focus, dismiss with Esc.
-    await page.keyboard.press("j");
+    // 1. Focus deck 1 (`grant`), toggle context drawer with Space.
     await page.keyboard.press("1");
-    const confirmDialog = page.getByTestId("tier2-keyboard-confirm");
+    await page.keyboard.press(" ");
+    await expect(page.getByTestId("deck-context-drawer")).toBeVisible();
+    await page.getByTestId("drawer-close-btn").click();
+    await expect(page.getByTestId("deck-context-drawer")).toBeHidden();
+
+    // 2. Press Enter on Tier 2 card, verify native <dialog> opens without resolving, dismiss with Esc.
+    await page.keyboard.press("Enter");
+    const confirmDialog = page.getByTestId("tier2-confirm-dialog");
     await expect(confirmDialog).toBeVisible();
-    const cancelBtn = confirmDialog.getByRole("button", { name: "Cancel" });
-    await expect(cancelBtn).toBeFocused();
     await page.keyboard.press("Escape");
     await expect(confirmDialog).toBeHidden();
     expect(hub.recorded("POST", "/api/v1/attention-inbox/card-t2/resolve")).toHaveLength(0);
 
-    // 3. Untick batch exception card-b2 and submit batch-1 (resolves card-b1).
-    const batchBox = page.getByTestId("quick-batch-batch-1");
-    await batchBox.getByLabel("Approve helper 2").uncheck();
-    await batchBox.getByRole("button", { name: "Approve Batch (1)" }).click();
-    await expect(page.getByRole("status")).toContainText("Approved 1 card.");
+    // 3. Submit homogeneous QuickBatch for batch-1.
+    await page.getByTestId("quick-batch-batch-1").click();
+    await expect
+      .poll(() => hub.recorded("POST", "/api/v1/attention-inbox/batch-resolve").length)
+      .toBe(1);
     expect(hub.recorded("POST", "/api/v1/attention-inbox/batch-resolve")[0]?.body).toEqual({
       batch_group_id: "batch-1",
       chosen_option_id: "approve",
-      exclude_card_ids: ["card-b2"],
     });
 
-    // 4. Use Cmd+K to switch to Light theme and zh-CN locale, verify persistence, then revert.
+    // 4. Use Cmd+K to switch to Light theme and zh-CN locale.
     await page.keyboard.press("Control+k");
     await page.getByTestId("command-palette-input").fill("Theme: Light");
     await page.keyboard.press("Enter");
@@ -311,8 +311,6 @@ test.describe("Preset User Workflows (End-to-End Realistic Journeys)", () => {
     await page.getByTestId("command-palette-input").fill("Language: 中文");
     await page.keyboard.press("Enter");
     await expect(page.locator("html")).toHaveAttribute("lang", "zh-CN");
-    await expect(page.getByRole("heading", { name: "决策收件箱" })).toBeVisible();
-    await expect(page.getByRole("button", { name: "Agent 舰队监控" })).toBeVisible();
 
     // Switch back to EN + Dark via Cmd+K
     await page.keyboard.press("Control+k");
@@ -345,7 +343,7 @@ test.describe("Preset User Workflows (End-to-End Realistic Journeys)", () => {
     await expect(page.getByTestId("connection")).toHaveText("live");
 
     // Trigger "+ New Brief" via Sidebar tree link.
-    await page.getByTestId("new-brief-link-proj-1").click();
+    await page.getByTestId("topbar-new-brief").click();
     await expect(page.getByTestId("pane-new-brief")).toBeVisible();
     await expect(page.getByRole("heading", { name: "Stage 1 · Requirement brief" })).toBeVisible();
 
@@ -431,7 +429,7 @@ test.describe("Preset User Workflows (End-to-End Realistic Journeys)", () => {
     });
 
     await page.goto("/");
-    await page.getByRole("button", { name: "Fleet Monitor" }).click();
+    await goToFleet(page);
 
     const row = page.getByTestId("session-sess-m-1");
     await row.getByRole("button", { name: "Abort Session" }).click();
@@ -526,8 +524,9 @@ test.describe("Preset User Workflows (End-to-End Realistic Journeys)", () => {
     await page.goto("/");
     await expect(page.getByTestId("connection")).toHaveText("live");
 
-    // Switch to Chinese from mobile Topbar toggle.
-    await page.getByTestId("workbench-topbar").getByRole("button", { name: "Switch language" }).click();
+    // Switch to Chinese from topbar compact menu toggle.
+    await toggleLocale(page);
+    await page.keyboard.press("Escape");
     await expect(page.locator("html")).toHaveAttribute("lang", "zh-CN");
 
     const assertNoOverflow = async (viewLabel: string) => {
@@ -537,27 +536,23 @@ test.describe("Preset User Workflows (End-to-End Realistic Journeys)", () => {
       expect(overflow, `${viewLabel} overflowed 390px viewport`).toBe(false);
     };
 
-    const nav = page.getByRole("navigation", { name: "视图导航" });
-
-    // 1. Attention Inbox
+    // 1. Action Decks
     await expect(page.getByTestId("pane-inbox")).toBeVisible();
-    await assertNoOverflow("Attention Inbox");
+    await assertNoOverflow("Action Decks");
 
-    // 2. Mobile Briefs drawer -> Brief Workspace (Specify)
-    await page.getByTestId("mobile-briefs-trigger").click();
-    await expect(page.getByTestId("mobile-briefs-drawer")).toBeVisible();
-    await page.getByTestId("mobile-briefs-drawer").getByTestId("brief-tree-item-brief-1").click();
+    // 2. Mobile bottom nav -> Brief Workspace (Specify)
+    await goToBrief(page, "brief-1");
     await expect(page.getByTestId("pane-brief-workspace")).toBeVisible();
     await expect(page.getByTestId("sticky-decision-bar")).toBeVisible();
     await assertNoOverflow("Brief Workspace Specify");
 
-    // 4. Fleet Monitor
-    await nav.getByRole("button", { name: "Agent 舰队监控" }).click();
+    // 3. Fleet Monitor
+    await goToFleet(page);
     await expect(page.getByTestId("pane-fleet")).toBeVisible();
     await assertNoOverflow("Fleet Monitor");
 
-    // 5. Worker Tokens
-    await nav.getByRole("button", { name: "Worker Tokens" }).click();
+    // 4. Worker Tokens
+    await page.getByTestId("fleet-subtab-tokens").click();
     await expect(page.getByTestId("pane-tokens")).toBeVisible();
     await assertNoOverflow("Worker Tokens");
   });
