@@ -2,9 +2,15 @@
 
 > **模块定位**：外网侧 B/S 主控服务端（Rust + Axum + SQLite WAL），负责全局四阶段工作流状态机推进、Attention Inbox 动态优先级排序与 Quick Batch 聚合、防锚定调用 `solution-mcp`、Worker `25s` HTTPS Long-Polling 网关与三域鉴权隔离。  
 > **依赖边界**：依赖 `panel-protocol`（M1）；通过 HTTP Bearer Token 单向调用 `solution-mcp`（M3）；面向 `panel-web`（M5）提供 REST + SSE 接口；**严禁存储或处理任何未脱敏私有源码**。  
-> **关联文档**：[architecture.md](file:///home/zd/panel/docs/architecture.md) · [GLOSSARY.md](file:///home/zd/panel/GLOSSARY.md) · [m1-panel-protocol.md](file:///home/zd/panel/docs/specs/m1-panel-protocol.md) · [ADR-0020](file:///home/zd/panel/docs/adr/0020-stage2-persistent-grill-session-and-shared-integration-worktree.md)
+> **关联文档**：[architecture.md](file:///home/zd/panel/docs/architecture.md) · [GLOSSARY.md](file:///home/zd/panel/GLOSSARY.md) · [m1-panel-protocol.md](file:///home/zd/panel/docs/specs/m1-panel-protocol.md) · [ADR-0020](file:///home/zd/panel/docs/adr/0020-stage2-persistent-grill-session-and-shared-integration-worktree.md) · [ADR-0024](file:///home/zd/panel/docs/adr/0024-archive-driven-worktree-reclamation-and-subagent-convergence.md)
 >
 > > **ADR-0020 状态说明**：Stage 2 主引擎已切换为持久对话式 Grill → `WrappingUp` → `WaitDecision`（只读 `Stage2SpecSnapshot`）→ 原地 `DispatchImplementFlow`；旧版 `McpSolving` 盲 MCP 双方案在主链路中已暂停（Suspended），仅保留兼容历史轮次数据反序列化与旧卡审阅。
+>
+> > **ADR-0024 状态说明（`Brief Archive` 统一回收边界、`Reconcile` 白名单与归档豁免清理告警卡）**：
+> > - `archived_at_ms IS NOT NULL` 成为唯一工作区回收收敛边界：`WorkerEvent::AcceptanceFinalized` 触发 Hub 自动置 `archived_at_ms` 并广播 `BriefArchived`（合入失败 `AcceptanceFinalizeFailed` 绝不归档）。
+> > - 对未签收需求调用 `POST /api/v1/briefs/{brief_id}/archive` 或 `/cancel` 均合流至 `WorkflowStage::Cancelled` + `archived_at_ms = now`，关闭未决业务卡片（**保留** `WorktreeCleanupFailed`），并向 Worker 下发 `HubCommand::ArchiveBrief { already_accepted: false }`（已签收需求下发 `already_accepted: true`，幂等回收残留 worktree 并保留原有 `Merged` / `Accepted (Tagged)` 标记）。
+> > - `POST /api/v1/worker/reconcile` 在 `ReconcileDirective.retained_briefs_by_project` 中按项目下发全部 `archived_at_ms IS NULL` 的保留白名单。
+> > - `WorkerEvent::WorktreeCleanupFailed` 在 `AttentionInbox` 创建/按 `(project_id, brief_id)` 合并刷新归档豁免的 `WorktreeCleanupFailed` 卡片（`batch` 牌堆），支持 `retry_worktree_cleanup`（下发 `HubCommand::RetryWorktreeCleanup`）与 `dismiss_worktree_cleanup`（直接结案）。
 
 ---
 

@@ -6,6 +6,14 @@
 >
 > > **ADR-0020 状态说明**：Stage 2 主链路已由旧版 `Stage2ReadOnlyWorktree` / `submit_stage2_*` / 盲 MCP 双方案（已暂停 Suspended，仅保留枚举兼容历史数据）升级为持久单会话 `Stage2GrillSession`（`Stage2SubState::WrappingUp`、`Stage2ChatTurn`、`Stage2SpecSnapshot`、`DispatchStage2GrillCommand`、`Stage2GrillTurnCompletedEvent`、`Stage2WrapUpCompletedEvent`）与共享 `IntegrationWorktree`。
 
+> **关联文档**：[architecture.md](file:///home/zd/panel/docs/architecture.md) · [GLOSSARY.md](file:///home/zd/panel/GLOSSARY.md) · [ADR-0024](file:///home/zd/panel/docs/adr/0024-archive-driven-worktree-reclamation-and-subagent-convergence.md)
+
+> **ADR-0024 状态说明（归档回收契约与清理失败告警）**：
+> * `HubCommand` 新增 `ArchiveBrief { project_id, brief_id, already_accepted }` 与 `RetryWorktreeCleanup { project_id, brief_id, paths, branches }`；`ReconcileDirective` 新增 `retained_briefs_by_project: BTreeMap<String, Vec<String>>` 用于 Worker 启动/重连白名单孤儿 GC。
+> * `WorkerEvent` 新增 `AcceptanceFinalized { project_id, brief_id, mode, accepted_at_ms }` 与 `WorktreeCleanupFailed { project_id, brief_id, failed_paths, failed_branches, reason }`。
+> * `AttentionKind` 新增 `WorktreeCleanupFailed`（`TierOne`、`batch` 牌堆、归档豁免可见），配套动作常量 `CARD_OPTION_RETRY_WORKTREE_CLEANUP` 与 `CARD_OPTION_DISMISS_WORKTREE_CLEANUP`。
+> * `ProjectHealthCode` 新增 `WorktreeHygiene`（`Warning` 级别，不自动弹出 `AttentionCard`）。
+
 ---
 
 ## Problem Statement

@@ -2,7 +2,7 @@
 
 > **模块定位**：面向人类的 TypeScript B/S 统一决策面板与全局态势感知台（`packages/panel-web`），严格围绕“低认知负荷、结论优先、按 ROI 决策（Human-on-the-Loop）”设计。  
 > **依赖边界**：直接引用 `panel-protocol`（M1）自动导出的 TypeScript 类型（`.d.ts`）；通过 REST API + SSE 与 `panel-hub`（M2）交互；**不直接连接 `panel-worker` 或 `solution-mcp`**。  
-> **关联文档**：[architecture.md](file:///home/zd/panel/docs/architecture.md) · [GLOSSARY.md](file:///home/zd/panel/GLOSSARY.md) · [m2-panel-hub.md](file:///home/zd/panel/docs/specs/m2-panel-hub.md) · [ADR-0020](file:///home/zd/panel/docs/adr/0020-stage2-persistent-grill-session-and-shared-integration-worktree.md) · [ADR-0023](file:///home/zd/panel/docs/adr/0023-acceptance-guide-projection-and-ledger-unseal.md)
+> **关联文档**：[architecture.md](file:///home/zd/panel/docs/architecture.md) · [GLOSSARY.md](file:///home/zd/panel/GLOSSARY.md) · [m2-panel-hub.md](file:///home/zd/panel/docs/specs/m2-panel-hub.md) · [ADR-0020](file:///home/zd/panel/docs/adr/0020-stage2-persistent-grill-session-and-shared-integration-worktree.md) · [ADR-0023](file:///home/zd/panel/docs/adr/0023-acceptance-guide-projection-and-ledger-unseal.md) · [ADR-0024](file:///home/zd/panel/docs/adr/0024-archive-driven-worktree-reclamation-and-subagent-convergence.md)
 >
 > > **ADR-0020 状态说明**：`GrillReviewPanel` 已升级为多轮自然语言对话工作台（取代 `OpenQuestionPicker`），`SpecSnapshotGatePanel` 提供只读 `spec.md` / 工票 / `domain_doc_diff` 审阅冻结与退回修改，且 `AttentionInbox` 对 `stage2_grill` / `stage2_spec_gate` 实施防盲点保护；旧版 `ReportPanel` 仅在查看无 `spec_snapshot` 的历史轮次时回退保留。
 
@@ -10,6 +10,11 @@
 > > - `ImplementFlowLedgerPanel`：非空时在 `notes_excerpt` 下方、工票表上方渲染；**仅当** `brief.stage === "implement"` 且 `ledger.state === "complete"` 时默认展开（通过 `key` 保证封账瞬间展开一次而不覆盖后续手动折叠）；进入 `accept` 后默认折叠并提供“去验收页”跳转链接；空或空白时静默隐藏。`PipelineDagBoard` 传给该面板的 `stage` 修正为 `brief?.stage`。
 > > - `Stage4Review`：由 `BriefWorkspace`（Accept 标签）与 `PipelineDagBoard` 传入可选 `ledger`。非空时默认展开渲染；**缺失弱提示**（`AlertBanner tone="info"`, `data-testid="stage4-acceptance-guide-empty"`）仅在同时满足 ① `ledger` 存在、② `ledger.state === "complete"`、③ `acceptance_guide_excerpt` 为空/空白、④ 签收卡未只读（`!readOnly`）时渲染，且不阻碍 `Accept & Merge` / `Accept & Tag` / `Reject & Rework`。
 > > - **已知行为**：`MarkdownContent` 允许 `http://127.0.0.1:<port>` 渲染为新标签页链接；当 Commander 在非工作站设备（如手机）访问公网 Hub 时，该链接指向访问设备本机，本期不做拦截。
+
+> > **ADR-0024 状态说明（统一归档交互、`WorktreeCleanupFailed` 卡片与 `WorktreeHygiene` 健康检查）**：
+> > - 归档确认文案明确声明将同步终止活跃会话/子代理、删除本地 worktrees 并标记 `spec.md` 为 `Closed (Archived)`（不再描述为“仅隐藏列表不触碰本地文件”）；`Brief` 归档与 `Stage 4` 自动归档通过 `BriefArchived` SSE 同步刷新侧栏。
+> > - `AttentionInbox` 渲染归档豁免的 `worktree_cleanup_failed` 告警卡片（`batch` 牌堆），提供 `Retry Cleanup`（`retry_worktree_cleanup`）与 `Dismiss`（`dismiss_worktree_cleanup`）动作。
+> > - 项目健康检查面板（`ProjectHealthInspection`）展示 `WorktreeHygiene` 告警与脱敏残留路径/分支明细。
 
 ---
 
