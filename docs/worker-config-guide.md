@@ -31,11 +31,12 @@
 | `custom_ca_cert_path` | `hub_ca_cert` | 否 | 无 | `PANEL_HUB_CA_CERT` | 仅在企业 TLS 代理/自签名证书环境下需要，填写 PEM 根证书路径（支持 `~/`）。 |
 | `bridge_extension_path` | `bridge_extension` | 否 | 自动探测 `packages/pi-panel-bridge/src/index.ts` | `PANEL_BRIDGE_EXTENSION` | 可选。L1 桥接扩展入口文件绝对路径（如 `/opt/panel/packages/pi-panel-bridge/src/index.ts`）。 |
 | `worktrees_dir` | `worktree_dir` | 否 | `~/.panel/worktrees` | `PANEL_WORKTREES_DIR` | 可选。集中存放 Stage 2 只读快照与 Stage 3 隔离 worktree（`<worktrees_dir>/<project_id>/...`），支持 `~/`。WSL 下严禁指向 `/mnt/<drive>`；耐久状态（`stage4-offered`、`worker-state.db`、`ipc.token`）仍留在 `~/.panel/`。`SIGHUP` 热重载仅对新启动会话生效。 |
+| `worktree_exclude_symlinks` | — | 否 | `["target"]` | — | 可选。创建 worktree 时从顶层 gitignore 软链挂载中排除的条目名列表（默认排除 `target`，避免并发抢占 Rust 编译锁；`.git` 与 `.pi` 始终内置排除）。未被排除且成功挂载的工作树顶层软链目标会自动加入 Landlock 可写白名单；未挂载或被排除的外部目录如需可写，请配合 `sandbox_writable_paths` 显式放行。 |
 | `implement_flow_timeout_secs` | — | 否 | 未设置 / `0`（无限制） | `PANEL_IMPLEMENT_FLOW_TIMEOUT_SECS` | 可选。Stage 3 `/pi-matt-implement-flow` 单次执行超时秒数；未设置或 `0` 表示无超时限制（支持 `>24h` 长时间编排与人工阻塞等待）。 |
 | `idle_notify_min_turn_secs` | — | 否 | `30` | — | 可选。非托管会话（`pi` / OpenCode / Antigravity）从 `Running -> Idle` 触发交互空闲通知的最小回合时长（秒）；设为 `0` 表示每回合都发送通知。 |
 | `long_tool_threshold_secs` | — | 否 | `3600` | — | 可选。非托管会话单次工具持续执行超过该秒数（默认 1 小时）时发出 `UnmanagedLongTool` 告警的阈值。 |
 | `sandbox_mode` | — | 否 | `"auto"` | `PANEL_SANDBOX_MODE` | 可选。统一 Linux `Landlock` 托管沙箱策略：`auto`（支持则启用，否则降级告警）、`required`（不支持时 Fail-Closed）、`off`（关闭）。 |
-| `sandbox_writable_paths` | — | 否 | `[]` | — | 可选。额外允许托管子进程写入的目录白名单（支持 `~/`），与 `[[projects]]` 中的同名配置取并集。 |
+| `sandbox_writable_paths` | — | 否 | `[]` | — | 可选。额外允许托管子进程写入的目录白名单（支持 `~/`），与 `[[projects]]` 中的同名配置取并集。工作树顶层挂载的软链目标（含二次指向 `<repo_root>` 外部的软链）会自动加入白名单，无需重复填写；仅在需要放行未挂载目录或 `worktree_exclude_symlinks` 排除的共享路径时配置。 |
 | `max_acceptance_fix_attempts` | — | 否 | `2` | `PANEL_MAX_ACCEPTANCE_FIX_ATTEMPTS` | 可选。Stage 3 全局验收失败时的有界自动自修最大尝试次数。 |
 
 > 注意：若同名环境变量存在且非空，环境变量优先级高于配置文件中的顶层字段。

@@ -342,7 +342,8 @@ impl Stage2GrillRunner {
             self.worktrees.worktrees_dir().to_path_buf(),
             self.project_id.clone(),
             Some(cmd.brief.brief_id.clone()),
-        );
+        )
+        .with_worktree_path(wt_path);
         sandbox_spec.extra_writable_paths = self.sandbox_writable_paths.clone();
 
         let spawn_cfg = SpawnConfig {

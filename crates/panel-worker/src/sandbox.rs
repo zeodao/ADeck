@@ -137,6 +137,8 @@ pub struct ManagedSandboxSpec {
     pub brief_id: Option<String>,
     /// Override for `$HOME` (used for hermetic tests and `~/` expansion).
     pub home_dir: Option<PathBuf>,
+    /// Active worktree root whose top-level symlinks should be allowlisted.
+    pub worktree_path: Option<PathBuf>,
     /// Additional writable paths configured in `worker.toml` / env.
     pub extra_writable_paths: Vec<PathBuf>,
 }
@@ -160,8 +162,15 @@ impl ManagedSandboxSpec {
             project_id: project_id.into(),
             brief_id,
             home_dir: std::env::var_os("HOME").map(PathBuf::from),
+            worktree_path: None,
             extra_writable_paths: Vec::new(),
         }
+    }
+
+    /// Attach the active worktree path so top-level mounted symlinks are writable.
+    pub fn with_worktree_path(mut self, worktree_path: impl Into<PathBuf>) -> Self {
+        self.worktree_path = Some(worktree_path.into());
+        self
     }
 
     /// Resolve and materialize the allowlist of writable paths for this spec.
@@ -178,11 +187,38 @@ impl ManagedSandboxSpec {
         insert_canonical(&mut paths, &project_worktrees);
 
         if let (Some(home_dir), Some(brief_id)) = (&home, &self.brief_id) {
-            let integration_wt = home_dir
-                .join("worktrees")
-                .join(format!("{brief_id}-integration"));
-            if fs::create_dir_all(&integration_wt).is_ok() || integration_wt.exists() {
+            let home_worktrees = home_dir.join("worktrees");
+            if home_worktrees.exists() {
+                insert_canonical(&mut paths, &home_worktrees);
+            }
+            let integration_wt = home_worktrees.join(format!("{brief_id}-integration"));
+            if integration_wt.exists() {
                 insert_canonical(&mut paths, &integration_wt);
+            }
+        }
+
+        // 1b. Top-level symlinks mounted into the active worktree (ADR-0020 / ADR-0022).
+        if let Some(wt) = &self.worktree_path {
+            if wt.is_dir() {
+                for entry in fs::read_dir(wt)? {
+                    let entry = entry?;
+                    let name = entry.file_name();
+                    if name == OsStr::new(".git") || name == OsStr::new(".pi") {
+                        continue;
+                    }
+                    if !entry.file_type()?.is_symlink() {
+                        continue;
+                    }
+                    let target = fs::read_link(entry.path())?;
+                    let resolved = if target.is_relative() {
+                        wt.join(target)
+                    } else {
+                        target
+                    };
+                    if resolved.exists() {
+                        insert_canonical(&mut paths, &resolved);
+                    }
+                }
             }
         }
 
@@ -542,10 +578,93 @@ mod tests {
         assert!(paths.contains(&fs::canonicalize(repo.join(".git")).unwrap()));
         assert!(paths.contains(&fs::canonicalize(repo.join(".scratch/brief-1")).unwrap()));
         assert!(
-            paths.contains(&fs::canonicalize(home.join("worktrees/brief-1-integration")).unwrap())
+            !home.join("worktrees/brief-1-integration").exists(),
+            "sandbox must not create an unmanaged empty directory under ~/worktrees"
         );
         assert!(paths.contains(&fs::canonicalize(home.join(".pi")).unwrap()));
         assert!(paths.contains(&fs::canonicalize(home.join("custom-cache")).unwrap()));
+        assert!(!paths.contains(&fs::canonicalize(&repo).unwrap()));
+
+        // When a managed symlink exists, its canonical target and ~/worktrees are allowlisted.
+        #[cfg(unix)]
+        {
+            let subagents = worktrees.join("proj-1/brief-1-subagents");
+            fs::create_dir_all(&subagents).unwrap();
+            fs::create_dir_all(home.join("worktrees")).unwrap();
+            std::os::unix::fs::symlink(&subagents, home.join("worktrees/brief-1-integration"))
+                .unwrap();
+            let paths = spec.resolve_writable_paths().unwrap();
+            assert!(paths.contains(&fs::canonicalize(&subagents).unwrap()));
+            assert!(paths.contains(&fs::canonicalize(home.join("worktrees")).unwrap()));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_writable_paths_includes_worktree_top_level_symlinks_and_skips_special_or_dangling() {
+        use std::os::unix::fs::symlink;
+
+        let target_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("target");
+        fs::create_dir_all(&target_dir).unwrap();
+        let tmp = tempfile::Builder::new()
+            .prefix("landlock-symlink-test-")
+            .tempdir_in(&target_dir)
+            .unwrap();
+        let repo = tmp.path().join("repo");
+        let worktrees = tmp.path().join("worktrees");
+        let wt = worktrees.join("proj-1/wt-1");
+        let home = tmp.path().join("home");
+        let external = tmp.path().join("external-dataset");
+
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::create_dir_all(repo.join("runs")).unwrap();
+        fs::create_dir_all(&external).unwrap();
+        fs::create_dir_all(&wt).unwrap();
+
+        // `.git` and `.pi` symlinks must be skipped even if they point elsewhere.
+        let skipped_git = tmp.path().join("skipped-git");
+        let skipped_pi = tmp.path().join("skipped-pi");
+        fs::create_dir_all(&skipped_git).unwrap();
+        fs::create_dir_all(&skipped_pi).unwrap();
+        symlink(&skipped_git, wt.join(".git")).unwrap();
+        symlink(&skipped_pi, wt.join(".pi")).unwrap();
+
+        // Direct symlink to `<repo_root>/runs`.
+        symlink(repo.join("runs"), wt.join("runs")).unwrap();
+
+        // Secondary symlink: `<wt>/dataset` -> `<repo>/dataset-link` -> `<external>`.
+        symlink(&external, repo.join("dataset-link")).unwrap();
+        symlink(repo.join("dataset-link"), wt.join("dataset")).unwrap();
+
+        // Relative symlink inside worktree's parent tree.
+        let rel_target = tmp.path().join("rel-cache");
+        fs::create_dir_all(&rel_target).unwrap();
+        symlink(PathBuf::from("../../../rel-cache"), wt.join("rel-cache")).unwrap();
+
+        // Dangling symlink must be skipped without error.
+        symlink(tmp.path().join("does-not-exist"), wt.join("broken")).unwrap();
+
+        let mut spec = ManagedSandboxSpec::new(
+            SandboxMode::Auto,
+            repo.clone(),
+            worktrees,
+            "proj-1",
+            Some("brief-1".to_string()),
+        )
+        .with_worktree_path(&wt);
+        spec.home_dir = Some(home);
+
+        let paths = spec.resolve_writable_paths().unwrap();
+        assert!(paths.contains(&fs::canonicalize(repo.join("runs")).unwrap()));
+        assert!(paths.contains(&fs::canonicalize(&external).unwrap()));
+        assert!(paths.contains(&fs::canonicalize(&rel_target).unwrap()));
+        assert!(!paths.contains(&fs::canonicalize(&skipped_git).unwrap()));
+        assert!(!paths.contains(&fs::canonicalize(&skipped_pi).unwrap()));
         assert!(!paths.contains(&fs::canonicalize(&repo).unwrap()));
     }
 
