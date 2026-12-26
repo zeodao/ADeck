@@ -1,3 +1,6 @@
+import type { Stage2SubState } from "../api/client";
+import type { Stage2ChatTurn } from "../api/hub_rest";
+
 export interface GrillQuestionBlock {
   id: string;
   index: number;
@@ -525,4 +528,313 @@ export function clearGrillDraft(briefId: string, proposalRound: number): void {
   } catch {
     // Ignore storage errors
   }
+}
+
+export interface ArgumentRound {
+  roundNumber: number;
+  assistantTurn: Stage2ChatTurn | null;
+  followUpTurns: Stage2ChatTurn[];
+  commanderTurns: Stage2ChatTurn[];
+  allTurns: Stage2ChatTurn[];
+  rolledBackPaths: string[];
+}
+
+export interface PartitionedArgumentRounds {
+  historyRounds: ArgumentRound[];
+  previousRound: ArgumentRound | null;
+  activeRound: ArgumentRound | null;
+  inFlightRoundNumber: number | null;
+  currentDisplayRoundNumber: number;
+}
+
+export interface PairedQuestionAnswer {
+  id: string;
+  label: string;
+  title: string;
+  questionBodyMarkdown: string;
+  recommendationMarkdown: string | null;
+  answerMarkdown: string;
+  answerPlainSummary: string;
+}
+
+export interface PairedArgumentRoundSummary {
+  pairs: PairedQuestionAnswer[];
+  extraNoteMarkdown: string | null;
+  promptSummary: string;
+  replySummary: string;
+}
+
+/**
+ * Groups linear `Stage2ChatTurn[]` into 1-based `ArgumentRound` buckets.
+ * Every `assistant` turn opens a new round; subsequent `commander`/`system` turns
+ * attach to that round until the next `assistant` turn. Any leading orphan
+ * `commander`/`system` turns are placed in an initial round with `assistantTurn: null`
+ * so no turn is ever dropped.
+ */
+export function groupTurnsIntoArgumentRounds(turns: Stage2ChatTurn[]): ArgumentRound[] {
+  if (turns.length === 0) return [];
+
+  const sorted = [...turns].sort((a, b) => a.turn_index - b.turn_index);
+  const rounds: ArgumentRound[] = [];
+  let current: ArgumentRound | null = null;
+  const seenRolledBack = new Map<number, Set<string>>();
+
+  function ensureRound(assistantTurn: Stage2ChatTurn | null): ArgumentRound {
+    const roundNumber = rounds.length + 1;
+    const round: ArgumentRound = {
+      roundNumber,
+      assistantTurn,
+      followUpTurns: [],
+      commanderTurns: [],
+      allTurns: assistantTurn ? [assistantTurn] : [],
+      rolledBackPaths: [],
+    };
+    rounds.push(round);
+    seenRolledBack.set(roundNumber, new Set());
+    if (assistantTurn) {
+      recordRolledBack(round, assistantTurn.rolled_back_paths);
+    }
+    return round;
+  }
+
+  function recordRolledBack(round: ArgumentRound, paths: string[] | undefined): void {
+    if (!paths || paths.length === 0) return;
+    const seen = seenRolledBack.get(round.roundNumber);
+    if (!seen) return;
+    for (const p of paths) {
+      if (!seen.has(p)) {
+        seen.add(p);
+        round.rolledBackPaths.push(p);
+      }
+    }
+  }
+
+  for (const turn of sorted) {
+    if (turn.role === "assistant") {
+      current = ensureRound(turn);
+      continue;
+    }
+
+    if (!current) {
+      current = ensureRound(null);
+    }
+    current.followUpTurns.push(turn);
+    if (turn.role === "commander") {
+      current.commanderTurns.push(turn);
+    }
+    current.allTurns.push(turn);
+    recordRolledBack(current, turn.rolled_back_paths);
+  }
+
+  return rounds;
+}
+
+/**
+ * Partitions `ArgumentRound[]` into the three-tier vertical layout:
+ * - `historyRounds`: collapsed into a single O(1) bucket
+ * - `previousRound`: compact paired Q&A summary card
+ * - `activeRound`: current editable / active turn (or `null` when waiting for the next turn)
+ */
+export function partitionArgumentRounds(
+  rounds: ArgumentRound[],
+  options: { substate: Stage2SubState; readOnly?: boolean },
+): PartitionedArgumentRounds {
+  const { substate, readOnly = false } = options;
+  const count = rounds.length;
+
+  if (count === 0) {
+    return {
+      historyRounds: [],
+      previousRound: null,
+      activeRound: null,
+      inFlightRoundNumber: !readOnly && substate === "worker_exploring" ? 1 : null,
+      currentDisplayRoundNumber: 1,
+    };
+  }
+
+  const lastRound = rounds[count - 1] ?? null;
+  const isPostSendRunning =
+    !readOnly &&
+    (substate === "worker_exploring" || substate === "wrapping_up") &&
+    lastRound !== null &&
+    lastRound.commanderTurns.length > 0;
+
+  if (isPostSendRunning) {
+    return {
+      historyRounds: rounds.slice(0, Math.max(0, count - 1)),
+      previousRound: lastRound,
+      activeRound: null,
+      inFlightRoundNumber: substate === "worker_exploring" ? count + 1 : null,
+      currentDisplayRoundNumber: substate === "worker_exploring" ? count + 1 : count,
+    };
+  }
+
+  return {
+    historyRounds: count >= 3 ? rounds.slice(0, count - 2) : [],
+    previousRound: count >= 2 ? (rounds[count - 2] ?? null) : null,
+    activeRound: lastRound,
+    inFlightRoundNumber: null,
+    currentDisplayRoundNumber: count,
+  };
+}
+
+function summarizeSingleLine(markdown: string, maxLen: number): string {
+  const plain = markdown
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/^#{1,6}\s+/gm, "")
+    .replace(/^>\s?/gm, "")
+    .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .replace(/\*([^*]+)\*/g, "$1")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (plain.length <= maxLen) return plain;
+  return `${plain.slice(0, maxLen).trimEnd()}…`;
+}
+
+function parseCommanderReplySections(markdown: string): {
+  byQuestionId: Map<string, string>;
+  extraSections: string[];
+} {
+  const byQuestionId = new Map<string, string>();
+  const extraSections: string[] = [];
+  if (!markdown.trim()) {
+    return { byQuestionId, extraSections };
+  }
+
+  const lines = markdown.split(/\r?\n/);
+  let inFence = false;
+  let fenceChar = "";
+  let currentKey: string | null = null;
+  let currentHeading: string | null = null;
+  let currentLines: string[] = [];
+
+  function flush(): void {
+    const body = currentLines.join("\n").trim();
+    if (currentKey !== null) {
+      if (body) {
+        const existing = byQuestionId.get(currentKey);
+        byQuestionId.set(currentKey, existing ? `${existing}\n\n${body}` : body);
+      }
+    } else if (body) {
+      extraSections.push(currentHeading ? `### ${currentHeading}\n${body}` : body);
+    }
+    currentKey = null;
+    currentHeading = null;
+    currentLines = [];
+  }
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    const fenceMatch = trimmed.match(/^(`{3,}|~{3,})/);
+    if (fenceMatch?.[1]) {
+      const char = fenceMatch[1][0] ?? "";
+      if (!inFence) {
+        inFence = true;
+        fenceChar = char;
+      } else if (char === fenceChar) {
+        inFence = false;
+        fenceChar = "";
+      }
+      currentLines.push(line);
+      continue;
+    }
+
+    if (!inFence) {
+      const headingMatch = trimmed.match(/^#{1,6}\s+(.+?)\s*$/);
+      if (headingMatch?.[1]) {
+        flush();
+        const headingText = headingMatch[1].trim();
+        const qMatch = headingText.match(/^(?:Q(\d+)|问题\s*(\d+))(?:\s*[-—–:：.].*)?$/i);
+        if (qMatch) {
+          const num = qMatch[1] ?? qMatch[2];
+          currentKey = `Q${num}`;
+        } else {
+          currentHeading = headingText;
+        }
+        continue;
+      }
+    }
+
+    currentLines.push(line);
+  }
+
+  flush();
+  return { byQuestionId, extraSections };
+}
+
+/**
+ * Extracts structured per-question Q&A pairs for an `ArgumentRound` when both the
+ * assistant prompt and the first commander reply share `Q<N>` / `问题 <N>` headings.
+ * Falls back cleanly to single-line prompt/reply summaries for freeform turns.
+ */
+export function pairArgumentRoundQa(
+  round: ArgumentRound,
+  maxSummaryLen = 80,
+): PairedArgumentRoundSummary {
+  const assistantContent = round.assistantTurn?.content ?? "";
+  const firstCommanderContent = round.commanderTurns[0]?.content ?? "";
+  const laterCommanderContents = round.commanderTurns
+    .slice(1)
+    .map((turn) => turn.content.trim())
+    .filter(Boolean);
+
+  const parsedAssistant = parseGrillAssistantMarkdown(assistantContent);
+  const parsedCommander = parseCommanderReplySections(firstCommanderContent);
+
+  const matchedCount = parsedAssistant.questions.filter((q) => {
+    const baseId = q.id.replace(/_\d+$/, "");
+    return parsedCommander.byQuestionId.has(q.id) || parsedCommander.byQuestionId.has(baseId);
+  }).length;
+
+  const extraParts: string[] = [];
+  if (parsedCommander.extraSections.length > 0) {
+    extraParts.push(...parsedCommander.extraSections);
+  }
+  if (laterCommanderContents.length > 0) {
+    extraParts.push(...laterCommanderContents);
+  }
+  const extraNoteMarkdown = extraParts.length > 0 ? extraParts.join("\n\n") : null;
+
+  const fallbackPromptText =
+    parsedAssistant.questions.length > 0
+      ? parsedAssistant.questions
+          .map((q) => (q.title ? `${q.label} ${q.title}` : q.label))
+          .join(" · ")
+      : assistantContent;
+  const fallbackReplyText = round.commanderTurns.map((t) => t.content).join("\n\n");
+
+  const promptSummary = summarizeSingleLine(fallbackPromptText, maxSummaryLen);
+  const replySummary = summarizeSingleLine(fallbackReplyText, maxSummaryLen);
+
+  if (parsedAssistant.questions.length === 0 || matchedCount === 0) {
+    return {
+      pairs: [],
+      extraNoteMarkdown: laterCommanderContents.length > 0 ? laterCommanderContents.join("\n\n") : null,
+      promptSummary,
+      replySummary,
+    };
+  }
+
+  const pairs: PairedQuestionAnswer[] = parsedAssistant.questions.map((q) => {
+    const baseId = q.id.replace(/_\d+$/, "");
+    const answerMarkdown =
+      parsedCommander.byQuestionId.get(q.id) ?? parsedCommander.byQuestionId.get(baseId) ?? "";
+    return {
+      id: q.id,
+      label: q.label,
+      title: q.title,
+      questionBodyMarkdown: q.bodyMarkdown,
+      recommendationMarkdown: q.recommendationMarkdown,
+      answerMarkdown,
+      answerPlainSummary: summarizeSingleLine(answerMarkdown, maxSummaryLen),
+    };
+  });
+
+  return {
+    pairs,
+    extraNoteMarkdown,
+    promptSummary,
+    replySummary,
+  };
 }

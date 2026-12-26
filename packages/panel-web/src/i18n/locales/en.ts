@@ -155,6 +155,7 @@ export const en = {
     },
     stage2Stepper: {
       ariaLabel: "Stage 2 progress",
+      argumentRoundBadge: "Argument Round #{{round}}",
       steps: {
         worker_exploring: "Grill Q&A",
         wait_grill_answer: "Grill Q&A",
@@ -527,6 +528,21 @@ export const en = {
         wrapUpConfirmBody: "The agent will finalize domain docs and generate spec.md and tickets based on this conversation.",
         wrapUpConfirmWithNoteBody: "Your assembled reply draft will be submitted as the wrap-up note while the agent finalizes domain docs, spec.md, and tickets.",
         wrapUpConfirmAction: "Confirm Wrap Up",
+        argumentRoundTitle: "Argument Round #{{round}}",
+        historyBucketSummary:
+          "{{rounds}} earlier argument rounds collapsed ({{turns}} messages) · Click to expand",
+        collapseHistoryBucket: "Collapse earlier rounds",
+        previousRoundHeading: "Previous Argument Round (#{{round}})",
+        expandPreviousRound: "Expand full Q&A",
+        collapsePreviousRound: "Collapse to summary",
+        inFlightNextRoundTitle: "Generating Argument Round #{{round}}…",
+        collapseQuestionCard: "Collapse question",
+        expandQuestionCard: "Expand to edit",
+        questionUnansweredSummary: "Unanswered",
+        collapseAnsweredQuestions: "Collapse answered ({{count}})",
+        expandAllQuestions: "Expand all questions",
+        addGlobalNote: "+ Add note",
+        hideGlobalNote: "Hide note",
       },
       specSnapshotGate: {
         specTitle: "Specification",

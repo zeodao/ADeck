@@ -3,12 +3,14 @@ import {
   Check,
   CheckCircle2,
   ChevronDown,
+  ChevronRight,
   ChevronUp,
   Eye,
   EyeOff,
   Loader2,
   Maximize2,
   Minimize2,
+  Plus,
   Send,
   ShieldAlert,
   Sparkles,
@@ -34,14 +36,18 @@ import {
   createEmptyGrillDraft,
   fillUnansweredWithRecommendations,
   getUnansweredQuestions,
+  groupTurnsIntoArgumentRounds,
   loadGrillDraft,
+  pairArgumentRoundQa,
   parseGrillAssistantMarkdown,
+  partitionArgumentRounds,
   saveGrillDraft,
+  type ArgumentRound,
   type GrillDraftState,
   type GrillQuestionBlock,
 } from "../../lib/grill_composer";
 import { AlertBanner, Badge, Button, Card, ConfirmDialog } from "../ui";
-import { MarkdownContent } from "../markdown";
+import { ExpandableMarkdown, MarkdownContent } from "../markdown";
 import type { StageTwoTransition } from "./ReportPanel";
 
 const INPUT_CLASS =
@@ -104,8 +110,10 @@ export function GrillReviewPanel({
   );
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [expandAllHistory, setExpandAllHistory] = useState(false);
-  const [expandedTurnOverrides, setExpandedTurnOverrides] = useState<Record<number, boolean>>({});
+  const [historyExpanded, setHistoryExpanded] = useState(false);
+  const [previousRoundExpanded, setPreviousRoundExpanded] = useState(false);
+  const [collapsedQuestionIds, setCollapsedQuestionIds] = useState<Record<string, boolean>>({});
+  const [globalNoteOpen, setGlobalNoteOpen] = useState(false);
   const [dockMinimized, setDockMinimized] = useState(false);
   const [previewOpen, setPreviewOpen] = useState(false);
   const [wrapUpConfirmOpen, setWrapUpConfirmOpen] = useState(false);
@@ -116,7 +124,8 @@ export function GrillReviewPanel({
     return window.matchMedia("(max-width: 767px)").matches;
   });
 
-  const turnRefs = useRef<Record<number, HTMLLIElement | null>>({});
+  const activeRoundRef = useRef<HTMLDivElement | null>(null);
+  const globalNoteRef = useRef<HTMLTextAreaElement | null>(null);
   const questionCardRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const questionInputRefs = useRef<Record<string, HTMLTextAreaElement | null>>({});
   const prevTurnsLenRef = useRef<number>(turns.length);
@@ -134,7 +143,8 @@ export function GrillReviewPanel({
   // Reload draft when brief / round / turn advances
   useEffect(() => {
     setDraft(loadGrillDraft(brief.brief_id, activeRound, latestTurnIndex));
-    setExpandedTurnOverrides({});
+    setCollapsedQuestionIds({});
+    setGlobalNoteOpen(false);
     setShowNewReplyPill(false);
   }, [brief.brief_id, activeRound, latestTurnIndex]);
 
@@ -161,7 +171,7 @@ export function GrillReviewPanel({
     const newest = turns[turns.length - 1];
     if (!newest || newest.role !== "assistant") return;
 
-    const targetEl = turnRefs.current[newest.turn_index];
+    const targetEl = activeRoundRef.current;
     if (!targetEl) return;
 
     const doc = document.documentElement;
@@ -185,24 +195,55 @@ export function GrillReviewPanel({
   const canInteract = !readOnly && isWaitingAnswer && card !== null;
   const showDock = !readOnly && ((isWaitingAnswer && card !== null) || isRunning);
 
-  // Determine the latest assistant turn for per-question interactive cards
-  const latestTurn = turns.length > 0 ? turns[turns.length - 1] : undefined;
-  const latestInteractiveTurnIndex =
-    !readOnly && latestTurn?.role === "assistant" ? latestTurn.turn_index : null;
+  const argumentRounds = useMemo(() => groupTurnsIntoArgumentRounds(turns), [turns]);
+  const partitioned = useMemo(
+    () => partitionArgumentRounds(argumentRounds, { substate, readOnly }),
+    [argumentRounds, substate, readOnly],
+  );
+  const { historyRounds, previousRound, activeRound: activeArgRound, inFlightRoundNumber } =
+    partitioned;
+  const totalHistoryTurns = useMemo(
+    () => historyRounds.reduce((sum, r) => sum + r.allTurns.length, 0),
+    [historyRounds],
+  );
 
-  const parsedLatestAssistant = useMemo(() => {
-    if (latestInteractiveTurnIndex === null || !latestTurn) {
+  const previousPaired = useMemo(
+    () => (previousRound ? pairArgumentRoundQa(previousRound, 72) : null),
+    [previousRound],
+  );
+
+  // Determine the active assistant turn for per-question interactive cards
+  const activeAssistantTurn = activeArgRound?.assistantTurn ?? null;
+  const isActiveRoundInteractive =
+    !readOnly &&
+    activeAssistantTurn !== null &&
+    activeArgRound !== null &&
+    activeArgRound.commanderTurns.length === 0;
+
+  const parsedActiveAssistant = useMemo(() => {
+    if (!activeAssistantTurn) {
       return { introMarkdown: "", questions: [] as GrillQuestionBlock[], outroMarkdown: "" };
     }
-    return parseGrillAssistantMarkdown(latestTurn.content);
-  }, [latestInteractiveTurnIndex, latestTurn]);
+    return parseGrillAssistantMarkdown(activeAssistantTurn.content);
+  }, [activeAssistantTurn]);
 
-  const activeQuestions = parsedLatestAssistant.questions;
+  const activeQuestions = isActiveRoundInteractive ? parsedActiveAssistant.questions : [];
   const unansweredQuestions = useMemo(
     () => getUnansweredQuestions(activeQuestions, draft),
     [activeQuestions, draft],
   );
-  const answeredCount = activeQuestions.length - unansweredQuestions.length;
+  const answeredQuestions = useMemo(
+    () => activeQuestions.filter((q) => (draft.answersByQuestionId[q.id] ?? "").trim() !== ""),
+    [activeQuestions, draft],
+  );
+  const answeredCount = answeredQuestions.length;
+
+  const allAnsweredCollapsed =
+    answeredQuestions.length > 0 &&
+    answeredQuestions.every(
+      (q) => collapsedQuestionIds[q.id] === true || focusedQuestionId === q.id,
+    ) &&
+    answeredQuestions.some((q) => collapsedQuestionIds[q.id] === true);
 
   const assembledReply = useMemo(
     () =>
@@ -221,39 +262,55 @@ export function GrillReviewPanel({
     (q) => q.recommendationPlainText !== null,
   );
 
-  // Default expanded set when turns.length > 2: latest turn + immediately preceding commander turn (if latest is assistant)
-  const defaultExpandedIndices = useMemo(() => {
-    const set = new Set<number>();
-    if (turns.length <= 2) {
-      for (const item of turns) set.add(item.turn_index);
-      return set;
-    }
-    const last = turns[turns.length - 1];
-    if (last) {
-      set.add(last.turn_index);
-      const prev = turns[turns.length - 2];
-      if (last.role === "assistant" && prev?.role === "commander") {
-        set.add(prev.turn_index);
-      }
-    }
-    return set;
-  }, [turns]);
-
-  function isTurnExpanded(turnIndex: number): boolean {
-    if (expandAllHistory) return true;
-    const override = expandedTurnOverrides[turnIndex];
-    if (override !== undefined) return override;
-    return defaultExpandedIndices.has(turnIndex);
-  }
+  const isStructuredWaitingMode =
+    activeQuestions.length > 0 && draft.freeformOverride === null && !isRunning;
+  const showGlobalNoteTextarea =
+    !isStructuredWaitingMode || globalNoteOpen || draft.globalNote.trim() !== "";
+  const isCompactDock = showDock && isStructuredWaitingMode && !showGlobalNoteTextarea && !previewOpen;
 
   function jumpToQuestion(questionId: string): void {
-    const cardEl = questionCardRefs.current[questionId];
-    cardEl?.scrollIntoView?.({
-      block: "center",
-      behavior: prefersReducedMotion() ? "auto" : "smooth",
+    const wasCollapsed = collapsedQuestionIds[questionId] === true;
+    if (wasCollapsed) {
+      setCollapsedQuestionIds((prev) => ({ ...prev, [questionId]: false }));
+    }
+    const focusAndScroll = () => {
+      const cardEl = questionCardRefs.current[questionId];
+      cardEl?.scrollIntoView?.({
+        block: "center",
+        behavior: prefersReducedMotion() ? "auto" : "smooth",
+      });
+      const inputEl = questionInputRefs.current[questionId];
+      inputEl?.focus();
+    };
+    if (wasCollapsed) {
+      requestAnimationFrame(focusAndScroll);
+    } else {
+      focusAndScroll();
+    }
+  }
+
+  function handleCollapseOrExpandAnswered(): void {
+    if (allAnsweredCollapsed) {
+      setCollapsedQuestionIds({});
+      return;
+    }
+    const next: Record<string, boolean> = { ...collapsedQuestionIds };
+    for (const q of answeredQuestions) {
+      if (focusedQuestionId !== q.id) {
+        next[q.id] = true;
+      }
+    }
+    setCollapsedQuestionIds(next);
+  }
+
+  function toggleGlobalNote(): void {
+    setGlobalNoteOpen((prev) => {
+      const next = !prev;
+      if (next) {
+        requestAnimationFrame(() => globalNoteRef.current?.focus());
+      }
+      return next;
     });
-    const inputEl = questionInputRefs.current[questionId];
-    inputEl?.focus();
   }
 
   function updateQuestionAnswer(questionId: string, value: string): void {
@@ -351,9 +408,112 @@ export function GrillReviewPanel({
   const isMobileKeyboardCompact =
     isMobileViewport && focusedQuestionId !== null && activeQuestions.length > 0 && !dockMinimized;
 
+  function renderTurnRoleBadge(role: Stage2ChatTurn["role"]): ReactElement {
+    const isAssistant = role === "assistant";
+    const isCommander = role === "commander";
+    const roleLabel = isAssistant
+      ? t("spec.stage2.conversationalGrill.roleAssistant")
+      : isCommander
+        ? t("spec.stage2.conversationalGrill.roleCommander")
+        : t("spec.stage2.conversationalGrill.roleSystem");
+    return (
+      <Badge tone={isCommander ? "accent" : isAssistant ? "info" : "neutral"}>{roleLabel}</Badge>
+    );
+  }
+
+  function renderTurnMeta(turn: Stage2ChatTurn): ReactElement {
+    const rolledBack = turn.rolled_back_paths ?? [];
+    const timeLabel = formatTurnTime(turn.created_at_ms);
+    return (
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {renderTurnRoleBadge(turn.role)}
+          <span className="text-xs font-mono text-ink-muted">#{turn.turn_index}</span>
+          {timeLabel && (
+            <span
+              className="text-xs text-ink-muted"
+              data-testid={`grill-turn-time-${turn.turn_index}`}
+            >
+              {timeLabel}
+            </span>
+          )}
+        </div>
+        {rolledBack.length > 0 && (
+          <Badge
+            tone="warning"
+            data-testid={`grill-turn-rollback-${turn.turn_index}`}
+            title={rolledBack.join(", ")}
+          >
+            <ShieldAlert className="size-3 mr-1" aria-hidden="true" />
+            {t("spec.stage2.conversationalGrill.rolledBackBadge", {
+              count: rolledBack.length,
+            })}
+          </Badge>
+        )}
+      </div>
+    );
+  }
+
+  function renderTurnCard(turn: Stage2ChatTurn): ReactElement {
+    return (
+      <div
+        key={`${turn.turn_index}-${turn.role}`}
+        data-testid={`grill-turn-${turn.turn_index}`}
+        className={`rounded-md border p-2.5 space-y-1.5 ${
+          turn.role === "commander"
+            ? "border-accent/40 bg-accent/5"
+            : "border-border-subtle bg-panel"
+        }`}
+      >
+        {renderTurnMeta(turn)}
+        <MarkdownContent compact content={turn.content} />
+      </div>
+    );
+  }
+
+  function renderHistoryRound(argRound: ArgumentRound): ReactElement {
+    return (
+      <div
+        key={`history-round-${argRound.roundNumber}`}
+        data-testid={`grill-history-round-${argRound.roundNumber}`}
+        className="rounded-lg border border-border-subtle bg-elevated/40 p-3 space-y-2.5"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border-subtle pb-1.5">
+          <span className="text-xs font-semibold text-ink-secondary">
+            {t("spec.stage2.conversationalGrill.argumentRoundTitle", {
+              round: argRound.roundNumber,
+            })}
+          </span>
+          {argRound.rolledBackPaths.length > 0 && (
+            <span className="text-xs text-status-warning font-mono">
+              {t("spec.stage2.conversationalGrill.rolledBackBadge", {
+                count: argRound.rolledBackPaths.length,
+              })}
+            </span>
+          )}
+        </div>
+        <div className="space-y-2.5">
+          {argRound.allTurns.map((turn) => renderTurnCard(turn))}
+        </div>
+      </div>
+    );
+  }
+
+  const previousRoundTimestampTurn = previousRound
+    ? (previousRound.assistantTurn ?? previousRound.allTurns[0] ?? null)
+    : null;
+  const previousRoundTimestamp = previousRoundTimestampTurn
+    ? formatTurnTime(previousRoundTimestampTurn.created_at_ms)
+    : "";
+  const previousSystemFollowUps = previousRound
+    ? previousRound.followUpTurns.filter((turn) => turn.role === "system")
+    : [];
+
   return (
     <div
-      className={`space-y-4 ${showDock ? "pb-64 md:pb-56" : ""}`}
+      className={`space-y-4 ${
+        showDock ? (isCompactDock ? "pb-40 md:pb-32" : "pb-60 md:pb-52") : ""
+      }`}
       data-testid="grill-review-panel"
     >
       <Card className="space-y-3">
@@ -361,46 +521,16 @@ export function GrillReviewPanel({
           <h3 className="text-base font-semibold text-ink m-0">
             {t("spec.stage2.conversationalGrill.title", { round: activeRound })}
           </h3>
-          <div className="flex flex-wrap items-center gap-2">
-            {turns.length > 2 && (
-              <Button
-                type="button"
-                variant="ghost"
-                size="sm"
-                data-testid="grill-toggle-all-turns"
-                onClick={() => {
-                  setExpandAllHistory((prev) => !prev);
-                  setExpandedTurnOverrides({});
-                }}
-              >
-                {expandAllHistory ? (
-                  <>
-                    <ChevronUp className="size-3.5" aria-hidden="true" />
-                    <span>{t("spec.stage2.conversationalGrill.collapseHistoryTurns")}</span>
-                  </>
-                ) : (
-                  <>
-                    <ChevronDown className="size-3.5" aria-hidden="true" />
-                    <span>
-                      {t("spec.stage2.conversationalGrill.expandAllTurns", {
-                        count: turns.length,
-                      })}
-                    </span>
-                  </>
-                )}
-              </Button>
-            )}
-            {isRunning && (
-              <span className="inline-flex items-center gap-1.5 text-xs font-medium text-info">
-                <Loader2 className="size-3.5 motion-safe:animate-spin" aria-hidden="true" />
-                <span>
-                  {substate === "wrapping_up"
-                    ? t("spec.stage2.conversationalGrill.wrappingUpBanner")
-                    : t("spec.stage2.conversationalGrill.runningBanner")}
-                </span>
+          {isRunning && (
+            <span className="inline-flex items-center gap-1.5 text-xs font-medium text-info">
+              <Loader2 className="size-3.5 motion-safe:animate-spin" aria-hidden="true" />
+              <span>
+                {substate === "wrapping_up"
+                  ? t("spec.stage2.conversationalGrill.wrappingUpBanner")
+                  : t("spec.stage2.conversationalGrill.runningBanner")}
               </span>
-            )}
-          </div>
+            </span>
+          )}
         </div>
 
         {turns.length === 0 ? (
@@ -408,252 +538,538 @@ export function GrillReviewPanel({
             {t("spec.stage2.conversationalGrill.emptyHistory")}
           </p>
         ) : (
-          <ol
-            className="m-0 p-0 list-none space-y-3"
-            data-testid="grill-chat-turns"
-            aria-label={t("spec.stage2.conversationalGrill.title", { round: activeRound })}
-          >
-            {turns.map((turn) => {
-              const isAssistant = turn.role === "assistant";
-              const isCommander = turn.role === "commander";
-              const roleLabel = isAssistant
-                ? t("spec.stage2.conversationalGrill.roleAssistant")
-                : isCommander
-                  ? t("spec.stage2.conversationalGrill.roleCommander")
-                  : t("spec.stage2.conversationalGrill.roleSystem");
-              const rolledBack = turn.rolled_back_paths ?? [];
-              const timeLabel = formatTurnTime(turn.created_at_ms);
-              const expanded = isTurnExpanded(turn.turn_index);
-              const isLatestInteractive =
-                latestInteractiveTurnIndex === turn.turn_index && isAssistant;
-              const parsed = isAssistant ? parseGrillAssistantMarkdown(turn.content) : null;
-
-              return (
-                <li
-                  key={`${turn.turn_index}-${turn.role}`}
-                  ref={(el) => {
-                    turnRefs.current[turn.turn_index] = el;
-                  }}
-                  data-testid={`grill-turn-${turn.turn_index}`}
-                  className={`rounded-lg border p-3 space-y-3 scroll-mt-20 ${
-                    isCommander
-                      ? "border-accent/40 bg-accent/5"
-                      : isAssistant
-                        ? "border-border-subtle bg-elevated/60"
-                        : "border-border-subtle bg-subtle/50"
-                  }`}
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <Badge tone={isCommander ? "accent" : isAssistant ? "info" : "neutral"}>
-                        {roleLabel}
-                      </Badge>
-                      <span className="text-xs font-mono text-ink-muted">#{turn.turn_index}</span>
-                      {timeLabel && (
-                        <span
-                          className="text-xs text-ink-muted"
-                          data-testid={`grill-turn-time-${turn.turn_index}`}
-                        >
-                          {timeLabel}
-                        </span>
-                      )}
+          <div className="space-y-3" data-testid="grill-chat-turns">
+            {/* Tier 1: O(1) collapsed history bucket for earlier argument rounds */}
+            {historyRounds.length > 0 && (
+              <div data-testid="grill-history-bucket" className="space-y-2">
+                {!historyExpanded ? (
+                  <button
+                    type="button"
+                    aria-expanded={false}
+                    data-testid="grill-history-bucket-toggle"
+                    onClick={() => setHistoryExpanded(true)}
+                    className="w-full flex items-center gap-2 rounded-lg border border-border-subtle bg-elevated/60 px-3 py-2 text-left text-xs font-medium text-ink-secondary hover:text-ink hover:border-border-strong cursor-pointer transition-colors"
+                  >
+                    <ChevronRight className="size-3.5 shrink-0" aria-hidden="true" />
+                    <span className="truncate">
+                      {t("spec.stage2.conversationalGrill.historyBucketSummary", {
+                        rounds: historyRounds.length,
+                        turns: totalHistoryTurns,
+                      })}
+                    </span>
+                  </button>
+                ) : (
+                  <div className="rounded-lg border border-border-subtle bg-subtle/30 p-3 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-xs font-medium text-ink-secondary">
+                        {t("spec.stage2.conversationalGrill.historyBucketSummary", {
+                          rounds: historyRounds.length,
+                          turns: totalHistoryTurns,
+                        })}
+                      </span>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        aria-expanded={true}
+                        data-testid="grill-history-collapse-top"
+                        onClick={() => setHistoryExpanded(false)}
+                      >
+                        <ChevronUp className="size-3.5" aria-hidden="true" />
+                        <span>{t("spec.stage2.conversationalGrill.collapseHistoryBucket")}</span>
+                      </Button>
                     </div>
-                    <div className="flex items-center gap-2">
-                      {rolledBack.length > 0 && (
+                    <div className="space-y-2.5">
+                      {historyRounds.map((hr) => renderHistoryRound(hr))}
+                    </div>
+                    <div className="flex justify-center pt-1">
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        data-testid="grill-history-collapse-bottom"
+                        onClick={() => setHistoryExpanded(false)}
+                      >
+                        <ChevronUp className="size-3.5" aria-hidden="true" />
+                        <span>{t("spec.stage2.conversationalGrill.collapseHistoryBucket")}</span>
+                      </Button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Tier 2: Compact paired summary card for the immediately preceding argument round */}
+            {previousRound !== null && previousPaired !== null && (
+              <section
+                data-testid="grill-previous-round"
+                aria-label={t("spec.stage2.conversationalGrill.previousRoundHeading", {
+                  round: previousRound.roundNumber,
+                })}
+                className="rounded-lg border border-border-subtle bg-elevated/50 p-3 space-y-2"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      aria-expanded={previousRoundExpanded}
+                      data-testid="grill-previous-round-toggle"
+                      onClick={() => setPreviousRoundExpanded((prev) => !prev)}
+                      className="inline-flex items-center gap-1.5 border-0 bg-transparent p-0 text-xs font-semibold text-ink hover:text-accent cursor-pointer"
+                    >
+                      {previousRoundExpanded ? (
+                        <ChevronDown className="size-3.5 shrink-0" aria-hidden="true" />
+                      ) : (
+                        <ChevronRight className="size-3.5 shrink-0" aria-hidden="true" />
+                      )}
+                      <span>
+                        {t("spec.stage2.conversationalGrill.previousRoundHeading", {
+                          round: previousRound.roundNumber,
+                        })}
+                      </span>
+                    </button>
+                    {previousRoundTimestamp && previousRoundTimestampTurn && (
+                      <span
+                        className="text-xs text-ink-muted"
+                        data-testid={`grill-turn-time-${previousRoundTimestampTurn.turn_index}`}
+                      >
+                        {previousRoundTimestamp}
+                      </span>
+                    )}
+                    {previousRound.allTurns.map((turn) =>
+                      (turn.rolled_back_paths?.length ?? 0) > 0 ? (
                         <Badge
+                          key={`prev-rb-${turn.turn_index}`}
                           tone="warning"
                           data-testid={`grill-turn-rollback-${turn.turn_index}`}
-                          title={rolledBack.join(", ")}
+                          title={turn.rolled_back_paths?.join(", ")}
                         >
                           <ShieldAlert className="size-3 mr-1" aria-hidden="true" />
                           {t("spec.stage2.conversationalGrill.rolledBackBadge", {
-                            count: rolledBack.length,
+                            count: turn.rolled_back_paths?.length ?? 0,
                           })}
                         </Badge>
+                      ) : null,
+                    )}
+                  </div>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    aria-expanded={previousRoundExpanded}
+                    onClick={() => setPreviousRoundExpanded((prev) => !prev)}
+                  >
+                    <span>
+                      {previousRoundExpanded
+                        ? t("spec.stage2.conversationalGrill.collapsePreviousRound")
+                        : t("spec.stage2.conversationalGrill.expandPreviousRound")}
+                    </span>
+                  </Button>
+                </div>
+
+                {!previousRoundExpanded ? (
+                  previousPaired.pairs.length > 0 ? (
+                    <ul className="m-0 p-0 list-none space-y-1 text-xs text-ink-secondary">
+                      {previousPaired.pairs.map((pair) => (
+                        <li key={pair.id} className="truncate">
+                          <span className="font-mono font-semibold text-ink">{pair.label}</span>
+                          {pair.title ? <span className="text-ink"> {pair.title}</span> : null}
+                          <span className="mx-1.5 text-ink-muted" aria-hidden="true">
+                            ➔
+                          </span>
+                          <span>
+                            {pair.answerPlainSummary ||
+                              t("spec.stage2.conversationalGrill.questionUnansweredSummary")}
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                  ) : (
+                    <div className="space-y-1 text-xs text-ink-secondary">
+                      {previousPaired.promptSummary && (
+                        <p className="m-0 truncate">
+                          <span className="font-semibold text-ink mr-1.5">
+                            {t("spec.stage2.conversationalGrill.roleAssistant")}:
+                          </span>
+                          {previousPaired.promptSummary}
+                        </p>
                       )}
-                      {turns.length > 2 && (
-                        <button
-                          type="button"
-                          aria-expanded={expanded}
-                          data-testid={`grill-turn-toggle-${turn.turn_index}`}
-                          onClick={() =>
-                            setExpandedTurnOverrides((prev) => ({
-                              ...prev,
-                              [turn.turn_index]: !expanded,
-                            }))
-                          }
-                          className="text-xs text-ink-secondary hover:text-ink border-0 bg-transparent cursor-pointer px-1.5 py-0.5 rounded"
-                        >
-                          {expanded ? (
-                            <ChevronUp className="size-4" aria-hidden="true" />
-                          ) : (
-                            <ChevronDown className="size-4" aria-hidden="true" />
-                          )}
-                        </button>
+                      {previousPaired.replySummary && (
+                        <p className="m-0 truncate">
+                          <span className="font-semibold text-ink mr-1.5">
+                            {t("spec.stage2.conversationalGrill.roleCommander")}:
+                          </span>
+                          {previousPaired.replySummary}
+                        </p>
                       )}
                     </div>
-                  </div>
-
-                  {!expanded ? (
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setExpandedTurnOverrides((prev) => ({
-                          ...prev,
-                          [turn.turn_index]: true,
-                        }))
-                      }
-                      className="w-full text-left border-0 bg-transparent p-0 text-xs text-ink-secondary hover:text-ink cursor-pointer truncate"
-                    >
-                      {summarizePlainText(turn.content)}
-                    </button>
-                  ) : parsed && parsed.questions.length > 0 ? (
-                    <div className="space-y-4">
-                      {parsed.introMarkdown && <MarkdownContent content={parsed.introMarkdown} />}
-
-                      {isLatestInteractive && (
-                        <nav
-                          aria-label={t("spec.stage2.conversationalGrill.questionsJumpLabel")}
-                          data-testid="grill-questions-jump"
-                          className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border-subtle bg-panel px-3 py-2"
-                        >
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <span className="text-xs font-medium text-ink-muted mr-1">
-                              {t("spec.stage2.conversationalGrill.questionsJumpLabel")}:
-                            </span>
-                            {parsed.questions.map((q) => {
-                              const answered =
-                                (draft.answersByQuestionId[q.id] ?? "").trim() !== "";
-                              return (
-                                <button
-                                  key={q.id}
-                                  type="button"
-                                  onClick={() => jumpToQuestion(q.id)}
-                                  className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-xs font-mono border cursor-pointer ${
-                                    answered
-                                      ? "border-success-border bg-success-bg text-status-success"
-                                      : "border-border-subtle bg-subtle text-ink-secondary hover:border-accent"
-                                  }`}
-                                >
-                                  <span>{answered ? "✓" : "○"}</span>
-                                  <span>{q.label}</span>
-                                </button>
-                              );
-                            })}
+                  )
+                ) : (
+                  <div className="space-y-2.5 pt-1 border-t border-border-subtle">
+                    {previousPaired.pairs.length > 0 ? (
+                      <>
+                        {previousPaired.pairs.map((pair) => (
+                          <div
+                            key={pair.id}
+                            className="rounded-md border border-border-subtle bg-panel p-2.5 space-y-1.5"
+                          >
+                            <div className="flex flex-wrap items-center gap-2">
+                              <Badge tone="info">{pair.label}</Badge>
+                              {pair.title && (
+                                <span className="text-xs font-semibold text-ink">{pair.title}</span>
+                              )}
+                            </div>
+                            {pair.questionBodyMarkdown && (
+                              <MarkdownContent compact content={pair.questionBodyMarkdown} />
+                            )}
+                            {pair.answerMarkdown && (
+                              <div className="rounded border border-accent/30 bg-accent/5 px-2.5 py-1.5">
+                                <MarkdownContent compact content={pair.answerMarkdown} />
+                              </div>
+                            )}
                           </div>
+                        ))}
+                        {previousPaired.extraNoteMarkdown && (
+                          <div className="rounded-md border border-accent/30 bg-accent/5 p-2.5">
+                            <MarkdownContent compact content={previousPaired.extraNoteMarkdown} />
+                          </div>
+                        )}
+                        {previousSystemFollowUps.map((turn) => renderTurnCard(turn))}
+                      </>
+                    ) : (
+                      previousRound.allTurns.map((turn) => renderTurnCard(turn))
+                    )}
+                  </div>
+                )}
+              </section>
+            )}
+
+            {/* Tier 3: Active argument round or in-flight generation card */}
+            {activeArgRound !== null ? (
+              <div
+                ref={activeRoundRef}
+                data-testid="grill-active-round"
+                className="rounded-lg border border-border-subtle bg-elevated/60 p-3 space-y-3 scroll-mt-20"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Badge tone="info">
+                      {t("spec.stage2.conversationalGrill.argumentRoundTitle", {
+                        round: activeArgRound.roundNumber,
+                      })}
+                    </Badge>
+                    {activeAssistantTurn && (
+                      <>
+                        <span className="text-xs font-mono text-ink-muted">
+                          #{activeAssistantTurn.turn_index}
+                        </span>
+                        {formatTurnTime(activeAssistantTurn.created_at_ms) && (
+                          <span
+                            className="text-xs text-ink-muted"
+                            data-testid={`grill-turn-time-${activeAssistantTurn.turn_index}`}
+                          >
+                            {formatTurnTime(activeAssistantTurn.created_at_ms)}
+                          </span>
+                        )}
+                      </>
+                    )}
+                  </div>
+                  {activeAssistantTurn && (activeAssistantTurn.rolled_back_paths?.length ?? 0) > 0 && (
+                    <Badge
+                      tone="warning"
+                      data-testid={`grill-turn-rollback-${activeAssistantTurn.turn_index}`}
+                      title={activeAssistantTurn.rolled_back_paths?.join(", ")}
+                    >
+                      <ShieldAlert className="size-3 mr-1" aria-hidden="true" />
+                      {t("spec.stage2.conversationalGrill.rolledBackBadge", {
+                        count: activeAssistantTurn.rolled_back_paths?.length ?? 0,
+                      })}
+                    </Badge>
+                  )}
+                </div>
+
+                {activeAssistantTurn && parsedActiveAssistant.questions.length > 0 ? (
+                  <div className="space-y-4">
+                    {parsedActiveAssistant.introMarkdown && (
+                      <ExpandableMarkdown
+                        content={parsedActiveAssistant.introMarkdown}
+                        maxCollapsedHeightPx={160}
+                        testId="grill-active-intro"
+                      />
+                    )}
+
+                    {isActiveRoundInteractive && (
+                      <nav
+                        aria-label={t("spec.stage2.conversationalGrill.questionsJumpLabel")}
+                        data-testid="grill-questions-jump"
+                        className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border-subtle bg-panel px-3 py-2"
+                      >
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-xs font-medium text-ink-muted mr-1">
+                            {t("spec.stage2.conversationalGrill.questionsJumpLabel")}:
+                          </span>
+                          {parsedActiveAssistant.questions.map((q) => {
+                            const answered =
+                              (draft.answersByQuestionId[q.id] ?? "").trim() !== "";
+                            return (
+                              <button
+                                key={q.id}
+                                type="button"
+                                onClick={() => jumpToQuestion(q.id)}
+                                className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-xs font-mono border cursor-pointer ${
+                                  answered
+                                    ? "border-success-border bg-success-bg text-status-success"
+                                    : "border-border-subtle bg-subtle text-ink-secondary hover:border-accent"
+                                }`}
+                              >
+                                <span>{answered ? "✓" : "○"}</span>
+                                <span>{q.label}</span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                        <div className="flex items-center gap-2">
                           <span className="text-xs font-medium text-ink-secondary">
                             {t("spec.stage2.conversationalGrill.answeredProgress", {
                               answered: answeredCount,
-                              total: parsed.questions.length,
+                              total: parsedActiveAssistant.questions.length,
                             })}
                           </span>
-                        </nav>
-                      )}
-
-                      <div className="space-y-3">
-                        {parsed.questions.map((q) => {
-                          const answerValue = draft.answersByQuestionId[q.id] ?? "";
-                          const isAnswered = answerValue.trim() !== "";
-                          return (
-                            <div
-                              key={q.id}
-                              ref={(el) => {
-                                questionCardRefs.current[q.id] = el;
-                              }}
-                              data-testid={`grill-question-card-${q.id}`}
-                              className={`rounded-lg border p-3.5 space-y-2.5 bg-panel ${
-                                isLatestInteractive && isAnswered
-                                  ? "border-success-border"
-                                  : "border-border-subtle"
-                              }`}
+                          {(answeredCount > 0 ||
+                            Object.values(collapsedQuestionIds).some(Boolean)) && (
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="sm"
+                              data-testid="grill-collapse-answered-btn"
+                              onClick={handleCollapseOrExpandAnswered}
                             >
-                              <div className="flex flex-wrap items-center gap-2">
-                                <Badge tone={isLatestInteractive && isAnswered ? "success" : "info"}>
-                                  {q.label}
-                                </Badge>
-                                {q.title && (
-                                  <h4 className="text-sm font-semibold text-ink m-0">{q.title}</h4>
-                                )}
+                              <span>
+                                {allAnsweredCollapsed ||
+                                (answeredCount === 0 &&
+                                  Object.values(collapsedQuestionIds).some(Boolean))
+                                  ? t("spec.stage2.conversationalGrill.expandAllQuestions")
+                                  : t("spec.stage2.conversationalGrill.collapseAnsweredQuestions", {
+                                      count: answeredCount,
+                                    })}
+                              </span>
+                            </Button>
+                          )}
+                        </div>
+                      </nav>
+                    )}
+
+                    <div className="space-y-3">
+                      {parsedActiveAssistant.questions.map((q) => {
+                        const answerValue = draft.answersByQuestionId[q.id] ?? "";
+                        const isAnswered = answerValue.trim() !== "";
+                        const isCollapsed =
+                          isActiveRoundInteractive && collapsedQuestionIds[q.id] === true;
+
+                        return (
+                          <div
+                            key={q.id}
+                            ref={(el) => {
+                              questionCardRefs.current[q.id] = el;
+                            }}
+                            data-testid={`grill-question-card-${q.id}`}
+                            className={`rounded-lg border bg-panel ${
+                              isCollapsed ? "px-3.5 py-2" : "p-3.5 space-y-2.5"
+                            } ${
+                              isActiveRoundInteractive && isAnswered
+                                ? "border-success-border"
+                                : "border-border-subtle"
+                            }`}
+                          >
+                            {isCollapsed ? (
+                              <div className="flex items-center justify-between gap-2">
+                                <button
+                                  type="button"
+                                  aria-expanded={false}
+                                  data-testid={`grill-question-collapse-${q.id}`}
+                                  onClick={() =>
+                                    setCollapsedQuestionIds((prev) => ({
+                                      ...prev,
+                                      [q.id]: false,
+                                    }))
+                                  }
+                                  className="min-w-0 flex-1 flex items-center gap-2 border-0 bg-transparent p-0 text-left text-xs cursor-pointer"
+                                >
+                                  <span
+                                    className={`font-mono font-semibold shrink-0 ${
+                                      isAnswered ? "text-status-success" : "text-ink-muted"
+                                    }`}
+                                  >
+                                    {isAnswered ? "✓" : "○"} {q.label}
+                                  </span>
+                                  {q.title && (
+                                    <span className="font-semibold text-ink shrink-0">
+                                      {q.title}
+                                    </span>
+                                  )}
+                                  <span className="text-ink-secondary truncate">
+                                    {isAnswered
+                                      ? summarizePlainText(answerValue, 64)
+                                      : t(
+                                          "spec.stage2.conversationalGrill.questionUnansweredSummary",
+                                        )}
+                                  </span>
+                                </button>
+                                <Button
+                                  type="button"
+                                  variant="ghost"
+                                  size="sm"
+                                  onClick={() => jumpToQuestion(q.id)}
+                                >
+                                  <span>
+                                    {t("spec.stage2.conversationalGrill.expandQuestionCard")}
+                                  </span>
+                                </Button>
                               </div>
-
-                              {q.bodyMarkdown && <MarkdownContent content={q.bodyMarkdown} />}
-
-                              {q.recommendationMarkdown && (
-                                <div className="rounded-md border border-info-border bg-info-bg/50 px-3 py-2 space-y-1">
-                                  <div className="text-xs font-semibold text-status-info">
-                                    {t("spec.stage2.conversationalGrill.recommendationTitle")}
+                            ) : (
+                              <>
+                                <div className="flex items-center justify-between gap-2">
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    <Badge
+                                      tone={
+                                        isActiveRoundInteractive && isAnswered ? "success" : "info"
+                                      }
+                                    >
+                                      {q.label}
+                                    </Badge>
+                                    {q.title && (
+                                      <h4 className="text-sm font-semibold text-ink m-0">
+                                        {q.title}
+                                      </h4>
+                                    )}
                                   </div>
-                                  <MarkdownContent compact content={q.recommendationMarkdown} />
+                                  {isActiveRoundInteractive && (
+                                    <button
+                                      type="button"
+                                      aria-expanded={true}
+                                      data-testid={`grill-question-collapse-${q.id}`}
+                                      aria-label={t(
+                                        "spec.stage2.conversationalGrill.collapseQuestionCard",
+                                      )}
+                                      onClick={() =>
+                                        setCollapsedQuestionIds((prev) => ({
+                                          ...prev,
+                                          [q.id]: true,
+                                        }))
+                                      }
+                                      className="inline-flex items-center gap-1 border-0 bg-transparent px-1.5 py-0.5 text-xs text-ink-muted hover:text-ink cursor-pointer rounded shrink-0"
+                                    >
+                                      <ChevronUp className="size-3.5" aria-hidden="true" />
+                                      <span className="hidden sm:inline">
+                                        {t("spec.stage2.conversationalGrill.collapseQuestionCard")}
+                                      </span>
+                                    </button>
+                                  )}
                                 </div>
-                              )}
 
-                              {isLatestInteractive && draft.freeformOverride === null && (
-                                <div className="pt-1 space-y-2 border-t border-border-subtle">
-                                  <div className="flex flex-wrap items-center gap-1.5">
-                                    {q.recommendationPlainText && (
+                                {q.bodyMarkdown && <MarkdownContent content={q.bodyMarkdown} />}
+
+                                {q.recommendationMarkdown && (
+                                  <div className="rounded-md border border-info-border bg-info-bg/50 px-3 py-2 space-y-1">
+                                    <div className="text-xs font-semibold text-status-info">
+                                      {t("spec.stage2.conversationalGrill.recommendationTitle")}
+                                    </div>
+                                    <MarkdownContent compact content={q.recommendationMarkdown} />
+                                  </div>
+                                )}
+
+                                {isActiveRoundInteractive && draft.freeformOverride === null && (
+                                  <div className="pt-1 space-y-2 border-t border-border-subtle">
+                                    <div className="flex flex-wrap items-center gap-1.5">
+                                      {q.recommendationPlainText && (
+                                        <Button
+                                          type="button"
+                                          variant="secondary"
+                                          size="sm"
+                                          data-testid={`grill-adopt-rec-${q.id}`}
+                                          disabled={!canInteract || busy !== null}
+                                          onClick={() => handleAdoptRecommendation(q)}
+                                        >
+                                          <Sparkles className="size-3" aria-hidden="true" />
+                                          <span>
+                                            {t(
+                                              "spec.stage2.conversationalGrill.adoptRecommendation",
+                                            )}
+                                          </span>
+                                        </Button>
+                                      )}
                                       <Button
                                         type="button"
-                                        variant="secondary"
+                                        variant="ghost"
                                         size="sm"
-                                        data-testid={`grill-adopt-rec-${q.id}`}
+                                        data-testid={`grill-rediscuss-${q.id}`}
                                         disabled={!canInteract || busy !== null}
-                                        onClick={() => handleAdoptRecommendation(q)}
+                                        onClick={() => handleNeedsRediscussion(q)}
                                       >
-                                        <Sparkles className="size-3" aria-hidden="true" />
                                         <span>
-                                          {t("spec.stage2.conversationalGrill.adoptRecommendation")}
+                                          {t("spec.stage2.conversationalGrill.needsRediscussion")}
                                         </span>
                                       </Button>
-                                    )}
-                                    <Button
-                                      type="button"
-                                      variant="ghost"
-                                      size="sm"
-                                      data-testid={`grill-rediscuss-${q.id}`}
+                                    </div>
+
+                                    <textarea
+                                      ref={(el) => {
+                                        questionInputRefs.current[q.id] = el;
+                                      }}
+                                      rows={2}
+                                      value={answerValue}
                                       disabled={!canInteract || busy !== null}
-                                      onClick={() => handleNeedsRediscussion(q)}
-                                    >
-                                      <span>
-                                        {t("spec.stage2.conversationalGrill.needsRediscussion")}
-                                      </span>
-                                    </Button>
+                                      onFocus={() => setFocusedQuestionId(q.id)}
+                                      onBlur={() =>
+                                        setFocusedQuestionId((cur) => (cur === q.id ? null : cur))
+                                      }
+                                      onChange={(e) => updateQuestionAnswer(q.id, e.target.value)}
+                                      placeholder={t(
+                                        "spec.stage2.conversationalGrill.perQuestionPlaceholder",
+                                        { label: q.label },
+                                      )}
+                                      data-testid={`grill-question-input-${q.id}`}
+                                      className={`${INPUT_CLASS} [field-sizing:content] min-h-[3.5rem] max-h-60`}
+                                    />
                                   </div>
-
-                                  <textarea
-                                    ref={(el) => {
-                                      questionInputRefs.current[q.id] = el;
-                                    }}
-                                    rows={2}
-                                    value={answerValue}
-                                    disabled={!canInteract || busy !== null}
-                                    onFocus={() => setFocusedQuestionId(q.id)}
-                                    onBlur={() =>
-                                      setFocusedQuestionId((cur) => (cur === q.id ? null : cur))
-                                    }
-                                    onChange={(e) => updateQuestionAnswer(q.id, e.target.value)}
-                                    placeholder={t(
-                                      "spec.stage2.conversationalGrill.perQuestionPlaceholder",
-                                      { label: q.label },
-                                    )}
-                                    data-testid={`grill-question-input-${q.id}`}
-                                    className={`${INPUT_CLASS} [field-sizing:content] min-h-[3.5rem] max-h-60`}
-                                  />
-                                </div>
-                              )}
-                            </div>
-                          );
-                        })}
-                      </div>
-
-                      {parsed.outroMarkdown && <MarkdownContent content={parsed.outroMarkdown} />}
+                                )}
+                              </>
+                            )}
+                          </div>
+                        );
+                      })}
                     </div>
-                  ) : (
-                    <MarkdownContent content={turn.content} />
-                  )}
-                </li>
-              );
-            })}
-          </ol>
+
+                    {parsedActiveAssistant.outroMarkdown && (
+                      <MarkdownContent content={parsedActiveAssistant.outroMarkdown} />
+                    )}
+                  </div>
+                ) : activeAssistantTurn ? (
+                  <MarkdownContent content={activeAssistantTurn.content} />
+                ) : null}
+
+                {activeArgRound.followUpTurns.length > 0 && (
+                  <div className="space-y-2 pt-2 border-t border-border-subtle">
+                    {activeArgRound.followUpTurns.map((turn) => renderTurnCard(turn))}
+                  </div>
+                )}
+              </div>
+            ) : isRunning ? (
+              <div
+                data-testid="grill-in-flight-round"
+                className="flex items-center gap-2 rounded-lg border border-info-border bg-info-bg/50 px-3 py-2.5 text-sm font-medium text-status-info"
+              >
+                <Loader2 className="size-4 motion-safe:animate-spin shrink-0" aria-hidden="true" />
+                <span>
+                  {substate === "wrapping_up"
+                    ? t("spec.stage2.conversationalGrill.wrappingUpBanner")
+                    : t("spec.stage2.conversationalGrill.inFlightNextRoundTitle", {
+                        round: inFlightRoundNumber ?? argumentRounds.length + 1,
+                      })}
+                </span>
+              </div>
+            ) : null}
+          </div>
         )}
       </Card>
 
@@ -671,13 +1087,10 @@ export function GrillReviewPanel({
                   size="sm"
                   data-testid="grill-new-reply-pill"
                   onClick={() => {
-                    const newest = turns[turns.length - 1];
-                    if (newest) {
-                      turnRefs.current[newest.turn_index]?.scrollIntoView?.({
-                        block: "start",
-                        behavior: prefersReducedMotion() ? "auto" : "smooth",
-                      });
-                    }
+                    activeRoundRef.current?.scrollIntoView?.({
+                      block: "start",
+                      behavior: prefersReducedMotion() ? "auto" : "smooth",
+                    });
                     setShowNewReplyPill(false);
                   }}
                 >
@@ -792,6 +1205,23 @@ export function GrillReviewPanel({
                   <div className="flex items-center gap-1.5">
                     {activeQuestions.length > 0 && (
                       <>
+                        {isStructuredWaitingMode && (
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            aria-expanded={showGlobalNoteTextarea}
+                            data-testid="grill-toggle-global-note-btn"
+                            onClick={toggleGlobalNote}
+                          >
+                            {!showGlobalNoteTextarea && <Plus className="size-3.5" aria-hidden="true" />}
+                            <span>
+                              {showGlobalNoteTextarea
+                                ? t("spec.stage2.conversationalGrill.hideGlobalNote")
+                                : t("spec.stage2.conversationalGrill.addGlobalNote")}
+                            </span>
+                          </Button>
+                        )}
                         <Button
                           type="button"
                           variant="ghost"
@@ -894,6 +1324,7 @@ export function GrillReviewPanel({
                       {t("spec.stage2.conversationalGrill.freeformLabel")}
                     </label>
                     <textarea
+                      ref={globalNoteRef}
                       id={replyInputId}
                       rows={4}
                       value={draft.freeformOverride}
@@ -906,8 +1337,9 @@ export function GrillReviewPanel({
                       className={`${INPUT_CLASS} [field-sizing:content] min-h-[5rem] max-h-48`}
                     />
                   </div>
-                ) : (
+                ) : showGlobalNoteTextarea ? (
                   <textarea
+                    ref={globalNoteRef}
                     id={replyInputId}
                     rows={activeQuestions.length > 0 ? 2 : 3}
                     value={draft.globalNote}
@@ -924,7 +1356,7 @@ export function GrillReviewPanel({
                     data-testid="grill-reply-input"
                     className={`${INPUT_CLASS} [field-sizing:content] min-h-[3.25rem] max-h-36`}
                   />
-                )}
+                ) : null}
 
                 <div className="flex flex-wrap items-center gap-2">
                   <Button

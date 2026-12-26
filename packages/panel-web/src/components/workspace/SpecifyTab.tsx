@@ -12,6 +12,7 @@ import {
   type RoundResponse,
 } from "../../api/hub_rest";
 import { messageOf } from "../../lib/format";
+import { groupTurnsIntoArgumentRounds, partitionArgumentRounds } from "../../lib/grill_composer";
 import { navigate } from "../../lib/router";
 import { DomainDocDraftPanel, GrillLedgerPanel, SpecQueryDrawer } from "../spec";
 import { MarkdownContent } from "../markdown";
@@ -123,9 +124,15 @@ export function SpecifyTab({
   const grillCard = cards.find((card) => card.kind === "stage2_grill") ?? null;
   const recovery = cards.find((card) => card.kind === "degraded_recovery") ?? null;
   const substateText = t(`spec.stage2.substate.${substate}`);
+  const showRoundTimeline = activeRound > 1 || isHistorical || report !== null;
+  const argumentRounds = groupTurnsIntoArgumentRounds(round?.chat_turns ?? []);
+  const partitionedRounds = partitionArgumentRounds(argumentRounds, {
+    substate,
+    readOnly: readOnly || isCancelled || isHistorical,
+  });
 
   return (
-    <section className="space-y-5" aria-labelledby="stage2-title">
+    <section className="space-y-3" aria-labelledby="stage2-title">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <h2 id="stage2-title" className="text-base font-semibold text-ink m-0">
           {t("spec.stage2.title")}
@@ -145,6 +152,7 @@ export function SpecifyTab({
         substate={substate}
         activeRound={activeRound}
         {...(round?.grill_round !== undefined ? { grillRound: round.grill_round } : {})}
+        argumentRound={partitionedRounds.currentDisplayRoundNumber}
         fastTrack={brief.fast_track}
         hasComparisonReport={report !== null}
         hasSpecSnapshot={specSnapshot !== null}
@@ -153,16 +161,18 @@ export function SpecifyTab({
         onToggleSpecQuery={() => setSpecQueryOpen((open) => !open)}
       />
 
-      <RoundTimeline
-        client={client}
-        projectId={effectiveProjectId}
-        briefId={brief.brief_id}
-        activeRound={activeRound}
-        viewingRound={viewingRound}
-        substate={substate}
-        briefStage={brief.stage ?? "specify"}
-        refreshToken={roundListVersion}
-      />
+      {showRoundTimeline && (
+        <RoundTimeline
+          client={client}
+          projectId={effectiveProjectId}
+          briefId={brief.brief_id}
+          activeRound={activeRound}
+          viewingRound={viewingRound}
+          substate={substate}
+          briefStage={brief.stage ?? "specify"}
+          refreshToken={roundListVersion}
+        />
+      )}
 
       <DisclosureCard
         testId="specify-brief-peek"

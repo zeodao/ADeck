@@ -156,6 +156,7 @@ export const zhCN: TranslationSchema = {
     },
     stage2Stepper: {
       ariaLabel: "Stage 2 子状态进度",
+      argumentRoundBadge: "第 {{round}} 轮对齐",
       steps: {
         worker_exploring: "Grill 澄清",
         wait_grill_answer: "Grill 问答",
@@ -521,6 +522,21 @@ export const zhCN: TranslationSchema = {
         wrapUpConfirmBody: "智能体将基于当前对话定稿领域文档，并生成 spec.md 与拆解工票。",
         wrapUpConfirmWithNoteBody: "将携带当前拼装的回复草稿一并提交给智能体收尾，定稿领域文档并生成 spec.md 与拆解工票。",
         wrapUpConfirmAction: "确认收尾",
+        argumentRoundTitle: "第 {{round}} 轮对齐",
+        historyBucketSummary:
+          "已收纳前 {{rounds}} 轮历史对齐（共 {{turns}} 条消息）· 点击展开",
+        collapseHistoryBucket: "收起历史对齐",
+        previousRoundHeading: "上一轮对齐（第 {{round}} 轮）",
+        expandPreviousRound: "展开完整问答",
+        collapsePreviousRound: "收起为摘要",
+        inFlightNextRoundTitle: "正在生成第 {{round}} 轮对齐…",
+        collapseQuestionCard: "收起此题",
+        expandQuestionCard: "展开编辑",
+        questionUnansweredSummary: "待作答",
+        collapseAnsweredQuestions: "收起已答（{{count}}）",
+        expandAllQuestions: "展开全部题目",
+        addGlobalNote: "+ 补充说明",
+        hideGlobalNote: "收起补充说明",
       },
       specSnapshotGate: {
         specTitle: "Spec 规范全文",

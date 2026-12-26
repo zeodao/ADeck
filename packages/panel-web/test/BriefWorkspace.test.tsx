@@ -175,12 +175,13 @@ describe("BriefWorkspace & Steppers", () => {
     expect(screen.getByTestId("refresh-baseline-btn")).toBeTruthy();
   });
 
-  test("Stage2Stepper covers fast_track, failed_degraded, and wait_decision report sync", () => {
+  test("Stage2Stepper covers fast_track, argumentRound badge, failed_degraded, and wait_decision report sync", () => {
     const { rerender } = render(
       <Stage2Stepper
         substate="wait_grill_answer"
         activeRound={1}
         grillRound={2}
+        argumentRound={4}
         fastTrack={true}
         hasComparisonReport={false}
         isCancelled={false}
@@ -189,6 +190,7 @@ describe("BriefWorkspace & Steppers", () => {
       />,
     );
     expect(screen.queryByTestId("stage2-step-mcp_solving")).toBeNull();
+    expect(screen.getByTestId("stage2-argument-round-badge")).toHaveTextContent("Argument Round #4");
     expect(screen.getByTestId("stage2-step-worker_exploring").getAttribute("data-step-state")).toBe(
       "waiting_human",
     );
@@ -199,6 +201,7 @@ describe("BriefWorkspace & Steppers", () => {
       <Stage2Stepper
         substate="failed_degraded"
         activeRound={2}
+        argumentRound={4}
         fastTrack={false}
         hasComparisonReport={true}
         isCancelled={false}
@@ -206,6 +209,7 @@ describe("BriefWorkspace & Steppers", () => {
         onToggleSpecQuery={() => {}}
       />,
     );
+    expect(screen.queryByTestId("stage2-argument-round-badge")).toBeNull();
     expect(screen.getByTestId("stage2-degraded-badge")).toBeTruthy();
     expect(screen.getByTestId("stage2-step-mcp_solving").getAttribute("data-step-state")).toBe("error");
 
@@ -222,6 +226,53 @@ describe("BriefWorkspace & Steppers", () => {
       />,
     );
     expect(screen.getByTestId("stage2-waiting-report-sync")).toBeTruthy();
+  });
+
+  test("SpecifyTab hides redundant single-round RoundTimeline and shows argument round badge", async () => {
+    const hub = new MockHub()
+      .reply("GET", "/api/v1/attention-inbox", { cards: [], batches: [], generated_at_ms: 10 })
+      .reply("GET", "/api/v1/projects", [projectResponse()])
+      .reply("GET", "/api/v1/projects/project-1", {
+        project: projectResponse(),
+        briefs: [briefSummary({ stage: "specify", active_round: 1, stage2_substate: "wait_grill_answer" })],
+      })
+      .reply("GET", "/api/v1/briefs/brief-1", {
+        ...briefDetail(),
+        brief: briefSummary({ stage: "specify", active_round: 1, stage2_substate: "wait_grill_answer" }),
+        round: {
+          round: 1,
+          head_commit_sha: null,
+          has_worker_proposal: false,
+          mcp_task_id: null,
+          has_mcp_proposal: false,
+          comparison_report: null,
+          chat_turns: [
+            { turn_index: 1, role: "assistant", content: "R1", created_at_ms: 10 },
+            { turn_index: 2, role: "commander", content: "A1", created_at_ms: 20 },
+            { turn_index: 3, role: "assistant", content: "R2", created_at_ms: 30 },
+          ],
+        },
+      });
+
+    const { store, client } = await liveStore(hub);
+    render(
+      <BriefWorkspace
+        client={client}
+        store={store}
+        projectId="project-1"
+        briefId="brief-1"
+        stage="specify"
+        bundle={null}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("stage2-argument-round-badge")).toHaveTextContent(
+        "Argument Round #2",
+      );
+    });
+    expect(screen.queryByTestId("round-timeline-compact")).toBeNull();
+    expect(screen.getByTestId("specify-brief-peek")).toBeInTheDocument();
   });
 
   test("Accept tab passes defaultTargetBranch when Stage 4 card is open", async () => {

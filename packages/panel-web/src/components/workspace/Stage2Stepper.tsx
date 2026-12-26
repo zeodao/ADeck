@@ -9,6 +9,7 @@ export interface Stage2StepperProps {
   substate: Stage2SubState;
   activeRound: number;
   grillRound?: number;
+  argumentRound?: number;
   fastTrack: boolean;
   hasComparisonReport: boolean;
   hasSpecSnapshot?: boolean;
@@ -70,6 +71,7 @@ export function Stage2Stepper({
   substate,
   activeRound,
   grillRound,
+  argumentRound,
   fastTrack,
   hasComparisonReport,
   hasSpecSnapshot = false,
@@ -123,6 +125,11 @@ export function Stage2Stepper({
           <Badge tone="neutral" mono data-testid="stage2-round-badge">
             {t("spec.stage2.roundPrefix", { round: activeRound })}
           </Badge>
+          {!isLegacyFlow && argumentRound !== undefined && argumentRound > 0 && (
+            <Badge tone="info" data-testid="stage2-argument-round-badge">
+              {t("workspace.stage2Stepper.argumentRoundBadge", { round: argumentRound })}
+            </Badge>
+          )}
           {substate === "wait_grill_answer" || substate === "wait_decision" ? (
             <Badge tone="warning" data-testid="stage2-waiting-badge">
               {t("workspace.stage2Stepper.waitingHuman")}

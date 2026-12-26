@@ -94,4 +94,46 @@ describe("i18n localization", () => {
     expect(zhCN.spec.stage2.rawProposals.mcpTitle).toBe("McpProposal");
     expect(en.shell.views.inbox).toBe("Action Decks");
   });
+
+  test("interpolates Argument Round and compaction strings in both en and zh-CN", () => {
+    setLocale("en");
+    expect(i18n.t("workspace.stage2Stepper.argumentRoundBadge", { round: 3 })).toBe(
+      "Argument Round #3",
+    );
+    expect(i18n.t("spec.stage2.conversationalGrill.argumentRoundTitle", { round: 2 })).toBe(
+      "Argument Round #2",
+    );
+    expect(
+      i18n.t("spec.stage2.conversationalGrill.historyBucketSummary", { rounds: 4, turns: 8 }),
+    ).toBe("4 earlier argument rounds collapsed (8 messages) · Click to expand");
+    expect(i18n.t("spec.stage2.conversationalGrill.previousRoundHeading", { round: 3 })).toBe(
+      "Previous Argument Round (#3)",
+    );
+    expect(i18n.t("spec.stage2.conversationalGrill.inFlightNextRoundTitle", { round: 5 })).toBe(
+      "Generating Argument Round #5…",
+    );
+    expect(i18n.t("spec.stage2.conversationalGrill.collapseAnsweredQuestions", { count: 2 })).toBe(
+      "Collapse answered (2)",
+    );
+    expect(i18n.t("spec.stage2.conversationalGrill.addGlobalNote")).toBe("+ Add note");
+
+    setLocale("zh-CN");
+    expect(i18n.t("workspace.stage2Stepper.argumentRoundBadge", { round: 3 })).toBe("第 3 轮对齐");
+    expect(i18n.t("spec.stage2.conversationalGrill.argumentRoundTitle", { round: 2 })).toBe(
+      "第 2 轮对齐",
+    );
+    expect(
+      i18n.t("spec.stage2.conversationalGrill.historyBucketSummary", { rounds: 4, turns: 8 }),
+    ).toBe("已收纳前 4 轮历史对齐（共 8 条消息）· 点击展开");
+    expect(i18n.t("spec.stage2.conversationalGrill.previousRoundHeading", { round: 3 })).toBe(
+      "上一轮对齐（第 3 轮）",
+    );
+    expect(i18n.t("spec.stage2.conversationalGrill.inFlightNextRoundTitle", { round: 5 })).toBe(
+      "正在生成第 5 轮对齐…",
+    );
+    expect(i18n.t("spec.stage2.conversationalGrill.collapseAnsweredQuestions", { count: 2 })).toBe(
+      "收起已答（2）",
+    );
+    expect(i18n.t("spec.stage2.conversationalGrill.addGlobalNote")).toBe("+ 补充说明");
+  });
 });
