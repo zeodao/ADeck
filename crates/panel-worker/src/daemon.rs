@@ -1924,8 +1924,28 @@ impl ProjectRegistry {
 /// ledger was found at boot with no live session. Emits `ImplementFlowCompleted` + the Stage 4
 /// offer without respawning a session; a failure falls back to the `ADR-0017` recovery-card path
 /// (`ImplementFlowFailed`) so the Commander can still intervene.
-async fn complete_sealed_implement_runs(runs: Vec<(Arc<ProjectRuntime>, String)>) {
+async fn complete_sealed_implement_runs(
+    runs: Vec<(Arc<ProjectRuntime>, String)>,
+    in_flight: Arc<Mutex<std::collections::BTreeSet<String>>>,
+) {
+    struct InFlightGuard {
+        in_flight: Arc<Mutex<std::collections::BTreeSet<String>>>,
+        brief_id: String,
+    }
+    impl Drop for InFlightGuard {
+        fn drop(&mut self) {
+            self.in_flight
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&self.brief_id);
+        }
+    }
+
     for (project, brief_id) in runs {
+        let _guard = InFlightGuard {
+            in_flight: Arc::clone(&in_flight),
+            brief_id: brief_id.clone(),
+        };
         let project_id = project.config.project_id.clone();
         let target_branch = project.config.target_branch.clone();
         let acceptance_cmds = project.config.acceptance_cmds.clone();
@@ -1996,6 +2016,9 @@ pub struct Daemon {
     briefs: Mutex<HashMap<String, RequirementBrief>>,
     sessions: Arc<SessionRegistry>,
     session_semaphore: Arc<Semaphore>,
+    /// Briefs currently being auto-completed by `complete_sealed_implement_runs` so concurrent
+    /// `apply_reconcile` orphan sweeps do not delete their transient `*-acceptance` worktrees.
+    sealed_reconcile_in_flight: Arc<Mutex<std::collections::BTreeSet<String>>>,
 }
 
 impl std::fmt::Debug for Daemon {
@@ -2076,6 +2099,7 @@ impl Daemon {
             briefs: Mutex::new(HashMap::new()),
             sessions,
             session_semaphore: Arc::new(Semaphore::new(max_concurrent)),
+            sealed_reconcile_in_flight: Arc::new(Mutex::new(std::collections::BTreeSet::new())),
         };
 
         let initial_projects = daemon.config.effective_projects();
@@ -2612,12 +2636,19 @@ impl Daemon {
             }
         }
         if !directive.retained_briefs_by_project.is_empty() {
-            let active_briefs: std::collections::BTreeSet<String> = self
+            let mut active_briefs: std::collections::BTreeSet<String> = self
                 .link
                 .active_sessions()
                 .into_iter()
                 .filter_map(|s| s.brief_id)
                 .collect();
+            active_briefs.extend(
+                self.sealed_reconcile_in_flight
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .iter()
+                    .cloned(),
+            );
             for (project_id, retained_list) in &directive.retained_briefs_by_project {
                 let Some(project) = self.project_runtime(project_id) else {
                     continue;
@@ -3614,13 +3645,22 @@ impl Daemon {
         // the background task auto-completes them (re-emits `ImplementFlowCompleted` and offers
         // Stage 4 unless `stage4-offered` already records it) without respawning a session.
         let sealed_runs = self.scan_sealed_implement_briefs();
-        self.link.set_implement_flow_sealed_briefs(
-            sealed_runs
-                .iter()
-                .map(|(_, brief_id)| brief_id.clone())
-                .collect(),
-        );
-        tokio::spawn(complete_sealed_implement_runs(sealed_runs));
+        let sealed_brief_ids: Vec<String> = sealed_runs
+            .iter()
+            .map(|(_, brief_id)| brief_id.clone())
+            .collect();
+        {
+            let mut in_flight = self
+                .sealed_reconcile_in_flight
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            in_flight.extend(sealed_brief_ids.iter().cloned());
+        }
+        self.link.set_implement_flow_sealed_briefs(sealed_brief_ids);
+        tokio::spawn(complete_sealed_implement_runs(
+            sealed_runs,
+            Arc::clone(&self.sealed_reconcile_in_flight),
+        ));
 
         // Subscribe to `ReconcileDirective` BEFORE starting `link.run` so the initial startup
         // reconcile directive is never missed.
