@@ -47,6 +47,8 @@ import type {
   CreateBriefRequest,
   CreateProjectRequest,
   DeleteCardReply,
+  DismissNoticesReply,
+  DismissNoticesRequest,
   InjectFeedbackRequest,
   InspectProjectReply,
   IssueWorkerTokenRequest,
@@ -415,6 +417,13 @@ export class PanelClient {
   /** `POST /api/v1/attention-inbox/batch-resolve`: one Quick Batch decision. */
   resolveBatch(body: BatchResolveRequest): Promise<BatchResolveReply> {
     return this.request<BatchResolveReply>("POST", "/api/v1/attention-inbox/batch-resolve", {
+      body,
+    });
+  }
+
+  /** `POST /api/v1/attention-inbox/dismiss-notices`: bulk-dismiss pure notice cards only. */
+  dismissNotices(body: DismissNoticesRequest = {}): Promise<DismissNoticesReply> {
+    return this.request<DismissNoticesReply>("POST", "/api/v1/attention-inbox/dismiss-notices", {
       body,
     });
   }

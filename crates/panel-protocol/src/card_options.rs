@@ -117,6 +117,8 @@ card_options! {
     CARD_OPTION_RETRY_WORKTREE_CLEANUP => "retry_worktree_cleanup",
     /// Worktree cleanup alert: dismiss the alert without retrying cleanup.
     CARD_OPTION_DISMISS_WORKTREE_CLEANUP => "dismiss_worktree_cleanup",
+    /// Human decision cards: supply a mutually exclusive free-form Commander directive in resolution.note.
+    CARD_OPTION_CUSTOM_DECISION => "custom_decision",
 }
 
 /// Canonical option ids for an [`AttentionKind::WorktreeCleanupFailed`](crate::AttentionKind::WorktreeCleanupFailed) card.
@@ -199,6 +201,7 @@ mod tests {
                     "CARD_OPTION_DISMISS_WORKTREE_CLEANUP",
                     "dismiss_worktree_cleanup"
                 ),
+                ("CARD_OPTION_CUSTOM_DECISION", "custom_decision"),
             ]
         );
     }
@@ -238,7 +241,7 @@ mod tests {
             ids.push(option.option_id);
         }
 
-        assert_eq!(names.len(), 30, "the Hub routes thirty card options");
+        assert_eq!(names.len(), 31, "the Hub routes thirty-one card options");
     }
 
     /// The exported name is the constant's own identifier, so the generated TypeScript cannot drift
@@ -276,6 +279,7 @@ mod tests {
             CARD_OPTION_RETURN_TO_GRILL,
             CARD_OPTION_RETRY_WORKTREE_CLEANUP,
             CARD_OPTION_DISMISS_WORKTREE_CLEANUP,
+            CARD_OPTION_CUSTOM_DECISION,
         ]) {
             assert_eq!(option.option_id, constant, "{}", option.name);
         }
@@ -285,7 +289,7 @@ mod tests {
             "the exported identifier is stringified from the constant itself"
         );
         assert_eq!(
-            CARD_OPTION_CONSTANTS[29].name, "CARD_OPTION_DISMISS_WORKTREE_CLEANUP",
+            CARD_OPTION_CONSTANTS[30].name, "CARD_OPTION_CUSTOM_DECISION",
             "the list ends where the declaration ends"
         );
     }

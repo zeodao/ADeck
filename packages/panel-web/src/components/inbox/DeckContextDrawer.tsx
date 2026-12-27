@@ -1,11 +1,12 @@
 /**
  * Context Slide-Over Drawer (desktop) / Bottom Sheet (mobile `< 768px`)
- * for inspecting full AttentionCard details without cluttering the 4-element card face.
+ * for inspecting full AttentionCard details, choosing preset options, or
+ * submitting a mutually exclusive `custom_decision` answer on question cards.
  *
- * @see docs/specs/panel-web-action-decks.md §2.1, §5
+ * @see docs/specs/panel-web-action-decks.md
  */
-import { ArrowUpRight, X } from "lucide-react";
-import { useEffect } from "react";
+import { ArrowUpRight, Send, X } from "lucide-react";
+import { useEffect, useState } from "react";
 import type { ReactElement } from "react";
 import { useTranslation } from "react-i18next";
 
@@ -14,6 +15,7 @@ import {
   CARD_OPTION_DISMISS_WORKTREE_CLEANUP,
   CARD_OPTION_RETRY_WORKTREE_CLEANUP,
 } from "../../api/hub_rest";
+import { requiresDestructiveConfirmation, supportsCustomDecision } from "../../lib/deck_buckets";
 import { MarkdownContent } from "../markdown";
 import { Badge, Button } from "../ui";
 
@@ -26,6 +28,7 @@ export interface DeckContextDrawerProps {
   onClose: () => void;
   onInspect: (card: AttentionCard) => void;
   onSelectOption: (card: AttentionCard, option: AttentionOption) => void;
+  onSubmitCustomDecision?: (card: AttentionCard, note: string) => void;
 }
 
 export function DeckContextDrawer({
@@ -37,8 +40,14 @@ export function DeckContextDrawer({
   onClose,
   onInspect,
   onSelectOption,
+  onSubmitCustomDecision,
 }: DeckContextDrawerProps): ReactElement | null {
   const { t } = useTranslation();
+  const [customDraft, setCustomDraft] = useState("");
+
+  useEffect(() => {
+    setCustomDraft("");
+  }, [card?.card_id]);
 
   useEffect(() => {
     if (card === null) return;
@@ -53,6 +62,16 @@ export function DeckContextDrawer({
   }, [card, onClose]);
 
   if (card === null) return null;
+
+  const allowCustom = supportsCustomDecision(card);
+  const trimmedCustom = customDraft.trim();
+
+  const submitCustom = (): void => {
+    if (!allowCustom || trimmedCustom === "" || onSubmitCustomDecision === undefined) return;
+    onSubmitCustomDecision(card, trimmedCustom);
+    setCustomDraft("");
+    onClose();
+  };
 
   return (
     <div
@@ -112,9 +131,6 @@ export function DeckContextDrawer({
 
         <div className="flex-1 overflow-y-auto px-4 py-4 space-y-4">
           <div className="flex flex-wrap items-center gap-2">
-            <Badge tone={card.tier === "tier_2" ? "warning" : "info"}>
-              {card.tier === "tier_2" ? "Tier 2" : "Tier 1"}
-            </Badge>
             <code className="rounded bg-elevated px-2 py-0.5 font-mono-tabular text-xs text-ink-secondary">
               {card.kind}
             </code>
@@ -146,6 +162,7 @@ export function DeckContextDrawer({
                 {card.options.map((option) => {
                   const isRetryCleanup = option.option_id === CARD_OPTION_RETRY_WORKTREE_CLEANUP;
                   const isDismissCleanup = option.option_id === CARD_OPTION_DISMISS_WORKTREE_CLEANUP;
+                  const isDestructive = requiresDestructiveConfirmation(option.option_id);
                   const label = isRetryCleanup
                     ? t("inbox.worktreeCleanup.retry")
                     : isDismissCleanup
@@ -153,34 +170,85 @@ export function DeckContextDrawer({
                       : option.label;
                   const variant = isDismissCleanup
                     ? "secondary"
-                    : isRetryCleanup
+                    : isDestructive
                       ? "primary"
-                      : card.tier === "tier_2"
-                        ? "secondary"
-                        : "primary";
+                      : isRetryCleanup
+                        ? "primary"
+                        : "secondary";
                   return (
-                  <div
-                    key={option.option_id}
-                    className="flex flex-col gap-2 rounded-xl border border-border-subtle bg-elevated/60 p-3"
-                  >
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="min-w-0 space-y-0.5">
-                        <div className="text-sm font-medium text-ink">{label}</div>
-                        {option.description && (
-                          <p className="text-xs text-ink-secondary m-0">{option.description}</p>
-                        )}
+                    <div
+                      key={option.option_id}
+                      className="flex flex-col gap-2 rounded-xl border border-border-subtle bg-elevated/60 p-3"
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0 space-y-0.5">
+                          <div className="text-sm font-medium text-ink">{label}</div>
+                          {option.description && (
+                            <p className="text-xs text-ink-secondary m-0">{option.description}</p>
+                          )}
+                        </div>
+                        <Button
+                          size="sm"
+                          variant={variant}
+                          data-testid={`drawer-option-${option.option_id}`}
+                          onClick={() => {
+                            // Never attach custom draft text when choosing a preset option.
+                            onSelectOption(card, option);
+                            onClose();
+                          }}
+                        >
+                          {label}
+                        </Button>
                       </div>
-                      <Button
-                        size="sm"
-                        variant={variant}
-                        onClick={() => onSelectOption(card, option)}
-                      >
-                        {label}
-                      </Button>
                     </div>
-                  </div>
                   );
                 })}
+              </div>
+            </div>
+          )}
+
+          {allowCustom && (
+            <div
+              className="space-y-2 border-t border-border-subtle pt-4"
+              data-testid="drawer-custom-decision-section"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <h4 className="text-xs font-semibold uppercase tracking-wider text-ink-muted m-0">
+                  {t("inbox.decks.customDecisionTitle")}
+                </h4>
+                <span className="text-[11px] text-ink-muted">
+                  {t("inbox.decks.customDecisionHint")}
+                </span>
+              </div>
+              <textarea
+                data-testid="drawer-custom-decision-input"
+                rows={3}
+                value={customDraft}
+                onChange={(event) => setCustomDraft(event.target.value)}
+                onKeyDown={(event) => {
+                  if (
+                    event.key === "Enter" &&
+                    (event.metaKey || event.ctrlKey) &&
+                    !event.nativeEvent.isComposing
+                  ) {
+                    event.preventDefault();
+                    submitCustom();
+                  }
+                }}
+                placeholder={t("inbox.decks.customDecisionPlaceholder")}
+                className="w-full resize-y rounded-xl border border-border-subtle bg-well/80 p-3 text-xs leading-relaxed text-ink placeholder:text-ink-muted focus:border-[var(--deck-accent)] focus:outline-none"
+              />
+              <div className="flex justify-end">
+                <Button
+                  size="sm"
+                  variant="primary"
+                  data-testid="drawer-custom-decision-submit"
+                  disabled={trimmedCustom === ""}
+                  onClick={submitCustom}
+                >
+                  <Send className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+                  <span>{t("inbox.decks.customDecisionSubmit")}</span>
+                </Button>
               </div>
             </div>
           )}

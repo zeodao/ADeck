@@ -1,16 +1,17 @@
 /**
  * Action Decks — the console's landing view.
  *
- * Refactors open `AttentionCard` items into four deterministic physical card decks:
- * - `grant` (`--c-grant`): all `tier_2` cards (two-step `<dialog>` confirmation)
- * - `spec` (`--c-spec`): Stage 2 grill & spec gate (`stage2_grill` swipe-disabled, click -> Stage 2)
- * - `reply` (`--c-reply`): unmanaged interactive idle (header-only drag, non-empty reply guard)
- * - `batch` (`--c-batch`): remaining `tier_1` cards + homogeneous `QuickBatch` (excluding `stage4_sign_off`)
+ * Partitions open `AttentionCard` items into four deterministic decks decoupled from `card.tier`:
+ * - `spec` (`--c-spec`): Stage 2 grill, spec freeze gate & Stage 2 degraded recovery
+ * - `reply` (`--c-reply`): blocking questions, Stage 3 recovery / pre-flight & replyable `pi` idle cards
+ * - `accept` (`--c-accept`): Stage 4 sign-off / merge / tag / conflict resolution ONLY
+ * - `notice` (`--c-notice`): read-only notices (bulk-dismissable) & operational alerts (preserved)
  *
  * @see docs/specs/panel-web-action-decks.md
  */
 import "../i18n";
 import {
+  Bell,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
@@ -18,7 +19,6 @@ import {
   Maximize2,
   MessageSquare,
   Minimize2,
-  ShieldAlert,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import type { CSSProperties, ReactElement } from "react";
@@ -33,6 +33,8 @@ import type {
 import {
   CARD_OPTION_ACCEPT_AND_MERGE,
   CARD_OPTION_ACCEPT_AND_TAG,
+  CARD_OPTION_CANCEL_BRIEF,
+  CARD_OPTION_CUSTOM_DECISION,
   CARD_OPTION_REPLY_UNMANAGED_PI,
   CARD_OPTION_STAGE3_COLD_RESUME,
 } from "../api/hub_rest";
@@ -45,7 +47,10 @@ import {
   ACTION_DECK_ORDER,
   applySkipToBack,
   bucketOpenCards,
-  extractQuickBatchGroups,
+  deckForCard,
+  isPureDismissableNotice,
+  requiresDestructiveConfirmation,
+  resolvePrimaryCardIntent,
   type ActionDeckId,
 } from "../lib/deck_buckets";
 import { formatWaitAge, messageOf } from "../lib/format";
@@ -206,18 +211,18 @@ const DECK_META: Record<
   ActionDeckId,
   {
     accent: string;
-    icon: typeof ShieldAlert;
+    icon: typeof FileCode2;
     labelKey:
-      | "inbox.decks.grant"
       | "inbox.decks.spec"
       | "inbox.decks.reply"
-      | "inbox.decks.batch";
+      | "inbox.decks.accept"
+      | "inbox.decks.notice";
   }
 > = {
-  grant: { accent: "var(--c-grant)", icon: ShieldAlert, labelKey: "inbox.decks.grant" },
   spec: { accent: "var(--c-spec)", icon: FileCode2, labelKey: "inbox.decks.spec" },
   reply: { accent: "var(--c-reply)", icon: MessageSquare, labelKey: "inbox.decks.reply" },
-  batch: { accent: "var(--c-batch)", icon: CheckCircle2, labelKey: "inbox.decks.batch" },
+  accept: { accent: "var(--c-accept)", icon: CheckCircle2, labelKey: "inbox.decks.accept" },
+  notice: { accent: "var(--c-notice)", icon: Bell, labelKey: "inbox.decks.notice" },
 };
 
 export function AttentionInbox({
@@ -232,27 +237,28 @@ export function AttentionInbox({
   useAgeTick();
   const currentTimeMs = now !== undefined ? now() : Date.now();
 
-  const [focusedDeck, setFocusedDeck] = useState<ActionDeckId>("grant");
-  const [mobileDeck, setMobileDeck] = useState<ActionDeckId>("grant");
+  const [focusedDeck, setFocusedDeck] = useState<ActionDeckId>("spec");
+  const [mobileDeck, setMobileDeck] = useState<ActionDeckId>("spec");
   const [zenDeck, setZenDeck] = useState<ActionDeckId | null>(null);
   const [expandedDecks, setExpandedDecks] = useState<Record<ActionDeckId, boolean>>({
-    grant: false,
     spec: false,
     reply: false,
-    batch: false,
+    accept: false,
+    notice: false,
   });
   const [skippedByDeck, setSkippedByDeck] = useState<Record<ActionDeckId, string[]>>({
-    grant: [],
     spec: [],
     reply: [],
-    batch: [],
+    accept: [],
+    notice: [],
   });
   const [drawerCardId, setDrawerCardId] = useState<string | null>(null);
   const [busyCardIds, setBusyCardIds] = useState<ReadonlySet<string>>(new Set());
+  const [dismissingNotices, setDismissingNotices] = useState(false);
   const [shockwaveCardId, setShockwaveCardId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
 
-  const [pendingTier2, setPendingTier2] = useState<{
+  const [pendingDestructive, setPendingDestructive] = useState<{
     card: AttentionCard;
     option: AttentionOption;
     textReply?: string;
@@ -273,16 +279,16 @@ export function AttentionInbox({
   const deckBuckets = useMemo(() => {
     const raw = bucketOpenCards(openCards);
     return {
-      grant: applySkipToBack(raw.grant, skippedByDeck.grant),
       spec: applySkipToBack(raw.spec, skippedByDeck.spec),
       reply: applySkipToBack(raw.reply, skippedByDeck.reply),
-      batch: applySkipToBack(raw.batch, skippedByDeck.batch),
+      accept: applySkipToBack(raw.accept, skippedByDeck.accept),
+      notice: applySkipToBack(raw.notice, skippedByDeck.notice),
     };
   }, [openCards, skippedByDeck]);
 
-  const batchSubgroups = useMemo(
-    () => extractQuickBatchGroups(deckBuckets.batch),
-    [deckBuckets.batch],
+  const pureNoticeCount = useMemo(
+    () => deckBuckets.notice.filter(isPureDismissableNotice).length,
+    [deckBuckets.notice],
   );
 
   // If the mobile selected deck becomes empty, smoothly fall back to the first non-empty deck.
@@ -312,7 +318,7 @@ export function AttentionInbox({
     async (card: AttentionCard, option: AttentionOption, textReply?: string): Promise<void> => {
       setActionError(null);
       setCardBusy(card.card_id, true);
-      if (card.tier === "tier_2") {
+      if (requiresDestructiveConfirmation(option.option_id)) {
         setShockwaveCardId(card.card_id);
       }
       try {
@@ -334,9 +340,9 @@ export function AttentionInbox({
 
   const handleTriggerOption = useCallback(
     (card: AttentionCard, option: AttentionOption, textReply?: string): void => {
-      // ALL tier_2 decisions strictly require Step 1 native <dialog> confirmation first.
-      if (card.tier === "tier_2") {
-        setPendingTier2(
+      // Native <dialog> confirmation ONLY for irreversible merge/tag/cancel actions.
+      if (requiresDestructiveConfirmation(option.option_id)) {
+        setPendingDestructive(
           textReply === undefined ? { card, option } : { card, option, textReply },
         );
         return;
@@ -345,6 +351,33 @@ export function AttentionInbox({
     },
     [executeResolve],
   );
+
+  const handleSubmitCustomDecision = useCallback(
+    (card: AttentionCard, note: string): void => {
+      const customOption: AttentionOption = {
+        option_id: CARD_OPTION_CUSTOM_DECISION,
+        label: t("inbox.decks.customDecisionTitle"),
+        description: "",
+      };
+      void executeResolve(card, customOption, note);
+    },
+    [executeResolve, t],
+  );
+
+  const handleDismissAllNotices = useCallback(async (): Promise<void> => {
+    if (dismissingNotices || pureNoticeCount === 0) return;
+    setActionError(null);
+    setDismissingNotices(true);
+    try {
+      await client.dismissNotices(
+        projectFilterId !== null ? { project_id: projectFilterId } : {},
+      );
+    } catch (failure) {
+      setActionError(messageOf(failure));
+    } finally {
+      setDismissingNotices(false);
+    }
+  }, [client, dismissingNotices, projectFilterId, pureNoticeCount]);
 
   const handleSkipToBack = useCallback((deck: ActionDeckId, card: AttentionCard): void => {
     setSkippedByDeck((prev) => ({
@@ -364,31 +397,6 @@ export function AttentionInbox({
     [onInspectCard],
   );
 
-  const handleQuickBatch = useCallback(
-    async (group: QuickBatchGroup): Promise<void> => {
-      const options = sharedBatchOptions(group.cards);
-      const firstOption = options[0];
-      if (firstOption === undefined) return;
-      setActionError(null);
-      for (const card of group.cards) {
-        setCardBusy(card.card_id, true);
-      }
-      try {
-        await client.resolveBatch({
-          batch_group_id: group.batchGroupId,
-          chosen_option_id: firstOption.option_id,
-        });
-      } catch (failure) {
-        setActionError(messageOf(failure));
-      } finally {
-        for (const card of group.cards) {
-          setCardBusy(card.card_id, false);
-        }
-      }
-    },
-    [client, setCardBusy],
-  );
-
   const handleConfirmDelete = useCallback(async (): Promise<void> => {
     const target = pendingDeleteCard;
     setPendingDeleteCard(null);
@@ -404,7 +412,7 @@ export function AttentionInbox({
     }
   }, [client, pendingDeleteCard, setCardBusy]);
 
-  // Keyboard shortcuts: 1-4 focus deck, E skip-to-back, Space toggle drawer, Enter primary action.
+  // Keyboard shortcuts: 1-4 focus deck, E skip-to-back (all decks), Space toggle drawer, Enter primary intent.
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
       if (hasModifierKey(event) || shouldSuppressKeyboardShortcut(event.target)) return;
@@ -425,7 +433,6 @@ export function AttentionInbox({
       if (topCard === undefined) return;
 
       if (event.key.toLowerCase() === "e") {
-        if (topCard.kind === "stage2_grill") return;
         event.preventDefault();
         handleSkipToBack(focusedDeck, topCard);
         return;
@@ -439,14 +446,19 @@ export function AttentionInbox({
 
       if (event.key === "Enter") {
         event.preventDefault();
-        if (topCard.kind === "stage2_grill") {
-          handleInspect(topCard);
-          return;
-        }
-        if (focusedDeck === "reply") return;
-        const rec = recommendedOption(topCard);
-        if (rec !== null) {
-          handleTriggerOption(topCard, rec);
+        const intent = resolvePrimaryCardIntent(topCard, "");
+        switch (intent.kind) {
+          case "inspect":
+            handleInspect(topCard);
+            return;
+          case "trigger_option":
+            handleTriggerOption(topCard, intent.option);
+            return;
+          case "open_drawer":
+            setDrawerCardId(topCard.card_id);
+            return;
+          case "send_reply":
+            return;
         }
       }
     };
@@ -464,6 +476,43 @@ export function AttentionInbox({
     if (active !== undefined) return Boolean(active.archived_at_ms);
     return true;
   };
+
+  const destructiveDialogCopy = (
+    option: AttentionOption | undefined,
+  ): { title: string; description: string; confirmLabel: string; destructive: boolean } => {
+    if (option?.option_id === CARD_OPTION_ACCEPT_AND_MERGE) {
+      return {
+        title: t("inbox.decks.confirmMergeTitle"),
+        description: t("inbox.decks.confirmMergePrompt"),
+        confirmLabel: t("inbox.decks.confirmMergeAction"),
+        destructive: false,
+      };
+    }
+    if (option?.option_id === CARD_OPTION_ACCEPT_AND_TAG) {
+      return {
+        title: t("inbox.decks.confirmTagTitle"),
+        description: t("inbox.decks.confirmTagPrompt"),
+        confirmLabel: t("inbox.decks.confirmTagAction"),
+        destructive: false,
+      };
+    }
+    if (option?.option_id === CARD_OPTION_CANCEL_BRIEF) {
+      return {
+        title: t("inbox.decks.confirmCancelTitle"),
+        description: t("inbox.decks.confirmCancelPrompt"),
+        confirmLabel: t("inbox.decks.confirmCancelAction"),
+        destructive: true,
+      };
+    }
+    return {
+      title: t("inbox.decks.confirmMergeTitle"),
+      description: option?.label ?? "",
+      confirmLabel: t("common.confirm"),
+      destructive: false,
+    };
+  };
+
+  const confirmCopy = destructiveDialogCopy(pendingDestructive?.option);
 
   const visibleDecks: readonly ActionDeckId[] =
     zenDeck !== null ? [zenDeck] : ACTION_DECK_ORDER;
@@ -520,7 +569,9 @@ export function AttentionInbox({
       {/* Desktop 4-col (Tablet 2-col) / Zen Focus 1-col / Mobile single active deck */}
       <div
         className={`grid gap-5 items-start ${
-          zenDeck !== null ? "grid-cols-1 max-w-2xl mx-auto" : "grid-cols-1 md:grid-cols-2 xl:grid-cols-4"
+          zenDeck !== null
+            ? "grid-cols-1 max-w-2xl mx-auto"
+            : "grid-cols-1 md:grid-cols-2 xl:grid-cols-4"
         }`}
       >
         {visibleDecks.map((deckId) => {
@@ -608,23 +659,21 @@ export function AttentionInbox({
                 </div>
               </div>
 
-              {/* Homogeneous QuickBatch button strictly inside `batch` deck */}
-              {deckId === "batch" && batchSubgroups.length > 0 && (
+              {/* Bulk clear button strictly for pure dismissable notices in `notice` deck */}
+              {deckId === "notice" && pureNoticeCount > 0 && (
                 <div className="flex flex-wrap gap-1.5 px-1">
-                  {batchSubgroups.map((group) => (
-                    <button
-                      key={group.batchGroupId}
-                      type="button"
-                      data-testid={`quick-batch-${group.batchGroupId}`}
-                      onClick={() => void handleQuickBatch(group)}
-                      className="inline-flex min-h-[36px] items-center gap-1.5 rounded-full border border-[var(--c-batch)]/40 bg-[var(--c-batch)]/14 px-3 text-xs font-semibold text-[var(--c-batch)] hover:bg-[var(--c-batch)]/24 cursor-pointer"
-                    >
-                      <CheckCircle2 className="size-3.5" strokeWidth={2} aria-hidden="true" />
-                      <span>
-                        {t("inbox.decks.quickBatchButton", { count: group.cards.length })}
-                      </span>
-                    </button>
-                  ))}
+                  <button
+                    type="button"
+                    data-testid="dismiss-all-notices-btn"
+                    disabled={dismissingNotices}
+                    onClick={() => void handleDismissAllNotices()}
+                    className="inline-flex min-h-[36px] items-center gap-1.5 rounded-full border border-[var(--c-notice)]/40 bg-[var(--c-notice)]/14 px-3 text-xs font-semibold text-[var(--c-notice)] hover:bg-[var(--c-notice)]/24 disabled:opacity-50 cursor-pointer"
+                  >
+                    <Bell className="size-3.5" strokeWidth={2} aria-hidden="true" />
+                    <span>
+                      {t("inbox.decks.dismissAllNotices", { count: pureNoticeCount })}
+                    </span>
+                  </button>
                 </div>
               )}
 
@@ -652,7 +701,6 @@ export function AttentionInbox({
                         isFocusedDeck={isFocused && index === 0}
                         shockwave={shockwaveCardId === card.card_id}
                         busy={busyCardIds.has(card.card_id)}
-                        recommendedOption={recommendedOption(card)}
                         onSkipToBack={(c) => handleSkipToBack(deckId, c)}
                         onOpenDrawer={(c) => setDrawerCardId(c.card_id)}
                         onInspect={handleInspect}
@@ -693,7 +741,6 @@ export function AttentionInbox({
                       isFocusedDeck={isFocused}
                       shockwave={shockwaveCardId === cards[0]!.card_id}
                       busy={busyCardIds.has(cards[0]!.card_id)}
-                      recommendedOption={recommendedOption(cards[0]!)}
                       onSkipToBack={(c) => handleSkipToBack(deckId, c)}
                       onOpenDrawer={(c) => setDrawerCardId(c.card_id)}
                       onInspect={handleInspect}
@@ -713,28 +760,29 @@ export function AttentionInbox({
         card={drawerCard}
         projectName={drawerCard !== null ? projectNameFor(drawerCard.project_id) : undefined}
         isBriefArchived={drawerCard !== null ? isCardBriefArchived(drawerCard) : false}
-        deckAccent={drawerCard !== null ? DECK_META[focusedDeck].accent : "var(--accent-primary)"}
+        deckAccent={
+          drawerCard !== null ? DECK_META[deckForCard(drawerCard)].accent : "var(--accent-primary)"
+        }
         waitAge={drawerCard !== null ? formatWaitAge(drawerCard.created_at_ms, currentTimeMs) : ""}
         onClose={() => setDrawerCardId(null)}
         onInspect={handleInspect}
         onSelectOption={handleTriggerOption}
+        onSubmitCustomDecision={handleSubmitCustomDecision}
       />
 
-      {/* Native <dialog> confirmation for ALL tier_2 authorizations */}
+      {/* Native <dialog> confirmation ONLY for irreversible merge/tag/cancel actions */}
       <ConfirmDialog
-        open={pendingTier2 !== null}
-        testId="tier2-confirm-dialog"
-        title={t("inbox.decks.confirmTier2Title")}
-        description={t("inbox.decks.confirmTier2Prompt", {
-          option: pendingTier2?.option.label ?? "",
-        })}
-        confirmLabel={t("inbox.decks.confirmTier2Action")}
+        open={pendingDestructive !== null}
+        testId="destructive-action-dialog"
+        title={confirmCopy.title}
+        description={confirmCopy.description}
+        confirmLabel={confirmCopy.confirmLabel}
         cancelLabel={t("common.cancel")}
-        destructive={false}
-        onCancel={() => setPendingTier2(null)}
+        destructive={confirmCopy.destructive}
+        onCancel={() => setPendingDestructive(null)}
         onConfirm={() => {
-          const target = pendingTier2;
-          setPendingTier2(null);
+          const target = pendingDestructive;
+          setPendingDestructive(null);
           if (target !== null) {
             void executeResolve(target.card, target.option, target.textReply);
           }

@@ -2,7 +2,7 @@
 
 > **模块定位**：面向人类的 TypeScript B/S 统一决策面板与全局态势感知台（`packages/panel-web`），严格围绕“低认知负荷、结论优先、按 ROI 决策（Human-on-the-Loop）”设计。  
 > **依赖边界**：直接引用 `panel-protocol`（M1）自动导出的 TypeScript 类型（`.d.ts`）；通过 REST API + SSE 与 `panel-hub`（M2）交互；**不直接连接 `panel-worker` 或 `solution-mcp`**。  
-> **关联文档**：[architecture.md](file:///home/zd/panel/docs/architecture.md) · [GLOSSARY.md](file:///home/zd/panel/GLOSSARY.md) · [m2-panel-hub.md](file:///home/zd/panel/docs/specs/m2-panel-hub.md) · [ADR-0020](file:///home/zd/panel/docs/adr/0020-stage2-persistent-grill-session-and-shared-integration-worktree.md) · [ADR-0023](file:///home/zd/panel/docs/adr/0023-acceptance-guide-projection-and-ledger-unseal.md) · [ADR-0024](file:///home/zd/panel/docs/adr/0024-archive-driven-worktree-reclamation-and-subagent-convergence.md)
+> **关联文档**：[architecture.md](file:///home/zd/panel/docs/architecture.md) · [GLOSSARY.md](file:///home/zd/panel/GLOSSARY.md) · [m2-panel-hub.md](file:///home/zd/panel/docs/specs/m2-panel-hub.md) · [ADR-0020](file:///home/zd/panel/docs/adr/0020-stage2-persistent-grill-session-and-shared-integration-worktree.md) · [ADR-0023](file:///home/zd/panel/docs/adr/0023-acceptance-guide-projection-and-ledger-unseal.md) · [ADR-0024](file:///home/zd/panel/docs/adr/0024-archive-driven-worktree-reclamation-and-subagent-convergence.md) · [ADR-0025](file:///home/zd/panel/docs/adr/0025-action-deck-taxonomy-gesture-invariants-and-custom-decision-directives.md)
 >
 > > **ADR-0020 状态说明**：`GrillReviewPanel` 已升级为多轮自然语言对话工作台（取代 `OpenQuestionPicker`），`SpecSnapshotGatePanel` 提供只读 `spec.md` / 工票 / `domain_doc_diff` 审阅冻结与退回修改，且 `AttentionInbox` 对 `stage2_grill` / `stage2_spec_gate` 实施防盲点保护；旧版 `ReportPanel` 仅在查看无 `spec_snapshot` 的历史轮次时回退保留。
 
@@ -13,7 +13,13 @@
 
 > > **ADR-0024 状态说明（统一归档交互、`WorktreeCleanupFailed` 卡片与 `WorktreeHygiene` 健康检查）**：
 > > - 归档确认文案明确声明将同步终止活跃会话/子代理、删除本地 worktrees 并标记 `spec.md` 为 `Closed (Archived)`（不再描述为“仅隐藏列表不触碰本地文件”）；`Brief` 归档与 `Stage 4` 自动归档通过 `BriefArchived` SSE 同步刷新侧栏。
-> > - `AttentionInbox` 渲染归档豁免的 `worktree_cleanup_failed` 告警卡片（`batch` 牌堆），提供 `Retry Cleanup`（`retry_worktree_cleanup`）与 `Dismiss`（`dismiss_worktree_cleanup`）动作。
+> > - `AttentionInbox` 渲染归档豁免的 `worktree_cleanup_failed` 告警卡片（`notice` 牌堆，不可被一键清空），提供 `Retry Cleanup`（`retry_worktree_cleanup`）与 `Dismiss`（`dismiss_worktree_cleanup`）动作。
+>
+> > **ADR-0025 状态说明（四卡台重划、统一手势、自由回答与精准确认）**：
+> > - `AttentionInbox` 四卡台重划为 `spec`（定界与规格）/ `reply`（提问与回复）/ `accept`（审阅与合入）/ `notice`（通知与告警），完全不再读取 `card.tier` 分流或弹无差别确认框。
+> > - 所有四叠顶牌 100% 支持整卡左右滑动（非交互控件区域）：左滑 ≡ `E` 键 ≡ `压入叠底`（零网络请求、零弹窗）；右滑 ≡ 卡面主按钮 ≡ `Enter` 键（拖拽印章显示具体动作动词），多选项/审阅卡统一打开 `DeckContextDrawer`，绝不在卡面暴露或盲拍 `options[0]`；`pi` 回复卡正面补齐一键 `已读` 按钮。
+> > - `DeckContextDrawer` 对 `stage3_blocked_question` 与 `unmanaged_human_question` 提供互斥的 `custom_decision` 自由回答输入框（支持 `Ctrl/Cmd+Enter`）；`notice` 列头「一键清空通知」调用 `POST /api/v1/attention-inbox/dismiss-notices`，仅清空纯通知而保留全部运维告警。
+> > - 原生 `<dialog>` 二次确认仅在不可逆操作（`accept_and_merge`、`accept_and_tag`、`cancel_brief`、删除卡片）时触发，彻底移除 `0.6s` 长按充能条。
 > > - 项目健康检查面板（`ProjectHealthInspection`）展示 `WorktreeHygiene` 告警与脱敏残留路径/分支明细。
 
 ---
@@ -158,6 +164,8 @@ Deliver the `packages/panel-web` project foundation importing M1's generated Typ
 - [ ] `AuthAndTokens.tsx` supports administrator login, displays newly issued Worker `Node Token` plaintext once with a copy action, lists active Workers with `last_seen_at_ms` status, and revokes a Worker token upon confirmation.
 
 ---
+
+> **ADR-0025 更新说明**：`AttentionInbox` 已按 `spec` / `reply` / `accept` / `notice` 四卡台重划，完全剥离 `card.tier` 分流与无差别弹窗；`QuickBatch` 仅作用于纯知晓通知，`notice` 列头提供「一键清空通知」调用 `POST /api/v1/attention-inbox/dismiss-notices` 并严格保留全部运维告警。
 
 ### Ticket `M5-T2` (Global `#17`): Attention Inbox Landing View & Quick Batch Resolution Flow
 

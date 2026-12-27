@@ -410,3 +410,84 @@ test("Antigravity hook-runner handles camelCase protojson fields and extracts fi
     await rm(home, { recursive: true, force: true });
   }
 });
+
+test("OpenCode and Antigravity MCP format custom_decision as a Commander custom directive without Note duplication", async () => {
+  const server = new FakeIpcServer((req, res) => {
+    res.setHeader("content-type", "application/json");
+    if (req.path === "/ipc/v1/unmanaged/heartbeat") {
+      res.statusCode = 200;
+      res.end(JSON.stringify({ type: "heartbeat_acknowledged", data: { session_id: "s", acknowledged_seq_id: 1 } }));
+      return;
+    }
+    if (req.path === "/ipc/v1/human/ask") {
+      res.statusCode = 200;
+      res.end(
+        JSON.stringify({
+          type: "human_answered",
+          data: {
+            resolution: {
+              card_id: "card-custom-1",
+              resolution_kind: "resolved",
+              chosen_option_id: "custom_decision",
+              note: "  Use a feature flag instead.  ",
+            },
+          },
+        }),
+      );
+    }
+  });
+  await server.start();
+  const home = await setupHome(server.baseUrl);
+  try {
+    const plugin = await createOpenCodePanelPlugin(
+      { directory: "/tmp/oc-custom" },
+      { env: { HOME: home }, homeDir: home, cwd: "/tmp/oc-custom", pid: 7778 },
+    );
+    const ocAnswer = await plugin.tool.ask_human_decision.execute(
+      {
+        question: "Ship now?",
+        options: ["yes", "no"],
+        recommended_option: "yes",
+        context: "tests pass",
+      },
+      { sessionID: "oc-custom" },
+    );
+    assert.equal(
+      ocAnswer,
+      "Commander custom directive (instead of offered options): Use a feature flag instead.",
+    );
+    assert.doesNotMatch(ocAnswer, /Note:/);
+    await plugin.shutdown();
+
+    const mcp = new AntigravityMcpServer({
+      env: { HOME: home },
+      homeDir: home,
+      cwd: "/tmp/agy-custom",
+      parentPid: 9998,
+    });
+    const callResp = (await mcp.handleRequest({
+      jsonrpc: "2.0",
+      id: 10,
+      method: "tools/call",
+      params: {
+        name: "ask_human_decision",
+        arguments: {
+          question: "Ship now?",
+          options: ["yes", "no"],
+          recommended_option: "yes",
+          context: "tests pass",
+        },
+      },
+    })) as { result?: { isError?: boolean; content?: Array<{ text: string }> } };
+
+    assert.equal(callResp.result?.isError, false);
+    assert.equal(
+      callResp.result?.content?.[0]?.text,
+      "Commander custom directive (instead of offered options): Use a feature flag instead.",
+    );
+    assert.doesNotMatch(callResp.result?.content?.[0]?.text ?? "", /Note:/);
+  } finally {
+    await server.stop();
+    await rm(home, { recursive: true, force: true });
+  }
+});

@@ -1,14 +1,14 @@
 /**
  * Action Decks (`AttentionInbox`) integration & pure-derivation tests.
  *
- * Covers the contract in `docs/specs/panel-web-action-decks.md`:
- * - Deterministic 4-deck bucketing (`grant` / `spec` / `reply` / `batch`) preserving Hub priority order
- * - Local `Skip to Back` rotation (zero API calls, no confirmation even for `tier_2`)
- * - Two-step `tier_2` authorization via native `<dialog>`
- * - `stage2_grill` direct routing to BriefWorkspace Stage 2
- * - Homogeneous `tier_1` `QuickBatch` excluding `stage4_sign_off`
- * - Live SSE `Superseded` / `Resolved` frame updates
- * - Context Drawer toggle, delete confirmation `<dialog>`, keyboard flow, and 30s age ticking
+ * Covers the contract in ADR-0025 / Ticket 04:
+ * - Deterministic 4-deck bucketing (`spec` / `reply` / `accept` / `notice`) decoupled from `card.tier`
+ * - Whole-card swipe & local `Skip to Back` rotation on ALL decks (including `stage2_grill`)
+ * - Multi-option & review-gated cards open `DeckContextDrawer` (never blind-fire `options[0]`)
+ * - `DeckContextDrawer` mutually exclusive `custom_decision` free-text submission
+ * - Native `<dialog>` confirmation ONLY for merge/tag/cancel/delete
+ * - `notice` deck header `Clear notices (N)` calls `POST /api/v1/attention-inbox/dismiss-notices`
+ * - Live SSE `Resolved` frame updates & 30s age ticking
  */
 import { useCallback, useSyncExternalStore } from "react";
 import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
@@ -21,6 +21,10 @@ import { emptyPanelData } from "../src/api/events";
 import {
   CARD_OPTION_ACCEPT_AND_MERGE,
   CARD_OPTION_APPROVE_AND_FREEZE,
+  CARD_OPTION_CUSTOM_DECISION,
+  CARD_OPTION_DISMISS_NOTICE,
+  CARD_OPTION_SNOOZE_LONG_TOOL,
+  CARD_OPTION_STAGE4_REJECT_AND_REWORK,
 } from "../src/api/hub_rest";
 import type { PanelState } from "../src/api/sse_store";
 import { SseStore } from "../src/api/sse_store";
@@ -34,10 +38,7 @@ import {
   targetPaneForCard,
   unlockBadge,
 } from "../src/views/AttentionInbox";
-import {
-  attentionCard,
-  projectResponse,
-} from "./support/fixtures";
+import { attentionCard, projectResponse } from "./support/fixtures";
 import { FakeTimers, MockEventSourceFactory, MockHub } from "./support/mock_transport";
 import type { MockEventSource } from "./support/mock_transport";
 
@@ -49,7 +50,7 @@ afterEach(() => {
 
 const INBOX_PATH = "/api/v1/attention-inbox";
 const PROJECTS_PATH = "/api/v1/projects";
-const BATCH_PATH = "/api/v1/attention-inbox/batch-resolve";
+const DISMISS_NOTICES_PATH = "/api/v1/attention-inbox/dismiss-notices";
 
 function resolvePath(cardId: string): string {
   return `${INBOX_PATH}/${cardId}/resolve`;
@@ -134,16 +135,10 @@ async function liveInbox(hub: MockHub): Promise<{
 
 describe("AttentionInbox (Action Decks)", () => {
   describe("four-deck bucketing and ordering", () => {
-    test("buckets open cards into grant, spec, reply, and batch decks and ignores non-open cards", () => {
-      const grantCard = attentionCard({
-        card_id: "c-grant",
-        tier: "tier_2",
-        kind: "degraded_recovery",
-        priority_score: 50,
-      });
+    test("buckets open cards into spec, reply, accept, and notice ignoring card.tier", () => {
       const specCard = attentionCard({
         card_id: "c-spec",
-        tier: "tier_1",
+        tier: "tier_2",
         kind: "stage2_spec_gate",
         options: [{ option_id: CARD_OPTION_APPROVE_AND_FREEZE, label: "Freeze", description: "" }],
         priority_score: 40,
@@ -151,22 +146,32 @@ describe("AttentionInbox (Action Decks)", () => {
       const replyCard = attentionCard({
         card_id: "c-reply",
         tier: "tier_1",
-        kind: "unmanaged_interactive_idle",
-        options: [{ option_id: "reply_unmanaged_pi", label: "Reply", description: "" }],
+        kind: "stage3_blocked_question",
+        options: [
+          { option_id: "opt-a", label: "Option A", description: "" },
+          { option_id: "opt-b", label: "Option B", description: "" },
+        ],
         priority_score: 30,
       });
-      const batchTop = attentionCard({
-        card_id: "c-batch-hi",
+      const acceptCard = attentionCard({
+        card_id: "c-accept",
+        tier: "tier_2",
+        kind: "stage4_sign_off",
+        options: [{ option_id: CARD_OPTION_ACCEPT_AND_MERGE, label: "Merge", description: "" }],
+        priority_score: 25,
+      });
+      const noticeCard = attentionCard({
+        card_id: "c-notice",
         tier: "tier_1",
-        kind: "stage3_blocked_question",
-        question: "Highest batch item",
+        kind: "unmanaged_notification",
+        options: [{ option_id: CARD_OPTION_DISMISS_NOTICE, label: "Dismiss", description: "" }],
         priority_score: 20,
       });
-      const batchLow = attentionCard({
-        card_id: "c-batch-lo",
+      const alertCard = attentionCard({
+        card_id: "c-alert",
         tier: "tier_1",
-        kind: "stage3_blocked_question",
-        question: "Lower batch item",
+        kind: "unmanaged_long_tool",
+        options: [{ option_id: CARD_OPTION_SNOOZE_LONG_TOOL, label: "Snooze", description: "" }],
         priority_score: 10,
       });
       const resolvedCard = attentionCard({
@@ -177,73 +182,81 @@ describe("AttentionInbox (Action Decks)", () => {
 
       render(
         <AttentionInbox
-          state={stateWith([batchLow, replyCard, resolvedCard, specCard, grantCard, batchTop])}
+          state={stateWith([alertCard, replyCard, resolvedCard, specCard, acceptCard, noticeCard])}
           client={silentClient()}
           now={() => NOW}
         />,
       );
 
-      expect(screen.getByTestId("deck-count-grant")).toHaveTextContent("1");
       expect(screen.getByTestId("deck-count-spec")).toHaveTextContent("1");
       expect(screen.getByTestId("deck-count-reply")).toHaveTextContent("1");
-      expect(screen.getByTestId("deck-count-batch")).toHaveTextContent("2");
+      expect(screen.getByTestId("deck-count-accept")).toHaveTextContent("1");
+      expect(screen.getByTestId("deck-count-notice")).toHaveTextContent("2");
 
-      expect(screen.getByTestId("deck-card-c-grant")).toBeInTheDocument();
       expect(screen.getByTestId("deck-card-c-spec")).toBeInTheDocument();
       expect(screen.getByTestId("deck-card-c-reply")).toBeInTheDocument();
-      expect(screen.getByTestId("deck-card-c-batch-hi")).toBeInTheDocument();
+      expect(screen.getByTestId("deck-card-c-accept")).toBeInTheDocument();
+      expect(screen.getByTestId("deck-card-c-notice")).toBeInTheDocument();
       expect(screen.queryByTestId("deck-card-c-resolved")).toBeNull();
     });
 
     test("an empty inbox renders the zero-state view", () => {
       render(<AttentionInbox state={stateWith([])} client={silentClient()} now={() => NOW} />);
       expect(screen.getByTestId("action-decks-view")).toBeInTheDocument();
-      expect(screen.getByTestId("deck-count-grant")).toHaveTextContent("0");
-      expect(screen.getByTestId("deck-count-batch")).toHaveTextContent("0");
+      expect(screen.getByTestId("deck-count-spec")).toHaveTextContent("0");
+      expect(screen.getByTestId("deck-count-reply")).toHaveTextContent("0");
+      expect(screen.getByTestId("deck-count-accept")).toHaveTextContent("0");
+      expect(screen.getByTestId("deck-count-notice")).toHaveTextContent("0");
     });
 
-    test("Skip to Back rotates locally without calling Hub or opening a dialog (even for tier_2)", async () => {
+    test("Skip to Back rotates locally on stage2_grill without calling Hub or opening a dialog", async () => {
       const user = userEvent.setup();
       const hub = new MockHub();
       const c1 = attentionCard({
-        card_id: "t2-first",
+        card_id: "g-first",
         tier: "tier_2",
+        kind: "stage2_grill",
         priority_score: 90,
-        question: "First tier 2",
+        question: "First grill",
       });
       const c2 = attentionCard({
-        card_id: "t2-second",
+        card_id: "g-second",
         tier: "tier_2",
+        kind: "stage2_grill",
         priority_score: 80,
-        question: "Second tier 2",
+        question: "Second grill",
       });
 
       render(
         <AttentionInbox state={stateWith([c1, c2])} client={signedInClient(hub)} now={() => NOW} />,
       );
 
-      expect(screen.getByTestId("deck-card-t2-first")).toBeInTheDocument();
-      await user.click(screen.getByTestId("skip-card-t2-first"));
+      expect(screen.getByTestId("deck-card-g-first")).toBeInTheDocument();
+      await user.click(screen.getByTestId("skip-card-g-first"));
 
-      expect(screen.getByTestId("deck-card-t2-second")).toBeInTheDocument();
-      expect(screen.getByTestId("tier2-confirm-dialog").hasAttribute("open")).toBe(false);
-      expect(hub.requestsTo("POST", resolvePath("t2-first"))).toHaveLength(0);
+      expect(screen.getByTestId("deck-card-g-second")).toBeInTheDocument();
+      expect(screen.getByTestId("destructive-action-dialog").hasAttribute("open")).toBe(false);
+      expect(hub.requestsTo("POST", resolvePath("g-first"))).toHaveLength(0);
     });
   });
 
-  describe("two-step tier_2 confirmation and single-card resolution", () => {
-    test("tier_2 primary action opens native <dialog> without resolving until confirmed", async () => {
+  describe("drawer-gated multi-option cards, custom decision, and targeted dialogs", () => {
+    test("Stage 4 accept_and_merge opens drawer first and triggers destructive <dialog> confirmation", async () => {
       const user = userEvent.setup();
-      const hub = new MockHub().reply("POST", resolvePath("c-t2"), {
-        card_id: "c-t2",
-        chosen_option_id: "approve",
-        resolved_card_ids: ["c-t2"],
+      const hub = new MockHub().reply("POST", resolvePath("c-s4"), {
+        card_id: "c-s4",
+        chosen_option_id: CARD_OPTION_ACCEPT_AND_MERGE,
+        resolved_card_ids: ["c-s4"],
         dispatched_ticket_ids: [],
       });
       const card = attentionCard({
-        card_id: "c-t2",
+        card_id: "c-s4",
         tier: "tier_2",
-        options: [{ option_id: "approve", label: "Approve", description: "Grant" }],
+        kind: "stage4_sign_off",
+        options: [
+          { option_id: CARD_OPTION_ACCEPT_AND_MERGE, label: "Merge", description: "Merge PR" },
+          { option_id: CARD_OPTION_STAGE4_REJECT_AND_REWORK, label: "Rework", description: "Fix" },
+        ],
       });
 
       render(
@@ -254,26 +267,154 @@ describe("AttentionInbox (Action Decks)", () => {
         />,
       );
 
-      await user.click(screen.getByTestId("primary-action-c-t2"));
-      expect(hub.requestsTo("POST", resolvePath("c-t2"))).toHaveLength(0);
+      // Card face primary CTA opens drawer without calling Hub or opening confirm dialog.
+      await user.click(screen.getByTestId("primary-action-c-s4"));
+      expect(hub.requestsTo("POST", resolvePath("c-s4"))).toHaveLength(0);
+      expect(screen.getByTestId("deck-context-drawer")).toBeInTheDocument();
 
-      const dialog = screen.getByTestId("tier2-confirm-dialog");
+      // Choosing merge inside drawer closes drawer and opens native confirmation dialog.
+      await user.click(screen.getByTestId(`drawer-option-${CARD_OPTION_ACCEPT_AND_MERGE}`));
+      expect(screen.queryByTestId("deck-context-drawer")).toBeNull();
+      expect(hub.requestsTo("POST", resolvePath("c-s4"))).toHaveLength(0);
+
+      const dialog = screen.getByTestId("destructive-action-dialog");
       expect(dialog.hasAttribute("open")).toBe(true);
 
-      await user.click(within(dialog).getByRole("button", { name: /^authorize$/i }));
-      await waitFor(() => expect(hub.requestsTo("POST", resolvePath("c-t2"))).toHaveLength(1));
-      const [req] = hub.requestsTo("POST", resolvePath("c-t2"));
+      await user.click(within(dialog).getByRole("button", { name: /confirm merge/i }));
+      await waitFor(() => expect(hub.requestsTo("POST", resolvePath("c-s4"))).toHaveLength(1));
+      const [req] = hub.requestsTo("POST", resolvePath("c-s4"));
       expect(req?.headers[CSRF_HEADER.toLowerCase()]).toBe("csrf-1");
     });
 
-    test("tier_1 card resolves in one click and surfaces Hub refusal errors", async () => {
+    test("Stage 2 approve_and_freeze and Stage 4 rework resolve directly without confirm dialog", async () => {
       const user = userEvent.setup();
-      const hub = new MockHub().fail("POST", resolvePath("c-t1"), 409, "card_already_resolved");
-      const card = attentionCard({
-        card_id: "c-t1",
-        tier: "tier_1",
+      const hub = new MockHub()
+        .reply("POST", resolvePath("c-freeze"), {
+          card_id: "c-freeze",
+          chosen_option_id: CARD_OPTION_APPROVE_AND_FREEZE,
+          resolved_card_ids: ["c-freeze"],
+          dispatched_ticket_ids: [],
+        })
+        .reply("POST", resolvePath("c-rework"), {
+          card_id: "c-rework",
+          chosen_option_id: CARD_OPTION_STAGE4_REJECT_AND_REWORK,
+          resolved_card_ids: ["c-rework"],
+          dispatched_ticket_ids: [],
+        });
+
+      const freezeCard = attentionCard({
+        card_id: "c-freeze",
+        tier: "tier_2",
+        kind: "stage2_spec_gate",
+        options: [{ option_id: CARD_OPTION_APPROVE_AND_FREEZE, label: "Freeze", description: "" }],
+      });
+      const reworkCard = attentionCard({
+        card_id: "c-rework",
+        tier: "tier_2",
+        kind: "stage4_sign_off",
+        options: [
+          { option_id: CARD_OPTION_ACCEPT_AND_MERGE, label: "Merge", description: "" },
+          { option_id: CARD_OPTION_STAGE4_REJECT_AND_REWORK, label: "Rework", description: "" },
+        ],
+      });
+
+      render(
+        <AttentionInbox
+          state={stateWith([freezeCard, reworkCard])}
+          client={signedInClient(hub)}
+          now={() => NOW}
+        />,
+      );
+
+      await user.click(screen.getByTestId("primary-action-c-freeze"));
+      await user.click(screen.getByTestId(`drawer-option-${CARD_OPTION_APPROVE_AND_FREEZE}`));
+      await waitFor(() => expect(hub.requestsTo("POST", resolvePath("c-freeze"))).toHaveLength(1));
+      expect(screen.getByTestId("destructive-action-dialog").hasAttribute("open")).toBe(false);
+
+      await user.click(screen.getByTestId("primary-action-c-rework"));
+      await user.click(screen.getByTestId(`drawer-option-${CARD_OPTION_STAGE4_REJECT_AND_REWORK}`));
+      await waitFor(() => expect(hub.requestsTo("POST", resolvePath("c-rework"))).toHaveLength(1));
+      expect(screen.getByTestId("destructive-action-dialog").hasAttribute("open")).toBe(false);
+    });
+
+    test("question card supports mutually exclusive custom_decision answer in DeckContextDrawer", async () => {
+      const user = userEvent.setup();
+      const hub = new MockHub()
+        .reply("POST", resolvePath("c-q1"), {
+          card_id: "c-q1",
+          chosen_option_id: CARD_OPTION_CUSTOM_DECISION,
+          resolved_card_ids: ["c-q1"],
+          dispatched_ticket_ids: [],
+        })
+        .reply("POST", resolvePath("c-q2"), {
+          card_id: "c-q2",
+          chosen_option_id: "opt-a",
+          resolved_card_ids: ["c-q2"],
+          dispatched_ticket_ids: [],
+        });
+
+      const q1 = attentionCard({
+        card_id: "c-q1",
         kind: "stage3_blocked_question",
-        options: [{ option_id: "opt-a", label: "Option A", description: "" }],
+        priority_score: 90,
+        options: [
+          { option_id: "opt-a", label: "Option A", description: "" },
+          { option_id: "opt-b", label: "Option B", description: "" },
+        ],
+      });
+      const q2 = attentionCard({
+        card_id: "c-q2",
+        kind: "unmanaged_human_question",
+        priority_score: 80,
+        options: [
+          { option_id: "opt-a", label: "Option A", description: "" },
+          { option_id: "opt-b", label: "Option B", description: "" },
+        ],
+      });
+
+      render(
+        <AttentionInbox
+          state={stateWith([q1, q2])}
+          client={signedInClient(hub)}
+          now={() => NOW}
+        />,
+      );
+
+      // Open drawer via card face primary button — never blind-fires options[0].
+      await user.click(screen.getByTestId("primary-action-c-q1"));
+      expect(hub.requestsTo("POST", resolvePath("c-q1"))).toHaveLength(0);
+
+      const input = screen.getByTestId("drawer-custom-decision-input");
+      await user.type(input, "Use SQLite WAL mode instead");
+      await user.click(screen.getByTestId("drawer-custom-decision-submit"));
+
+      await waitFor(() => expect(hub.requestsTo("POST", resolvePath("c-q1"))).toHaveLength(1));
+      expect(hub.requestsTo("POST", resolvePath("c-q1"))[0]?.body).toEqual({
+        chosen_option_id: CARD_OPTION_CUSTOM_DECISION,
+        note: "Use SQLite WAL mode instead",
+      });
+      expect(screen.queryByTestId("deck-context-drawer")).toBeNull();
+
+      // Skip to q2, type draft custom text, then click preset option — draft MUST NOT be attached.
+      await user.click(screen.getByTestId("skip-card-c-q1"));
+      await user.click(screen.getByTestId("primary-action-c-q2"));
+      await user.type(screen.getByTestId("drawer-custom-decision-input"), "ignored draft");
+      await user.click(screen.getByTestId("drawer-option-opt-a"));
+
+      await waitFor(() => expect(hub.requestsTo("POST", resolvePath("c-q2"))).toHaveLength(1));
+      expect(hub.requestsTo("POST", resolvePath("c-q2"))[0]?.body).toEqual({
+        chosen_option_id: "opt-a",
+      });
+    });
+
+    test("single-option notice card resolves in one click and surfaces Hub refusal errors", async () => {
+      const user = userEvent.setup();
+      const hub = new MockHub().fail("POST", resolvePath("c-n1"), 409, "card_already_resolved");
+      const card = attentionCard({
+        card_id: "c-n1",
+        tier: "tier_1",
+        kind: "unmanaged_notification",
+        options: [{ option_id: CARD_OPTION_DISMISS_NOTICE, label: "Dismiss", description: "" }],
       });
 
       render(
@@ -284,71 +425,68 @@ describe("AttentionInbox (Action Decks)", () => {
         />,
       );
 
-      await user.click(screen.getByTestId("primary-action-c-t1"));
+      await user.click(screen.getByTestId("primary-action-c-n1"));
       expect(await screen.findByRole("alert")).toHaveTextContent(/card_already_resolved/i);
     });
   });
 
-  describe("QuickBatch", () => {
-    test("batches homogeneous tier_1 subgroup and strictly excludes stage4_sign_off", async () => {
+  describe("Bulk clear pure notices", () => {
+    test("notice deck header button counts only pure notices and calls dismiss-notices endpoint", async () => {
       const user = userEvent.setup();
-      const hub = new MockHub().reply("POST", BATCH_PATH, {
-        batch_group_id: "bg-1",
-        resolved_card_ids: ["b1", "b2"],
-        excluded_card_ids: [],
+      const hub = new MockHub().reply("POST", DISMISS_NOTICES_PATH, {
+        resolved_card_ids: ["n1", "n2"],
       });
 
-      const b1 = attentionCard({
-        card_id: "b1",
-        tier: "tier_1",
-        kind: "stage3_blocked_question",
-        batch_group_id: "bg-1",
-        options: [{ option_id: "ok", label: "Approve", description: "" }],
+      const n1 = attentionCard({
+        card_id: "n1",
+        kind: "unmanaged_notification",
+        options: [{ option_id: CARD_OPTION_DISMISS_NOTICE, label: "Dismiss", description: "" }],
       });
-      const b2 = attentionCard({
-        card_id: "b2",
-        tier: "tier_1",
-        kind: "stage3_blocked_question",
-        batch_group_id: "bg-1",
-        options: [{ option_id: "ok", label: "Approve", description: "" }],
+      const n2 = attentionCard({
+        card_id: "n2",
+        kind: "unmanaged_interactive_idle",
+        agent_kind: "opencode",
+        options: [{ option_id: CARD_OPTION_DISMISS_NOTICE, label: "Dismiss", description: "" }],
       });
-      const s4 = attentionCard({
-        card_id: "s4-1",
-        tier: "tier_1",
-        kind: "stage4_sign_off",
-        batch_group_id: "bg-s4",
-        options: [{ option_id: CARD_OPTION_ACCEPT_AND_MERGE, label: "Merge", description: "" }],
-      });
-      const s4b = attentionCard({
-        card_id: "s4-2",
-        tier: "tier_1",
-        kind: "stage4_sign_off",
-        batch_group_id: "bg-s4",
-        options: [{ option_id: CARD_OPTION_ACCEPT_AND_MERGE, label: "Merge", description: "" }],
+      const alert = attentionCard({
+        card_id: "a1",
+        kind: "unmanaged_long_tool",
+        options: [{ option_id: CARD_OPTION_SNOOZE_LONG_TOOL, label: "Snooze", description: "" }],
       });
 
       render(
         <AttentionInbox
-          state={stateWith([b1, b2, s4, s4b])}
+          state={stateWith([n1, n2, alert])}
           client={signedInClient(hub)}
+          projectFilterId="project-1"
           now={() => NOW}
         />,
       );
 
-      expect(screen.getByTestId("quick-batch-bg-1")).toBeInTheDocument();
-      expect(screen.queryByTestId("quick-batch-bg-s4")).toBeNull();
+      const clearBtn = screen.getByTestId("dismiss-all-notices-btn");
+      expect(clearBtn).toHaveTextContent("2");
 
-      await user.click(screen.getByTestId("quick-batch-bg-1"));
-      await waitFor(() => expect(hub.requestsTo("POST", BATCH_PATH)).toHaveLength(1));
-      const [req] = hub.requestsTo("POST", BATCH_PATH);
-      expect(req?.body).toEqual({
-        batch_group_id: "bg-1",
-        chosen_option_id: "ok",
+      await user.click(clearBtn);
+      await waitFor(() => expect(hub.requestsTo("POST", DISMISS_NOTICES_PATH)).toHaveLength(1));
+      expect(hub.requestsTo("POST", DISMISS_NOTICES_PATH)[0]?.body).toEqual({
+        project_id: "project-1",
       });
+    });
+
+    test("hides clear-notices button when only operational alerts are present", () => {
+      const alert = attentionCard({
+        card_id: "a1",
+        kind: "worker_offline",
+        options: [{ option_id: "ack_worker_offline", label: "Ack", description: "" }],
+      });
+      render(
+        <AttentionInbox state={stateWith([alert])} client={silentClient()} now={() => NOW} />,
+      );
+      expect(screen.queryByTestId("dismiss-all-notices-btn")).toBeNull();
     });
   });
 
-  describe("Inspect, Stage 2 grill routing, drawer, delete, and live frames", () => {
+  describe("Inspect, keyboard shortcuts, delete, and live frames", () => {
     test("stage2_grill card routes directly to BriefWorkspace Stage 2 via onInspectCard", async () => {
       const user = userEvent.setup();
       const onInspectCard = vi.fn();
@@ -370,30 +508,36 @@ describe("AttentionInbox (Action Decks)", () => {
         />,
       );
 
-      await user.click(screen.getByTestId("inspect-card-c-grill"));
+      await user.click(screen.getByTestId("primary-action-c-grill"));
       expect(onInspectCard).toHaveBeenCalledWith("project-1", "brief-1", "specify");
     });
 
-    test("keyboard shortcuts: Space toggles drawer, E skips, and dialog suppresses shortcuts", async () => {
+    test("keyboard shortcuts: 1-4 focus decks, Space toggles drawer, Enter opens drawer on multi-option, E skips", async () => {
       const user = userEvent.setup();
       const c1 = attentionCard({
         card_id: "k1",
-        tier: "tier_1",
         kind: "stage3_blocked_question",
         priority_score: 50,
+        options: [
+          { option_id: "a", label: "A", description: "" },
+          { option_id: "b", label: "B", description: "" },
+        ],
       });
       const c2 = attentionCard({
         card_id: "k2",
-        tier: "tier_1",
         kind: "stage3_blocked_question",
         priority_score: 40,
+        options: [
+          { option_id: "a", label: "A", description: "" },
+          { option_id: "b", label: "B", description: "" },
+        ],
       });
 
       render(<AttentionInbox state={stateWith([c1, c2])} client={silentClient()} now={() => NOW} />);
 
-      // Focus deck 4 (`batch`) and toggle drawer with Space.
-      await user.keyboard("4");
-      await user.keyboard(" ");
+      // Focus deck 2 (`reply`) and press Enter — opens drawer instead of blind-firing option A.
+      await user.keyboard("2");
+      await user.keyboard("{Enter}");
       expect(screen.getByTestId("deck-context-drawer")).toBeInTheDocument();
 
       await user.click(screen.getByTestId("drawer-close-btn"));

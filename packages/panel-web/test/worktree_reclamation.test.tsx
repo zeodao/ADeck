@@ -18,7 +18,7 @@ describe("worktree_cleanup_failed AttentionInbox card", () => {
     setLocale("en");
   });
 
-  it("renders in the batch deck even when the brief is archived/absent and submits retry or dismiss option IDs", async () => {
+  it("renders in the notice deck even when the brief is archived/absent and submits retry or dismiss via drawer", async () => {
     const resolveCard = vi.fn().mockResolvedValue({});
     const client = { resolveCard } as unknown as PanelClient;
 
@@ -69,9 +69,9 @@ describe("worktree_cleanup_failed AttentionInbox card", () => {
 
     render(<AttentionInbox state={state} client={client} now={() => 10_000} />);
 
-    // Rendered inside the batch deck without crashing.
-    const batchDeck = screen.getByTestId("action-deck-batch");
-    expect(batchDeck).toBeTruthy();
+    // Rendered inside the notice deck without crashing and NEVER counted as a pure dismissable notice.
+    expect(screen.getByTestId("action-deck-notice")).toBeTruthy();
+    expect(screen.queryByTestId("dismiss-all-notices-btn")).toBeNull();
     expect(screen.getByTestId("deck-card-card-wt-cleanup-1")).toBeTruthy();
     expect(screen.getByTestId("card-brief-chip-card-wt-cleanup-1")).toHaveTextContent(
       "brief-archived-99",
@@ -80,14 +80,19 @@ describe("worktree_cleanup_failed AttentionInbox card", () => {
       "Permission denied (os error 13)",
     );
 
-    fireEvent.click(screen.getByTestId("retry-cleanup-card-wt-cleanup-1"));
+    // Primary button opens DeckContextDrawer with both options (never blind-fires options[0]).
+    fireEvent.click(screen.getByTestId("primary-action-card-wt-cleanup-1"));
+    expect(resolveCard).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByTestId(`drawer-option-${CARD_OPTION_RETRY_WORKTREE_CLEANUP}`));
     await waitFor(() => {
       expect(resolveCard).toHaveBeenCalledWith("card-wt-cleanup-1", {
         chosen_option_id: CARD_OPTION_RETRY_WORKTREE_CLEANUP,
       });
     });
 
-    fireEvent.click(screen.getByTestId("dismiss-cleanup-card-wt-cleanup-1"));
+    fireEvent.click(screen.getByTestId("primary-action-card-wt-cleanup-1"));
+    fireEvent.click(screen.getByTestId(`drawer-option-${CARD_OPTION_DISMISS_WORKTREE_CLEANUP}`));
     await waitFor(() => {
       expect(resolveCard).toHaveBeenCalledWith("card-wt-cleanup-1", {
         chosen_option_id: CARD_OPTION_DISMISS_WORKTREE_CLEANUP,

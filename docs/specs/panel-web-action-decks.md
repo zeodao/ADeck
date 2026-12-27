@@ -1,117 +1,52 @@
-# ADeck (`packages/panel-web`) 实体卡台前端升级 Spec
+# ADeck (`packages/panel-web`) 实体卡台前端与交互契约 Spec
 
-> **状态**：已通过 `/grill-with-docs` 对齐（Q1–Q10 全部拍板）  
-> **目标代码库**：`packages/panel-web`（React 19 + TypeScript + Vite 8 + Tailwind CSS v4 + `lucide-react` + `i18next`）  
-> **配套工票**：`.scratch/panel-web-action-decks/issues/01-*.md` ~ `06-*.md`  
-> **视觉与协议基准**：以现有仓库 `src/styles/tokens.css` 与本文档为准（`adeck_mission_control.html` 未入库）；**零新增依赖**，**不修改** `src/api/client.ts`、`src/api/hub_rest.ts`、`src/api/sse_store.ts` 协议契约。
+> **状态**：已被 `ADR-0025` 修订并对齐（`/grill-with-docs` Q1–Q10 二期重构拍板）  
+> **目标代码库**：`crates/panel-protocol`、`crates/panel-hub`、`crates/panel-worker`、`packages/pi-panel-bridge`、`packages/panel-unmanaged-bridge`、`packages/panel-web`  
+> **最新实施规格与工票**：`.scratch/action-decks-clarity-and-custom-decision/{spec.md,issues/*.md}`（历史初版工票见 `.scratch/panel-web-action-decks/`）  
+> **相关 ADR**：[ADR-0018](../adr/0018-unmanaged-agent-attention-and-liveness-supervision.md) · [ADR-0019](../adr/0019-unmanaged-pi-idle-message-and-remote-reply.md) · [ADR-0020](../adr/0020-stage2-persistent-grill-session-and-shared-integration-worktree.md) · [ADR-0024](../adr/0024-archive-driven-worktree-reclamation-and-subagent-convergence.md) · [ADR-0025](../adr/0025-action-deck-taxonomy-gesture-invariants-and-custom-decision-directives.md)
 
 ---
 
 ## 1. 核心原则与架构红线
 
-1. **保留全部既有业务能力**：`AttentionInbox`（升级为四卡台 `Action Decks`）、四阶段 `BriefWorkspace`、`FleetMonitor`（会话注入/中止）与 `AuthAndTokens`（Worker 节点与 Token 签发/吊销）。严禁添加假 KPI、装饰图表或模拟数据面板。
+1. **完整保留既有业务视图**：`AttentionInbox`（四卡台 `Action Decks`）、四阶段 `BriefWorkspace`、`FleetMonitor`（会话注入/中止）与 `AuthAndTokens`（Worker 节点与 Token 签发/吊销）。严禁添加假 KPI、装饰图表或模拟数据面板。
 2. **反「AI 看板感」极简文案红线**：
-   - 卡叠标题仅保留 `[图标] 标题 [数量徽章]` 一行，禁止副标题堆叠。
-   - 卡片正面严格控制在 4 个视觉元素：顶部一行（项目名胶囊 + 相对时间）、加粗标题（`15px–16px`）、自然可读摘要（`13px`，最多 2 行）、该类型专属操作区与底部动作按钮。技术明细（`VerifyReport` 尾日志、脱敏 Diff、完整 `Stage2SpecSnapshot` 等）收进右侧上下文抽屉或 `BriefWorkspace`。
-   - 禁止在页面底部添加口号栏或常驻快捷键提示条。
-   - 顶栏**不设**「撤销」按钮（服务端无撤销已决 `AttentionCard` 的 API，避免制造假撤销心智）。
-3. **安全与协议红线**：
+   - 卡叠标题仅保留 `[图标] 标题 [数量徽章]` 一行（第 4 列有可清空纯通知时附带轻量「一键清空通知」操作），禁止副标题堆叠。
+   - 卡片正面严格控制在 4 个视觉元素：顶部一行（项目名胶囊 + 相对时间 + 压底/详情/工作台/删除小图标）、加粗标题（`15px–16px`）、自然可读摘要（`13px`，最多 2 行；`worktree_cleanup_failed` 保留可滚动路径错误框）、底部明确主动作区。完整上下文、预设多选项列表、自定义回答输入框、`VerifyReport` 尾日志与脱敏变更明细全部收纳进右侧展开抽屉（`DeckContextDrawer`）或 `BriefWorkspace`。
+   - 禁止在页面底部添加口号栏或常驻快捷键提示条；顶栏不设假「撤销」按钮。
+3. **安全、协议与二次确认红线（`ADR-0025`）**：
    - 严守 **零源码红线**（仅展示脱敏路径、Diff Stat 与公开契约签名）。
-   - `card.tier` 线协议值为蛇形小写 `"tier_1"` / `"tier_2"`（严禁写成 `"Tier1"` / `"Tier2"`）。
-   - 阻塞式二次确认（**所有 `tier_2` 批准放行**、中止会话、吊销 Token、删除卡片/Brief）继续使用原生 `<dialog>` + `.showModal()`。
+   - `card.tier`（`"tier_1"` / `"tier_2"`）仅作为后端内部批量标记，**严禁用于前端四卡台路由或无差别弹窗**；废除 `0.6s` 长按充能条。
+   - 原生 `<dialog>` + `.showModal()` 阻塞式二次确认**仅限真正不可逆操作**：Stage 4 合入目标分支（`accept_and_merge`）、Stage 4 打标归档（`accept_and_tag`）、取消/废弃归档需求（`cancel_brief` / `ArchiveBrief`）、删除卡片、中止会话与吊销 Token。
 
 ---
 
-## 2. 四卡台（Action Decks）分桶与交互契约
+## 2. 四卡台（Action Decks）分桶与全局手势契约（`ADR-0025`）
 
-新增纯函数模块 `packages/panel-web/src/lib/deck_buckets.ts`，输入 `selectOpenCards(state)`（保持 Hub 降序 `priority_score` 顺序），按以下**顺序优先级**确定性分桶：
+纯函数模块 `packages/panel-web/src/lib/deck_buckets.ts` 输入 `selectOpenCards(state)`（保持 Hub 降序 `priority_score` 顺序），完全脱离 `card.tier`，按卡片业务种类与交互能力确定性分入四叠：
 
-| 卡叠 ID | 中文标题 | 强调色 Token | 匹配条件（按优先级） | 拖拽 / 主操作规则 |
+| 卡叠 ID | 中文标题 | 强调色 Token | 收纳卡片范围 | 卡面主按钮 / 右滑 (`→`) / `Enter` 统一行为 |
 | :--- | :--- | :--- | :--- | :--- |
-| `grant` | **强授权** | `--c-grant` (`#fbbf24`) | `card.tier === "tier_2"`（含高危工具放行、冷恢复、自修升级等） | **两步授权**：右滑 `>105px`（移动端 `>90px`）、长按 `0.6s`、点击或 `Enter` 仅触发 Step 1（卡片原地回弹驻留并打开原生 `<dialog>` 二次确认）；在 `<dialog>` 确认后才播放径向冲击波并飞出离叠。左滑 / `E` 直接「压入叠底」（无弹窗）。 |
-| `spec` | **定界与规格** | `--c-spec` (`#38bdf8`) | `card.kind === "stage2_grill"`、`card.kind === "stage2_spec_gate"` 或 `card.options` 含 `CARD_OPTION_REPLY_GRILL` / `CARD_OPTION_APPROVE_AND_FREEZE` | 严格对齐 `ADR-0020`（**不含**已挂起的 `Adopted`/`Rejected` 双方案胶囊）。`stage2_grill`：**禁用左右滑**，展示待答问题数与摘要，点击卡片直接路由跳转 `BriefWorkspace` Stage 2（`GrillReviewPanel`）。`stage2_spec_gate`：展示 Spec 摘要 + **批准冻结**主按钮。 |
-| `reply` | **远程唤醒** | `--c-reply` (`#a78bfa`) | `card.options` 含 `CARD_OPTION_REPLY_UNMANAGED_PI` 或 `card.kind === "unmanaged_interactive_idle"` | 内置快捷回复胶囊 + **内联输入框**。**仅卡片头部非表单区域响应拖拽**；左滑「压入叠底」可用；右滑仅在输入框非空时触发发送，空文本不误唤醒。 |
-| `batch` | **批阅与合入** | `--c-batch` (`#34d399`) | 其余 `tier_1` 卡片（含 `CARD_OPTION_ACCEPT_AND_MERGE` / `CARD_OPTION_ACCEPT_AND_TAG`） | 严格遵守 `GLOSSARY.md` 的 `QuickBatch` 定义：**仅对共享同一 `batch_group_id` 的同质 `tier_1` 子组**显示「一键批阅该组（N）」按钮。`stage4_sign_off`（合入/打标）留在 `batch` 叠但**永不参与批量**，仅支持逐张批准。 |
+| `spec` | **定界与规格** | `--c-spec` (`#38bdf8`) | `stage2_grill`、`stage2_spec_gate`、Stage 2 会话/MCP `degraded_recovery` | `stage2_grill`（单动作）：**`↗ 进入定界`**（直达 `BriefWorkspace` Stage 2）。<br>`stage2_spec_gate` 与 Stage 2 恢复卡（多选项）：**`☷ 审阅规格 (N)`**（打开 `DeckContextDrawer` 查看全文入口与全部选项，不暴露单选项盲点）。 |
+| `reply` | **提问与回复** | `--c-reply` (`#a78bfa`) | `stage3_blocked_question`、`unmanaged_human_question`、Stage 3 `degraded_recovery`（`stage3_cold_resume`）、历史 `pre_flight_dirty_tree`、以及带 `reply_unmanaged_pi` 的本地 `pi` `unmanaged_interactive_idle` | 所有 `ask_human_decision` 与恢复卡：**`☷ 查看选项 (N)`**（打开 `DeckContextDrawer` 选择预设项或输入互斥的 `custom_decision` 自定义回答）。<br>`pi` 空闲回复卡：内联快捷语 + 输入框 + **`已读`**（一键 `dismiss_notice`）+ **`发送`**；输入框**非空**时右滑为 **`➤ 发送回复`**，**为空**时右滑为 **`☷ 查看详情`**（绝不红字报错）。 |
+| `accept` | **审阅与合入** | `--c-batch` (`#34d399`) | **仅限** `stage4_sign_off`（正常验收签收、重签、合并冲突与落盘失败恢复） | 多选项审阅卡：**`☷ 审阅与签收 (N)`**（打开 `DeckContextDrawer` 查看验收摘要、跳转 Stage 4 工作台或选择合入/打标/返工/解冲突；点选合入或打标时触发 `<dialog>` 二次确认）。 |
+| `notice` | **通知与告警** | `--c-grant` / `--c-notice` | 纯通知（`unmanaged_notification`、非 `pi` 只读 `unmanaged_interactive_idle`）+ 需人工关注的运维/耗时告警（`unmanaged_long_tool`、`unmanaged_unexpected_stop`、`worker_offline`、`worktree_cleanup_failed`） | 单动作通知与确认卡（`dismiss_notice` / `ack_*` / `snooze_long_tool`）：直接执行 **`✓ 已读`** 或 **`⏱ 延后提醒`**。<br>双选项 `worktree_cleanup_failed`（重试清理 vs 忽略）：**`☷ 查看处理 (2)`** 打开抽屉选择。<br>**列头「一键清空通知 (N)」**：跨项目仅清空 `unmanaged_notification` 与只读 `unmanaged_interactive_idle`，**严禁清空任何长时间运行、离线、异常退出或清理失败告警**。 |
 
-### 2.1 实体卡叠通用交互
+### 2.1 全局统一手势与展开抽屉不变量
 
-- **默认叠放态**：每叠完整渲染顶牌 `cards[0]`；`cards.length >= 2` 渲染 1 层底边（`translateY(12px) scale(0.958)`），`>= 3` 渲染 2 层（`translateY(23px) scale(0.916)`）；悬停整叠时底层柔和上浮。
-- **展开 / 收起整叠**：卡叠头部提供「展开 N」按钮，点击后以 `45ms` 错峰动画垂直扇形展开该叠全部卡片。
-- **压入叠底（Skip to Back）**：点击叠底图标、左滑或按 `E` 键，纯前端本地队列偏移，将顶牌移至本叠末尾；**不发 API 请求，无需二次确认**（对 `tier_2` 同样免确认）。
-- **单卡专注清台（Zen Focus）**：支持切换聚焦单个卡叠全宽处理，不改变 Hub 排序或后端状态。
-- **按需上下文抽屉（Slide-Over Drawer）**：点击抽屉图标或按 `Space`，从右侧滑出详情面板展示完整 `VerifyReport` 尾日志或脱敏变更列表；`< 768px` 自动转为底部/全宽 Bottom Sheet。点击 `↗` 路由跳转至 `BriefWorkspace` 对应 Stage。
-- **删除操作**：删除卡片或取消 Brief 必须经过原生 `<dialog>` 二次确认。
+- **100% 顶牌整卡可滑**：所有四叠的顶牌在非交互控件（`button`、`input`、`textarea`、`a`）区域均支持直接指针拖拽左右滑（无 `stage2_grill` 禁滑特例，无仅限顶部窄条拖拽限制）。
+- **左滑 (`←`) ≡ `E` 键 ≡ 压底图标**：全局唯一语义为 **`压入叠底` (`Skip to Back`)**，纯前端队列轮转，零网络请求、零二次确认。
+- **右滑 (`→`) ≡ 卡面右下角主按钮 ≡ `Enter` 键**：拖拽浮标印章动态显示该卡的具体动作动词（如 `进入定界`、`发送回复`、`查看选项`、`审阅签收`、`已读`、`延后提醒`），彻底废除笼统的 `"处理"` 印章。
+- **展开抽屉（`DeckContextDrawer`）支持 `custom_decision` 自由回答**：对 `stage3_blocked_question` 与 `unmanaged_human_question`，抽屉上方渲染全部预设选项按钮（点击任一项即刻提交），下方提供互斥的「自定义回答」文本框 + 发送按钮（提交 `chosen_option_id = "custom_decision"` 与非空 `note`）。
 
 ---
 
-## 3. 壳层与导航收束方案
+## 3. 壳层、主题、移动端与键盘流
 
-将原有左侧常驻 `Sidebar.tsx` 从默认 `AttentionInbox` 壳层中移除，最大化横向桌面空间给四卡叠：
-
-- **桌面端顶栏（`>= 768px`）**：
-  - 左侧：`ADeck` 品牌标 + 项目筛选胶囊（`全部项目` / 具体项目）+ `+ 新建 Brief` 按钮。
-  - 居中：液态滑动分段胶囊（`#seg-indicator`）—— **`决策卡台`** · **`需求工作台`** · **`舰队与节点`**。
-  - 右侧：`⌘K` 按钮 + **主题切换** + **紧凑菜单**（内含 `LocaleToggle` 中英文切换、节点与凭证快捷入口、退出登录）+ Worker/SSE 在线状态胶囊（Worker 离线告警继续以轻量状态/Banner 呈现）。
-- **`舰队与节点` 视图**：内部使用二级 Tab 切换 **舰队监控（`FleetMonitor`）** 与 **节点与凭证（`AuthAndTokens`）**。
-- **`需求工作台` 视图（`BriefWorkspace`）**：顶部提供 **项目 / Brief 切换下拉菜单**（含 **显示已归档** 开关），覆盖原 `Sidebar` 的多层级 `Project → Brief` 树能力。
-- **哈希深链**：完整保留现有 `parseHash` / `serializeRoute` 与 `401` 登录态拦截逻辑。
-
----
-
-## 4. 视觉与主题系统（增量扩展，非替换）
-
-保留 `packages/panel-web/src/styles/tokens.css` 现有的 `light-dark()` + `<meta name="color-scheme">` 机制与 `dark` / `light` / `system` 三项基础极性，**新增**三套质感主题（通过 `<html data-theme="obsidian | porcelain | carbon">` 控制）：
-
-- **`obsidian`**（深空丝绸，暗极性）：`--bg: #05070d`、`--surface: rgba(14, 18, 29, 0.82)`、`--surface-well: rgba(8, 11, 19, 0.65)`、`--border: rgba(255, 255, 255, 0.085)`、`--text-1: #f5f7fb` / `--text-2: #9aa5bc`。
-- **`porcelain`**（瓷白玻璃，亮极性）：`--bg: #eef2f8`、`--surface: rgba(255, 255, 255, 0.86)`、`--surface-well: rgba(232, 238, 247, 0.72)`、`--border: rgba(15, 23, 42, 0.08)`、`--text-1: #0b1220` / `--text-2: #475569`。
-- **`carbon`**（暖碳钛金，暗极性）：`--bg: #090807`、`--surface: rgba(22, 19, 16, 0.84)`、`--surface-well: rgba(13, 11, 9, 0.72)`、`--border: rgba(253, 224, 71, 0.09)`、`--text-1: #faf6ee` / `--text-2: #c5b8a3`。
-
-`theme.ts` 向后兼容现有 `panel-color-scheme` 键值，新增独立质感主题键（例如 `panel-theme-preset`），默认不破坏现有用户偏好与单测。
-
-### 4.1 材质与六组 GPU 微动效
-
-全部动效仅操作 `transform` 与 `opacity`，并包裹 `@media (prefers-reduced-motion: reduce)` 降级：
-1. **直接拖拽甩牌与弹性回弹**（`dx > 8px` 进入拖拽态；左拖 `< -105px` 移动端 `< -90px` 压入叠底；右拖对 `tier_1` 触发动作，对 `tier_2` 触发 Step 1 弹窗且卡片先回弹驻留）。
-2. **3D 微距磁吸倾斜 + 鼠标跟随高光**（仅在 `(hover: hover) and (pointer: fine)` 成立时启用）。
-3. **CSS `@property --beam-angle` 旋转流光棱镜边框**（聚焦卡叠顶牌 `::before`，`3.6s`）。
-4. **长按充能微压 + 径向冲击波**（`tier_2` 满格 `0.6s` 后打开确认 `<dialog>`，在 `<dialog>` 确认后释放 `.shockwave-ring` 并离叠）。
-5. **叠牌弹簧补位（`deckRise`）、空降入叠（`cardDropIn`）、错峰扇形展开（`fanCardIn` `45ms`）**。
-6. **液态滑动分段导航胶囊（`#seg-indicator`）**。
-
----
-
-## 5. 移动端单手审批适配（`< 768px`）
-
-- 顶栏隐藏居中三段胶囊与 `⌘K`，仅保留品牌标（含在线状态点）、`+` 新建 Brief、主题/紧凑菜单按钮；无「撤销」按钮。
-- 视口底部固定悬浮导航栏（`决策卡台` · `需求工作台` · `舰队与节点`），带 `padding-bottom: max(12px, env(safe-area-inset-bottom))`，主内容区预留 `pb-24`。
-- 四卡叠收敛为顶部横向可滚动分类胶囊（`强授权 N` · `定界 N` · `唤醒 N` · `批阅 N`）+ 下方单叠全宽主卡台；触控热区 `>= 44px × 44px`；`touch-action: pan-y` 防止阻塞竖向滚动。
-- Stage 3 Ticket DAG 在 `< 768px` 自动切换为按拓扑阶段分组的竖向工票卡片流（点击单票打开 Bottom Sheet / 详情抽屉）。
-- `<dialog>` 保持 `max-w-[94vw]` 与安全内边距。
-
----
-
-## 6. 键盘流与 `Cmd+K`
-
-更新 `src/lib/keyboard.ts` 与 `src/components/command/CommandPalette.tsx`：
-- `1–4`：聚焦对应卡叠（`grant` / `spec` / `reply` / `batch`）。
-- `E`：将聚焦卡叠顶牌压入叠底（纯本地旋转，无弹窗）。
-- `Space`：打开/关闭聚焦顶牌的上下文抽屉。
-- `Enter`：触发主操作（`tier_2` 打开 `<dialog>` 二次确认；`stage2_grill` 跳转 `BriefWorkspace` Stage 2）。
-- 输入框、`textarea`、`select`、`contenteditable` 或任意 `dialog[open]` 内自动抑制裸键快捷键。
-
----
-
-## 7. 验收命令与检查要点
-
-```bash
-pnpm --filter panel-web typecheck
-pnpm --filter panel-web test:unit
-pnpm --filter panel-web build
-pnpm --filter panel-web test:e2e
-```
-
-- `1440px`（4 列）、`1024px`（2 列）、`390px`（分类胶囊 + 单手主卡台 + 底部导航）零横向溢出与零顶栏挤压。
-- `stage2_grill` 卡片不可左右滑，点击直达 `BriefWorkspace` Stage 2。
-- `tier_2` 卡片右滑/长按仅打开原生 `<dialog>` 确认框，确认前不发请求、不离叠；左滑压入叠底免确认。
-- `QuickBatch` 仅对同 `batch_group_id` 的同质 `tier_1` 子组开放，`stage4_sign_off` 不参与批量。
-- 顶栏无假「撤销」按钮；主题切换同时保留既有 `dark`/`light`/`system` 与新增 `obsidian`/`porcelain`/`carbon`。
+- **桌面与移动端壳层**（§3–§5 既有布局保持稳定）：顶栏三段导航胶囊（`决策卡台` · `需求工作台` · `舰队与节点`），移动端（`< 768px`）顶部四卡叠切换胶囊（`定界 N` · `提问 N` · `合入 N` · `通知 N`）+ 单叠全宽主卡台 + 底部安全区导航栏。
+- **质感主题**：保留 `dark` / `light` / `system` 与 `obsidian` / `porcelain` / `carbon` 预设。
+- **键盘快捷键**：
+  - `1–4`：聚焦对应卡叠（`spec` / `reply` / `accept` / `notice`）。
+  - `E`：将当前聚焦卡叠顶牌压入叠底（含 `stage2_grill` 在内全部顶牌一致生效）。
+  - `Space`：打开/关闭聚焦顶牌的 `DeckContextDrawer`。
+  - `Enter`：执行聚焦顶牌主动作（单动作卡直接执行，多选项卡打开 `DeckContextDrawer`）。

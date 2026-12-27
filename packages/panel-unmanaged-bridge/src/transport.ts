@@ -260,6 +260,13 @@ export async function executeAskHumanDecision(
           resolution: res,
         };
       }
+      if (res.chosen_option_id === "custom_decision") {
+        return {
+          text: `Commander custom directive (instead of offered options): ${(res.note ?? "").trim()}`,
+          isError: false,
+          resolution: res,
+        };
+      }
       const chosen = res.chosen_option_id ?? "(none)";
       const note = res.note ? ` Note: ${res.note}` : "";
       return {

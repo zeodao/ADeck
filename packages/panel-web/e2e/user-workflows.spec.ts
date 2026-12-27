@@ -276,32 +276,21 @@ test.describe("Preset User Workflows (End-to-End Realistic Journeys)", () => {
     await page.goto("/");
     await expect(page.getByTestId("connection")).toHaveText("live");
 
-    // 1. Focus deck 1 (`grant`), toggle context drawer with Space.
-    await page.keyboard.press("1");
+    // 1. Focus deck 2 (`reply`), toggle context drawer with Space.
+    await page.keyboard.press("2");
     await page.keyboard.press(" ");
     await expect(page.getByTestId("deck-context-drawer")).toBeVisible();
     await page.getByTestId("drawer-close-btn").click();
     await expect(page.getByTestId("deck-context-drawer")).toBeHidden();
 
-    // 2. Press Enter on Tier 2 card, verify native <dialog> opens without resolving, dismiss with Esc.
+    // 2. Press Enter on multi-option card, verify DeckContextDrawer opens without resolving, dismiss with Esc.
     await page.keyboard.press("Enter");
-    const confirmDialog = page.getByTestId("tier2-confirm-dialog");
-    await expect(confirmDialog).toBeVisible();
+    await expect(page.getByTestId("deck-context-drawer")).toBeVisible();
     await page.keyboard.press("Escape");
-    await expect(confirmDialog).toBeHidden();
+    await expect(page.getByTestId("deck-context-drawer")).toBeHidden();
     expect(hub.recorded("POST", "/api/v1/attention-inbox/card-t2/resolve")).toHaveLength(0);
 
-    // 3. Submit homogeneous QuickBatch for batch-1.
-    await page.getByTestId("quick-batch-batch-1").click();
-    await expect
-      .poll(() => hub.recorded("POST", "/api/v1/attention-inbox/batch-resolve").length)
-      .toBe(1);
-    expect(hub.recorded("POST", "/api/v1/attention-inbox/batch-resolve")[0]?.body).toEqual({
-      batch_group_id: "batch-1",
-      chosen_option_id: "approve",
-    });
-
-    // 4. Use Cmd+K to switch to Light theme and zh-CN locale.
+    // 3. Use Cmd+K to switch to Light theme and zh-CN locale.
     await page.keyboard.press("Control+k");
     await page.getByTestId("command-palette-input").fill("Theme: Light");
     await page.keyboard.press("Enter");

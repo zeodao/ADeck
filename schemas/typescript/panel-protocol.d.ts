@@ -35,6 +35,7 @@ export const CARD_OPTION_WRAP_UP_GRILL = "wrap_up_grill";
 export const CARD_OPTION_RETURN_TO_GRILL = "return_to_grill";
 export const CARD_OPTION_RETRY_WORKTREE_CLEANUP = "retry_worktree_cleanup";
 export const CARD_OPTION_DISMISS_WORKTREE_CLEANUP = "dismiss_worktree_cleanup";
+export const CARD_OPTION_CUSTOM_DECISION = "custom_decision";
 
 export interface AbortSessionCommand {
   reason: string;

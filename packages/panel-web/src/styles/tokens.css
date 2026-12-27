@@ -164,6 +164,8 @@
   --c-spec: #38bdf8;
   --c-reply: #a78bfa;
   --c-batch: #34d399;
+  --c-accept: #34d399;
+  --c-notice: #fbbf24;
 
   /* Preset glass & well defaults */
   --surface-well: var(--surface-elevated);
@@ -440,6 +442,8 @@
   --color-spec: var(--c-spec);
   --color-reply: var(--c-reply);
   --color-batch: var(--c-batch);
+  --color-accept: var(--c-accept);
+  --color-notice: var(--c-notice);
   --radius-xs: var(--radius-xs);
   --radius-sm: var(--radius-sm);
   --radius-md: var(--radius-md);

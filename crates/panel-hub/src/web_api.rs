@@ -152,7 +152,7 @@ use panel_protocol::wire::{
 pub use panel_protocol::{
     worktree_cleanup_failed_options, CARD_OPTION_ACCEPT_AND_MERGE, CARD_OPTION_ACCEPT_AND_TAG,
     CARD_OPTION_ACK_UNEXPECTED_STOP, CARD_OPTION_ACK_WORKER_OFFLINE, CARD_OPTION_CANCEL_BRIEF,
-    CARD_OPTION_CONFLICT_RESOLVED_RETRY, CARD_OPTION_DISMISS_NOTICE,
+    CARD_OPTION_CONFLICT_RESOLVED_RETRY, CARD_OPTION_CUSTOM_DECISION, CARD_OPTION_DISMISS_NOTICE,
     CARD_OPTION_DISMISS_WORKTREE_CLEANUP, CARD_OPTION_PREFLIGHT_COMMIT_ALL,
     CARD_OPTION_PREFLIGHT_RETRY_AFTER_MANUAL_CLEANUP,
     CARD_OPTION_PREFLIGHT_STASH_UNRELATED_AND_COMMIT_DOCS, CARD_OPTION_REPLY_UNMANAGED_PI,
@@ -3235,26 +3235,36 @@ fn resolve_route(card: &AttentionCard, option_id: &str) -> ResolveRoute {
     }
 }
 
-/// Whether every option of `card` is a plain Commander answer the batch may record in one write.
+/// Pure predicate for cards eligible for notice-only bulk dismissal (`ADR-0025`).
 ///
-/// This is the *routability* half of the Quick Batch eligibility rule, and it is the same routing
-/// rule the single-card path uses: a batch is one transaction, so it can only carry decisions whose
-/// whole effect is "record the answer" — decisions that neither advance a Stage 2 round nor land a
-/// Stage 4 branch. A Stage 2 option advances the round, and a Stage 4 option lands a branch, so
-/// neither is ever offered as a batch member.
-///
-/// A `Tier2ApprovalGate` card passes this predicate — its options are plain answers — and is kept
-/// out of every batch by the second half of the rule, `attention_ranker::quick_batches`
-/// (`card.tier != AttentionTier::TierOne`, `GLOSSARY.md` §5: a high-risk operation is reviewed on its
-/// own), which also drops a group of one. That is also why a batch never has to deal with the
-/// `DecisionReply` exception: a Tier 2 card is resolved on its own and resumed, not replied to.
-fn is_batchable(card: &AttentionCard) -> bool {
-    card.options.iter().all(|option| {
-        let route = resolve_route(card, &option.option_id);
-        route == ResolveRoute::DecisionReply
+/// Only open `UnmanagedNotification` cards and read-only `UnmanagedInteractiveIdle` cards
+/// (without `CARD_OPTION_REPLY_UNMANAGED_PI`) carrying `CARD_OPTION_DISMISS_NOTICE` qualify.
+/// Alerts (`UnmanagedLongTool`, `WorkerOffline`, `UnmanagedUnexpectedStop`, `WorktreeCleanupFailed`),
+/// `pi` reply cards, and all workflow/question cards are strictly excluded.
+pub fn is_pure_dismissable_notice(card: &AttentionCard) -> bool {
+    card.status == AttentionStatus::Open
+        && card
+            .options
+            .iter()
+            .any(|option| option.option_id == CARD_OPTION_DISMISS_NOTICE)
+        && (card.kind == AttentionKind::UnmanagedNotification
             || (card.kind == AttentionKind::UnmanagedInteractiveIdle
-                && route == ResolveRoute::ReplyUnmanagedPi)
-    })
+                && !card
+                    .options
+                    .iter()
+                    .any(|option| option.option_id == CARD_OPTION_REPLY_UNMANAGED_PI)))
+}
+
+/// Whether `card` is eligible for Quick Batch grouping and batch resolution (`ADR-0025`).
+///
+/// Quick Batches are restricted to pure dismissable notices whose options all route to
+/// `ResolveRoute::DecisionReply`.
+fn is_batchable(card: &AttentionCard) -> bool {
+    is_pure_dismissable_notice(card)
+        && card
+            .options
+            .iter()
+            .all(|option| resolve_route(card, &option.option_id) == ResolveRoute::DecisionReply)
 }
 
 /// The `FinalizeAcceptanceMode` a Stage 4 option selects.
@@ -3374,6 +3384,24 @@ pub struct BatchResolveReply {
     pub resolved_card_ids: Vec<String>,
     /// The cards the Commander deselected.
     pub excluded_card_ids: Vec<String>,
+}
+
+/// Optional filters for `POST /api/v1/attention-inbox/dismiss-notices`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct DismissNoticesRequest {
+    /// Restrict dismissal to this project; `None` spans all projects (including anonymous).
+    #[serde(default)]
+    pub project_id: Option<String>,
+    /// Restrict dismissal to these card ids; `None` dismisses every matching notice.
+    #[serde(default)]
+    pub card_ids: Option<Vec<String>>,
+}
+
+/// Reply for `POST /api/v1/attention-inbox/dismiss-notices`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DismissNoticesReply {
+    /// The notice card ids closed by this request.
+    pub resolved_card_ids: Vec<String>,
 }
 
 /// The inbox as `panel-web` reads it.
@@ -4839,6 +4867,74 @@ impl WebRuntime {
         })
     }
 
+    /// Atomically dismiss all open pure notice cards matching `request` across projects.
+    ///
+    /// Only cards passing [`is_pure_dismissable_notice`] are ever resolved; alerts, `pi` reply
+    /// cards, and all workflow/question cards are strictly skipped even when listed in `card_ids`.
+    pub async fn dismiss_notices(
+        &self,
+        request: &DismissNoticesRequest,
+        commander: &str,
+    ) -> Result<DismissNoticesReply, HubError> {
+        let resolved_at_ms = now_ms();
+        let open_cards = self.db.open_attention_cards().await?;
+        let targets: Vec<(AttentionCard, AttentionResolution)> = open_cards
+            .into_iter()
+            .filter(is_pure_dismissable_notice)
+            .filter(|card| match request.project_id.as_deref() {
+                Some(project_id) => card.project_id == project_id,
+                None => true,
+            })
+            .filter(|card| match request.card_ids.as_deref() {
+                Some(card_ids) => card_ids.iter().any(|id| id == &card.card_id),
+                None => true,
+            })
+            .map(|card| {
+                let resolution = AttentionResolution {
+                    card_id: card.card_id.clone(),
+                    answer_to: card.answer_to.clone(),
+                    tier2_approval: None,
+                    resolution_kind: AttentionResolutionKind::Resolved,
+                    chosen_option_id: Some(CARD_OPTION_DISMISS_NOTICE.to_string()),
+                    open_question_answers: Vec::new(),
+                    note: String::new(),
+                    resolved_by: commander.to_string(),
+                    resolved_at_ms,
+                };
+                (card, resolution)
+            })
+            .collect();
+
+        if targets.is_empty() {
+            return Ok(DismissNoticesReply {
+                resolved_card_ids: Vec::new(),
+            });
+        }
+
+        let resolutions: Vec<AttentionResolution> = targets
+            .iter()
+            .map(|(_, resolution)| resolution.clone())
+            .collect();
+        let empty: Vec<TicketTransition<'_>> = Vec::new();
+        self.db
+            .resolve_attention_cards_resuming_tickets(&resolutions, resolved_at_ms, &empty)
+            .await?;
+
+        let mut events = Vec::with_capacity(targets.len());
+        let mut resolved_card_ids = Vec::with_capacity(targets.len());
+        for (card, resolution) in &targets {
+            resolved_card_ids.push(card.card_id.clone());
+            events.push(HubEvent::AttentionCardResolved {
+                card_id: card.card_id.clone(),
+                card_kind: card.kind,
+                resolution: resolution.clone(),
+            });
+        }
+        self.publish(events).await;
+
+        Ok(DismissNoticesReply { resolved_card_ids })
+    }
+
     // -- internals ---------------------------------------------------------
 
     /// A [`WorkflowEngine`] step, plus the frames it implies.
@@ -4985,16 +5081,32 @@ impl WebRuntime {
                     card_id: card.card_id.clone(),
                     option_id: String::new(),
                 })?;
-        if !card
-            .options
-            .iter()
-            .any(|option| option.option_id == option_id)
-        {
-            return Err(HubError::UnknownCardOption {
-                card_id: card.card_id.clone(),
-                option_id,
-            });
-        }
+        let is_custom_decision_question = option_id == CARD_OPTION_CUSTOM_DECISION
+            && matches!(
+                card.kind,
+                AttentionKind::Stage3BlockedQuestion | AttentionKind::UnmanagedHumanQuestion
+            );
+        let note = if is_custom_decision_question {
+            let trimmed = request.note.trim();
+            if trimmed.is_empty() {
+                return Err(HubError::InvalidRequest(
+                    "custom_decision requires a non-empty note".to_string(),
+                ));
+            }
+            trimmed.to_string()
+        } else {
+            if !card
+                .options
+                .iter()
+                .any(|option| option.option_id == option_id)
+            {
+                return Err(HubError::UnknownCardOption {
+                    card_id: card.card_id.clone(),
+                    option_id,
+                });
+            }
+            request.note.clone()
+        };
         Ok(AttentionResolution {
             card_id: card.card_id.clone(),
             // Echoed verbatim: this is the identity the Worker resolves its waiting ask by.
@@ -5010,7 +5122,7 @@ impl WebRuntime {
             resolution_kind: AttentionResolutionKind::Resolved,
             chosen_option_id: Some(option_id),
             open_question_answers: request.open_question_answers.clone(),
-            note: request.note.clone(),
+            note,
             resolved_by: commander.to_string(),
             resolved_at_ms: now_ms(),
         })
@@ -5482,6 +5594,21 @@ pub async fn batch_resolve_route(
 ) -> Result<Json<BatchResolveReply>, WebError> {
     Ok(Json(
         state.web.resolve_batch(&request, &session.username).await?,
+    ))
+}
+
+/// `POST /api/v1/attention-inbox/dismiss-notices`: bulk-dismiss pure notice cards across projects.
+pub async fn dismiss_notices_route(
+    State(state): State<AppState>,
+    session: WebSession,
+    body: Option<Json<DismissNoticesRequest>>,
+) -> Result<Json<DismissNoticesReply>, WebError> {
+    let request = body.map(|Json(req)| req).unwrap_or_default();
+    Ok(Json(
+        state
+            .web
+            .dismiss_notices(&request, &session.username)
+            .await?,
     ))
 }
 
@@ -7087,24 +7214,19 @@ mod tests {
             "T3's card is last: same leverage, created later"
         );
 
-        // The three agent questions are homogeneous, so they form one Quick Batch; the Tier 2 gate is
-        // not batchable at all.
+        // Neither the Tier 2 gate nor the Stage 3 agent questions are pure notices, so ADR-0025
+        // keeps every one of them out of Quick Batches.
         let batches = inbox["batches"].as_array().expect("batches");
-        assert_eq!(batches.len(), 1, "one homogeneous group: {batches:?}");
-        assert_eq!(
-            batches[0]["card_ids"],
-            json!([t1_card, card_id_of("T2"), card_id_of("T3")]),
-            "the batch lists its members in inbox order"
-        );
-        assert_eq!(batches[0]["kind"], "stage3_blocked_question");
-        assert_eq!(
-            cards[1]["batch_group_id"], batches[0]["batch_group_id"],
-            "a batched card carries its group id"
-        );
         assert!(
-            cards[0]["batch_group_id"].is_null(),
-            "a Tier 2 gate is never batched"
+            batches.is_empty(),
+            "questions and gates are never grouped into a quick batch: {batches:?}"
         );
+        for card in cards {
+            assert!(
+                card["batch_group_id"].is_null(),
+                "non-notice card must never carry a batch_group_id: {card}"
+            );
+        }
     }
 
     // -- the Commander's answer reaches the ask that is waiting --------------
@@ -7249,64 +7371,67 @@ mod tests {
         assert_eq!(first_replies.len(), 1, "one reply for one decision");
         assert_eq!(first_replies[0][0].card_id, t1_card);
 
-        // Two more of the same shape: they are one Quick Batch.
+        // Two more Stage 3 questions of the same shape must NOT form a Quick Batch (ADR-0025).
         h.publish(vec![question(&h.brief.brief_id, "T2", &AGENT_OPTIONS)])
             .await;
         h.publish(vec![question(&h.brief.brief_id, "T3", &AGENT_OPTIONS)])
             .await;
-
         let _ = h.post_batch(Vec::new()).await;
+        assert!(
+            h.inbox().await["batches"]
+                .as_array()
+                .expect("batches")
+                .is_empty(),
+            "Stage3BlockedQuestion cards must never be grouped into a Quick Batch"
+        );
 
+        // Two homogeneous pure notifications DO form one Quick Batch.
+        for (idx, sess) in ["n1", "n2"].iter().enumerate() {
+            h.publish(vec![WorkerEvent::UnmanagedNotificationRequested(
+                UnmanagedNotificationRequestedEvent {
+                    notification_id: format!("notif-{sess}"),
+                    project_id: Some(h.project_id.clone()),
+                    session_id: format!("sess-{sess}"),
+                    agent_kind: Some(AgentRuntimeKind::OpenCode),
+                    session_cwd: Some("/tmp/proj".to_string()),
+                    session_label: Some((*sess).to_string()),
+                    title: format!("Notice {idx}"),
+                    message: "Background task finished".to_string(),
+                    reported_at_ms: 1000 + idx as i64,
+                },
+            )])
+            .await;
+        }
         let inbox = h.inbox().await;
         let batch = inbox["batches"]
             .as_array()
             .expect("batches")
             .first()
-            .expect("the two open questions form one batch")
+            .expect("the two open notifications form one batch")
             .clone();
         let batch_group_id = batch["batch_group_id"]
             .as_str()
             .expect("group id")
             .to_string();
+        assert_eq!(batch["kind"], "unmanaged_notification");
         let members: Vec<String> = batch["card_ids"]
             .as_array()
             .expect("ids")
             .iter()
             .filter_map(|id| id.as_str().map(str::to_string))
             .collect();
-        assert_eq!(members.len(), 2, "two homogeneous cards: {batch}");
+        assert_eq!(members.len(), 2, "two homogeneous notice cards: {batch}");
         let excluded = members[1].clone();
-        let ticket_of: Vec<(String, String)> = inbox["cards"]
-            .as_array()
-            .expect("cards")
-            .iter()
-            .filter_map(|card| {
-                Some((
-                    card["card_id"].as_str()?.to_string(),
-                    card["ticket_id"].as_str()?.to_string(),
-                ))
-            })
-            .collect();
-        let answered_ticket = ticket_of
-            .iter()
-            .find(|(card_id, _)| *card_id == members[0])
-            .map(|(_, ticket_id)| ticket_id.clone())
-            .expect("the answered card names its ticket");
-        let excluded_ticket = ticket_of
-            .iter()
-            .find(|(card_id, _)| *card_id == excluded)
-            .map(|(_, ticket_id)| ticket_id.clone())
-            .expect("the excluded card names its ticket");
 
-        // The Commander deselects the last card and confirms the rest in one click.
+        // The Commander deselects the last notice and confirms the rest in one click.
         let (status, body) = h
             .post_json(
                 "/api/v1/attention-inbox/batch-resolve",
                 &json!({
                     "batch_group_id": batch_group_id,
-                    "chosen_option_id": AGENT_OPTIONS[0],
+                    "chosen_option_id": CARD_OPTION_DISMISS_NOTICE,
                     "exclude_card_ids": [excluded],
-                    "note": "quick batch",
+                    "note": "dismissed",
                 }),
             )
             .await;
@@ -7314,54 +7439,11 @@ mod tests {
         assert_eq!(
             body["resolved_card_ids"],
             json!([members[0]]),
-            "the selected card, and only it"
+            "the selected notice, and only it"
         );
         assert_eq!(body["excluded_card_ids"], json!([excluded]));
 
-        // One `DecisionReply` per resolved card arrives on the Worker's next poll, and the answered
-        // member's ticket is re-dispatched with the same answer the reply carries.
-        let commands = h.poll().await;
-        let replies: Vec<Vec<AttentionResolution>> = commands
-            .iter()
-            .filter_map(|command| match command {
-                HubCommand::DecisionReply(command) => Some(command.resolutions.clone()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(replies.len(), 1, "one reply per selected card: {replies:?}");
-        let resumed = Harness::resumed(&commands);
-        assert_eq!(
-            resumed.len(),
-            1,
-            "the batch carries the `Blocked -> Running` resume of the one card it answered, and \
-             nothing for the card it left alone: {resumed:?}"
-        );
-        assert_eq!(resumed[0].0, h.brief.brief_id);
-        let _ = answered_ticket;
-        let answer = resumed[0]
-            .1
-            .as_ref()
-            .expect("the batched resume re-dispatches with the Commander's answer");
-        assert_eq!(answer.chosen_option_id.as_deref(), Some(AGENT_OPTIONS[0]));
-        assert_eq!(
-            answer.note, "quick batch",
-            "the batch note is the answer the fresh session starts from"
-        );
-        let answered: Vec<&str> = replies
-            .iter()
-            .flatten()
-            .map(|resolution| resolution.card_id.as_str())
-            .collect();
-        assert_eq!(answered, vec![members[0].as_str()]);
-        for resolution in replies.iter().flatten() {
-            assert_eq!(
-                resolution.chosen_option_id.as_deref(),
-                Some(AGENT_OPTIONS[0])
-            );
-            assert_eq!(resolution.resolved_by, USERNAME);
-        }
-
-        // The deselected card is still in the inbox; the two decided ones are gone.
+        // The deselected notice stays open; the resolved notice is gone.
         let remaining: Vec<String> = h.inbox().await["cards"]
             .as_array()
             .expect("cards")
@@ -7374,9 +7456,6 @@ mod tests {
         );
         assert!(!remaining.contains(&members[0]));
         assert!(!remaining.contains(&t1_card));
-
-        // Both cards were resolved/excluded as requested; the deselected card remains open.
-        let _ = (answered_ticket, excluded_ticket);
     }
 
     #[tokio::test]
@@ -7473,11 +7552,10 @@ mod tests {
             "a batch resolves in one transaction, so an option that advances the round is excluded"
         );
 
-        let reply_only = AttentionRanker::default().rank(cards, &BTreeMap::new(), 0);
-        assert_eq!(
-            reply_only.batches.len(),
-            1,
-            "the same two cards would batch if their options were plain answers"
+        let default_ranker = AttentionRanker::default().rank(cards, &BTreeMap::new(), 0);
+        assert!(
+            default_ranker.batches.is_empty(),
+            "ADR-0025 excludes DegradedRecovery even without an external batch filter"
         );
     }
 
@@ -11465,5 +11543,359 @@ mod tests {
             brief_detail["implement_flow_ledger"]["acceptance_gate"]["max_repair_attempts"],
             2
         );
+    }
+
+    #[tokio::test]
+    async fn custom_decision_resolves_question_cards_and_rejects_blank_or_non_questions() {
+        let h = harness().await;
+        h.approve_diamond(&h.brief).await;
+        let _ = h.poll().await;
+
+        // 1) Stage3BlockedQuestion: blank note -> 400; non-empty note -> 200 + DecisionReply.
+        let stage3_card_id = h.t1_asks(&AGENT_OPTIONS).await;
+        let (status, _) = h
+            .resolve(
+                &stage3_card_id,
+                json!({ "chosen_option_id": CARD_OPTION_CUSTOM_DECISION, "note": "   " }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let (status, body) = h
+            .resolve(
+                &stage3_card_id,
+                json!({
+                    "chosen_option_id": CARD_OPTION_CUSTOM_DECISION,
+                    "note": "  Use a feature flag instead  ",
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["chosen_option_id"], CARD_OPTION_CUSTOM_DECISION);
+        let replies: Vec<AttentionResolution> = h
+            .poll()
+            .await
+            .into_iter()
+            .filter_map(|cmd| match cmd {
+                HubCommand::DecisionReply(reply) => Some(reply.resolutions),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].card_id, stage3_card_id);
+        assert_eq!(
+            replies[0].chosen_option_id.as_deref(),
+            Some(CARD_OPTION_CUSTOM_DECISION)
+        );
+        assert_eq!(replies[0].note, "Use a feature flag instead");
+
+        // 2) UnmanagedHumanQuestion: blank note -> 400; non-empty note -> 200 + DecisionReply.
+        let unmanaged_card = AttentionCard {
+            integration_head_commit_sha: None,
+            card_id: "card_unmanaged_q".to_string(),
+            answer_to: Some(HumanAskIdentity {
+                session_id: "sess-unmanaged-q".to_string(),
+                ask_id: Some("ask-1".to_string()),
+            }),
+            tier2_approval: None,
+            project_id: h.project_id.clone(),
+            brief_id: None,
+            proposal_round: None,
+            ticket_id: None,
+            session_id: Some("sess-unmanaged-q".to_string()),
+            agent_kind: Some(AgentRuntimeKind::Antigravity),
+            session_cwd: None,
+            session_label: Some("unmanaged-q".to_string()),
+            kind: AttentionKind::UnmanagedHumanQuestion,
+            tier: AttentionTier::TierOne,
+            status: AttentionStatus::Open,
+            title: "Unmanaged question".to_string(),
+            question: "Which approach?".to_string(),
+            options: vec![
+                AttentionOption {
+                    option_id: "opt_a".to_string(),
+                    label: "A".to_string(),
+                    description: String::new(),
+                },
+                AttentionOption {
+                    option_id: "opt_b".to_string(),
+                    label: "B".to_string(),
+                    description: String::new(),
+                },
+            ],
+            priority: AttentionPriorityFactors {
+                downstream_blocked_count: 0,
+                stage_weight: 1.5,
+                quick_win_speed: 0.6,
+                business_priority: 0.0,
+                wait_age_ms: 0,
+            },
+            priority_score: 0.0,
+            batch_group_id: None,
+            created_at_ms: 100,
+            resolved_at_ms: None,
+        };
+        h.db()
+            .await
+            .insert_attention_card(&unmanaged_card)
+            .await
+            .unwrap();
+
+        let (status, _) = h
+            .resolve(
+                &unmanaged_card.card_id,
+                json!({ "chosen_option_id": CARD_OPTION_CUSTOM_DECISION, "note": "" }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let (status, body) = h
+            .resolve(
+                &unmanaged_card.card_id,
+                json!({
+                    "chosen_option_id": CARD_OPTION_CUSTOM_DECISION,
+                    "note": "  Do C instead  ",
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let replies: Vec<AttentionResolution> = h
+            .poll()
+            .await
+            .into_iter()
+            .filter_map(|cmd| match cmd {
+                HubCommand::DecisionReply(reply) => Some(reply.resolutions),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].card_id, unmanaged_card.card_id);
+        assert_eq!(
+            replies[0].chosen_option_id.as_deref(),
+            Some(CARD_OPTION_CUSTOM_DECISION)
+        );
+        assert_eq!(replies[0].note, "Do C instead");
+
+        // 3) Non-question cards reject custom_decision with UnknownCardOption (422).
+        let cleanup_card = worktree_cleanup_failed_card(
+            &WorktreeCleanupFailedEvent {
+                project_id: h.project_id.clone(),
+                brief_id: Some(h.brief.brief_id.clone()),
+                failed_paths: vec!["/tmp/wt".to_string()],
+                failed_branches: vec![],
+                reason: "busy".to_string(),
+            },
+            200,
+        );
+        h.db()
+            .await
+            .insert_attention_card(&cleanup_card)
+            .await
+            .unwrap();
+        let (status, _) = h
+            .resolve(
+                &cleanup_card.card_id,
+                json!({
+                    "chosen_option_id": CARD_OPTION_CUSTOM_DECISION,
+                    "note": "should be rejected",
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+        let notice_card = unmanaged_notification_card(
+            &h.project_id,
+            &UnmanagedNotificationRequestedEvent {
+                notification_id: "notif-custom-reject".to_string(),
+                project_id: Some(h.project_id.clone()),
+                session_id: "sess-notif".to_string(),
+                agent_kind: Some(AgentRuntimeKind::OpenCode),
+                session_cwd: None,
+                session_label: None,
+                title: "FYI".to_string(),
+                message: "Done".to_string(),
+                reported_at_ms: 201,
+            },
+        );
+        h.db()
+            .await
+            .insert_attention_card(&notice_card)
+            .await
+            .unwrap();
+        let (status, _) = h
+            .resolve(
+                &notice_card.card_id,
+                json!({
+                    "chosen_option_id": CARD_OPTION_CUSTOM_DECISION,
+                    "note": "should be rejected",
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    #[tokio::test]
+    async fn dismiss_notices_clears_only_pure_notices_across_projects_and_protects_alerts() {
+        let h = harness().await;
+        let anon_project_id = h
+            .db()
+            .await
+            .ensure_anonymous_project(&h.worker_id)
+            .await
+            .unwrap();
+
+        let make_card =
+            |id: &str, project_id: &str, kind: AttentionKind, opts: Vec<&str>| AttentionCard {
+                integration_head_commit_sha: None,
+                card_id: id.to_string(),
+                answer_to: None,
+                tier2_approval: None,
+                project_id: project_id.to_string(),
+                brief_id: None,
+                proposal_round: None,
+                ticket_id: None,
+                session_id: Some(format!("sess-{id}")),
+                agent_kind: None,
+                session_cwd: None,
+                session_label: None,
+                kind,
+                tier: AttentionTier::TierOne,
+                status: AttentionStatus::Open,
+                title: id.to_string(),
+                question: id.to_string(),
+                options: opts
+                    .into_iter()
+                    .map(|option_id| AttentionOption {
+                        option_id: option_id.to_string(),
+                        label: option_id.to_string(),
+                        description: String::new(),
+                    })
+                    .collect(),
+                priority: AttentionPriorityFactors {
+                    downstream_blocked_count: 0,
+                    stage_weight: 0.1,
+                    quick_win_speed: 0.2,
+                    business_priority: 0.0,
+                    wait_age_ms: 0,
+                },
+                priority_score: 0.0,
+                batch_group_id: None,
+                created_at_ms: 100,
+                resolved_at_ms: None,
+            };
+
+        let notif_p1 = make_card(
+            "notice_p1",
+            &h.project_id,
+            AttentionKind::UnmanagedNotification,
+            vec![CARD_OPTION_DISMISS_NOTICE],
+        );
+        let notif_anon = make_card(
+            "notice_anon",
+            &anon_project_id,
+            AttentionKind::UnmanagedNotification,
+            vec![CARD_OPTION_DISMISS_NOTICE],
+        );
+        let idle_ro = make_card(
+            "idle_readonly",
+            &h.project_id,
+            AttentionKind::UnmanagedInteractiveIdle,
+            vec![CARD_OPTION_DISMISS_NOTICE],
+        );
+
+        let pi_idle = make_card(
+            "idle_pi",
+            &h.project_id,
+            AttentionKind::UnmanagedInteractiveIdle,
+            vec![CARD_OPTION_REPLY_UNMANAGED_PI, CARD_OPTION_DISMISS_NOTICE],
+        );
+        let long_tool = make_card(
+            "alert_long_tool",
+            &h.project_id,
+            AttentionKind::UnmanagedLongTool,
+            vec![CARD_OPTION_SNOOZE_LONG_TOOL, CARD_OPTION_DISMISS_NOTICE],
+        );
+        let offline = make_card(
+            "alert_offline",
+            &h.project_id,
+            AttentionKind::WorkerOffline,
+            vec![CARD_OPTION_ACK_WORKER_OFFLINE, CARD_OPTION_DISMISS_NOTICE],
+        );
+        let unexpected_stop = make_card(
+            "alert_stop",
+            &h.project_id,
+            AttentionKind::UnmanagedUnexpectedStop,
+            vec![CARD_OPTION_ACK_UNEXPECTED_STOP, CARD_OPTION_DISMISS_NOTICE],
+        );
+        let cleanup_failed = make_card(
+            "alert_cleanup",
+            &h.project_id,
+            AttentionKind::WorktreeCleanupFailed,
+            vec![
+                CARD_OPTION_RETRY_WORKTREE_CLEANUP,
+                CARD_OPTION_DISMISS_WORKTREE_CLEANUP,
+            ],
+        );
+
+        let all_cards = vec![
+            notif_p1,
+            notif_anon,
+            idle_ro,
+            pi_idle,
+            long_tool,
+            offline,
+            unexpected_stop,
+            cleanup_failed,
+        ];
+        for c in &all_cards {
+            h.db().await.insert_attention_card(c).await.unwrap();
+        }
+
+        // Explicitly pass ALL card IDs including protected alerts & pi idle card.
+        let requested_ids: Vec<&str> = all_cards.iter().map(|c| c.card_id.as_str()).collect();
+        let (status, body) = h
+            .post_json(
+                "/api/v1/attention-inbox/dismiss-notices",
+                &json!({ "card_ids": requested_ids }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        let mut resolved: Vec<String> = body["resolved_card_ids"]
+            .as_array()
+            .expect("resolved_card_ids")
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect();
+        resolved.sort();
+        assert_eq!(resolved, vec!["idle_readonly", "notice_anon", "notice_p1"]);
+
+        // Protected cards must still be open in the inbox.
+        let mut remaining: Vec<String> = h.inbox().await["cards"]
+            .as_array()
+            .expect("cards")
+            .iter()
+            .map(|c| c["card_id"].as_str().unwrap().to_string())
+            .collect();
+        remaining.sort();
+        assert_eq!(
+            remaining,
+            vec![
+                "alert_cleanup",
+                "alert_long_tool",
+                "alert_offline",
+                "alert_stop",
+                "idle_pi",
+            ]
+        );
+
+        // Calling again with no matching notices is idempotent (200 OK, empty list).
+        let (status, body) = h
+            .post_json("/api/v1/attention-inbox/dismiss-notices", &json!({}))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["resolved_card_ids"], json!([]));
     }
 }

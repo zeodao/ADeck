@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -71,25 +71,17 @@ function makeState(cards: AttentionCard[]): PanelState {
       },
     },
     attentionCardsById,
-    quickBatches: [
-      {
-        batch_group_id: "batch_notice",
-        project_id: "anon:worker-1",
-        kind: "unmanaged_notification",
-        card_ids: cards
-          .filter((c) => c.kind === "unmanaged_notification")
-          .map((c) => c.card_id),
-      },
-    ],
+    quickBatches: [],
   };
 }
 
 describe("Unmanaged AttentionInbox, Anonymous Project & FleetMonitor", () => {
   afterEach(() => {
+    cleanup();
     window.location.hash = "";
   });
 
-  it("renders brief-less unmanaged cards in batch deck and inspects to #/fleet?session=...", async () => {
+  it("renders human questions in reply deck, notifications in notice deck, and inspects to #/fleet?session=...", async () => {
     const qCard = unmanagedCard({
       card_id: "card-q",
       kind: "unmanaged_human_question",
@@ -112,19 +104,16 @@ describe("Unmanaged AttentionInbox, Anonymous Project & FleetMonitor", () => {
     });
     const state = makeState([qCard, nCard]);
     const client = {
-      decideCard: vi.fn(),
-      resolveBatch: vi.fn(),
+      resolveCard: vi.fn(),
+      dismissNotices: vi.fn(),
       deleteCard: vi.fn(),
     } as unknown as PanelClient;
 
     render(<AttentionInbox state={state} client={client} now={() => 1_732_000_010_000} />);
 
-    // Both cards are in the `batch` deck; top card is `card-q` (higher priority_score).
-    expect(screen.getByTestId("deck-count-batch")).toHaveTextContent("2");
+    expect(screen.getByTestId("deck-count-reply")).toHaveTextContent("1");
+    expect(screen.getByTestId("deck-count-notice")).toHaveTextContent("1");
     expect(screen.getByTestId("deck-card-card-q")).toBeInTheDocument();
-
-    // Expand the deck to inspect the lower-priority notification card.
-    fireEvent.click(screen.getByTestId("deck-expand-batch"));
     expect(screen.getByTestId("deck-card-card-n")).toBeInTheDocument();
 
     // Inspect brief-less card routes to #/fleet?session=unm-sess-1
@@ -211,7 +200,7 @@ describe("Unmanaged AttentionInbox, Anonymous Project & FleetMonitor", () => {
     expect(screen.getByTestId("session-tool-elapsed-unm-1")).toHaveTextContent("(>1h)");
   });
 
-  it("renders multi-line idle message, inline pi reply composer, read-only opencode card, and dismiss_notice QuickBatch", async () => {
+  it("routes pi idle card to reply deck with inline composer + mark-read button, and read-only opencode idle card to notice deck", async () => {
     const user = userEvent.setup();
     const resolveCard = vi.fn(async () => ({
       card_id: "card-pi",
@@ -219,11 +208,7 @@ describe("Unmanaged AttentionInbox, Anonymous Project & FleetMonitor", () => {
       resolved_card_ids: ["card-pi"],
       dispatched_ticket_ids: [],
     }));
-    const resolveBatch = vi.fn(async () => ({
-      batch_group_id: "batch-idle",
-      resolved_card_ids: ["card-pi", "card-pi-2"],
-      excluded_card_ids: [],
-    }));
+    const dismissNotices = vi.fn(async () => ({ resolved_card_ids: ["card-oc"] }));
 
     const base = emptyPanelData();
     const state: PanelState = {
@@ -251,18 +236,7 @@ describe("Unmanaged AttentionInbox, Anonymous Project & FleetMonitor", () => {
           question: "Line 1\nLine 2\nShould I apply plan A?",
           options: [
             { option_id: "reply_unmanaged_pi", label: "Reply & Continue", description: "" },
-            { option_id: "dismiss_notice", label: "Dismiss", description: "" },
-          ],
-        }),
-        "card-pi-2": unmanagedCard({
-          card_id: "card-pi-2",
-          kind: "unmanaged_interactive_idle",
-          agent_kind: "pi",
-          session_id: "pi-2",
-          question: "Second idle pi",
-          options: [
-            { option_id: "reply_unmanaged_pi", label: "Reply & Continue", description: "" },
-            { option_id: "dismiss_notice", label: "Dismiss", description: "" },
+            { option_id: CARD_OPTION_DISMISS_NOTICE, label: "Dismiss", description: "" },
           ],
         }),
         "card-oc": unmanagedCard({
@@ -271,26 +245,19 @@ describe("Unmanaged AttentionInbox, Anonymous Project & FleetMonitor", () => {
           agent_kind: "opencode",
           session_id: "oc-1",
           question: "OpenCode idle",
-          options: [{ option_id: "dismiss_notice", label: "Dismiss", description: "" }],
+          options: [{ option_id: CARD_OPTION_DISMISS_NOTICE, label: "Dismiss", description: "" }],
         }),
       },
-      quickBatches: [
-        {
-          batch_group_id: "batch-idle",
-          project_id: "anon:w1",
-          kind: "unmanaged_interactive_idle",
-          card_ids: ["card-pi", "card-pi-2"],
-        },
-      ],
+      quickBatches: [],
     };
 
-    const client = { resolveCard, resolveBatch } as unknown as PanelClient;
+    const client = { resolveCard, dismissNotices } as unknown as PanelClient;
     render(<AttentionInbox state={state} client={client} now={() => 1_732_000_010_000} />);
 
-    // Expand reply deck so all cards in it (pi + opencode) are rendered.
-    await user.click(screen.getByTestId("deck-expand-reply"));
+    expect(screen.getByTestId("deck-count-reply")).toHaveTextContent("1");
+    expect(screen.getByTestId("deck-count-notice")).toHaveTextContent("1");
 
-    // pi card has inline reply composer; opencode card (no reply_unmanaged_pi option) does not.
+    // pi card has inline reply composer + mark-read button; opencode card does not.
     const input = screen.getByTestId("reply-input-card-pi");
     expect(screen.queryByTestId("reply-input-card-oc")).not.toBeInTheDocument();
 
@@ -301,7 +268,13 @@ describe("Unmanaged AttentionInbox, Anonymous Project & FleetMonitor", () => {
       note: "Proceed with plan A",
     });
 
-    // Unmanaged interactive idle cards live in the `reply` deck, never in `batch` QuickBatch.
-    expect(screen.queryByTestId("quick-batch-batch-idle")).not.toBeInTheDocument();
+    // Lightweight mark-read button dismisses pi idle card directly.
+    await user.click(screen.getByTestId("dismiss-reply-card-pi"));
+    expect(resolveCard).toHaveBeenCalledWith("card-pi", {
+      chosen_option_id: CARD_OPTION_DISMISS_NOTICE,
+    });
+
+    // Only the read-only OpenCode idle card is counted in clear-notices.
+    expect(screen.getByTestId("dismiss-all-notices-btn")).toHaveTextContent("1");
   });
 });

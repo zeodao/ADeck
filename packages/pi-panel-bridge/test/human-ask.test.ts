@@ -148,3 +148,77 @@ test("waiting for the Commander is announced, so an unmanaged probe can report a
     await server.stop();
   }
 });
+
+test("custom_decision is formatted as a Commander custom directive without duplicating the note", async () => {
+  const server = await FakeIpcServer.start(() => ({
+    status: 200,
+    body: {
+      type: "human_answered",
+      data: {
+        resolution: {
+          card_id: "card-custom-1",
+          resolution_kind: "resolved",
+          chosen_option_id: "custom_decision",
+          open_question_answers: [{ question_id: "cutover", answer: "skip migration" }],
+          note: "  Keep the existing schema and add a nullable column instead.  ",
+          resolved_by: "commander",
+          resolved_at_ms: 1_700_000_000_001,
+        },
+      },
+    },
+  }));
+  try {
+    const client = new PanelIpcClient({ baseUrl: server.baseUrl, token: "tok-abc" });
+    const tool = createHumanAskTool({ client, sessionId: SESSION_ID, ticketId: "15" });
+    const result = await tool.execute("call-custom", PARAMS, undefined, undefined, undefined as never);
+    const body = text(result);
+
+    assert.notEqual(result.isError, true, body);
+    assert.ok(
+      body.startsWith(
+        "Commander custom directive (instead of offered options): Keep the existing schema and add a nullable column instead.\n",
+      ),
+      body,
+    );
+    assert.match(body, /Resolved by commander at 1700000000001 \(card card-custom-1\)\./);
+    assert.match(body, /cutover: skip migration/);
+    assert.doesNotMatch(body, /Commander decision:/);
+    assert.doesNotMatch(body, /Commander note:/);
+  } finally {
+    await server.stop();
+  }
+});
+
+test("custom_decision with an empty note shows (empty directive)", async () => {
+  const server = await FakeIpcServer.start(() => ({
+    status: 200,
+    body: {
+      type: "human_answered",
+      data: {
+        resolution: {
+          card_id: "card-custom-empty",
+          resolution_kind: "resolved",
+          chosen_option_id: "custom_decision",
+          note: "   ",
+          resolved_by: "commander",
+          resolved_at_ms: 1_700_000_000_002,
+        },
+      },
+    },
+  }));
+  try {
+    const client = new PanelIpcClient({ baseUrl: server.baseUrl, token: "tok-abc" });
+    const tool = createHumanAskTool({ client, sessionId: SESSION_ID });
+    const result = await tool.execute("call-custom-empty", PARAMS, undefined, undefined, undefined as never);
+    const body = text(result);
+
+    assert.notEqual(result.isError, true, body);
+    assert.ok(
+      body.startsWith("Commander custom directive (instead of offered options): (empty directive)\n"),
+      body,
+    );
+    assert.doesNotMatch(body, /Commander note:/);
+  } finally {
+    await server.stop();
+  }
+});

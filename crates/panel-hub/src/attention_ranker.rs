@@ -76,6 +76,7 @@ use panel_protocol::domain::{
     AttentionCard, AttentionKind, AttentionPriorityFactors, AttentionStatus, AttentionTier,
 };
 use panel_protocol::state::TicketStatus;
+use panel_protocol::{CARD_OPTION_DISMISS_NOTICE, CARD_OPTION_REPLY_UNMANAGED_PI};
 use serde::Serialize;
 
 use crate::db::sha256_hex;
@@ -300,6 +301,22 @@ fn downstream_blocked(card: &AttentionCard, graphs: &BTreeMap<String, TicketGrap
     }
 }
 
+/// Pure predicate for cards eligible for notice-only Quick Batch grouping (`ADR-0025`).
+///
+/// Only `UnmanagedNotification` and read-only `UnmanagedInteractiveIdle` (without
+/// `CARD_OPTION_REPLY_UNMANAGED_PI`) carrying `CARD_OPTION_DISMISS_NOTICE` are batchable.
+fn is_notice_only(card: &AttentionCard) -> bool {
+    card.options
+        .iter()
+        .any(|option| option.option_id == CARD_OPTION_DISMISS_NOTICE)
+        && (card.kind == AttentionKind::UnmanagedNotification
+            || (card.kind == AttentionKind::UnmanagedInteractiveIdle
+                && !card
+                    .options
+                    .iter()
+                    .any(|option| option.option_id == CARD_OPTION_REPLY_UNMANAGED_PI)))
+}
+
 /// Group the ranked cards into Quick Batches and stamp each member's `batch_group_id`.
 ///
 /// `cards` is in inbox order, so a batch's `card_ids` are too.
@@ -307,12 +324,9 @@ fn quick_batches(cards: &[AttentionCard], batchable: BatchFilter) -> Vec<QuickBa
     let mut groups: BTreeMap<String, QuickBatch> = BTreeMap::new();
 
     for card in cards {
-        let min_options = match card.kind {
-            AttentionKind::UnmanagedNotification | AttentionKind::UnmanagedInteractiveIdle => 1,
-            _ => 2,
-        };
         if card.tier != AttentionTier::TierOne
-            || card.options.len() < min_options
+            || card.options.is_empty()
+            || !is_notice_only(card)
             || !batchable(card)
         {
             continue;
@@ -768,13 +782,20 @@ mod tests {
 
     #[test]
     fn a_batch_filter_keeps_engine_owned_decisions_out_of_quick_batches() {
-        let cards = vec![
-            card("owned-a", "brief-1", factors(1, 1.5)),
-            card("owned-b", "brief-1", factors(1, 1.5)),
-        ];
+        let mut a = card("notice-a", "brief-1", factors(0, 1.0));
+        a.kind = AttentionKind::UnmanagedNotification;
+        a.options = vec![option(CARD_OPTION_DISMISS_NOTICE)];
+        let mut b = card("notice-b", "brief-1", factors(0, 1.0));
+        b.kind = AttentionKind::UnmanagedNotification;
+        b.options = vec![option(CARD_OPTION_DISMISS_NOTICE)];
+        let cards = vec![a, b];
 
         let open = AttentionRanker::default().rank(cards.clone(), &BTreeMap::new(), 0);
-        assert_eq!(open.batches.len(), 1, "homogeneous cards batch by default");
+        assert_eq!(
+            open.batches.len(),
+            1,
+            "homogeneous notices batch by default"
+        );
 
         let filtered = AttentionRanker::default()
             .with_batch_filter(|_| false)
@@ -792,27 +813,86 @@ mod tests {
     // -- Quick Batch -------------------------------------------------------
 
     #[test]
-    fn homogeneous_tier_one_cards_share_a_batch_group() {
+    fn homogeneous_tier_one_notices_share_a_batch_group_and_non_notices_never_do() {
         let ranker = AttentionRanker::default();
-        let mut second = card("blocked-b", "brief-1", factors(1, 1.5));
-        second.kind = AttentionKind::Stage3BlockedQuestion;
-        let mut first = card("blocked-a", "brief-1", factors(2, 1.5));
-        first.kind = AttentionKind::Stage3BlockedQuestion;
-        first.ticket_id = Some("T2".to_string());
+        let mut second = card("notice-b", "brief-1", factors(0, 1.0));
+        second.kind = AttentionKind::UnmanagedNotification;
+        second.options = vec![option(CARD_OPTION_DISMISS_NOTICE)];
+        second.created_at_ms = 20;
+        let mut first = card("notice-a", "brief-1", factors(0, 1.0));
+        first.kind = AttentionKind::UnmanagedNotification;
+        first.options = vec![option(CARD_OPTION_DISMISS_NOTICE)];
+        first.created_at_ms = 10;
 
-        let inbox = ranker.rank(vec![second, first], &BTreeMap::new(), 0);
+        // Two read-only idle notices (no reply_unmanaged_pi) also batch.
+        let mut idle_a = card("idle-a", "brief-1", factors(0, 1.0));
+        idle_a.kind = AttentionKind::UnmanagedInteractiveIdle;
+        idle_a.options = vec![option(CARD_OPTION_DISMISS_NOTICE)];
+        let mut idle_b = card("idle-b", "brief-1", factors(0, 1.0));
+        idle_b.kind = AttentionKind::UnmanagedInteractiveIdle;
+        idle_b.options = vec![option(CARD_OPTION_DISMISS_NOTICE)];
 
-        assert_eq!(inbox.batches.len(), 1, "one batch");
-        let batch = &inbox.batches[0];
-        assert_eq!(batch.kind, AttentionKind::Stage3BlockedQuestion);
-        assert_eq!(batch.card_ids, vec!["blocked-a", "blocked-b"]);
-        for card in &inbox.cards {
-            assert_eq!(
-                card.batch_group_id.as_deref(),
-                Some(batch.batch_group_id.as_str())
+        // pi idle cards with reply_unmanaged_pi must NOT batch.
+        let mut pi_a = card("pi-a", "brief-1", factors(0, 1.0));
+        pi_a.kind = AttentionKind::UnmanagedInteractiveIdle;
+        pi_a.options = vec![
+            option(CARD_OPTION_REPLY_UNMANAGED_PI),
+            option(CARD_OPTION_DISMISS_NOTICE),
+        ];
+        let mut pi_b = card("pi-b", "brief-1", factors(0, 1.0));
+        pi_b.kind = AttentionKind::UnmanagedInteractiveIdle;
+        pi_b.options = vec![
+            option(CARD_OPTION_REPLY_UNMANAGED_PI),
+            option(CARD_OPTION_DISMISS_NOTICE),
+        ];
+
+        // Questions and alerts must NOT batch even when homogeneous.
+        let q_a = card("q-a", "brief-1", factors(1, 1.5));
+        let q_b = card("q-b", "brief-1", factors(1, 1.5));
+        let mut alert_a = card("alert-a", "brief-1", factors(0, 1.5));
+        alert_a.kind = AttentionKind::UnmanagedLongTool;
+        let mut alert_b = card("alert-b", "brief-1", factors(0, 1.5));
+        alert_b.kind = AttentionKind::UnmanagedLongTool;
+
+        let inbox = ranker.rank(
+            vec![
+                second, first, idle_a, idle_b, pi_a, pi_b, q_a, q_b, alert_a, alert_b,
+            ],
+            &BTreeMap::new(),
+            0,
+        );
+
+        assert_eq!(
+            inbox.batches.len(),
+            2,
+            "only notification & read-only idle batch"
+        );
+        let notif_batch = inbox
+            .batches
+            .iter()
+            .find(|b| b.kind == AttentionKind::UnmanagedNotification)
+            .expect("notification batch");
+        assert_eq!(notif_batch.card_ids, vec!["notice-a", "notice-b"]);
+        assert!(notif_batch.batch_group_id.starts_with("batch_"));
+
+        let idle_batch = inbox
+            .batches
+            .iter()
+            .find(|b| b.kind == AttentionKind::UnmanagedInteractiveIdle)
+            .expect("read-only idle batch");
+        assert_eq!(idle_batch.card_ids, vec!["idle-a", "idle-b"]);
+
+        for excluded in ["pi-a", "pi-b", "q-a", "q-b", "alert-a", "alert-b"] {
+            let c = inbox
+                .cards
+                .iter()
+                .find(|c| c.card_id == excluded)
+                .expect(excluded);
+            assert!(
+                c.batch_group_id.is_none(),
+                "{excluded} must never be assigned a batch_group_id"
             );
         }
-        assert!(batch.batch_group_id.starts_with("batch_"));
     }
 
     #[test]
@@ -852,8 +932,12 @@ mod tests {
     #[test]
     fn a_batch_group_id_is_stable_across_reads_and_scoped_to_its_project() {
         let ranker = AttentionRanker::default();
-        let one = card("one", "brief-1", factors(1, 1.5));
-        let two = card("two", "brief-1", factors(1, 1.5));
+        let mut one = card("one", "brief-1", factors(0, 1.0));
+        one.kind = AttentionKind::UnmanagedNotification;
+        one.options = vec![option(CARD_OPTION_DISMISS_NOTICE)];
+        let mut two = card("two", "brief-1", factors(0, 1.0));
+        two.kind = AttentionKind::UnmanagedNotification;
+        two.options = vec![option(CARD_OPTION_DISMISS_NOTICE)];
         let first = ranker.rank(vec![one.clone(), two.clone()], &BTreeMap::new(), 0);
         let later = ranker.rank(vec![one.clone(), two], &BTreeMap::new(), 60_000);
         assert_eq!(
@@ -861,7 +945,9 @@ mod tests {
             "the group id does not depend on when the inbox is read"
         );
 
-        let mut other_project = card("three", "brief-1", factors(1, 1.5));
+        let mut other_project = card("three", "brief-1", factors(0, 1.0));
+        other_project.kind = AttentionKind::UnmanagedNotification;
+        other_project.options = vec![option(CARD_OPTION_DISMISS_NOTICE)];
         other_project.project_id = "project-2".to_string();
         let split = ranker.rank(vec![one, other_project], &BTreeMap::new(), 0);
         assert!(

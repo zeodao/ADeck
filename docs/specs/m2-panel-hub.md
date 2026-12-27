@@ -2,7 +2,7 @@
 
 > **模块定位**：外网侧 B/S 主控服务端（Rust + Axum + SQLite WAL），负责全局四阶段工作流状态机推进、Attention Inbox 动态优先级排序与 Quick Batch 聚合、防锚定调用 `solution-mcp`、Worker `25s` HTTPS Long-Polling 网关与三域鉴权隔离。  
 > **依赖边界**：依赖 `panel-protocol`（M1）；通过 HTTP Bearer Token 单向调用 `solution-mcp`（M3）；面向 `panel-web`（M5）提供 REST + SSE 接口；**严禁存储或处理任何未脱敏私有源码**。  
-> **关联文档**：[architecture.md](file:///home/zd/panel/docs/architecture.md) · [GLOSSARY.md](file:///home/zd/panel/GLOSSARY.md) · [m1-panel-protocol.md](file:///home/zd/panel/docs/specs/m1-panel-protocol.md) · [ADR-0020](file:///home/zd/panel/docs/adr/0020-stage2-persistent-grill-session-and-shared-integration-worktree.md) · [ADR-0024](file:///home/zd/panel/docs/adr/0024-archive-driven-worktree-reclamation-and-subagent-convergence.md)
+> **关联文档**：[architecture.md](file:///home/zd/panel/docs/architecture.md) · [GLOSSARY.md](file:///home/zd/panel/GLOSSARY.md) · [m1-panel-protocol.md](file:///home/zd/panel/docs/specs/m1-panel-protocol.md) · [ADR-0020](file:///home/zd/panel/docs/adr/0020-stage2-persistent-grill-session-and-shared-integration-worktree.md) · [ADR-0024](file:///home/zd/panel/docs/adr/0024-archive-driven-worktree-reclamation-and-subagent-convergence.md) · [ADR-0025](file:///home/zd/panel/docs/adr/0025-action-deck-taxonomy-gesture-invariants-and-custom-decision-directives.md)
 >
 > > **ADR-0020 状态说明**：Stage 2 主引擎已切换为持久对话式 Grill → `WrappingUp` → `WaitDecision`（只读 `Stage2SpecSnapshot`）→ 原地 `DispatchImplementFlow`；旧版 `McpSolving` 盲 MCP 双方案在主链路中已暂停（Suspended），仅保留兼容历史轮次数据反序列化与旧卡审阅。
 >
@@ -10,7 +10,12 @@
 > > - `archived_at_ms IS NOT NULL` 成为唯一工作区回收收敛边界：`WorkerEvent::AcceptanceFinalized` 触发 Hub 自动置 `archived_at_ms` 并广播 `BriefArchived`（合入失败 `AcceptanceFinalizeFailed` 绝不归档）。
 > > - 对未签收需求调用 `POST /api/v1/briefs/{brief_id}/archive` 或 `/cancel` 均合流至 `WorkflowStage::Cancelled` + `archived_at_ms = now`，关闭未决业务卡片（**保留** `WorktreeCleanupFailed`），并向 Worker 下发 `HubCommand::ArchiveBrief { already_accepted: false }`（已签收需求下发 `already_accepted: true`，幂等回收残留 worktree 并保留原有 `Merged` / `Accepted (Tagged)` 标记）。
 > > - `POST /api/v1/worker/reconcile` 在 `ReconcileDirective.retained_briefs_by_project` 中按项目下发全部 `archived_at_ms IS NULL` 的保留白名单。
-> > - `WorkerEvent::WorktreeCleanupFailed` 在 `AttentionInbox` 创建/按 `(project_id, brief_id)` 合并刷新归档豁免的 `WorktreeCleanupFailed` 卡片（`batch` 牌堆），支持 `retry_worktree_cleanup`（下发 `HubCommand::RetryWorktreeCleanup`）与 `dismiss_worktree_cleanup`（直接结案）。
+> > - `WorkerEvent::WorktreeCleanupFailed` 在 `AttentionInbox` 创建/按 `(project_id, brief_id)` 合并刷新归档豁免的 `WorktreeCleanupFailed` 卡片（`notice` 牌堆告警，不可被一键清空），支持 `retry_worktree_cleanup`（下发 `HubCommand::RetryWorktreeCleanup`）与 `dismiss_worktree_cleanup`（直接结案）。
+>
+> > **ADR-0025 状态说明（`custom_decision` 自由回答与纯通知跨项目一键清空）**：
+> > - `resolution_for` 对 `Stage3BlockedQuestion` / `UnmanagedHumanQuestion` 放行 `CARD_OPTION_CUSTOM_DECISION`（`"custom_decision"`），要求 `note.trim()` 非空（否则返回 `400` `InvalidRequest`），绕过 `card.options` 成员校验并走 `ResolveRoute::DecisionReply` 原位唤醒；其余 `AttentionKind` 仍返回 `UnknownCardOption`。
+> > - 新增原子端点 `POST /api/v1/attention-inbox/dismiss-notices`（可选 `project_id` / `card_ids` 过滤），仅批量结案满足 `is_pure_dismissable_notice`（`Open`、含 `CARD_OPTION_DISMISS_NOTICE` 且为 `UnmanagedNotification` 或不含 `CARD_OPTION_REPLY_UNMANAGED_PI` 的只读 `UnmanagedInteractiveIdle`）的纯通知并逐张广播 `HubEvent::AttentionCardResolved`；严格保护全部告警卡（`UnmanagedLongTool`、`WorkerOffline`、`UnmanagedUnexpectedStop`、`WorktreeCleanupFailed`）与可回复 `pi` 空闲卡。
+> > - `attention_ranker::quick_batches` 与 `web_api::is_batchable` 同步收敛至纯知晓通知，不再把提问卡或运维告警纳入自动批处理组。
 
 ---
 
@@ -222,6 +227,8 @@ Deliver the Stage 1 → Stage 2 workflow state machine in `panel-hub`, including
 ---
 
 > **ADR-0014 / ADR-0015 / ADR-0016 / ADR-0017 更新说明**：原 `M2-T4` 中的逐票 `TicketScheduler`（`DispatchTicket`）已被 `ImplementFlowScheduler`（`PrepareImplementFlowBranch`、`DispatchImplementFlow`、`ReworkStage4`、`CancelBrief`）与 `POST /api/v1/briefs/{brief_id}/spec-query`（`RunSpecQuery` → `SpecQueryAnswered`）取代，且 `Stage 3` 改为直接创建隔离集成工作树（不再因脏 `repo_root` 触发 `PreFlightDirtyTree` 阻断）、按活体/失联分别处理 Stage 3 恢复、并支持全生命周期需求取消（`WorkflowStage::Cancelled`）。详见 `docs/adr/0014`–`0017`。
+
+> **ADR-0025 更新说明**：`QuickBatch` 与 `is_batchable` 已收敛至纯知晓通知（`UnmanagedNotification` 与只读非 `pi` `UnmanagedInteractiveIdle`），不再将提问卡或运维告警纳入自动批处理组；跨项目纯通知批量已读改由 `POST /api/v1/attention-inbox/dismiss-notices` 承担。
 
 ### Ticket `M2-T4` (Global `#07`): Stage 3 Ticket DAG Topological Scheduler, Attention Ranker & Web REST/SSE API
 

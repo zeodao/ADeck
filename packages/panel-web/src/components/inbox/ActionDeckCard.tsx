@@ -1,23 +1,26 @@
 /**
- * Minimal 4-element tactile Action Deck card with Pointer Events gestures:
+ * Minimal 4-element tactile Action Deck card with unified Pointer Events gestures:
  * - Row 1: project pill + relative age + subtle icon actions (skip/drawer/inspect/delete)
  * - Row 2: bold title (15px-16px)
- * - Row 3: natural summary (13px, max 2 lines)
+ * - Row 3: natural summary (13px, max 2 lines; scrollable detail for cleanup alerts)
  * - Row 4: type-specific control area & primary CTA
  *
- * Strictly obeys:
- * - `stage2_grill`: swipe disabled; clicking card opens BriefWorkspace Stage 2
- * - `grant` (`tier_2`): right-swipe / 0.6s hold / button ONLY triggers Step 1 (dialog)
- * - `reply`: header-only drag; right-swipe blocked when input is empty
+ * Strictly obeys D-AD3:
+ * - ALL 4 decks' top cards support whole-card horizontal drag (non-interactive regions)
+ * - Left-swipe / `E` / Skip icon = Skip to Back (zero network, zero modal)
+ * - Right-swipe / primary CTA / `Enter` = `resolvePrimaryCardIntent(card, replyDraft)`
+ * - Multi-option & review-gated cards NEVER blind-fire `options[0]` on the card face;
+ *   they open `DeckContextDrawer` instead.
+ * - `pi` reply cards include a lightweight `已读` button (`CARD_OPTION_DISMISS_NOTICE`);
+ *   empty-draft right-swipe opens `DeckContextDrawer` instead of showing an error hint.
  *
- * @see docs/specs/panel-web-action-decks.md §1, §2, §4.1
+ * @see docs/specs/panel-web-action-decks.md
  */
 import {
   ArrowUpRight,
   CornerDownRight,
   Info,
   Send,
-  ShieldAlert,
   Trash2,
 } from "lucide-react";
 import { useState } from "react";
@@ -26,12 +29,16 @@ import { useTranslation } from "react-i18next";
 
 import type { AttentionCard, AttentionOption } from "../../api/client";
 import {
-  CARD_OPTION_APPROVE_AND_FREEZE,
-  CARD_OPTION_DISMISS_WORKTREE_CLEANUP,
+  CARD_OPTION_DISMISS_NOTICE,
   CARD_OPTION_REPLY_UNMANAGED_PI,
-  CARD_OPTION_RETRY_WORKTREE_CLEANUP,
 } from "../../api/hub_rest";
-import { canSwipeCard, type ActionDeckId } from "../../lib/deck_buckets";
+import {
+  canSwipeCard,
+  isPiReplyCard,
+  resolvePrimaryCardIntent,
+  supportsCustomDecision,
+  type ActionDeckId,
+} from "../../lib/deck_buckets";
 import { countGrillQuestions } from "../../lib/grill_composer";
 import { useCardGestures } from "../../lib/use_card_gestures";
 
@@ -46,7 +53,6 @@ export interface ActionDeckCardProps {
   isFocusedDeck: boolean;
   shockwave: boolean;
   busy: boolean;
-  recommendedOption: AttentionOption | null;
   onSkipToBack: (card: AttentionCard) => void;
   onOpenDrawer: (card: AttentionCard) => void;
   onInspect: (card: AttentionCard) => void;
@@ -87,7 +93,6 @@ export function ActionDeckCard({
   isFocusedDeck,
   shockwave,
   busy,
-  recommendedOption,
   onSkipToBack,
   onOpenDrawer,
   onInspect,
@@ -99,83 +104,60 @@ export function ActionDeckCard({
   const [emptyReplyNotice, setEmptyReplyNotice] = useState(false);
 
   const isGrill = card.kind === "stage2_grill";
-  const isSpecGate = card.kind === "stage2_spec_gate";
   const isWorktreeCleanup = card.kind === "worktree_cleanup_failed";
-  const isTier2 = card.tier === "tier_2";
-  const isReply = deck === "reply";
-  const hasReplyOption = card.options.some(
-    (opt) => opt.option_id === CARD_OPTION_REPLY_UNMANAGED_PI,
-  );
-  const isReplyComposer = isReply && hasReplyOption;
+  const isReplyComposer = isPiReplyCard(card);
+  const isCustomQuestion = supportsCustomDecision(card);
   const swipeEligibility = canSwipeCard(card, deck);
 
-  const retryCleanupOption = isWorktreeCleanup
-    ? (card.options.find((opt) => opt.option_id === CARD_OPTION_RETRY_WORKTREE_CLEANUP) ?? null)
-    : null;
-  const dismissCleanupOption = isWorktreeCleanup
-    ? (card.options.find((opt) => opt.option_id === CARD_OPTION_DISMISS_WORKTREE_CLEANUP) ?? null)
-    : null;
-
   const replyOption =
-    card.options.find((opt) => opt.option_id === CARD_OPTION_REPLY_UNMANAGED_PI) ??
-    null;
-  const freezeOption =
-    card.options.find((opt) => opt.option_id === CARD_OPTION_APPROVE_AND_FREEZE) ??
-    recommendedOption;
+    card.options.find((opt) => opt.option_id === CARD_OPTION_REPLY_UNMANAGED_PI) ?? null;
+  const dismissNoticeOption =
+    card.options.find((opt) => opt.option_id === CARD_OPTION_DISMISS_NOTICE) ?? null;
 
-  const triggerPrimary = (): void => {
+  const primaryIntent = resolvePrimaryCardIntent(card, replyDraft);
+  const primaryVerbLabel =
+    primaryIntent.verbKey === "inbox.decks.verbs.viewOptions"
+      ? t(primaryIntent.verbKey, { count: card.options.length })
+      : t(primaryIntent.verbKey);
+
+  const executePrimaryIntent = (): void => {
     if (busy) return;
-    if (isGrill) {
-      onInspect(card);
-      return;
-    }
-    if (isReplyComposer) {
-      const trimmed = replyDraft.trim();
-      if (trimmed === "") {
-        setEmptyReplyNotice(true);
+    switch (primaryIntent.kind) {
+      case "inspect":
+        onInspect(card);
         return;
-      }
-      setEmptyReplyNotice(false);
-      if (replyOption !== null) {
-        onTriggerOption(card, replyOption, trimmed);
+      case "send_reply":
+        setEmptyReplyNotice(false);
+        onTriggerOption(card, primaryIntent.option, primaryIntent.text);
         setReplyDraft("");
-      }
-      return;
-    }
-    if (isSpecGate && freezeOption !== null) {
-      onTriggerOption(card, freezeOption);
-      return;
-    }
-    if (isWorktreeCleanup && retryCleanupOption !== null) {
-      onTriggerOption(card, retryCleanupOption);
-      return;
-    }
-    if (recommendedOption !== null) {
-      onTriggerOption(card, recommendedOption);
+        return;
+      case "trigger_option":
+        onTriggerOption(card, primaryIntent.option);
+        return;
+      case "open_drawer":
+        onOpenDrawer(card);
+        return;
     }
   };
 
+  const handleSendButtonClick = (): void => {
+    if (busy || !isReplyComposer || replyOption === null) return;
+    const trimmed = replyDraft.trim();
+    if (trimmed === "") {
+      setEmptyReplyNotice(true);
+      return;
+    }
+    setEmptyReplyNotice(false);
+    onTriggerOption(card, replyOption, trimmed);
+    setReplyDraft("");
+  };
+
   const gestures = useCardGestures({
-    enabled: isTop && !busy && !isGrill,
+    enabled: isTop && !busy,
     swipeLeft: swipeEligibility.swipeLeft,
     swipeRight: swipeEligibility.swipeRight,
-    dragHandleOnly: isReplyComposer,
-    holdEnabled: isTier2 && isTop,
-    holdDurationMs: 600,
     onSwipeLeft: () => onSkipToBack(card),
-    onSwipeRight: () => {
-      if (isReplyComposer && replyDraft.trim() === "") {
-        setEmptyReplyNotice(true);
-        return;
-      }
-      triggerPrimary();
-    },
-    onHoldComplete: () => {
-      if (isTier2 && recommendedOption !== null) {
-        // Step 1 only: opens native <dialog> confirmation without resolving or leaving deck.
-        onTriggerOption(card, recommendedOption);
-      }
-    },
+    onSwipeRight: executePrimaryIntent,
   });
 
   const { title, summary } = cardTitleAndSummary(card.question);
@@ -184,7 +166,7 @@ export function ActionDeckCard({
   const cardStyle: CSSProperties = {
     ...(gestures.style as CSSProperties),
     "--deck-accent": accentColor,
-    touchAction: isGrill ? "auto" : "pan-y",
+    touchAction: "pan-y",
   } as CSSProperties;
 
   return (
@@ -195,42 +177,24 @@ export function ActionDeckCard({
       data-kind={card.kind}
       {...(isTop ? gestures.bindings : {})}
       style={cardStyle}
-      onClick={
-        isGrill
-          ? (event) => {
-              const target = event.target as HTMLElement;
-              if (target.closest("button") !== null) return;
-              onInspect(card);
-            }
-          : undefined
-      }
       className={`deck-card-glare relative flex flex-col gap-3 rounded-2xl border bg-panel/92 p-4 shadow-card backdrop-blur-xl select-none ${
         isTop && isFocusedDeck ? "deck-beam-border border-border-strong" : "border-border-subtle"
-      } ${isGrill ? "cursor-pointer" : isTop && !isReply ? "cursor-grab active:cursor-grabbing" : ""}`}
+      } ${isTop ? "cursor-grab active:cursor-grabbing" : ""}`}
     >
       {shockwave && <span className="shockwave-ring" aria-hidden="true" />}
 
-      {/* Charge bar for tier_2 0.6s press-and-hold */}
-      {isTier2 && gestures.state.holding && (
-        <div
-          className="pointer-events-none absolute inset-x-0 top-0 h-1 overflow-hidden rounded-t-2xl bg-well"
-          aria-hidden="true"
-        >
-          <div
-            className="h-full origin-left bg-[var(--c-grant)]"
-            style={{ transform: `scaleX(${gestures.state.holdProgress})` }}
-          />
-        </div>
-      )}
-
-      {/* Subtle swipe direction stamps */}
+      {/* Explicit action-verb swipe direction stamps */}
       {gestures.state.swipeDirection === "left" && (
-        <span className="pointer-events-none absolute top-3 right-3 rounded-md border border-border-strong bg-elevated px-2 py-0.5 text-[11px] font-semibold text-ink-secondary">
+        <span
+          data-testid={`swipe-stamp-left-${card.card_id}`}
+          className="pointer-events-none absolute top-3 right-3 rounded-md border border-border-strong bg-elevated px-2 py-0.5 text-[11px] font-semibold text-ink-secondary"
+        >
           {t("inbox.decks.swipeSkip")}
         </span>
       )}
       {gestures.state.swipeDirection === "right" && (
         <span
+          data-testid={`swipe-stamp-right-${card.card_id}`}
           className="pointer-events-none absolute top-3 left-3 rounded-md border px-2 py-0.5 text-[11px] font-semibold"
           style={{
             borderColor: accentColor,
@@ -238,15 +202,12 @@ export function ActionDeckCard({
             backgroundColor: "var(--surface-elevated)",
           }}
         >
-          {t("inbox.decks.swipeAct")}
+          {primaryVerbLabel}
         </span>
       )}
 
       {/* Element 1: Top metadata row (project pill + age + subtle icon controls) */}
-      <div
-        data-drag-handle="true"
-        className="flex items-center justify-between gap-2 min-w-0"
-      >
+      <div className="flex items-center justify-between gap-2 min-w-0">
         <div className="flex min-w-0 items-center gap-2">
           <span
             className="inline-flex max-w-[140px] items-center gap-1.5 truncate rounded-full border border-border-subtle bg-elevated/80 px-2.5 py-0.5 text-[11px] font-medium text-ink-secondary"
@@ -276,18 +237,16 @@ export function ActionDeckCard({
         </div>
 
         <div className="flex shrink-0 items-center gap-0.5">
-          {!isGrill && (
-            <button
-              type="button"
-              data-testid={`skip-card-${card.card_id}`}
-              onClick={() => onSkipToBack(card)}
-              title={t("inbox.decks.skipToBack")}
-              aria-label={t("inbox.decks.skipToBack")}
-              className="inline-flex size-8 min-h-[32px] min-w-[32px] items-center justify-center rounded-lg text-ink-muted hover:bg-elevated hover:text-ink cursor-pointer"
-            >
-              <CornerDownRight className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
-            </button>
-          )}
+          <button
+            type="button"
+            data-testid={`skip-card-${card.card_id}`}
+            onClick={() => onSkipToBack(card)}
+            title={t("inbox.decks.skipToBack")}
+            aria-label={t("inbox.decks.skipToBack")}
+            className="inline-flex size-8 min-h-[32px] min-w-[32px] items-center justify-center rounded-lg text-ink-muted hover:bg-elevated hover:text-ink cursor-pointer"
+          >
+            <CornerDownRight className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+          </button>
           <button
             type="button"
             data-testid={`drawer-card-${card.card_id}`}
@@ -348,7 +307,7 @@ export function ActionDeckCard({
 
       {/* Element 4: Type-specific control area & primary CTA */}
       <div className="pt-1 space-y-2">
-        {isGrill && (
+        {primaryIntent.kind === "inspect" && (
           <div className="flex items-center justify-between gap-2">
             {pendingGrillCount > 0 ? (
               <span className="inline-flex items-center rounded-full border border-[var(--c-spec)]/40 bg-[var(--c-spec)]/10 px-2.5 py-0.5 text-xs font-medium text-[var(--c-spec)]">
@@ -359,10 +318,11 @@ export function ActionDeckCard({
             )}
             <button
               type="button"
-              onClick={() => onInspect(card)}
+              data-testid={`primary-action-${card.card_id}`}
+              onClick={executePrimaryIntent}
               className="inline-flex min-h-[44px] md:min-h-[36px] items-center gap-1.5 rounded-xl bg-[var(--c-spec)]/15 px-3.5 py-2 text-xs font-semibold text-[var(--c-spec)] border border-[var(--c-spec)]/35 hover:bg-[var(--c-spec)]/25 cursor-pointer"
             >
-              <span>{t("inbox.decks.inspect")}</span>
+              <span>{primaryVerbLabel}</span>
               <ArrowUpRight className="size-3.5" strokeWidth={2} aria-hidden="true" />
             </button>
           </div>
@@ -400,7 +360,7 @@ export function ActionDeckCard({
                 onKeyDown={(event) => {
                   if (event.key === "Enter" && !event.nativeEvent.isComposing) {
                     event.preventDefault();
-                    triggerPrimary();
+                    handleSendButtonClick();
                   }
                 }}
                 placeholder={t("inbox.decks.replyPlaceholder")}
@@ -410,68 +370,39 @@ export function ActionDeckCard({
                 type="button"
                 data-testid={`reply-send-${card.card_id}`}
                 disabled={busy}
-                onClick={triggerPrimary}
+                onClick={handleSendButtonClick}
                 className="inline-flex min-h-[44px] md:min-h-[36px] shrink-0 items-center gap-1.5 rounded-xl border border-[var(--c-reply)]/40 bg-[var(--c-reply)]/18 px-3 text-xs font-semibold text-[var(--c-reply)] hover:bg-[var(--c-reply)]/28 disabled:opacity-50 cursor-pointer"
               >
                 <Send className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
                 <span>{t("inbox.decks.replySend")}</span>
               </button>
+              {dismissNoticeOption !== null && (
+                <button
+                  type="button"
+                  data-testid={`dismiss-reply-${card.card_id}`}
+                  disabled={busy}
+                  onClick={() => onTriggerOption(card, dismissNoticeOption)}
+                  className="inline-flex min-h-[44px] md:min-h-[36px] shrink-0 items-center rounded-xl border border-border-subtle bg-elevated px-2.5 text-xs font-medium text-ink-secondary hover:border-border-strong hover:text-ink disabled:opacity-50 cursor-pointer"
+                >
+                  {t("inbox.decks.verbs.markRead")}
+                </button>
+              )}
             </div>
             {emptyReplyNotice && (
-              <p className="m-0 text-[11px] text-[var(--c-grant)]">
+              <p className="m-0 text-[11px] text-danger">
                 {t("inbox.decks.replyEmptyHint")}
               </p>
             )}
           </div>
         )}
 
-        {!isGrill && !isReplyComposer && isWorktreeCleanup && (
-          <div className="flex flex-wrap items-center justify-end gap-2">
-            {dismissCleanupOption !== null && (
-              <button
-                type="button"
-                data-testid={`dismiss-cleanup-${card.card_id}`}
-                disabled={busy}
-                onClick={() => onTriggerOption(card, dismissCleanupOption)}
-                className="inline-flex min-h-[44px] md:min-h-[36px] items-center gap-1.5 rounded-xl border border-border-subtle bg-elevated px-3.5 py-2 text-xs font-medium text-ink-secondary transition-colors hover:border-border-strong hover:text-ink disabled:opacity-45 cursor-pointer"
-              >
-                <span>{t("inbox.worktreeCleanup.dismiss")}</span>
-              </button>
-            )}
-            {retryCleanupOption !== null && (
-              <button
-                type="button"
-                data-testid={`retry-cleanup-${card.card_id}`}
-                disabled={busy}
-                onClick={() => onTriggerOption(card, retryCleanupOption)}
-                style={{
-                  borderColor: `color-mix(in oklab, ${accentColor} 45%, transparent)`,
-                  backgroundColor: `color-mix(in oklab, ${accentColor} 16%, transparent)`,
-                  color: accentColor,
-                }}
-                className="inline-flex min-h-[44px] md:min-h-[36px] items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-semibold transition-colors hover:brightness-110 disabled:opacity-45 cursor-pointer"
-              >
-                <span>{t("inbox.worktreeCleanup.retry")}</span>
-              </button>
-            )}
-          </div>
-        )}
-
-        {!isGrill && !isReplyComposer && !isWorktreeCleanup && (
-          <div className="flex items-center justify-between gap-2">
-            {isTier2 ? (
-              <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--c-grant)]">
-                <ShieldAlert className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
-                <span>{t("inbox.decks.holdToConfirm")}</span>
-              </span>
-            ) : (
-              <span />
-            )}
+        {primaryIntent.kind === "trigger_option" && !isReplyComposer && (
+          <div className="flex items-center justify-end gap-2">
             <button
               type="button"
               data-testid={`primary-action-${card.card_id}`}
-              disabled={busy || recommendedOption === null}
-              onClick={triggerPrimary}
+              disabled={busy}
+              onClick={executePrimaryIntent}
               style={{
                 borderColor: `color-mix(in oklab, ${accentColor} 45%, transparent)`,
                 backgroundColor: `color-mix(in oklab, ${accentColor} 16%, transparent)`,
@@ -479,11 +410,33 @@ export function ActionDeckCard({
               }}
               className="inline-flex min-h-[44px] md:min-h-[36px] items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-semibold transition-colors hover:brightness-110 disabled:opacity-45 cursor-pointer"
             >
-              <span>
-                {isSpecGate
-                  ? t("inbox.decks.approveFreeze")
-                  : recommendedOption?.label ?? t("common.confirm")}
-              </span>
+              <span>{primaryVerbLabel}</span>
+            </button>
+          </div>
+        )}
+
+        {primaryIntent.kind === "open_drawer" && !isReplyComposer && (
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[11px] font-medium text-ink-muted">
+              {isCustomQuestion
+                ? t("inbox.decks.optionsCountWithCustom", { count: card.options.length })
+                : card.options.length > 0
+                  ? t("inbox.decks.optionsCount", { count: card.options.length })
+                  : ""}
+            </span>
+            <button
+              type="button"
+              data-testid={`primary-action-${card.card_id}`}
+              disabled={busy}
+              onClick={executePrimaryIntent}
+              style={{
+                borderColor: `color-mix(in oklab, ${accentColor} 45%, transparent)`,
+                backgroundColor: `color-mix(in oklab, ${accentColor} 16%, transparent)`,
+                color: accentColor,
+              }}
+              className="inline-flex min-h-[44px] md:min-h-[36px] items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-semibold transition-colors hover:brightness-110 disabled:opacity-45 cursor-pointer"
+            >
+              <span>{primaryVerbLabel}</span>
             </button>
           </div>
         )}

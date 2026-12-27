@@ -216,8 +216,12 @@ export function describeResolution(resolution: AttentionResolution): string {
     ].join("\n");
   }
 
+  const note = resolution.note?.trim();
+  const isCustomDecision = resolution.chosen_option_id === "custom_decision";
   const lines = [
-    `Commander decision: ${resolution.chosen_option_id ?? "(no option chosen)"}`,
+    isCustomDecision
+      ? `Commander custom directive (instead of offered options): ${note || "(empty directive)"}`
+      : `Commander decision: ${resolution.chosen_option_id ?? "(no option chosen)"}`,
     `Resolved by ${resolution.resolved_by ?? "unknown"} at ${resolution.resolved_at_ms ?? 0} (card ${resolution.card_id}).`,
   ];
   const answers = resolution.open_question_answers ?? [];
@@ -227,8 +231,7 @@ export function describeResolution(resolution: AttentionResolution): string {
       lines.push(`  - ${answer.question_id}: ${answer.answer}`);
     }
   }
-  const note = resolution.note?.trim();
-  if (note !== undefined && note.length > 0) {
+  if (!isCustomDecision && note !== undefined && note.length > 0) {
     lines.push(`Commander note: ${note}`);
   }
   return lines.join("\n");

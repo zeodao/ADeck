@@ -57,6 +57,7 @@ export {
   CARD_OPTION_CANCEL_BRIEF,
   CARD_OPTION_CONFLICT_RESOLVED_RETRY,
   CARD_OPTION_CONTINUE_GRILL,
+  CARD_OPTION_CUSTOM_DECISION,
   CARD_OPTION_DEGRADE_TO_SINGLE_PROPOSAL,
   CARD_OPTION_DISMISS_NOTICE,
   CARD_OPTION_DISMISS_WORKTREE_CLEANUP,
@@ -332,6 +333,17 @@ export interface BatchResolveReply {
   batch_group_id: string;
   resolved_card_ids: string[];
   excluded_card_ids: string[];
+}
+
+/** `POST /api/v1/attention-inbox/dismiss-notices` request body. */
+export interface DismissNoticesRequest {
+  project_id?: string | null;
+  card_ids?: string[];
+}
+
+/** `POST /api/v1/attention-inbox/dismiss-notices` reply. */
+export interface DismissNoticesReply {
+  resolved_card_ids: string[];
 }
 
 /** `POST /api/v1/auth/login` request body — the argument `PanelClient.login` takes. */

@@ -86,19 +86,21 @@ pub use mcp_client::{BlindMcpClient, McpCallPolicy, McpJobTicket};
 pub use web_api::{
     abort_session_route, acceptance_bundle_route, archive_brief_route, attention_inbox,
     batch_resolve_route, brief_detail_route, brief_round_detail_route, brief_rounds_route,
-    cancel_brief_route, create_brief_route, create_project_route, delete_card_route, event_stream,
-    health_route, inject_feedback_route, inspect_project_route, integration_branch,
-    list_briefs_route, list_projects_route, list_sessions_route, project_detail_route,
-    resolve_card_route, spec_query_route, update_project_route, AbortSessionRequest,
-    AcceptanceBundleResponse, AgentSessionResponse, AttentionInboxResponse, BatchResolveReply,
-    BatchResolveRequest, BriefDetailResponse, BriefSummary, CancelBriefReply, CreateBriefReply,
-    CreateBriefRequest, CreateProjectRequest, DeleteCardQuery, DeleteCardReply, EventBus, HubEvent,
-    ImplementFlowScheduler, InjectFeedbackRequest, PostSpecQueryRequest, ProjectDetailResponse,
-    ProjectResponse, ResolveCardRequest, ResolveReply, RoundListResponse, RoundOutcome,
-    RoundResponse, RoundSummary, SchedulerConfig, SessionActionReply, SessionListQuery,
-    SessionListResponse, SpecQueryAcceptedReply, TicketResponse, UpdateProjectRequest, WebError,
-    WebRuntime, CARD_OPTION_ACCEPT_AND_MERGE, CARD_OPTION_ACCEPT_AND_TAG, CARD_OPTION_CANCEL_BRIEF,
-    CARD_OPTION_PREFLIGHT_COMMIT_ALL, CARD_OPTION_PREFLIGHT_RETRY_AFTER_MANUAL_CLEANUP,
+    cancel_brief_route, create_brief_route, create_project_route, delete_card_route,
+    dismiss_notices_route, event_stream, health_route, inject_feedback_route,
+    inspect_project_route, integration_branch, list_briefs_route, list_projects_route,
+    list_sessions_route, project_detail_route, resolve_card_route, spec_query_route,
+    update_project_route, AbortSessionRequest, AcceptanceBundleResponse, AgentSessionResponse,
+    AttentionInboxResponse, BatchResolveReply, BatchResolveRequest, BriefDetailResponse,
+    BriefSummary, CancelBriefReply, CreateBriefReply, CreateBriefRequest, CreateProjectRequest,
+    DeleteCardQuery, DeleteCardReply, DismissNoticesReply, DismissNoticesRequest, EventBus,
+    HubEvent, ImplementFlowScheduler, InjectFeedbackRequest, PostSpecQueryRequest,
+    ProjectDetailResponse, ProjectResponse, ResolveCardRequest, ResolveReply, RoundListResponse,
+    RoundOutcome, RoundResponse, RoundSummary, SchedulerConfig, SessionActionReply,
+    SessionListQuery, SessionListResponse, SpecQueryAcceptedReply, TicketResponse,
+    UpdateProjectRequest, WebError, WebRuntime, CARD_OPTION_ACCEPT_AND_MERGE,
+    CARD_OPTION_ACCEPT_AND_TAG, CARD_OPTION_CANCEL_BRIEF, CARD_OPTION_PREFLIGHT_COMMIT_ALL,
+    CARD_OPTION_PREFLIGHT_RETRY_AFTER_MANUAL_CLEANUP,
     CARD_OPTION_PREFLIGHT_STASH_UNRELATED_AND_COMMIT_DOCS, CARD_OPTION_STAGE3_COLD_RESUME,
     CARD_OPTION_STAGE4_REJECT_AND_REWORK, CARD_OPTION_TIER2_APPROVE, CARD_OPTION_TIER2_DENY,
     DEFAULT_MAX_VERIFY_RETRIES, DEFAULT_TARGET_BRANCH, EVENT_BUS_CAPACITY,
@@ -540,6 +542,10 @@ pub fn router_with_web_dist(state: AppState, web_dist: Option<PathBuf>) -> Route
         .route(
             "/api/v1/attention-inbox/batch-resolve",
             post(batch_resolve_route),
+        )
+        .route(
+            "/api/v1/attention-inbox/dismiss-notices",
+            post(dismiss_notices_route),
         )
         .route("/api/v1/events/stream", get(event_stream))
         .route_layer(middleware::from_fn_with_state(
