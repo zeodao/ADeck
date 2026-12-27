@@ -170,7 +170,7 @@ export function Topbar({
   return (
     <header
       data-testid="workbench-topbar"
-      className="sticky top-0 z-30 flex h-14 items-center justify-between gap-2 border-b border-border-subtle bg-panel/75 px-3 backdrop-blur-xl md:px-5"
+      className="sticky top-0 z-30 flex h-14 items-center justify-between gap-2 border-b border-border-subtle bg-canvas/70 px-3 backdrop-blur-xl backdrop-saturate-150 md:px-5"
     >
       {/* Left: Brand mark + Project filter pill + +New Brief */}
       <div className="flex min-w-0 items-center gap-2 shrink-0">
@@ -179,7 +179,7 @@ export function Topbar({
           onClick={() => onSelectSegment("decks")}
           className="inline-flex items-center gap-2 rounded-full pr-2 text-ink hover:opacity-90 cursor-pointer shrink-0"
         >
-          <span className="relative flex size-7 items-center justify-center rounded-lg border border-accent-border bg-accent-soft text-accent">
+          <span className="brand-mark relative flex size-7 items-center justify-center rounded-lg text-white">
             <Radar className="size-4" strokeWidth={1.75} aria-hidden="true" />
             {connection !== null && (
               <span className="absolute -right-0.5 -bottom-0.5 rounded-full bg-panel p-0.5 sm:hidden">
@@ -240,7 +240,7 @@ export function Topbar({
           <span
             id="seg-indicator"
             aria-hidden="true"
-            className="pointer-events-none absolute top-1 bottom-1 rounded-full border border-border-strong bg-elevated shadow-xs transition-[transform,width] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none"
+            className="pointer-events-none absolute top-1 bottom-1 rounded-full border border-border-strong bg-elevated shadow-card transition-[transform,width] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none"
             style={{
               transform: `translateX(${indicator.left}px)`,
               width: indicator.width > 0 ? `${indicator.width}px` : undefined,

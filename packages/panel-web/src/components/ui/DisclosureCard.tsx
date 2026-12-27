@@ -33,7 +33,7 @@ export function DisclosureCard({
     <details
       open={defaultOpen}
       data-testid={testId}
-      className="panel-disclosure @container rounded-md border border-border-subtle bg-panel p-4 shadow-[var(--shadow-card)]"
+      className="panel-disclosure @container rounded-xl border border-border-subtle bg-panel p-4 shadow-[var(--shadow-card)]"
     >
       <summary className="flex flex-wrap items-center justify-between gap-2 rounded-xs text-sm font-semibold text-ink select-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent">
         <span className="inline-flex items-center gap-2 min-w-0">

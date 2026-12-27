@@ -24,7 +24,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { useState } from "react";
-import type { CSSProperties, ReactElement } from "react";
+import type { CSSProperties, ReactElement, ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 
 import type { AttentionCard, AttentionOption } from "../../api/client";
@@ -61,25 +61,49 @@ export interface ActionDeckCardProps {
 }
 
 function cardTitleAndSummary(question: string): { title: string; summary: string } {
+  // Keep inline `code` spans intact (identifiers like `git_ro_query` must not lose underscores);
+  // only strip markdown emphasis / heading / quote markers that live outside code spans.
   const cleaned = question
     .replace(/```[\s\S]*?```/g, " ")
-    .replace(/[#*_>`]/g, "")
+    .split(/(`[^`\n]+`)/g)
+    .map((part) =>
+      part.startsWith("`") && part.endsWith("`") && part.length > 1
+        ? part
+        : part.replace(/(\*\*|__|\*)(\S[\s\S]*?\S|\S)\1/g, "$2").replace(/^\s*[#>]+\s*/gm, ""),
+    )
+    .join("")
     .trim();
   const lines = cleaned
     .split(/\r?\n/)
     .map((line) => line.trim())
     .filter((line) => line.length > 0);
   const first = lines[0] ?? "Decision required";
-  if (first.length <= 68) {
+  const plain = (text: string): string => text.replace(/`/g, "");
+  if (plain(first).length <= 68) {
     return {
       title: first,
-      summary: lines.slice(1).join(" ").trim(),
+      summary: plain(lines.slice(1).join(" ").trim()),
     };
   }
   return {
-    title: `${first.slice(0, 64).trim()}…`,
-    summary: lines.join(" "),
+    title: `${plain(first).slice(0, 64).trim()}…`,
+    summary: plain(lines.join(" ")),
   };
+}
+
+/** Render a single-line title, turning balanced `code` spans into monospace chips. */
+function renderInlineCode(text: string): ReactNode {
+  const parts = text.split(/`([^`]+)`/g);
+  if (parts.length === 1) return text;
+  return parts.map((part, index) =>
+    index % 2 === 1 ? (
+      <code key={index} className="inline-code-chip">
+        {part}
+      </code>
+    ) : (
+      part.replace(/`/g, "")
+    ),
+  );
 }
 
 export function ActionDeckCard({
@@ -177,7 +201,7 @@ export function ActionDeckCard({
       data-kind={card.kind}
       {...(isTop ? gestures.bindings : {})}
       style={cardStyle}
-      className={`deck-card-glare relative flex flex-col gap-3 rounded-2xl border bg-panel/92 p-4 shadow-card backdrop-blur-xl select-none ${
+      className={`deck-card-glare relative flex flex-col gap-3 rounded-2xl border bg-panel p-4 shadow-card select-none ${
         isTop && isFocusedDeck ? "deck-beam-border border-border-strong" : "border-border-subtle"
       } ${isTop ? "cursor-grab active:cursor-grabbing" : ""}`}
     >
@@ -210,7 +234,7 @@ export function ActionDeckCard({
       <div className="flex items-center justify-between gap-2 min-w-0">
         <div className="flex min-w-0 items-center gap-2">
           <span
-            className="inline-flex max-w-[140px] items-center gap-1.5 truncate rounded-full border border-border-subtle bg-elevated/80 px-2.5 py-0.5 text-[11px] font-medium text-ink-secondary"
+            className="inline-flex max-w-[120px] shrink-0 items-center gap-1.5 truncate rounded-full border border-border-subtle bg-elevated/80 px-2.5 py-0.5 text-[11px] font-medium text-ink-secondary"
             title={projectName}
           >
             <span
@@ -233,7 +257,7 @@ export function ActionDeckCard({
               {card.brief_id}
             </code>
           )}
-          <span className="shrink-0 font-mono-tabular text-[11px] text-ink-muted">{waitAge}</span>
+          <span className="min-w-0 truncate font-mono-tabular text-[11px] text-ink-muted">{waitAge}</span>
         </div>
 
         <div className="flex shrink-0 items-center gap-0.5">
@@ -243,7 +267,7 @@ export function ActionDeckCard({
             onClick={() => onSkipToBack(card)}
             title={t("inbox.decks.skipToBack")}
             aria-label={t("inbox.decks.skipToBack")}
-            className="inline-flex size-8 min-h-[32px] min-w-[32px] items-center justify-center rounded-lg text-ink-muted hover:bg-elevated hover:text-ink cursor-pointer"
+            className="inline-flex size-8 md:size-7 items-center justify-center rounded-lg text-ink-muted hover:bg-elevated hover:text-ink cursor-pointer"
           >
             <CornerDownRight className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
           </button>
@@ -253,7 +277,7 @@ export function ActionDeckCard({
             onClick={() => onOpenDrawer(card)}
             title={t("inbox.decks.openDrawer")}
             aria-label={t("inbox.decks.openDrawer")}
-            className="inline-flex size-8 min-h-[32px] min-w-[32px] items-center justify-center rounded-lg text-ink-muted hover:bg-elevated hover:text-ink cursor-pointer"
+            className="inline-flex size-8 md:size-7 items-center justify-center rounded-lg text-ink-muted hover:bg-elevated hover:text-ink cursor-pointer"
           >
             <Info className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
           </button>
@@ -264,7 +288,7 @@ export function ActionDeckCard({
               onClick={() => onInspect(card)}
               title={t("inbox.decks.inspect")}
               aria-label={t("inbox.decks.inspect")}
-              className="inline-flex size-8 min-h-[32px] min-w-[32px] items-center justify-center rounded-lg text-ink-muted hover:bg-elevated hover:text-ink cursor-pointer"
+              className="inline-flex size-8 md:size-7 items-center justify-center rounded-lg text-ink-muted hover:bg-elevated hover:text-ink cursor-pointer"
             >
               <ArrowUpRight className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
             </button>
@@ -275,7 +299,7 @@ export function ActionDeckCard({
             onClick={() => onDelete(card)}
             title={t("inbox.decks.deleteCard")}
             aria-label={t("inbox.decks.deleteCard")}
-            className="inline-flex size-8 min-h-[32px] min-w-[32px] items-center justify-center rounded-lg text-ink-muted hover:bg-danger-bg hover:text-danger cursor-pointer"
+            className="inline-flex size-8 md:size-7 items-center justify-center rounded-lg text-ink-muted hover:bg-danger-bg hover:text-danger cursor-pointer"
           >
             <Trash2 className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
           </button>
@@ -284,7 +308,7 @@ export function ActionDeckCard({
 
       {/* Element 2: Bold title (15px-16px) */}
       <h3 className="m-0 text-[15px] leading-snug font-semibold text-ink md:text-base line-clamp-2">
-        {title}
+        {renderInlineCode(title)}
       </h3>
 
       {/* Element 3: Readable summary (13px, max 2 lines; full detail for cleanup alerts) */}
@@ -320,7 +344,7 @@ export function ActionDeckCard({
               type="button"
               data-testid={`primary-action-${card.card_id}`}
               onClick={executePrimaryIntent}
-              className="inline-flex min-h-[44px] md:min-h-[36px] items-center gap-1.5 rounded-xl bg-[var(--c-spec)]/15 px-3.5 py-2 text-xs font-semibold text-[var(--c-spec)] border border-[var(--c-spec)]/35 hover:bg-[var(--c-spec)]/25 cursor-pointer"
+              className="deck-cta inline-flex min-h-[44px] md:min-h-[36px] items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-semibold cursor-pointer"
             >
               <span>{primaryVerbLabel}</span>
               <ArrowUpRight className="size-3.5" strokeWidth={2} aria-hidden="true" />
@@ -403,12 +427,7 @@ export function ActionDeckCard({
               data-testid={`primary-action-${card.card_id}`}
               disabled={busy}
               onClick={executePrimaryIntent}
-              style={{
-                borderColor: `color-mix(in oklab, ${accentColor} 45%, transparent)`,
-                backgroundColor: `color-mix(in oklab, ${accentColor} 16%, transparent)`,
-                color: accentColor,
-              }}
-              className="inline-flex min-h-[44px] md:min-h-[36px] items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-semibold transition-colors hover:brightness-110 disabled:opacity-45 cursor-pointer"
+              className="deck-cta inline-flex min-h-[44px] md:min-h-[36px] items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-semibold disabled:opacity-45 cursor-pointer"
             >
               <span>{primaryVerbLabel}</span>
             </button>
@@ -429,12 +448,7 @@ export function ActionDeckCard({
               data-testid={`primary-action-${card.card_id}`}
               disabled={busy}
               onClick={executePrimaryIntent}
-              style={{
-                borderColor: `color-mix(in oklab, ${accentColor} 45%, transparent)`,
-                backgroundColor: `color-mix(in oklab, ${accentColor} 16%, transparent)`,
-                color: accentColor,
-              }}
-              className="inline-flex min-h-[44px] md:min-h-[36px] items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-semibold transition-colors hover:brightness-110 disabled:opacity-45 cursor-pointer"
+              className="deck-cta inline-flex min-h-[44px] md:min-h-[36px] items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-semibold disabled:opacity-45 cursor-pointer"
             >
               <span>{primaryVerbLabel}</span>
             </button>

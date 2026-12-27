@@ -568,7 +568,7 @@ export function AttentionInbox({
 
       {/* Desktop 4-col (Tablet 2-col) / Zen Focus 1-col / Mobile single active deck */}
       <div
-        className={`grid gap-5 items-start ${
+        className={`grid gap-4 items-start ${
           zenDeck !== null
             ? "grid-cols-1 max-w-2xl mx-auto"
             : "grid-cols-1 md:grid-cols-2 xl:grid-cols-4"
@@ -587,23 +587,22 @@ export function AttentionInbox({
               key={deckId}
               data-testid={`action-deck-${deckId}`}
               onClick={() => setFocusedDeck(deckId)}
-              className={`space-y-3 min-w-0 ${hiddenOnMobile ? "hidden md:block" : "block"}`}
+              className={`deck-lane flex flex-col gap-3 min-w-0 rounded-[1.25rem] border p-2.5 transition-colors xl:min-h-[calc(100dvh-8.5rem)] ${
+                isFocused ? "deck-lane--focused" : ""
+              } ${hiddenOnMobile ? "hidden md:flex" : "flex"}`}
               style={{ "--deck-accent": meta.accent } as CSSProperties}
             >
-              {/* Single-row deck header: [icon] title [count] + expand/zen controls */}
-              <div className="flex items-center justify-between gap-2 px-1">
-                <div className="flex min-w-0 items-center gap-2">
-                  <Icon
-                    className="size-4 shrink-0"
-                    style={{ color: meta.accent }}
-                    strokeWidth={1.9}
-                    aria-hidden="true"
-                  />
-                  <h2 className="m-0 truncate text-sm font-semibold text-ink">
+              {/* Single-row deck header: [icon chip] title [count] + expand/zen controls */}
+              <div className="flex items-center justify-between gap-2 px-1 pt-0.5">
+                <div className="flex min-w-0 items-center gap-2.5">
+                  <span className="deck-lane__icon flex size-7 shrink-0 items-center justify-center rounded-lg">
+                    <Icon className="size-3.5" strokeWidth={2} aria-hidden="true" />
+                  </span>
+                  <h2 className="m-0 truncate text-[13px] font-semibold text-ink">
                     {t(meta.labelKey)}
                   </h2>
                   <span
-                    className="inline-flex min-w-[22px] items-center justify-center rounded-full border border-border-subtle bg-elevated/80 px-1.5 py-0.5 font-mono-tabular text-[11px] font-semibold text-ink"
+                    className="inline-flex min-w-[22px] items-center justify-center rounded-full bg-elevated px-1.5 py-0.5 font-mono-tabular text-[11px] font-semibold text-ink-secondary"
                     data-testid={`deck-count-${deckId}`}
                   >
                     {cards.length}
@@ -679,8 +678,11 @@ export function AttentionInbox({
 
               {/* Deck body: empty well / stacked physical pile / staggered fan */}
               {cards.length === 0 ? (
-                <div className="flex h-36 items-center justify-center rounded-2xl border border-dashed border-border-subtle bg-well/40 text-xs font-medium text-ink-muted">
-                  {t("inbox.decks.empty")}
+                <div className="deck-lane__empty flex h-40 flex-col items-center justify-center gap-2 rounded-2xl border border-dashed text-xs font-medium text-ink-muted">
+                  <span className="flex size-8 items-center justify-center rounded-full bg-elevated/80 text-ink-muted">
+                    <CheckCircle2 className="size-4" strokeWidth={1.75} aria-hidden="true" />
+                  </span>
+                  <span>{t("inbox.decks.empty")}</span>
                 </div>
               ) : expanded ? (
                 <div className="space-y-3" data-testid={`deck-fan-${deckId}`}>
@@ -716,7 +718,7 @@ export function AttentionInbox({
                   {cards.length >= 3 && (
                     <div
                       aria-hidden="true"
-                      className="pointer-events-none absolute inset-x-0 top-0 h-full rounded-2xl border border-border-subtle bg-panel/45 transition-transform duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none group-hover:translate-y-[18px]"
+                      className="pointer-events-none absolute inset-x-0 top-0 h-full rounded-2xl border border-border-subtle bg-elevated/70 shadow-card transition-transform duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none group-hover:translate-y-[18px]"
                       style={{ transform: "translateY(23px) scale(0.916)" }}
                     />
                   )}
@@ -724,7 +726,7 @@ export function AttentionInbox({
                   {cards.length >= 2 && (
                     <div
                       aria-hidden="true"
-                      className="pointer-events-none absolute inset-x-0 top-0 h-full rounded-2xl border border-border-subtle bg-panel/65 transition-transform duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none group-hover:translate-y-[9px]"
+                      className="pointer-events-none absolute inset-x-0 top-0 h-full rounded-2xl border border-border-subtle bg-elevated shadow-card transition-transform duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none group-hover:translate-y-[9px]"
                       style={{ transform: "translateY(12px) scale(0.958)" }}
                     />
                   )}

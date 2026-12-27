@@ -69,10 +69,10 @@ export interface ProjectRegistrationPanelProps {
 }
 
 const INPUT_CLASS =
-  "w-full h-9 rounded-sm border border-border-subtle bg-canvas px-3 text-sm text-ink placeholder:text-ink-muted focus-visible:border-accent focus-visible:outline-2 focus-visible:outline-accent";
+  "w-full h-9 rounded-lg border border-border-subtle bg-canvas px-3 text-sm text-ink placeholder:text-ink-muted transition-colors hover:border-border-strong focus-visible:border-accent focus-visible:outline-2 focus-visible:outline-accent";
 
 const SELECT_CLASS =
-  "w-full h-9 rounded-sm border border-border-subtle bg-canvas px-2.5 text-sm text-ink focus-visible:border-accent focus-visible:outline-2 focus-visible:outline-accent";
+  "w-full h-9 rounded-lg border border-border-subtle bg-canvas px-2.5 text-sm text-ink transition-colors hover:border-border-strong focus-visible:border-accent focus-visible:outline-2 focus-visible:outline-accent";
 
 /**
  * Reusable project registration form (`POST /api/v1/projects`).
@@ -266,28 +266,39 @@ function LoginPanel({
 
   return (
     <div className="relative min-h-dvh flex flex-col items-center justify-center overflow-hidden bg-canvas px-4 py-10">
+      <div className="silk-backdrop" aria-hidden="true" />
+      <div className="grain-layer" aria-hidden="true" />
+
       {/* Subtle ambient glow */}
       <div
         aria-hidden="true"
-        className="pointer-events-none absolute -top-32 left-1/2 h-80 w-[42rem] -translate-x-1/2 rounded-full opacity-20 blur-3xl"
+        className="pointer-events-none absolute -top-28 left-1/2 h-80 w-[44rem] -translate-x-1/2 rounded-full opacity-25 blur-3xl"
         style={{
           background:
             "radial-gradient(circle at center, var(--accent-primary), transparent 70%)",
         }}
       />
 
-      <div className="absolute top-4 right-4 flex items-center gap-2">
+      <div className="absolute top-4 right-4 z-10 flex items-center gap-2">
         <ThemeToggle compact />
         <LocaleToggle compact />
       </div>
 
       <section
-        className="relative w-full max-w-md rounded-lg border border-border-strong bg-panel p-6 sm:p-7 shadow-[var(--shadow-elevated)] space-y-5"
+        className="relative z-10 w-full max-w-md rounded-2xl border border-border-strong bg-panel/92 p-6 sm:p-8 shadow-elevated backdrop-blur-xl space-y-6"
         aria-labelledby="login-title"
       >
-        <div className="space-y-2 text-center">
-          <div className="mx-auto flex size-11 items-center justify-center rounded-md border border-accent-border bg-accent-soft text-accent">
-            <Radar className="size-5" strokeWidth={1.75} aria-hidden="true" />
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-x-8 -top-px h-px"
+          style={{
+            background:
+              "linear-gradient(90deg, transparent, color-mix(in oklab, var(--accent-primary) 75%, transparent), transparent)",
+          }}
+        />
+        <div className="space-y-2.5 text-center">
+          <div className="brand-mark mx-auto flex size-12 items-center justify-center rounded-xl text-white">
+            <Radar className="size-6" strokeWidth={1.75} aria-hidden="true" />
           </div>
           <HeadingTooltip content={t("auth.loginSubtitle")}>
             <h1 id="login-title" className="text-xl font-semibold tracking-tight text-ink m-0">
@@ -307,7 +318,7 @@ function LoginPanel({
               autoComplete="username"
               value={username}
               onChange={(event) => setUsername(event.target.value)}
-              className={INPUT_CLASS}
+              className={`${INPUT_CLASS} h-10 bg-well/70`}
             />
           </div>
 
@@ -322,11 +333,11 @@ function LoginPanel({
               autoComplete="current-password"
               value={password}
               onChange={(event) => setPassword(event.target.value)}
-              className={INPUT_CLASS}
+              className={`${INPUT_CLASS} h-10 bg-well/70`}
             />
           </div>
 
-          <Button type="submit" variant="primary" className="w-full h-10" disabled={pending}>
+          <Button type="submit" variant="primary" className="w-full h-10 rounded-lg" disabled={pending}>
             {pending ? t("auth.loggingIn") : t("auth.loginButton")}
           </Button>
         </form>

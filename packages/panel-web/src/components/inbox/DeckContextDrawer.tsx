@@ -82,15 +82,22 @@ export function DeckContextDrawer({
       aria-label={t("inbox.decks.drawerTitle")}
     >
       <div
-        className="absolute inset-0 bg-black/45 backdrop-blur-[2px]"
+        className="absolute inset-0 bg-black/55 backdrop-blur-[3px]"
         aria-hidden="true"
         onClick={onClose}
       />
 
       <aside
-        className="relative z-10 flex w-full max-h-[82dvh] flex-col rounded-t-2xl border-t border-border-strong bg-panel/95 shadow-elevated backdrop-blur-xl md:max-h-none md:w-[440px] md:max-w-[92vw] md:rounded-none md:border-t-0 md:border-l"
+        className="relative z-10 flex w-full max-h-[82dvh] flex-col rounded-t-2xl border-t border-border-strong bg-panel/96 shadow-elevated backdrop-blur-xl md:max-h-none md:w-[440px] md:max-w-[92vw] md:rounded-none md:border-t-0 md:border-l"
         style={{ "--deck-accent": deckAccent } as React.CSSProperties}
       >
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-x-0 top-0 h-0.5"
+          style={{
+            background: `linear-gradient(90deg, ${deckAccent}, color-mix(in oklab, ${deckAccent} 20%, transparent))`,
+          }}
+        />
         <div className="flex items-center justify-between gap-2 border-b border-border-subtle px-4 py-3">
           <div className="flex min-w-0 items-center gap-2">
             <span
@@ -178,7 +185,7 @@ export function DeckContextDrawer({
                   return (
                     <div
                       key={option.option_id}
-                      className="flex flex-col gap-2 rounded-xl border border-border-subtle bg-elevated/60 p-3"
+                      className="flex flex-col gap-2 rounded-xl border border-border-subtle bg-elevated/60 p-3 transition-colors hover:border-border-strong hover:bg-elevated/85"
                     >
                       <div className="flex items-start justify-between gap-2">
                         <div className="min-w-0 space-y-0.5">

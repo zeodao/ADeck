@@ -10,9 +10,9 @@ export interface ButtonProps extends ComponentPropsWithRef<"button"> {
 
 const VARIANT_CLASSES: Record<ButtonVariant, string> = {
   primary:
-    "bg-accent text-accent-fg border-accent hover:brightness-110 shadow-xs font-semibold",
+    "btn-primary text-accent-fg border-transparent font-semibold disabled:bg-none disabled:bg-elevated disabled:text-ink-muted disabled:border-border-strong disabled:shadow-none",
   secondary:
-    "bg-elevated text-ink border-border-strong hover:bg-subtle hover:border-border-strong",
+    "bg-elevated text-ink border-border-strong shadow-xs hover:bg-subtle hover:border-border-strong",
   danger:
     "bg-danger-bg text-danger border-danger-border hover:bg-danger hover:text-white font-semibold",
   ghost:

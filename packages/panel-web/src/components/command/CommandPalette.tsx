@@ -32,7 +32,7 @@ export interface CommandPaletteProps {
 }
 
 const ITEM_CLASS =
-  "flex items-center gap-2.5 rounded-sm px-3 py-2 text-sm text-ink-secondary cursor-pointer select-none aria-selected:bg-accent-soft aria-selected:text-ink data-[selected=true]:bg-accent-soft data-[selected=true]:text-ink";
+  "flex items-center gap-2.5 rounded-lg px-3 py-2 text-sm text-ink-secondary cursor-pointer select-none transition-colors aria-selected:bg-accent-soft aria-selected:text-ink data-[selected=true]:bg-accent-soft data-[selected=true]:text-ink";
 
 const GROUP_HEADING_CLASS =
   "[&_[cmdk-group-heading]]:px-2 [&_[cmdk-group-heading]]:py-1.5 [&_[cmdk-group-heading]]:text-2xs [&_[cmdk-group-heading]]:font-semibold [&_[cmdk-group-heading]]:uppercase [&_[cmdk-group-heading]]:tracking-wider [&_[cmdk-group-heading]]:text-ink-muted";
@@ -138,7 +138,7 @@ export function CommandPalette({
     >
       {open && (
         <Command label={t("command.dialogAria")} className="flex flex-col bg-panel text-ink">
-        <div className="flex items-center gap-2.5 border-b border-border-subtle px-3.5 py-2.5">
+        <div className="flex items-center gap-2.5 border-b border-border-subtle px-4 py-3">
           <Search className="size-4 shrink-0 text-ink-muted" strokeWidth={1.75} aria-hidden="true" />
           <Command.Input
             ref={inputRef}
