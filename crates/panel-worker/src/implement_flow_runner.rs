@@ -46,17 +46,18 @@ use std::time::{Duration, Instant};
 use panel_protocol::{
     AcceptanceBundle, AcceptanceBundleReadyEvent, AcceptanceFinalizeFailedEvent,
     AcceptanceFinalizedEvent, AcceptanceGatePhase, AcceptanceGateStatus, AttentionResolution,
-    CARD_OPTION_CUSTOM_DECISION, CONFLICT_RESOLUTION_SESSION_PREFIX, ContractChange,
-    ContractDiffSummary, FileDiffSummary, FinalizeAcceptanceCommand, FinalizeAcceptanceMode,
-    HumanDecisionRequestedEvent, ImplementFlowCompletedEvent, ImplementFlowFailedEvent,
-    ImplementFlowLedgerSnapshot, ImplementFlowLedgerUpdatedEvent, ImplementFlowRunState,
-    ImplementFlowTicketRow, PreFlightDirtyTreeEvent, PrepareImplementFlowBranchCommand,
-    ReconcileIntegrationCommand, ResolveConflictWithAgentCommand, VerifyCmdResult, VerifyPhase,
-    VerifyReport, WorkerEvent, WorkerEventEnvelope, WorktreeCleanupFailedEvent,
+    ContractChange, ContractDiffSummary, FileDiffSummary, FinalizeAcceptanceCommand,
+    FinalizeAcceptanceMode, HumanDecisionRequestedEvent, ImplementFlowCompletedEvent,
+    ImplementFlowFailedEvent, ImplementFlowLedgerSnapshot, ImplementFlowLedgerUpdatedEvent,
+    ImplementFlowRunState, ImplementFlowTicketRow, PreFlightDirtyTreeEvent,
+    PrepareImplementFlowBranchCommand, ReconcileIntegrationCommand,
+    ResolveConflictWithAgentCommand, VerifyCmdResult, VerifyPhase, VerifyReport, WorkerEvent,
+    WorkerEventEnvelope, WorktreeCleanupFailedEvent, CARD_OPTION_CUSTOM_DECISION,
+    CONFLICT_RESOLUTION_SESSION_PREFIX,
 };
 use serde_json::Value;
 use tokio::process::Command;
-use tokio::sync::{Mutex, broadcast};
+use tokio::sync::{broadcast, Mutex};
 
 use crate::active_subagents::{ActiveSubagentProbe, FileActiveSubagentProbe};
 use crate::daemon::{LiveSessionGuard, SessionRegistry};
@@ -68,7 +69,7 @@ use crate::drivers::{
 use crate::hub_link::{HubLinkError, OutboundEventSink};
 use crate::local_ipc::RunningLocalIpc;
 use crate::now_unix_millis;
-use crate::sanitizer::{REPO_ROOT_PLACEHOLDER, Sanitizer, SanitizerError};
+use crate::sanitizer::{Sanitizer, SanitizerError, REPO_ROOT_PLACEHOLDER};
 use crate::spec_materializer::{self, MaterializeError};
 use crate::worktree_mgr::{WorktreeError, WorktreeManager};
 
@@ -4239,25 +4240,24 @@ pub fn build_live_commander_prompt(brief_id: &str, resolution: &AttentionResolut
     let zh_rule = crate::stage2_grill_runner::MANDATORY_ZH_CN_PROMPT_RULE;
     let guide_rule = acceptance_guide_rule(brief_id);
     let note = resolution.note.trim();
-    let decision_line = if resolution.chosen_option_id.as_deref()
-        == Some(CARD_OPTION_CUSTOM_DECISION)
-    {
-        format!(
-            "Commander custom directive (card `{}`, instead of offered options): {note}",
-            resolution.card_id
-        )
-    } else {
-        let chosen = resolution.chosen_option_id.as_deref().unwrap_or("continue");
-        let note_section = if note.is_empty() {
-            String::new()
+    let decision_line =
+        if resolution.chosen_option_id.as_deref() == Some(CARD_OPTION_CUSTOM_DECISION) {
+            format!(
+                "Commander custom directive (card `{}`, instead of offered options): {note}",
+                resolution.card_id
+            )
         } else {
-            format!("\nCommander note: {note}")
-        };
-        format!(
+            let chosen = resolution.chosen_option_id.as_deref().unwrap_or("continue");
+            let note_section = if note.is_empty() {
+                String::new()
+            } else {
+                format!("\nCommander note: {note}")
+            };
+            format!(
             "Commander decision on your fallback pause card (card `{}`): `{chosen}`{note_section}",
             resolution.card_id
         )
-    };
+        };
     format!(
         "{IMPLEMENT_FLOW_SKILL_COMMAND}\n\n\
          {zh_rule}\n\n\
@@ -5703,16 +5703,12 @@ mod tests {
         assert!(runner.stage4_offered("proj-1", "brief-restart"));
         assert!(driver.cfgs().is_empty(), "no session may be spawned");
         let events = sink.events();
-        assert!(
-            events
-                .iter()
-                .any(|ev| matches!(ev, WorkerEvent::ImplementFlowCompleted(_)))
-        );
-        assert!(
-            events
-                .iter()
-                .any(|ev| matches!(ev, WorkerEvent::AcceptanceBundleReady(_)))
-        );
+        assert!(events
+            .iter()
+            .any(|ev| matches!(ev, WorkerEvent::ImplementFlowCompleted(_))));
+        assert!(events
+            .iter()
+            .any(|ev| matches!(ev, WorkerEvent::AcceptanceBundleReady(_))));
         assert_eq!(
             outcome.snapshot.final_review_status.as_deref(),
             Some("ready (d60fcea5)"),
@@ -5856,13 +5852,11 @@ mod tests {
             Some(head1.as_str()),
             "the re-offered bundle names the superseded head"
         );
-        assert!(
-            third
-                .bundle
-                .head_change_files
-                .iter()
-                .any(|file| file.path.ends_with("docs/NOTE.md"))
-        );
+        assert!(third
+            .bundle
+            .head_change_files
+            .iter()
+            .any(|file| file.path.ends_with("docs/NOTE.md")));
         assert_eq!(ready_bundles(&sink).len(), 2);
         assert_eq!(
             runner
@@ -5930,12 +5924,10 @@ mod tests {
             bundle.previous_head_commit_sha.as_deref(),
             Some(offered_head.as_str())
         );
-        assert!(
-            bundle
-                .head_change_files
-                .iter()
-                .any(|file| file.path.ends_with("src/growth.rs"))
-        );
+        assert!(bundle
+            .head_change_files
+            .iter()
+            .any(|file| file.path.ends_with("src/growth.rs")));
         assert_eq!(
             runner.stage4_offered_head("proj-1", "brief-rec").as_deref(),
             Some(new_head.as_str()),
@@ -7174,10 +7166,9 @@ mod tests {
         );
         assert!(git_out(&wt, &["status", "--porcelain"]).is_empty());
         assert!(wt.join(".scratch/brief-1/spec.md").is_file());
-        assert!(
-            wt.join(".scratch/brief-1/issues/01-add-widget.md")
-                .is_file()
-        );
+        assert!(wt
+            .join(".scratch/brief-1/issues/01-add-widget.md")
+            .is_file());
         assert!(wt.join("GLOSSARY.md").is_file());
         assert!(wt.join("docs/adr/0016-test.md").is_file());
     }
@@ -7367,14 +7358,12 @@ mod tests {
                 .starts_with(tmp.path().join("state")),
             "stage4-offered must live under state/, not worktrees_dir"
         );
-        assert!(
-            bundle1
-                .as_ref()
-                .expect("the first completion offers a bundle")
-                .contract_diffs
-                .iter()
-                .any(|c| c.item_path.contains("widget") && c.change == ContractChange::Added)
-        );
+        assert!(bundle1
+            .as_ref()
+            .expect("the first completion offers a bundle")
+            .contract_diffs
+            .iter()
+            .any(|c| c.item_path.contains("widget") && c.change == ContractChange::Added));
 
         // 3. Stage 4 Reject & Rework clears stage4-offered, runs inside integration worktree, and re-bundles.
         let out3 = runner
@@ -7436,20 +7425,18 @@ mod tests {
                 .contains("99"),
             "checked-out repo working tree must advance cleanly on LocalMerge"
         );
-        assert!(
-            repo.join(".pi/matt-implement/brief-flow/ledger.md")
-                .is_file()
-        );
+        assert!(repo
+            .join(".pi/matt-implement/brief-flow/ledger.md")
+            .is_file());
         assert!(
             std::fs::read_to_string(repo.join(".scratch/brief-flow/spec.md"))
                 .unwrap()
                 .contains("> **Status:** Merged")
         );
-        assert!(
-            !tmp.path()
-                .join("worktrees/proj-1/brief-flow-integration")
-                .exists()
-        );
+        assert!(!tmp
+            .path()
+            .join("worktrees/proj-1/brief-flow-integration")
+            .exists());
         assert!(!runner.stage4_offered("proj-1", "brief-flow"));
 
         // Silence unused helper warning in test.
@@ -7506,11 +7493,10 @@ mod tests {
             std::fs::read_to_string(repo.join("uncommitted.txt")).unwrap(),
             "hands off\n"
         );
-        assert!(
-            sink.events()
-                .iter()
-                .any(|ev| matches!(ev, WorkerEvent::AcceptanceFinalizeFailed(_)))
-        );
+        assert!(sink
+            .events()
+            .iter()
+            .any(|ev| matches!(ev, WorkerEvent::AcceptanceFinalizeFailed(_))));
 
         runner.cancel_brief("proj-1", "brief-dirty-merge").await;
     }
@@ -7711,11 +7697,10 @@ mod tests {
             git_out(&repo, &["status", "--porcelain"]).is_empty(),
             "merge --abort must leave checked-out repo clean"
         );
-        assert!(
-            sink.events()
-                .iter()
-                .any(|ev| matches!(ev, WorkerEvent::AcceptanceFinalizeFailed(_)))
-        );
+        assert!(sink
+            .events()
+            .iter()
+            .any(|ev| matches!(ev, WorkerEvent::AcceptanceFinalizeFailed(_))));
 
         runner.cancel_brief("proj-1", "brief-conf").await;
     }
@@ -8127,12 +8112,10 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(400)).await;
         assert!(outcome.lock().unwrap().is_none());
         assert!(!handle.dropped());
-        assert!(
-            !sink
-                .events()
-                .iter()
-                .any(|ev| matches!(ev, WorkerEvent::HumanDecisionRequested(_)))
-        );
+        assert!(!sink
+            .events()
+            .iter()
+            .any(|ev| matches!(ev, WorkerEvent::HumanDecisionRequested(_))));
 
         // Subagents go quiet; the next settle emits exactly one fallback card, with the last
         // assistant message and the notes.md summary, but still keeps the session alive.
@@ -8398,21 +8381,15 @@ mod tests {
             "expected Completed, got {outcome_value:?}"
         );
         let events = sink.events();
-        assert!(
-            events
-                .iter()
-                .any(|ev| matches!(ev, WorkerEvent::ImplementFlowCompleted(_)))
-        );
-        assert!(
-            events
-                .iter()
-                .any(|ev| matches!(ev, WorkerEvent::AcceptanceBundleReady(_)))
-        );
-        assert!(
-            !events
-                .iter()
-                .any(|ev| matches!(ev, WorkerEvent::HumanDecisionRequested(_)))
-        );
+        assert!(events
+            .iter()
+            .any(|ev| matches!(ev, WorkerEvent::ImplementFlowCompleted(_))));
+        assert!(events
+            .iter()
+            .any(|ev| matches!(ev, WorkerEvent::AcceptanceBundleReady(_))));
+        assert!(!events
+            .iter()
+            .any(|ev| matches!(ev, WorkerEvent::HumanDecisionRequested(_))));
     }
 
     #[tokio::test]
@@ -8466,11 +8443,9 @@ mod tests {
         );
         assert!(!handle.dropped(), "no completion means no session teardown");
         let events = sink.events();
-        assert!(
-            !events
-                .iter()
-                .any(|ev| matches!(ev, WorkerEvent::ImplementFlowCompleted(_)))
-        );
+        assert!(!events
+            .iter()
+            .any(|ev| matches!(ev, WorkerEvent::ImplementFlowCompleted(_))));
         assert_eq!(
             events
                 .iter()
@@ -9402,21 +9377,15 @@ mod tests {
         .unwrap()
         .unwrap();
         assert!(snap_big.acceptance_guide_excerpt.len() <= MAX_ACCEPTANCE_GUIDE_BYTES);
-        assert!(
-            snap_big
-                .acceptance_guide_excerpt
-                .contains("超出 16 KB 已截断")
-        );
-        assert!(
-            snap_big
-                .acceptance_guide_excerpt
-                .contains(".scratch/brief-guide/acceptance-guide.md")
-        );
-        assert!(
-            snap_big
-                .acceptance_guide_excerpt
-                .starts_with("- [ ] 功能点 0")
-        );
+        assert!(snap_big
+            .acceptance_guide_excerpt
+            .contains("超出 16 KB 已截断"));
+        assert!(snap_big
+            .acceptance_guide_excerpt
+            .contains(".scratch/brief-guide/acceptance-guide.md"));
+        assert!(snap_big
+            .acceptance_guide_excerpt
+            .starts_with("- [ ] 功能点 0"));
     }
 
     #[test]
