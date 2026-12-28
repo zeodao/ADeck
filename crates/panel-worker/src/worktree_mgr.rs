@@ -429,6 +429,49 @@ fn path_exists_or_symlink(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok()
 }
 
+/// True when `path`'s final filename already carries a `.stale-` suffix.
+pub fn is_stale_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.contains(".stale-"))
+}
+
+/// On Unix, returns the first `(current_euid, entry_uid, entry_path)` encountered under `root`
+/// (without following symlinks) whose owner UID differs from the current process effective UID.
+#[cfg(unix)]
+pub fn first_owner_uid_mismatch(root: &Path) -> Option<(u32, u32, PathBuf)> {
+    use std::os::unix::fs::MetadataExt;
+    let current_uid = std::fs::metadata("/proc/self").ok()?.uid();
+    first_owner_uid_mismatch_against(root, current_uid)
+}
+
+#[cfg(unix)]
+fn first_owner_uid_mismatch_against(root: &Path, expected_uid: u32) -> Option<(u32, u32, PathBuf)> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::symlink_metadata(root).ok()?;
+    let entry_uid = metadata.uid();
+    if entry_uid != expected_uid {
+        return Some((expected_uid, entry_uid, root.to_path_buf()));
+    }
+    if metadata.file_type().is_symlink() || !metadata.file_type().is_dir() {
+        return None;
+    }
+    let entries = std::fs::read_dir(root).ok()?;
+    for entry in entries.flatten() {
+        if let Some(found) = first_owner_uid_mismatch_against(&entry.path(), expected_uid) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Remove `dir` if it exists and is completely empty.
+fn remove_dir_if_empty(dir: &Path) {
+    if dir.is_dir() && std::fs::read_dir(dir).is_ok_and(|mut it| it.next().is_none()) {
+        let _ = std::fs::remove_dir(dir);
+    }
+}
+
 /// Compute a move-aside sibling name `<path>.stale-<unix_ms>`.
 pub fn stale_sibling_path(path: &Path) -> PathBuf {
     let millis = std::time::SystemTime::now()
@@ -526,10 +569,37 @@ pub async fn force_remove_git_worktree(
     if !chmod_errors.is_empty() {
         reason_parts.push(format!("chmod errors: {}", chmod_errors.len()));
     }
+    let mut has_uid_mismatch = false;
+    #[cfg(unix)]
+    if let Some((current_uid, entry_uid, entry_path)) = first_owner_uid_mismatch(path) {
+        has_uid_mismatch = true;
+        reason_parts.push(format!(
+            "owner uid mismatch (current uid={current_uid}, found uid={entry_uid} at {}); delete manually as owner/root",
+            entry_path.display()
+        ));
+    }
     let base_reason = reason_parts.join("; ");
+    let base_reason = if !has_uid_mismatch
+        && base_reason
+            .to_ascii_lowercase()
+            .contains("permission denied")
+    {
+        format!("{base_reason}; delete manually at {}", path.display())
+    } else {
+        base_reason
+    };
 
     // 5. Move-aside `<path>.stale-<unix_ms>` so the original path is free for rebuild,
     //    while STILL reporting the `.stale-*` path as a cleanup failure.
+    //    Never stack another `.stale-*` suffix onto an already-stale path.
+    if is_stale_path(path) {
+        let reason = if base_reason.contains(&path.display().to_string()) {
+            base_reason
+        } else {
+            format!("{base_reason} (at {})", path.display())
+        };
+        return Err((path.to_path_buf(), reason));
+    }
     let stale = stale_sibling_path(path);
     match std::fs::rename(path, &stale) {
         Ok(()) => {
@@ -854,6 +924,24 @@ impl WorktreeManager {
             .join(format!("{brief_id}-integration")))
     }
 
+    /// `<worktrees_dir>/<project_id>/worktrees/<brief_id>-integration` (`ADR-0024` Addendum).
+    ///
+    /// Primary `Subagent Worktree Container` layout produced natively by `pi-subagents` inside
+    /// `Worktrees Root` (`{dirname(repoRoot)}/worktrees/{basename(repoRoot)}/pi-worktree-*`).
+    pub fn nested_subagent_container_path(
+        &self,
+        project_id: &str,
+        brief_id: &str,
+    ) -> Result<PathBuf, WorktreeError> {
+        validate_identifier("project_id", project_id)?;
+        validate_identifier("brief_id", brief_id)?;
+        Ok(self
+            .worktrees_dir
+            .join(project_id)
+            .join(WORKTREES_DIR)
+            .join(format!("{brief_id}-integration")))
+    }
+
     /// `<worktrees_dir>/<project_id>/<brief_id>-subagents` (`ADR-0024`).
     ///
     /// Physical backing directory for `pi-subagents` child worktrees so `pwd -P` stays inside
@@ -1050,7 +1138,6 @@ impl WorktreeManager {
             {
                 if checked_out.trim() == branch {
                     self.mount_gitignored_entries(&wt_path).await?;
-                    self.ensure_subagent_container(project_id, brief_id)?;
                     return Ok(wt_path);
                 }
             }
@@ -1065,7 +1152,6 @@ impl WorktreeManager {
         )
         .await?;
         self.mount_gitignored_entries(&wt_path).await?;
-        self.ensure_subagent_container(project_id, brief_id)?;
         Ok(wt_path)
     }
 
@@ -1350,6 +1436,8 @@ impl WorktreeManager {
         let mut outcome = WorktreeCleanupOutcome::default();
         let integration_path = self.integration_worktree_path(project_id, brief_id)?;
         let container_path = self.subagent_container_path(project_id, brief_id)?;
+        let nested_container_path = self.nested_subagent_container_path(project_id, brief_id)?;
+        let nested_worktrees_root = self.worktrees_dir.join(project_id).join(WORKTREES_DIR);
         let managed_symlink = self.managed_subagent_symlink_path(brief_id)?;
         let project_wt_dir = self.worktrees_dir.join(project_id);
         let brief_prefix = format!("{brief_id}-");
@@ -1362,6 +1450,9 @@ impl WorktreeManager {
         let canonical_container = container_path
             .canonicalize()
             .unwrap_or_else(|_| container_path.clone());
+        let canonical_nested_container = nested_container_path
+            .canonicalize()
+            .unwrap_or_else(|_| nested_container_path.clone());
         let canonical_integration = integration_path
             .canonicalize()
             .unwrap_or_else(|_| integration_path.clone());
@@ -1391,11 +1482,14 @@ impl WorktreeManager {
             }
         };
 
-        // 1. Collect `pi-worktree-*` children inside `<brief_id>-subagents`.
-        if container_path.is_dir() {
-            if let Ok(entries) = std::fs::read_dir(&container_path) {
-                for entry in entries.flatten() {
-                    push_unique(&mut child_targets, entry.path());
+        // 1. Collect `pi-worktree-*` children inside legacy `<brief_id>-subagents` and native
+        //    nested `worktrees/<brief_id>-integration`.
+        for c_path in [&container_path, &nested_container_path] {
+            if c_path.is_dir() {
+                if let Ok(entries) = std::fs::read_dir(c_path) {
+                    for entry in entries.flatten() {
+                        push_unique(&mut child_targets, entry.path());
+                    }
                 }
             }
         }
@@ -1435,7 +1529,9 @@ impl WorktreeManager {
                 let under_project_brief =
                     wt_path.starts_with(&project_wt_dir) && file_name.starts_with(&brief_prefix);
                 let under_container = wt_canon.starts_with(&canonical_container)
-                    || wt_path.starts_with(&container_path);
+                    || wt_path.starts_with(&container_path)
+                    || wt_canon.starts_with(&canonical_nested_container)
+                    || wt_path.starts_with(&nested_container_path);
                 let is_brief_pi_wt = file_name.starts_with("pi-worktree-")
                     && (parent_name == integration_dir_name
                         || wt_path.starts_with(&integration_path)
@@ -1475,6 +1571,7 @@ impl WorktreeManager {
                 || extra.starts_with(&project_wt_dir)
                 || extra.starts_with(&integration_path)
                 || extra.starts_with(&container_path)
+                || extra.starts_with(&nested_container_path)
             {
                 push_unique(&mut child_targets, extra.clone());
             }
@@ -1503,6 +1600,22 @@ impl WorktreeManager {
             {
                 outcome.failed_paths.push(failure);
             }
+        }
+
+        // Remove native nested `worktrees/<brief_id>-integration` container and prune empty parent.
+        if include_integration {
+            if path_exists_or_symlink(&nested_container_path) {
+                if let Err(failure) = force_remove_git_worktree(
+                    &self.repo_root,
+                    &self.git_program,
+                    &nested_container_path,
+                )
+                .await
+                {
+                    outcome.failed_paths.push(failure);
+                }
+            }
+            remove_dir_if_empty(&nested_worktrees_root);
         }
 
         // Remove managed symlink `$HOME/worktrees/<brief_id>-integration` (never delete an
@@ -1724,6 +1837,7 @@ impl WorktreeManager {
         let _ = git(&self.repo_root, &self.git_program, &["worktree", "prune"]).await;
 
         let project_wt_dir = self.worktrees_dir.join(project_id);
+        let nested_worktrees_root = project_wt_dir.join(WORKTREES_DIR);
         let mut sweep_briefs: std::collections::BTreeSet<String> =
             std::collections::BTreeSet::new();
         let mut extra_paths: Vec<PathBuf> = Vec::new();
@@ -1733,7 +1847,10 @@ impl WorktreeManager {
                 for entry in entries.flatten() {
                     let name = entry.file_name().to_string_lossy().into_owned();
                     let path = entry.path();
-                    if name.contains(".stale-") {
+                    if name == WORKTREES_DIR {
+                        continue;
+                    }
+                    if is_stale_path(&path) {
                         let owner = extract_managed_brief_id(&name);
                         let is_active = owner.as_deref().is_some_and(|b| active_briefs.contains(b));
                         if !is_active {
@@ -1756,7 +1873,32 @@ impl WorktreeManager {
             }
         }
 
-        // Also check managed symlinks `$HOME/worktrees/<brief_id>-integration`.
+        // Scan native nested `<project_wt_dir>/worktrees/<brief_id>-integration` containers.
+        if nested_worktrees_root.is_dir() {
+            if let Ok(entries) = std::fs::read_dir(&nested_worktrees_root) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    let path = entry.path();
+                    if is_stale_path(&path) {
+                        let owner = extract_managed_brief_id(&name);
+                        let is_active = owner.as_deref().is_some_and(|b| active_briefs.contains(b));
+                        if !is_active {
+                            extra_paths.push(path);
+                        }
+                        continue;
+                    }
+                    if let Some(brief_id) = extract_managed_brief_id(&name) {
+                        if active_briefs.contains(&brief_id) || retained_briefs.contains(&brief_id)
+                        {
+                            continue;
+                        }
+                        sweep_briefs.insert(brief_id);
+                    }
+                }
+            }
+        }
+
+        // Also check managed symlinks and legacy empty `<brief_id>-integration` dirs under `$HOME/worktrees/`.
         if let Some(home_dir) = &self.home_dir {
             let home_wt = home_dir.join("worktrees");
             if home_wt.is_dir() {
@@ -1766,18 +1908,14 @@ impl WorktreeManager {
                         let Ok(meta) = std::fs::symlink_metadata(&path) else {
                             continue;
                         };
-                        // NEVER touch non-symlink directories under `~/worktrees/` here
-                        // (protects unmanaged `~/worktrees/<repo_name>/pi-worktree-*`).
-                        if !meta.file_type().is_symlink() {
+                        let name = entry.file_name().to_string_lossy().into_owned();
+                        let Some(brief_id) = name.strip_suffix("-integration") else {
+                            continue;
+                        };
+                        if active_briefs.contains(brief_id) || retained_briefs.contains(brief_id) {
                             continue;
                         }
-                        let name = entry.file_name().to_string_lossy().into_owned();
-                        if let Some(brief_id) = name.strip_suffix("-integration") {
-                            if active_briefs.contains(brief_id)
-                                || retained_briefs.contains(brief_id)
-                            {
-                                continue;
-                            }
+                        if meta.file_type().is_symlink() {
                             let target = std::fs::read_link(&path).ok();
                             let belongs_to_project = target.as_ref().is_some_and(|t| {
                                 t.starts_with(&project_wt_dir)
@@ -1790,6 +1928,10 @@ impl WorktreeManager {
                             if belongs_to_project {
                                 sweep_briefs.insert(brief_id.to_string());
                             }
+                        } else if meta.file_type().is_dir() {
+                            // Legacy plain directory: ONLY remove if completely empty so we never
+                            // touch unmanaged work or `~/worktrees/<repo_name>/pi-worktree-*`.
+                            remove_dir_if_empty(&path);
                         }
                     }
                 }
@@ -1815,7 +1957,55 @@ impl WorktreeManager {
             }
         }
 
+        // Remove empty native nested `worktrees/` parent directory once swept.
+        remove_dir_if_empty(&nested_worktrees_root);
+
         let _ = git(&self.repo_root, &self.git_program, &["worktree", "prune"]).await;
+
+        // Collect dangling `refs/heads/pi-subagents/*` branches not checked out in any worktree.
+        // Do NOT auto-delete them; surface via `outcome.failed_branches` so the Commander can
+        // confirm deletion through the existing `WorktreeCleanupFailed` Retry Cleanup button.
+        let mut active_branches = std::collections::BTreeSet::new();
+        if let Ok(porcelain) = git(
+            &self.repo_root,
+            &self.git_program,
+            &["worktree", "list", "--porcelain"],
+        )
+        .await
+        {
+            for (_wt_path, wt_branch) in parse_porcelain_worktrees(&porcelain) {
+                if let Some(b) = wt_branch {
+                    active_branches.insert(b);
+                }
+            }
+        }
+        if let Ok(refs_out) = git(
+            &self.repo_root,
+            &self.git_program,
+            &[
+                "for-each-ref",
+                "--format=%(refname)",
+                "refs/heads/pi-subagents/",
+            ],
+        )
+        .await
+        {
+            for line in refs_out.lines() {
+                let refname = line.trim();
+                if refname.is_empty() || active_branches.contains(refname) {
+                    continue;
+                }
+                let short = refname.strip_prefix("refs/heads/").unwrap_or(refname);
+                if !outcome.failed_branches.iter().any(|(b, _)| b == short) {
+                    outcome.failed_branches.push((
+                        short.to_string(),
+                        "dangling pi-subagents branch awaiting manual Retry Cleanup confirmation"
+                            .to_string(),
+                    ));
+                }
+            }
+        }
+
         outcome
     }
 
@@ -3408,7 +3598,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn subagent_container_symlink_mounts_gitignored_and_cleans_up_branches() {
+    async fn nested_subagent_container_cleans_up_without_symlink_bridge() {
         let repo = TempRepo::init();
         std::fs::write(repo.root().join(".gitignore"), ".env\n").unwrap();
         std::fs::write(repo.root().join(".env"), "KEY=val\n").unwrap();
@@ -3425,39 +3615,39 @@ mod tests {
             .await
             .expect("ensure integration");
 
-        let container = mgr.subagent_container_path("proj-1", "brief-sub").unwrap();
+        let legacy_container = mgr.subagent_container_path("proj-1", "brief-sub").unwrap();
+        let nested_container = mgr
+            .nested_subagent_container_path("proj-1", "brief-sub")
+            .unwrap();
         let symlink_path = mgr
             .managed_subagent_symlink_path("brief-sub")
             .unwrap()
             .unwrap();
-        assert!(container.is_dir(), "subagents container must exist");
         assert!(
-            std::fs::symlink_metadata(&symlink_path)
-                .unwrap()
-                .file_type()
-                .is_symlink(),
-            "~/worktrees/<brief>-integration must be a managed symlink"
+            !legacy_container.exists(),
+            "ensure_integration_worktree must no longer create legacy <brief>-subagents"
         );
-        assert_eq!(
-            std::fs::read_link(&symlink_path).unwrap(),
-            container.canonicalize().unwrap()
+        assert!(
+            std::fs::symlink_metadata(&symlink_path).is_err(),
+            "ensure_integration_worktree must no longer create ~/worktrees/<brief>-integration symlink"
         );
 
-        // Add a pi-worktree-* via the managed symlink path; post-checkout hook should fire!
-        let pi_wt_via_symlink = symlink_path.join("pi-worktree-abc");
+        // Simulate native pi-subagents nested layout under `<worktrees_dir>/<project_id>/worktrees/<brief_id>-integration/pi-worktree-*`.
+        std::fs::create_dir_all(&nested_container).unwrap();
+        let pi_wt_nested = nested_container.join("pi-worktree-abc");
         repo.git(&[
             "worktree",
             "add",
             "-b",
             "pi-subagents/brief-sub-abc",
-            pi_wt_via_symlink.to_str().unwrap(),
+            pi_wt_nested.to_str().unwrap(),
             "panel/brief-sub/integration",
         ]);
         assert!(
-            std::fs::symlink_metadata(container.join("pi-worktree-abc").join(".env"))
+            std::fs::symlink_metadata(pi_wt_nested.join(".env"))
                 .map(|m| m.file_type().is_symlink())
                 .unwrap_or(false),
-            "post-checkout must mount .env symlink when pi-worktree-* is created through symlink container"
+            "post-checkout must mount .env symlink inside nested worktrees/ container"
         );
 
         let outcome = mgr
@@ -3465,10 +3655,10 @@ mod tests {
             .await
             .expect("cleanup");
         assert!(outcome.is_clean(), "expected clean outcome: {outcome:?}");
-        assert!(!container.exists(), "container removed");
+        assert!(!nested_container.exists(), "nested container removed");
         assert!(
-            std::fs::symlink_metadata(&symlink_path).is_err(),
-            "managed symlink removed"
+            !wt_dir.path().join("proj-1").join(WORKTREES_DIR).exists(),
+            "empty worktrees/ parent dir removed"
         );
         assert!(!mgr
             .branch_exists("refs/heads/pi-subagents/brief-sub-abc")
@@ -3478,6 +3668,116 @@ mod tests {
             .branch_exists("refs/heads/panel/brief-sub/integration")
             .await
             .unwrap());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn legacy_subagent_container_symlink_still_cleans_up_with_branches() {
+        let repo = TempRepo::init();
+        let wt_dir = tempfile::tempdir().unwrap();
+        let fake_home = tempfile::tempdir().unwrap();
+        let mgr = WorktreeManager::with_worktrees_dir(repo.root(), wt_dir.path())
+            .with_home_dir(Some(fake_home.path().to_path_buf()));
+
+        let _int_wt = mgr
+            .ensure_integration_worktree("proj-1", "brief-legacy", "main", None)
+            .await
+            .expect("ensure integration");
+        let container = mgr
+            .ensure_subagent_container("proj-1", "brief-legacy")
+            .expect("legacy container");
+        let symlink_path = mgr
+            .managed_subagent_symlink_path("brief-legacy")
+            .unwrap()
+            .unwrap();
+        let pi_wt_via_symlink = symlink_path.join("pi-worktree-leg");
+        repo.git(&[
+            "worktree",
+            "add",
+            "-b",
+            "pi-subagents/brief-legacy-leg",
+            pi_wt_via_symlink.to_str().unwrap(),
+            "panel/brief-legacy/integration",
+        ]);
+
+        let outcome = mgr
+            .cleanup_brief_worktrees("proj-1", "brief-legacy", &[], true, true)
+            .await
+            .expect("cleanup");
+        assert!(outcome.is_clean(), "expected clean outcome: {outcome:?}");
+        assert!(!container.exists(), "legacy container removed");
+        assert!(
+            std::fs::symlink_metadata(&symlink_path).is_err(),
+            "legacy managed symlink removed"
+        );
+        assert!(!mgr
+            .branch_exists("refs/heads/pi-subagents/brief-legacy-leg")
+            .await
+            .unwrap());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn force_remove_does_not_stack_stale_suffix_on_already_stale_path() {
+        assert!(is_stale_path(Path::new("/tmp/foo.stale-123")));
+        assert!(!is_stale_path(Path::new("/tmp/foo-integration")));
+
+        let repo = TempRepo::init();
+        let tmp = tempfile::tempdir().unwrap();
+        // Make parent dir read-only so unprivileged rename/remove of child fails.
+        let parent = tmp.path().join("ro-parent");
+        let stale_dir = parent.join("brief-x-integration.stale-123");
+        std::fs::create_dir_all(&stale_dir).unwrap();
+        std::fs::write(stale_dir.join("file.txt"), "data").unwrap();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        let err = force_remove_git_worktree(repo.root(), Path::new("git"), &stale_dir)
+            .await
+            .expect_err("should fail to remove inside read-only parent");
+        // Restore parent permissions before any assertions so TempDir drops cleanly.
+        let _ = std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755));
+
+        assert_eq!(
+            err.0, stale_dir,
+            "already-stale path must not gain another .stale-* suffix"
+        );
+        assert!(
+            stale_dir.exists(),
+            "original stale dir remains at same path without stacking"
+        );
+        assert!(
+            err.1.contains(&stale_dir.display().to_string()),
+            "failure reason must include exact path: {}",
+            err.1
+        );
+        let siblings: Vec<_> = std::fs::read_dir(&parent)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            siblings,
+            vec!["brief-x-integration.stale-123"],
+            "no extra .stale-*.stale-* sibling created"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn first_owner_uid_mismatch_reports_first_differing_entry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let nested = tmp.path().join("sub");
+        std::fs::create_dir_all(&nested).unwrap();
+        let file = nested.join("a.txt");
+        std::fs::write(&file, "x").unwrap();
+
+        let my_uid = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata("/proc/self").unwrap());
+        assert_eq!(first_owner_uid_mismatch_against(tmp.path(), my_uid), None);
+        let found = first_owner_uid_mismatch_against(tmp.path(), my_uid.wrapping_add(1))
+            .expect("mismatch expected when expected_uid differs");
+        assert_eq!(found.0, my_uid.wrapping_add(1));
+        assert_eq!(found.1, my_uid);
+        assert_eq!(found.2, tmp.path());
     }
 
     #[tokio::test]
@@ -3601,9 +3901,30 @@ mod tests {
             .await
             .unwrap();
 
-        // Create a `.stale-*` dir and an unmanaged `~/worktrees/<repo_name>/pi-worktree-manual`.
+        // Create a `.stale-*` dir, nested `worktrees/<brief_id>-integration`, empty legacy
+        // `~/worktrees/<brief_id>-integration`, non-empty unknown `~/worktrees/brief-nonempty-integration`,
+        // an unmanaged `~/worktrees/<repo_name>/pi-worktree-manual`, and a dangling `pi-subagents/*` branch.
         let stale_dir = wt_dir.path().join("proj-1/brief-old-integration.stale-999");
         std::fs::create_dir_all(&stale_dir).unwrap();
+        let nested_orphan = mgr
+            .nested_subagent_container_path("proj-1", "brief-nested-orphan")
+            .unwrap();
+        std::fs::create_dir_all(&nested_orphan).unwrap();
+        let nested_retained = mgr
+            .nested_subagent_container_path("proj-1", "brief-keep")
+            .unwrap();
+        std::fs::create_dir_all(&nested_retained).unwrap();
+        let nested_active = mgr
+            .nested_subagent_container_path("proj-1", "brief-active")
+            .unwrap();
+        std::fs::create_dir_all(&nested_active).unwrap();
+        let legacy_empty_dir = fake_home.path().join("worktrees/brief-empty-integration");
+        std::fs::create_dir_all(&legacy_empty_dir).unwrap();
+        let legacy_nonempty_dir = fake_home
+            .path()
+            .join("worktrees/brief-nonempty-integration");
+        std::fs::create_dir_all(&legacy_nonempty_dir).unwrap();
+        std::fs::write(legacy_nonempty_dir.join("keep.txt"), "do not delete").unwrap();
         let repo_name = repo.root().file_name().unwrap().to_str().unwrap();
         let unmanaged_pi = fake_home
             .path()
@@ -3611,17 +3932,53 @@ mod tests {
             .join(repo_name)
             .join("pi-worktree-manual");
         std::fs::create_dir_all(&unmanaged_pi).unwrap();
+        repo.git(&["branch", "pi-subagents/dangling-reconcile", "HEAD"]);
 
         let retained = std::collections::BTreeSet::from(["brief-keep".to_string()]);
         let active = std::collections::BTreeSet::from(["brief-active".to_string()]);
         let outcome = mgr
             .reconcile_sweep_orphans("proj-1", &retained, &active)
             .await;
-        assert!(outcome.is_clean(), "unexpected failures: {outcome:?}");
+        assert!(
+            outcome.failed_paths.is_empty(),
+            "unexpected path failures: {outcome:?}"
+        );
+        assert!(
+            outcome
+                .failed_branches
+                .iter()
+                .any(|(b, reason)| b == "pi-subagents/dangling-reconcile"
+                    && reason.contains("manual Retry Cleanup")),
+            "dangling pi-subagents/* branch must be surfaced for confirmation: {outcome:?}"
+        );
+        assert!(
+            mgr.branch_exists("refs/heads/pi-subagents/dangling-reconcile")
+                .await
+                .unwrap(),
+            "dangling pi-subagents/* branch must NOT be silently deleted"
+        );
         assert!(retained_wt.is_dir(), "retained brief preserved");
         assert!(active_wt.is_dir(), "active brief preserved");
         assert!(!orphan_wt.exists(), "orphan brief swept");
         assert!(!stale_dir.exists(), "stale dir swept");
+        assert!(!nested_orphan.exists(), "nested orphan container swept");
+        assert!(
+            nested_retained.is_dir(),
+            "retained nested container preserved"
+        );
+        assert!(nested_active.is_dir(), "active nested container preserved");
+        assert!(
+            wt_dir.path().join("proj-1").join(WORKTREES_DIR).is_dir(),
+            "non-empty worktrees/ parent dir preserved while active/retained containers remain"
+        );
+        assert!(
+            !legacy_empty_dir.exists(),
+            "legacy empty ~/worktrees/<brief>-integration dir removed"
+        );
+        assert!(
+            legacy_nonempty_dir.is_dir(),
+            "legacy non-empty plain dir MUST NOT be auto-deleted"
+        );
         assert!(
             unmanaged_pi.is_dir(),
             "unmanaged ~/worktrees/<repo>/pi-worktree-* MUST NEVER be auto-deleted"
