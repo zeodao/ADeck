@@ -537,6 +537,7 @@ async fn boot_to_stage4_accept() -> (Stack, tokio::task::JoinHandle<()>, String)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "Uses real local pi CLI (mock 127.0.0.1 LLM); run explicitly with --ignored"]
 async fn conflict_paths_agent_red_gate_manual_retry_and_code_question_end_to_end() {
     let (stack, llm_task, old_card_id) = boot_to_stage4_accept().await;
     let mut prior_card_ids: Vec<String> = vec![old_card_id.clone()];

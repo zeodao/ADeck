@@ -146,6 +146,7 @@ async fn inbox_cards_of_kind(stack: &Stack, kind: &str) -> Vec<Value> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "Uses real local pi CLI (mock 127.0.0.1 LLM); run explicitly with --ignored"]
 async fn real_local_pi_unmanaged_idle_message_and_remote_reply_e2e() {
     let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()

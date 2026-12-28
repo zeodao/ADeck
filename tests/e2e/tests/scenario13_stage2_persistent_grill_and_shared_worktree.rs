@@ -319,6 +319,7 @@ async fn inbox_cards_of_kind(stack: &Stack, kind: &str) -> Vec<Value> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "Uses real local pi CLI (mock 127.0.0.1 LLM); run explicitly with --ignored"]
 async fn real_pi_stage2_persistent_grill_to_stage3_shared_worktree_e2e() {
     // The real `pi` is spawned by the in-process Worker's `PiDriver`, which inherits this test
     // process's environment: scrub the host's `PI_*` variables so the spawned `pi`'s bridge never

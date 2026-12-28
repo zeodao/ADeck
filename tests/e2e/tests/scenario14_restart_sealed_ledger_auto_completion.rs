@@ -268,6 +268,7 @@ fn integration_worktree(stack: &Stack, brief_id: &str) -> PathBuf {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "Uses real local pi CLI (mock 127.0.0.1 LLM); run explicitly with --ignored"]
 async fn restart_with_sealed_ledger_auto_completes_stage3_without_recovery_card() {
     // The real `pi` is spawned by the in-process Worker's `PiDriver`, which inherits this test
     // process's environment: scrub the host's `PI_*` variables so the spawned `pi`'s bridge never
