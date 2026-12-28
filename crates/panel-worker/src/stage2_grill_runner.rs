@@ -34,6 +34,14 @@ pub const MANDATORY_ZH_CN_PROMPT_RULE: &str = "【强制语言规范】\n\
 代码标识符、文件路径、命令、环境变量保持原始英文不变。\n\
 编辑目标仓库既有 `GLOSSARY.md` 或 `docs/adr/` 时跟随其既有语言风格；新建文件时默认使用简体中文。";
 
+/// The explicit pi skill command that loads the Stage 2 grilling interview protocol.
+///
+/// pi's RPC input expansion only recognises `/skill:<name>` at byte 0 of the prompt.
+/// We invoke `/skill:grilling` directly rather than `/skill:grill-with-docs` because
+/// `grill-with-docs` delegates via Claude Code's `Skill` tool, which `pi` does not expose;
+/// `domain-modeling` guidance is carried inline in the Stage 2 prompt.
+const STAGE2_GRILL_SKILL_COMMAND: &str = "/skill:grilling";
+
 const DEFAULT_TURN_TIMEOUT: Duration = Duration::from_secs(1800);
 const MAX_WRAP_UP_RETRIES: usize = 2;
 
@@ -379,6 +387,27 @@ impl Stage2GrillRunner {
     }
 }
 
+fn stage2_safety_boundary(brief_id: &str) -> String {
+    format!(
+        "安全边界：严禁修改任何业务源码，仅允许编辑 `GLOSSARY.md`、`docs/adr/**` 与 `.scratch/{brief_id}/**`。"
+    )
+}
+
+fn stage2_clarification_contract(brief_id: &str) -> String {
+    format!(
+        "【阶段定位与硬约束】\n\
+        - 当前处于 **Stage 2（需求澄清与领域建模阶段）**。**严禁编写、修改或重构任何业务源码**——所有业务代码实现均在后续 **Stage 3** 由独立执行流完成。\n\
+        - {}\n\
+        - 产出时机：在需求尚未完全讨论清楚、Commander 点击“确认收尾（Wrap Up）”之前，**不要提前生成** `.scratch/{brief_id}/spec.md` 与 `.scratch/{brief_id}/issues/*.md`（避免讨论未定型前反复修改）。\n\
+        - 探测与提问：先使用 `read`、`grep`、`find`、`ls` 和只读 `bash` 充分探测仓库与已挂载的运行环境（切勿向 Commander 询问你自己能从代码库查到的事实），然后按以下格式一次性提出当前所有前置条件已确定的待决策问题，并等待 Commander 回复：\n\
+          - `❓ **Q1** - **<问题标题>**: <问题说明与可选方案>`\n\
+          - `➡️ <你的推荐答案与理由>`\n\
+        - 领域建模（`domain-modeling` 内联规则）：在讨论过程中，如发现术语冲突或敲定了新的核心概念/关键架构取舍，可同步维护 `GLOSSARY.md`（仅记录领域术语定义，不写实现细节）与 `docs/adr/NNNN-*.md`（仅对难以逆转且存在真实权衡的架构决策记录 ADR）。\n\
+        - 收敛提示：若所有关键决策均已明确，清晰总结共识并告知 Commander 可点击“确认收尾”以生成 Spec 与工票。",
+        stage2_safety_boundary(brief_id)
+    )
+}
+
 fn build_prompt(cmd: &DispatchStage2GrillCommand, was_cold_started: bool) -> String {
     let brief = &cmd.brief;
     let brief_context = format_brief_context(brief);
@@ -392,35 +421,47 @@ fn build_prompt(cmd: &DispatchStage2GrillCommand, was_cold_started: bool) -> Str
     };
 
     let body = match &cmd.mode {
-        Stage2GrillDispatchMode::Initial => format!(
-            "你正在需求 `{}` 的专属 `IntegrationWorktree` 中执行 Stage 2 持久单会话 `/grill-with-docs` 探索。\n\
-            注意：本工作树已通过符号链接挂载了仓库的 `.gitignore` 运行依赖（如 `runtime`、`.env`、`testsets`、`.scratch` 等），你可以直接使用 `read`、`grep`、`find`、`ls` 和 `bash` 探测真实环境与代码。\n\
-            安全边界：严禁修改任何业务源码，仅允许编辑 `GLOSSARY.md`、`docs/adr/**` 与 `.scratch/{}/**`。\n\n\
-            {brief_context}{history_block}\n\
-            请先充分探测仓库与运行环境，整理关键发现与领域约束，然后向 Commander 提出当前最需要澄清的设计与边界问题（若已完全清晰，也请说明现状并提示 Commander 可确认收尾）。",
-            brief.brief_id, brief.brief_id
-        ),
+        Stage2GrillDispatchMode::Initial => {
+            let contract = stage2_clarification_contract(&brief.brief_id);
+            format!(
+                "你正在需求 `{}` 的专属 `IntegrationWorktree` 中执行 Stage 2 持久单会话需求澄清与领域建模。\n\
+                注意：本工作树已通过符号链接挂载了仓库的 `.gitignore` 运行依赖（如 `runtime`、`.env`、`testsets`、`.scratch` 等），你可以直接使用 `read`、`grep`、`find`、`ls` 和只读 `bash` 探测真实环境与代码。\n\n\
+                {contract}\n\n\
+                {brief_context}{history_block}\n\
+                请先充分探测仓库与运行环境，整理关键发现与领域约束，然后按上述格式向 Commander 提出当前最需要澄清的设计与边界问题。",
+                brief.brief_id
+            )
+        }
         Stage2GrillDispatchMode::CommanderReply { message } => {
-            if was_cold_started && !cmd.chat_history.is_empty() {
+            if was_cold_started {
+                let contract = stage2_clarification_contract(&brief.brief_id);
                 format!(
-                    "{brief_context}{history_block}\n\
+                    "{contract}\n\n\
+                    {brief_context}{history_block}\n\
                     Commander 最新回复：\n{message}\n\n\
-                    请基于上述上下文与 Commander 回复继续 `/grill-with-docs` 探讨或提出下一轮澄清问题；若已无未决问题，请明确告知 Commander 可点击“确认收尾”。"
+                    请基于上述上下文与 Commander 回复继续需求澄清或按规定格式提出下一轮问题；若已无未决问题，请清晰总结共识并明确告知 Commander 可点击“确认收尾”。"
                 )
             } else {
+                let boundary = stage2_safety_boundary(&brief.brief_id);
                 format!(
                     "Commander 回复：\n{message}\n\n\
-                    请继续探索并在必要时提出下一轮问题；若所有关键决策已明确，请告知 Commander 可确认收尾。"
+                    请继续需求澄清；{boundary}在 Commander 点击“确认收尾”前不要提前生成 `.scratch/{0}/spec.md` 与 `.scratch/{0}/issues/*.md`。若已无未决问题，请清晰总结共识并告知 Commander 可确认收尾。",
+                    brief.brief_id
                 )
             }
         }
-        Stage2GrillDispatchMode::ReviseFromDecision { feedback } => format!(
-            "{brief_context}{history_block}\n\
-            Commander 在 Spec 审阅门（`WaitDecision`）退回了本轮方案，并给出以下修改意见：\n{feedback}\n\n\
-            请直接修订 `.scratch/{}/spec.md`、`.scratch/{}/issues/*.md` 以及必要的 `GLOSSARY.md` / `docs/adr/**`，然后向 Commander 汇报修改内容（或提出需要进一步确认的问题）。",
-            brief.brief_id, brief.brief_id
-        ),
+        Stage2GrillDispatchMode::ReviseFromDecision { feedback } => {
+            let boundary = stage2_safety_boundary(&brief.brief_id);
+            format!(
+                "{boundary}\n\n\
+                {brief_context}{history_block}\n\
+                Commander 在 Spec 审阅门（`WaitDecision`）退回了本轮方案，并给出以下修改意见：\n{feedback}\n\n\
+                请直接修订 `.scratch/{0}/spec.md`、`.scratch/{0}/issues/*.md` 以及必要的 `GLOSSARY.md` / `docs/adr/**`，然后向 Commander 汇报修改内容（或提出需要进一步确认的问题）。",
+                brief.brief_id
+            )
+        }
         Stage2GrillDispatchMode::WrapUp { note } => {
+            let boundary = stage2_safety_boundary(&brief.brief_id);
             let note_section = note
                 .as_deref()
                 .map(str::trim)
@@ -428,7 +469,8 @@ fn build_prompt(cmd: &DispatchStage2GrillCommand, was_cold_started: bool) -> Str
                 .map(|s| format!("\nCommander 收尾补充说明：\n{s}\n"))
                 .unwrap_or_default();
             format!(
-                "{brief_context}{history_block}{note_section}\n\
+                "{boundary}\n\n\
+                {brief_context}{history_block}{note_section}\n\
                 Commander 已确认收尾。请立即在本工作树完成以下落盘工作：\n\
                 1. 按仓库既有语言或简体中文定稿 `GLOSSARY.md` 与必要的 `docs/adr/NNNN-*.md`；\n\
                 2. 用简体中文撰写 `.scratch/{0}/spec.md`（包含背景、目标、架构方案、接口契约与全局验收标准）；\n\
@@ -440,7 +482,14 @@ fn build_prompt(cmd: &DispatchStage2GrillCommand, was_cold_started: bool) -> Str
     };
 
     if was_cold_started {
-        format!("{MANDATORY_ZH_CN_PROMPT_RULE}\n\n{body}")
+        if matches!(
+            cmd.mode,
+            Stage2GrillDispatchMode::Initial | Stage2GrillDispatchMode::CommanderReply { .. }
+        ) {
+            format!("{STAGE2_GRILL_SKILL_COMMAND}\n\n{MANDATORY_ZH_CN_PROMPT_RULE}\n\n{body}")
+        } else {
+            format!("{MANDATORY_ZH_CN_PROMPT_RULE}\n\n{body}")
+        }
     } else {
         body
     }
@@ -1109,7 +1158,7 @@ mod tests {
     }
 
     #[test]
-    fn build_prompt_injects_zh_rule_only_on_session_start() {
+    fn build_prompt_triggers_grilling_skill_and_enforces_stage2_contract() {
         let cmd_initial = DispatchStage2GrillCommand {
             brief: sample_brief("brief_1"),
             proposal_round: 1,
@@ -1117,7 +1166,20 @@ mod tests {
             mode: Stage2GrillDispatchMode::Initial,
             chat_history: vec![],
         };
-        assert!(build_prompt(&cmd_initial, true).starts_with(MANDATORY_ZH_CN_PROMPT_RULE));
+        let initial_prompt = build_prompt(&cmd_initial, true);
+        let skill_prefix =
+            format!("{STAGE2_GRILL_SKILL_COMMAND}\n\n{MANDATORY_ZH_CN_PROMPT_RULE}\n\n");
+        assert!(initial_prompt.starts_with("/skill:grilling\n\n"));
+        assert!(initial_prompt.starts_with(&skill_prefix));
+        assert!(initial_prompt.contains("Stage 3"));
+        assert!(initial_prompt.contains("严禁编写、修改或重构任何业务源码"));
+        assert!(initial_prompt.contains("不要提前生成"));
+        assert!(initial_prompt.contains(".scratch/brief_1/spec.md"));
+        assert!(initial_prompt.contains(".scratch/brief_1/issues/*.md"));
+        assert!(initial_prompt.contains("❓ **Q1**"));
+        assert!(initial_prompt.contains("➡️"));
+        assert!(initial_prompt.contains("GLOSSARY.md"));
+        assert!(initial_prompt.contains("docs/adr/NNNN-*.md"));
 
         let cmd_reply = DispatchStage2GrillCommand {
             brief: sample_brief("brief_1"),
@@ -1128,8 +1190,21 @@ mod tests {
             },
             chat_history: vec![],
         };
-        assert!(!build_prompt(&cmd_reply, false).contains(MANDATORY_ZH_CN_PROMPT_RULE));
-        assert!(build_prompt(&cmd_reply, true).starts_with(MANDATORY_ZH_CN_PROMPT_RULE));
+        let hot_reply_prompt = build_prompt(&cmd_reply, false);
+        assert!(!hot_reply_prompt.contains(STAGE2_GRILL_SKILL_COMMAND));
+        assert!(!hot_reply_prompt.contains(MANDATORY_ZH_CN_PROMPT_RULE));
+        assert!(hot_reply_prompt.contains("严禁修改任何业务源码"));
+        assert!(hot_reply_prompt.contains("不要提前生成"));
+        assert!(hot_reply_prompt.contains("请补充错误码"));
+
+        let cold_reply_prompt = build_prompt(&cmd_reply, true);
+        assert!(cold_reply_prompt.starts_with(&skill_prefix));
+        assert!(cold_reply_prompt.contains("Stage 3"));
+        assert!(cold_reply_prompt.contains("不要提前生成"));
+        assert!(cold_reply_prompt.contains("❓ **Q1**"));
+        assert!(cold_reply_prompt.contains("➡️"));
+        assert!(cold_reply_prompt.contains("GLOSSARY.md"));
+        assert!(cold_reply_prompt.contains("docs/adr/NNNN-*.md"));
 
         let cmd_wrap_up = DispatchStage2GrillCommand {
             brief: sample_brief("brief_1"),
@@ -1138,7 +1213,37 @@ mod tests {
             mode: Stage2GrillDispatchMode::WrapUp { note: None },
             chat_history: vec![],
         };
-        assert!(!build_prompt(&cmd_wrap_up, false).contains(MANDATORY_ZH_CN_PROMPT_RULE));
-        assert!(build_prompt(&cmd_wrap_up, true).starts_with(MANDATORY_ZH_CN_PROMPT_RULE));
+        let hot_wrap_up = build_prompt(&cmd_wrap_up, false);
+        assert!(!hot_wrap_up.contains(STAGE2_GRILL_SKILL_COMMAND));
+        assert!(!hot_wrap_up.contains(MANDATORY_ZH_CN_PROMPT_RULE));
+        assert!(hot_wrap_up.contains("GLOSSARY.md"));
+        assert!(hot_wrap_up.contains("docs/adr/**"));
+        assert!(hot_wrap_up.contains(".scratch/brief_1/**"));
+        assert!(hot_wrap_up.contains("严禁修改任何业务源码"));
+
+        let cold_wrap_up = build_prompt(&cmd_wrap_up, true);
+        assert!(cold_wrap_up.starts_with(&format!("{MANDATORY_ZH_CN_PROMPT_RULE}\n\n")));
+        assert!(!cold_wrap_up.contains(STAGE2_GRILL_SKILL_COMMAND));
+
+        let cmd_revise = DispatchStage2GrillCommand {
+            brief: sample_brief("brief_1"),
+            proposal_round: 1,
+            target_branch: "main".to_string(),
+            mode: Stage2GrillDispatchMode::ReviseFromDecision {
+                feedback: "拆细工票".to_string(),
+            },
+            chat_history: vec![],
+        };
+        let hot_revise = build_prompt(&cmd_revise, false);
+        assert!(!hot_revise.contains(STAGE2_GRILL_SKILL_COMMAND));
+        assert!(!hot_revise.contains(MANDATORY_ZH_CN_PROMPT_RULE));
+        assert!(hot_revise.contains("拆细工票"));
+        assert!(hot_revise.contains("严禁修改任何业务源码"));
+        assert!(hot_revise.contains("docs/adr/**"));
+        assert!(hot_revise.contains(".scratch/brief_1/**"));
+
+        let cold_revise = build_prompt(&cmd_revise, true);
+        assert!(cold_revise.starts_with(&format!("{MANDATORY_ZH_CN_PROMPT_RULE}\n\n")));
+        assert!(!cold_revise.contains(STAGE2_GRILL_SKILL_COMMAND));
     }
 }
