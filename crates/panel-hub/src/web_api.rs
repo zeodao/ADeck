@@ -5936,7 +5936,12 @@ fn tickets_from_spec_snapshot(
             ledger
                 .tickets
                 .iter()
-                .map(|ticket| (normalize_ticket_id(&ticket.ticket_id), ticket.status.as_str()))
+                .map(|ticket| {
+                    (
+                        normalize_ticket_id(&ticket.ticket_id),
+                        ticket.status.as_str(),
+                    )
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -12225,7 +12230,11 @@ mod tests {
             created_at_ms: now,
             resolved_at_ms: None,
         };
-        h.state.db.insert_attention_card(&linked_card).await.unwrap();
+        h.state
+            .db
+            .insert_attention_card(&linked_card)
+            .await
+            .unwrap();
 
         // Archive the brief.
         let (archive_status, archive_body) = h
@@ -12338,10 +12347,7 @@ mod tests {
                 format!("/api/v1/sessions/{grill_sid}/feedback"),
                 json!({ "message": "reply" }),
             ),
-            (
-                format!("/api/v1/sessions/{linked_sid}/abort"),
-                json!({}),
-            ),
+            (format!("/api/v1/sessions/{linked_sid}/abort"), json!({})),
         ] {
             let (status, body) = h.post_json(&uri, &payload).await;
             assert_eq!(status, StatusCode::CONFLICT, "{uri}: {body}");
@@ -12357,7 +12363,10 @@ mod tests {
             .await;
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
         assert_eq!(body["error"], "conflict");
-        assert!(body["message"].as_str().unwrap().contains("already archived"));
+        assert!(body["message"]
+            .as_str()
+            .unwrap()
+            .contains("already archived"));
 
         // 5. WorktreeCleanupFailed card remains archive-exempt and resolvable.
         let inbox = h.inbox().await;

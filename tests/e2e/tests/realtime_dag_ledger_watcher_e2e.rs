@@ -34,7 +34,13 @@ const BRIEF_ID: &str = "arb-dag-watch";
 /// Strictly below `DEFAULT_LEDGER_BACKOFF_SCHEDULE[0]` (5s) so passing proves `notify` fired.
 const FAST_WATCH_TIMEOUT: Duration = Duration::from_millis(2500);
 
-fn format_ledger(brief_id: &str, branch: &str, ticket_status: &str, review: &str, notes: &str) -> String {
+fn format_ledger(
+    brief_id: &str,
+    branch: &str,
+    ticket_status: &str,
+    review: &str,
+    notes: &str,
+) -> String {
     format!(
         "# Implement Flow Ledger: {brief_id}\n\
          - state: running\n\
@@ -249,9 +255,11 @@ async fn event_driven_ledger_watcher_sse_and_dag_projection_e2e() {
         .agent_state()
         .join("sessions")
         .join(format!("implement-flow-{BRIEF_ID}.json"));
-    wait_for("Stage 3 implement-flow session active", STEP_TIMEOUT, || async {
-        flow_dir.is_dir() && session_record.exists()
-    })
+    wait_for(
+        "Stage 3 implement-flow session active",
+        STEP_TIMEOUT,
+        || async { flow_dir.is_dir() && session_record.exists() },
+    )
     .await;
 
     // Allow `FlowDirWatcher` to finish registering on `flow_dir`.
@@ -275,7 +283,10 @@ async fn event_driven_ledger_watcher_sse_and_dag_projection_e2e() {
             ledger_sse_frames(&sse_frames, BRIEF_ID).iter().any(|f| {
                 f["data"]["snapshot"]["tickets"]
                     .as_array()
-                    .is_some_and(|ts| ts.iter().any(|t| t["ticket_id"] == "#01" && t["status"] == "pending"))
+                    .is_some_and(|ts| {
+                        ts.iter()
+                            .any(|t| t["ticket_id"] == "#01" && t["status"] == "pending")
+                    })
             })
         },
     )
@@ -301,7 +312,10 @@ async fn event_driven_ledger_watcher_sse_and_dag_projection_e2e() {
             ledger_sse_frames(&sse_frames, BRIEF_ID).iter().any(|f| {
                 f["data"]["snapshot"]["tickets"]
                     .as_array()
-                    .is_some_and(|ts| ts.iter().any(|t| t["ticket_id"] == "#01" && t["status"] == "running"))
+                    .is_some_and(|ts| {
+                        ts.iter()
+                            .any(|t| t["ticket_id"] == "#01" && t["status"] == "running")
+                    })
             })
         },
     )
@@ -351,7 +365,10 @@ async fn event_driven_ledger_watcher_sse_and_dag_projection_e2e() {
             ledger_sse_frames(&sse_frames, BRIEF_ID).iter().any(|f| {
                 f["data"]["snapshot"]["tickets"]
                     .as_array()
-                    .is_some_and(|ts| ts.iter().any(|t| t["ticket_id"] == "#01" && t["status"] == "done"))
+                    .is_some_and(|ts| {
+                        ts.iter()
+                            .any(|t| t["ticket_id"] == "#01" && t["status"] == "done")
+                    })
             })
         },
     )

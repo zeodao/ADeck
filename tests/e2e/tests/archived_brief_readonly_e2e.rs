@@ -200,7 +200,10 @@ async fn archived_brief_readonly_lookback_and_409_write_guard_e2e() {
     .await;
 
     let int_wt = project_wt_dir.join(format!("{BRIEF_ID}-integration"));
-    assert!(int_wt.exists(), "integration worktree should exist before merge");
+    assert!(
+        int_wt.exists(),
+        "integration worktree should exist before merge"
+    );
 
     // 3. Auto-archive via Stage 4 Accept & Merge.
     let stage4_card_id = find_card_for(&stack, BRIEF_ID, "stage4_sign_off")
@@ -226,11 +229,7 @@ async fn archived_brief_readonly_lookback_and_409_write_guard_e2e() {
 
     // Snapshot poll response count AFTER archive/cleanup settles so we verify zero new commands.
     tokio::time::sleep(Duration::from_millis(200)).await;
-    let poll_count_after_archive = stack
-        .hub
-        .tap
-        .responses_for("/api/v1/worker/poll")
-        .len();
+    let poll_count_after_archive = stack.hub.tap.responses_for("/api/v1/worker/poll").len();
 
     // 4. Default project briefs list excludes archived; `?include_archived=true` returns it.
     let (st, active_list) = stack
@@ -295,7 +294,10 @@ async fn archived_brief_readonly_lookback_and_409_write_guard_e2e() {
         .await;
     assert_eq!(st, 200, "archived rounds: {rounds}");
     let rounds_arr = rounds["rounds"].as_array().expect("rounds array");
-    assert!(!rounds_arr.is_empty(), "expected non-empty rounds: {rounds}");
+    assert!(
+        !rounds_arr.is_empty(),
+        "expected non-empty rounds: {rounds}"
+    );
     assert!(
         rounds_arr[0]["grill_rounds"].as_u64().unwrap_or(0) >= 3,
         "expected persisted Grill rounds (initial + reply + wrap-up) in round 1: {rounds}"
@@ -323,10 +325,7 @@ async fn archived_brief_readonly_lookback_and_409_write_guard_e2e() {
 
     // 6. Write operations against the archived Brief return 409 brief_archived.
     let write_checks = vec![
-        (
-            format!("/api/v1/briefs/{BRIEF_ID}/cancel"),
-            json!({}),
-        ),
+        (format!("/api/v1/briefs/{BRIEF_ID}/cancel"), json!({})),
         (
             format!("/api/v1/briefs/{BRIEF_ID}/spec-query"),
             json!({ "question": "Must be rejected on archived brief" }),

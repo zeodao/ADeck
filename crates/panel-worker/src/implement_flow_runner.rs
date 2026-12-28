@@ -318,7 +318,9 @@ fn nearest_existing_ancestor(path: &Path) -> Option<PathBuf> {
 
 fn next_path_component(flow_dir: &Path, watched: &Path) -> Option<OsString> {
     let rel = flow_dir.strip_prefix(watched).ok()?;
-    rel.components().next().map(|c| c.as_os_str().to_os_string())
+    rel.components()
+        .next()
+        .map(|c| c.as_os_str().to_os_string())
 }
 
 fn is_relevant_flow_event(kind: &EventKind) -> bool {
@@ -375,9 +377,8 @@ struct FlowDirWatcher {
 
 impl FlowDirWatcher {
     fn new(flow_dir: &Path, debounce_window: Duration) -> notify::Result<Self> {
-        let initial_target = nearest_existing_ancestor(flow_dir).ok_or_else(|| {
-            notify::Error::path_not_found().add_path(flow_dir.to_path_buf())
-        })?;
+        let initial_target = nearest_existing_ancestor(flow_dir)
+            .ok_or_else(|| notify::Error::path_not_found().add_path(flow_dir.to_path_buf()))?;
         let watching_flow_dir = initial_target == flow_dir;
         let next_component = if watching_flow_dir {
             None
@@ -10024,7 +10025,10 @@ mod tests {
     }
 
     impl SilentSession {
-        fn pair() -> (Arc<Mutex<Box<dyn ManagedAgentSession>>>, broadcast::Sender<AgentTelemetryEvent>) {
+        fn pair() -> (
+            Arc<Mutex<Box<dyn ManagedAgentSession>>>,
+            broadcast::Sender<AgentTelemetryEvent>,
+        ) {
             let (events, _) = broadcast::channel(32);
             let tx = events.clone();
             (Arc::new(Mutex::new(Box::new(Self { events }))), tx)
