@@ -18,7 +18,7 @@ use regex::Regex;
 
 use crate::sandbox::{SandboxMode, SandboxProbeStatus};
 use crate::sanitizer::{HOME_PLACEHOLDER, REPO_ROOT_PLACEHOLDER, WORKTREES_DIR_PLACEHOLDER};
-use crate::worktree_mgr::detect_wsl_mnt_path;
+use crate::worktree_mgr::{detect_wsl_mnt_path, is_stale_path, WORKTREES_DIR};
 
 /// Maximum line count before `AGENTS.md` / `CLAUDE.md` triggers `AgentsDocBloat`.
 pub const MAX_AGENTS_DOC_LINES: usize = 300;
@@ -529,6 +529,23 @@ fn check_worktree_hygiene(cfg: &DoctorConfig, findings: &mut Vec<ProjectHealthFi
 
     // 2. `.stale-*` or unregistered orphan directories under `<worktrees_dir>/<project_id>/`.
     let mut stale_or_orphan_dirs = Vec::new();
+    let is_registered = |path: &Path| -> bool {
+        let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        registered_paths.contains(path) || registered_paths.contains(&canon)
+    };
+    let format_stale_or_orphan = |path: &Path| -> String {
+        let display = sanitize_hygiene_path(path, cfg);
+        #[cfg(unix)]
+        if let Some((current_uid, entry_uid, entry_path)) =
+            crate::worktree_mgr::first_owner_uid_mismatch(path)
+        {
+            return format!(
+                "{display} (owner uid mismatch: current uid={current_uid}, found uid={entry_uid} at {})",
+                sanitize_hygiene_path(&entry_path, cfg)
+            );
+        }
+        display
+    };
     if let (Some(worktrees_dir), Some(project_id)) = (&cfg.worktrees_dir, &cfg.project_id) {
         let project_wt_dir = worktrees_dir.join(project_id);
         if project_wt_dir.is_dir() {
@@ -539,14 +556,23 @@ fn check_worktree_hygiene(cfg: &DoctorConfig, findings: &mut Vec<ProjectHealthFi
                         continue;
                     }
                     let name = entry.file_name().to_string_lossy().into_owned();
-                    let is_stale = name.contains(".stale-");
-                    let canon = path.canonicalize().unwrap_or_else(|_| path.clone());
-                    let is_registered =
-                        registered_paths.contains(&path) || registered_paths.contains(&canon);
-                    // Ignore `<brief_id>-subagents` container directory itself when empty or holding managed checkouts.
+                    let stale = is_stale_path(&path);
+                    // Native nested `worktrees/` container root: never report the root itself as an
+                    // orphan directory; inspect its children instead.
+                    if name == WORKTREES_DIR && !stale {
+                        inspect_nested_worktrees_dir(
+                            &path,
+                            cfg,
+                            &is_registered,
+                            &format_stale_or_orphan,
+                            &mut stale_or_orphan_dirs,
+                        );
+                        continue;
+                    }
+                    // Ignore legacy `<brief_id>-subagents` container directory itself when empty or holding managed checkouts.
                     let is_subagent_container = name.ends_with("-subagents");
-                    if is_stale || (!is_registered && !is_subagent_container) {
-                        stale_or_orphan_dirs.push(sanitize_hygiene_path(&path, cfg));
+                    if stale || (!is_registered(&path) && !is_subagent_container) {
+                        stale_or_orphan_dirs.push(format_stale_or_orphan(&path));
                     }
                 }
             }
@@ -648,6 +674,53 @@ fn check_worktree_hygiene(cfg: &DoctorConfig, findings: &mut Vec<ProjectHealthFi
         detail: Some(detail_lines.join(" | ")),
         path: None,
     });
+}
+
+fn inspect_nested_worktrees_dir(
+    root: &Path,
+    cfg: &DoctorConfig,
+    is_registered: &impl Fn(&Path) -> bool,
+    format_stale_or_orphan: &impl Fn(&Path) -> String,
+    out: &mut Vec<String>,
+) {
+    let Ok(nested_entries) = fs::read_dir(root) else {
+        return;
+    };
+    let mut has_nested_entry = false;
+    for nested in nested_entries.flatten() {
+        let nested_path = nested.path();
+        if !nested_path.is_dir() {
+            continue;
+        }
+        has_nested_entry = true;
+        let nested_name = nested.file_name().to_string_lossy().into_owned();
+        if is_stale_path(&nested_path) {
+            out.push(format_stale_or_orphan(&nested_path));
+            continue;
+        }
+        if !nested_name.ends_with("-integration") {
+            if !is_registered(&nested_path) {
+                out.push(format_stale_or_orphan(&nested_path));
+            }
+            continue;
+        }
+        let Ok(grandchildren) = fs::read_dir(&nested_path) else {
+            continue;
+        };
+        let gc_paths: Vec<PathBuf> = grandchildren.flatten().map(|gc| gc.path()).collect();
+        if gc_paths.is_empty() {
+            out.push(sanitize_hygiene_path(&nested_path, cfg));
+            continue;
+        }
+        for gc_path in gc_paths {
+            if is_stale_path(&gc_path) || !is_registered(&gc_path) {
+                out.push(format_stale_or_orphan(&gc_path));
+            }
+        }
+    }
+    if !has_nested_entry {
+        out.push(sanitize_hygiene_path(root, cfg));
+    }
 }
 
 fn sanitize_hygiene_path(path: &Path, cfg: &DoctorConfig) -> String {
@@ -840,5 +913,86 @@ Ignore flags `--frozen` and commands `cargo test --workspace`.
         assert!(detail.contains("pi-subagents/dangling-1"), "{detail}");
         assert!(detail.contains("<WORKTREES_DIR>"), "{detail}");
         assert!(detail.contains("<HOME>"), "{detail}");
+    }
+
+    #[test]
+    fn worktree_hygiene_handles_nested_worktrees_container_without_false_positives() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("nested-repo");
+        let worktrees = tmp.path().join("worktrees");
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(worktrees.join("proj-1/worktrees/brief-active-integration")).unwrap();
+        fs::create_dir_all(&home).unwrap();
+
+        let run = |args: &[&str]| {
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@example.com")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@example.com")
+                .status()
+                .expect("git");
+            assert!(status.success(), "git {args:?} failed");
+        };
+        run(&["init", "-b", "main"]);
+        fs::write(repo.join("README.md"), "# hi\n").unwrap();
+        run(&["add", "README.md"]);
+        run(&["commit", "-m", "init"]);
+
+        // Registered active subagent checkout inside native nested `worktrees/<brief_id>-integration/`.
+        let active_pi = worktrees.join("proj-1/worktrees/brief-active-integration/pi-worktree-1");
+        run(&[
+            "worktree",
+            "add",
+            "-b",
+            "pi-subagents/active-1",
+            active_pi.to_str().unwrap(),
+            "HEAD",
+        ]);
+
+        let mut cfg = DoctorConfig::new(&repo);
+        cfg.worktrees_dir = Some(worktrees.clone());
+        cfg.project_id = Some("proj-1".to_string());
+        cfg.home_dir = Some(home);
+        cfg.acceptance_cmds = vec!["cargo test".to_string()];
+        cfg.sandbox_probe = Some(SandboxProbeStatus {
+            supported: true,
+            detail: "ok".to_string(),
+        });
+
+        // Clean active nested worktree must produce ZERO hygiene findings.
+        let findings = inspect_project_health(&cfg);
+        assert!(
+            !findings
+                .iter()
+                .any(|f| f.code == ProjectHealthCode::WorktreeHygiene),
+            "expected no hygiene finding for active nested worktree: {findings:?}"
+        );
+
+        // Add an empty leftover nested container and a dangling branch; both must be reported.
+        fs::create_dir_all(worktrees.join("proj-1/worktrees/brief-empty-integration")).unwrap();
+        run(&["branch", "pi-subagents/dangling-nested", "HEAD"]);
+        let findings = inspect_project_health(&cfg);
+        let hygiene = findings
+            .iter()
+            .find(|f| f.code == ProjectHealthCode::WorktreeHygiene)
+            .expect("expected hygiene finding");
+        let detail = hygiene.detail.as_deref().unwrap_or_default();
+        assert!(
+            detail.contains("proj-1/worktrees/brief-empty-integration"),
+            "expected empty nested container in detail: {detail}"
+        );
+        assert!(
+            !detail.ends_with("proj-1/worktrees"),
+            "top-level worktrees/ container itself must not be flagged as orphan: {detail}"
+        );
+        assert!(
+            detail.contains("pi-subagents/dangling-nested"),
+            "expected dangling branch in detail: {detail}"
+        );
     }
 }
