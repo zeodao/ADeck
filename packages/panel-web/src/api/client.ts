@@ -308,11 +308,12 @@ export class PanelClient {
     );
   }
 
-  /** `GET /api/v1/projects/{project_id}/briefs`. */
-  briefs(projectId: string): Promise<BriefSummary[]> {
+  /** `GET /api/v1/projects/{project_id}/briefs` with optional archived briefs (`?include_archived=true`). */
+  listBriefs(projectId: string, options?: { includeArchived?: boolean }): Promise<BriefSummary[]> {
+    const query = options?.includeArchived === true ? "?include_archived=true" : "";
     return this.request<BriefSummary[]>(
       "GET",
-      `/api/v1/projects/${encodeURIComponent(projectId)}/briefs`,
+      `/api/v1/projects/${encodeURIComponent(projectId)}/briefs${query}`,
     );
   }
 

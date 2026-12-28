@@ -34,6 +34,7 @@ import {
   StatusDot,
   useCancelBrief,
 } from "../components/ui";
+import { isBriefArchived } from "../lib/brief_archive";
 import { workflowStageLabel } from "../lib/enum_labels";
 import { messageOf } from "../lib/format";
 import { navigate } from "../lib/router";
@@ -59,6 +60,8 @@ export interface PipelineDagBoardProps {
   hideStage4?: boolean;
   /** When hosted inside `BriefWorkspace`, the workspace header owns CancelBrief. */
   hideCancelBrief?: boolean;
+  /** When the brief is archived, render read-only with write controls disabled and dimmed. */
+  readOnly?: boolean;
 }
 
 export type DagViewMode = "swimlanes" | "canvas";
@@ -83,6 +86,7 @@ export function PipelineDagBoard({
   bundle = null,
   hideStage4 = false,
   hideCancelBrief = false,
+  readOnly = false,
 }: PipelineDagBoardProps): ReactElement {
   const { t } = useTranslation();
   const [viewMode, setViewMode] = useState<DagViewMode>(() => readDagViewMode());
@@ -101,7 +105,11 @@ export function PipelineDagBoard({
     }
   }
   const activeBriefId = briefId;
-  const brief = activeBriefId === undefined ? undefined : state.briefsById[activeBriefId];
+  const brief =
+    activeBriefId === undefined
+      ? undefined
+      : (state.briefsById[activeBriefId] ?? state.archivedBriefsById?.[activeBriefId]);
+  const isReadOnly = readOnly || isBriefArchived(brief);
   const cancelBrief = useCancelBrief(
     client,
     activeBriefId,
@@ -218,13 +226,15 @@ export function PipelineDagBoard({
             {!hideCancelBrief &&
               brief !== undefined &&
               client !== undefined &&
-              !cancelBrief.isCancelled && (
+              (!cancelBrief.isCancelled || isReadOnly) && (
                 <CancelBriefButton
                   cancelling={cancelBrief.cancelling}
+                  disabled={isReadOnly}
                   label={t("dag.cancelBriefButton")}
                   cancellingLabel={t("dag.cancellingBrief")}
                   testId="dag-cancel-brief-btn"
                   onClick={() => {
+                    if (isReadOnly) return;
                     setPendingRecoveryCardCancel(null);
                     cancelBrief.openConfirm();
                   }}
@@ -275,7 +285,7 @@ export function PipelineDagBoard({
               </div>
             </div>
             {client !== undefined && (
-              <div className="flex flex-wrap items-center gap-2">
+              <div className={`flex flex-wrap items-center gap-2${isReadOnly ? " opacity-60" : ""}`}>
                 {recoveryCard.options.some(
                   (opt) => opt.option_id === CARD_OPTION_STAGE3_COLD_RESUME,
                 ) && (
@@ -283,9 +293,10 @@ export function PipelineDagBoard({
                     type="button"
                     variant="primary"
                     size="sm"
-                    disabled={resolvingRecoveryOption !== null || cancelBrief.cancelling}
+                    disabled={isReadOnly || resolvingRecoveryOption !== null || cancelBrief.cancelling}
                     data-testid="stage3-cold-resume-btn"
                     onClick={async () => {
+                      if (isReadOnly) return;
                       cancelBrief.setError(null);
                       cancelBrief.setOutcome(null);
                       setResolvingRecoveryOption(CARD_OPTION_STAGE3_COLD_RESUME);
@@ -313,9 +324,10 @@ export function PipelineDagBoard({
                     type="button"
                     variant="danger"
                     size="sm"
-                    disabled={resolvingRecoveryOption !== null || cancelBrief.cancelling}
+                    disabled={isReadOnly || resolvingRecoveryOption !== null || cancelBrief.cancelling}
                     data-testid="stage3-recovery-cancel-btn"
                     onClick={() => {
+                      if (isReadOnly) return;
                       setPendingRecoveryCardCancel(recoveryCard);
                       cancelBrief.openConfirm();
                     }}
@@ -461,6 +473,7 @@ export function PipelineDagBoard({
         client={client}
         stage={brief?.stage}
         briefId={activeBriefId}
+        readOnly={isReadOnly}
         onOpenAccept={
           projectId !== undefined && activeBriefId !== undefined
             ? () =>
@@ -483,6 +496,7 @@ export function PipelineDagBoard({
           client={client}
           ledger={ledger}
           defaultTargetBranch={project?.default_target_branch}
+          readOnly={isReadOnly}
         />
       )}
 

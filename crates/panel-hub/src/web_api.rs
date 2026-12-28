@@ -308,6 +308,9 @@ pub enum HubEvent {
         brief_id: String,
         /// When it was archived, in Unix milliseconds.
         archived_at_ms: i64,
+        /// Stage 4 finalization mode (`local_merge` or `tag_archive`), when accepted.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        accepted_mode: Option<FinalizeAcceptanceMode>,
     },
     /// An agent session heartbeat, managed or unmanaged.
     AgentTelemetry {
@@ -605,6 +608,15 @@ pub struct BriefSummary {
     pub active_round: u32,
     /// The macro `WorkflowStage` this brief owns (ADR-0011).
     pub stage: WorkflowStage,
+    /// When this brief was soft-archived, in Unix milliseconds (`None` while active).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_at_ms: Option<i64>,
+    /// When Stage 4 `AcceptanceFinalized` completed, in Unix milliseconds (`None` while unaccepted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_at_ms: Option<i64>,
+    /// Stage 4 finalization mode (`local_merge` or `tag_archive`), when accepted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_mode: Option<FinalizeAcceptanceMode>,
 }
 
 impl From<&crate::db::BriefRow> for BriefSummary {
@@ -617,8 +629,19 @@ impl From<&crate::db::BriefRow> for BriefSummary {
             stage2_substate: row.stage2_substate,
             active_round: row.active_round,
             stage: row.stage,
+            archived_at_ms: row.archived_at_ms,
+            accepted_at_ms: row.accepted_at_ms,
+            accepted_mode: row.accepted_mode,
         }
     }
+}
+
+/// Optional query parameters for `GET /api/v1/projects/{project_id}/briefs`.
+#[derive(Debug, Default, Deserialize)]
+pub struct ListBriefsQuery {
+    /// Include soft-archived briefs in the returned list (defaults to `false`).
+    #[serde(default)]
+    pub include_archived: bool,
 }
 
 /// `POST /api/v1/projects/{project_id}/briefs`: freeze the Stage 1 output and open Stage 2.
@@ -1919,15 +1942,17 @@ impl ImplementFlowScheduler {
             });
         }
         let accepted_at_ms = now_ms();
+        let accepted_mode = event.mode;
         let newly_archived = self
             .db
-            .mark_brief_accepted_and_archive(&brief.brief_id, accepted_at_ms)
+            .mark_brief_accepted_and_archive(&brief.brief_id, accepted_at_ms, accepted_mode)
             .await?;
         if newly_archived {
             Ok(vec![HubEvent::BriefArchived {
                 project_id: brief.project_id,
                 brief_id: brief.brief_id,
                 archived_at_ms: accepted_at_ms,
+                accepted_mode: Some(accepted_mode),
             }])
         } else {
             Ok(Vec::new())
@@ -3928,6 +3953,8 @@ impl WebRuntime {
             .agent_session(session_id)
             .await?
             .ok_or_else(|| HubError::UnknownSession(session_id.to_string()))?;
+        self.ensure_session_brief_not_archived(&session.session_id)
+            .await?;
         if session.ended_at_ms.is_some() {
             return Err(HubError::SessionEnded(session.session_id));
         }
@@ -3975,6 +4002,8 @@ impl WebRuntime {
             .agent_session(session_id)
             .await?
             .ok_or_else(|| HubError::UnknownSession(session_id.to_string()))?;
+        self.ensure_session_brief_not_archived(&session.session_id)
+            .await?;
         if session.ended_at_ms.is_some() {
             return Err(HubError::SessionEnded(session.session_id));
         }
@@ -4077,7 +4106,7 @@ impl WebRuntime {
             .collect())
     }
 
-    /// One project with its briefs.
+    /// One project with its active (unarchived) briefs.
     pub async fn project_detail(
         &self,
         project_id: &str,
@@ -4095,6 +4124,26 @@ impl WebRuntime {
             .map(BriefSummary::from)
             .collect();
         Ok((ProjectResponse::from(&row), briefs))
+    }
+
+    /// Briefs of `project_id`; archived briefs are included only when `include_archived` is `true`.
+    pub async fn project_briefs(
+        &self,
+        project_id: &str,
+        include_archived: bool,
+    ) -> Result<Vec<BriefSummary>, HubError> {
+        let _row = self
+            .db
+            .project(project_id)
+            .await?
+            .ok_or_else(|| HubError::UnknownProject(project_id.to_string()))?;
+        Ok(self
+            .db
+            .briefs_with_options(project_id, include_archived)
+            .await?
+            .iter()
+            .map(BriefSummary::from)
+            .collect())
     }
 
     /// Freeze a Stage 1 brief and open Stage 2, returning the brief and the queued directive.
@@ -4136,15 +4185,13 @@ impl WebRuntime {
     }
 
     /// One brief with its round, its DAG and its open cards — the Spec Studio read model.
+    /// Archived briefs are returned read-only with `brief.archived_at_ms` populated.
     pub async fn brief_detail(&self, brief_id: &str) -> Result<BriefDetailResponse, HubError> {
         let row = self
             .db
             .brief(brief_id)
             .await?
             .ok_or_else(|| HubError::UnknownBrief(brief_id.to_string()))?;
-        if row.archived_at_ms.is_some() {
-            return Err(HubError::UnknownBrief(brief_id.to_string()));
-        }
         let round = self.db.stage2_round(brief_id, row.active_round).await?;
         let implement_flow_ledger = self.db.implement_flow_ledger(brief_id).await?;
         let stored_tickets = self.db.tickets(brief_id).await?;
@@ -4248,6 +4295,7 @@ impl WebRuntime {
             .brief(brief_id)
             .await?
             .ok_or_else(|| HubError::UnknownBrief(brief_id.to_string()))?;
+        ensure_brief_not_archived(&brief)?;
         let project = self
             .db
             .project(&brief.project_id)
@@ -4311,6 +4359,7 @@ impl WebRuntime {
             .attention_card(card_id)
             .await?
             .ok_or_else(|| HubError::UnknownCard(card_id.to_string()))?;
+        self.ensure_card_brief_not_archived(&card).await?;
         if card.status != AttentionStatus::Open {
             return Err(HubError::CardNotOpen {
                 card_id: card.card_id.clone(),
@@ -4421,6 +4470,7 @@ impl WebRuntime {
             .attention_card(card_id)
             .await?
             .ok_or_else(|| HubError::UnknownCard(card_id.to_string()))?;
+        self.ensure_card_brief_not_archived(&card).await?;
         let deleted = self.db.delete_attention_card(card_id).await?;
         if !deleted {
             return Err(HubError::UnknownCard(card_id.to_string()));
@@ -4477,6 +4527,7 @@ impl WebRuntime {
             .brief(brief_id)
             .await?
             .ok_or_else(|| HubError::UnknownBrief(brief_id.to_string()))?;
+        ensure_brief_not_archived(&brief)?;
         let was_cancelled = brief.stage == WorkflowStage::Cancelled;
         if !was_cancelled {
             brief
@@ -4540,6 +4591,7 @@ impl WebRuntime {
                 project_id: brief.project_id,
                 brief_id: brief.brief_id.clone(),
                 archived_at_ms: cancelled_at_ms,
+                accepted_mode: None,
             });
         }
         Ok((
@@ -4639,6 +4691,7 @@ impl WebRuntime {
                 project_id: brief.project_id,
                 brief_id: brief.brief_id.clone(),
                 archived_at_ms,
+                accepted_mode: brief.accepted_mode,
             }])
             .await;
             return Ok(ArchiveBriefReply {
@@ -4697,6 +4750,7 @@ impl WebRuntime {
                 project_id: brief.project_id,
                 brief_id: brief.brief_id.clone(),
                 archived_at_ms,
+                accepted_mode: None,
             });
         }
         self.publish(events).await;
@@ -4813,6 +4867,7 @@ impl WebRuntime {
                 .attention_card(card_id)
                 .await?
                 .ok_or_else(|| HubError::UnknownCard(card_id.clone()))?;
+            self.ensure_card_brief_not_archived(&card).await?;
             if card.status != AttentionStatus::Open {
                 // Another driver resolved it between the inbox read and this one: skip, don't fail.
                 continue;
@@ -5126,6 +5181,34 @@ impl WebRuntime {
             resolved_by: commander.to_string(),
             resolved_at_ms: now_ms(),
         })
+    }
+
+    /// Reject mutating/dispatching actions on cards bound to a soft-archived brief,
+    /// keeping `WorktreeCleanupFailed` archive-exempt (`ADR-0024`).
+    async fn ensure_card_brief_not_archived(&self, card: &AttentionCard) -> Result<(), HubError> {
+        if card.kind == AttentionKind::WorktreeCleanupFailed {
+            return Ok(());
+        }
+        if let Some(brief_id) = card.brief_id.as_deref() {
+            if let Some(brief) = self.db.brief(brief_id).await? {
+                ensure_brief_not_archived(&brief)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Reject mutating/dispatching actions on sessions linked to a soft-archived brief.
+    async fn ensure_session_brief_not_archived(&self, session_id: &str) -> Result<(), HubError> {
+        let brief_id = match self.db.brief_id_for_session(session_id).await? {
+            Some(id) => Some(id),
+            None => managed_session_brief_id(session_id).map(str::to_string),
+        };
+        if let Some(brief_id) = brief_id {
+            if let Some(brief) = self.db.brief(&brief_id).await? {
+                ensure_brief_not_archived(&brief)?;
+            }
+        }
+        Ok(())
     }
 
     /// The `Stage2SubstateChanged` frame for `brief_id`, when the sub-state actually moved.
@@ -5449,13 +5532,18 @@ pub async fn create_brief_route(
     Ok((StatusCode::CREATED, Json(reply)))
 }
 
-/// `GET /api/v1/projects/{project_id}/briefs`: the project's briefs.
+/// `GET /api/v1/projects/{project_id}/briefs`: the project's briefs (unarchived by default;
+/// pass `?include_archived=true` to include soft-archived briefs).
 pub async fn list_briefs_route(
     State(state): State<AppState>,
     Path(project_id): Path<String>,
+    Query(query): Query<ListBriefsQuery>,
     _session: WebSession,
 ) -> Result<Json<Vec<BriefSummary>>, WebError> {
-    let (_project, briefs) = state.web.project_detail(&project_id).await?;
+    let briefs = state
+        .web
+        .project_briefs(&project_id, query.include_archived)
+        .await?;
     Ok(Json(briefs))
 }
 
@@ -5687,6 +5775,9 @@ impl From<HubError> for WebError {
             | HubError::MissingRoundArtifact { .. } => {
                 Self::new(StatusCode::NOT_FOUND, "not_found", message)
             }
+            HubError::BriefArchived { .. } => {
+                Self::new(StatusCode::CONFLICT, "brief_archived", message)
+            }
             HubError::CardNotOpen { .. }
             | HubError::StaleRound { .. }
             | HubError::AcceptanceNotReady { .. }
@@ -5789,6 +5880,46 @@ async fn tickets_for_brief(
     ))
 }
 
+/// Reject mutating/dispatching operations targeting a soft-archived brief.
+fn ensure_brief_not_archived(brief: &BriefRow) -> Result<(), HubError> {
+    if brief.archived_at_ms.is_some() {
+        return Err(HubError::BriefArchived {
+            brief_id: brief.brief_id.clone(),
+        });
+    }
+    Ok(())
+}
+
+/// Extract a candidate `brief_id` from a managed session id convention.
+fn managed_session_brief_id(session_id: &str) -> Option<&str> {
+    if let Some(brief_id) = session_id
+        .strip_prefix("implement-flow-")
+        .or_else(|| session_id.strip_prefix("conflict-resolution-"))
+    {
+        return (!brief_id.is_empty()).then_some(brief_id);
+    }
+    if let Some(rest) = session_id
+        .strip_prefix("stage2-grill-")
+        .or_else(|| session_id.strip_prefix("stage2-explore-"))
+        .or_else(|| session_id.strip_prefix("stage2-compare-"))
+    {
+        if let Some((brief_id, round)) = rest.rsplit_once("-r") {
+            if !brief_id.is_empty()
+                && !round.is_empty()
+                && round.bytes().all(|b| b.is_ascii_digit())
+            {
+                return Some(brief_id);
+            }
+        }
+    }
+    None
+}
+
+/// Normalize a ticket identifier (`"#01"` / `" 01 "` -> `"01"`) for snapshot/ledger matching.
+fn normalize_ticket_id(raw: &str) -> &str {
+    raw.trim().trim_start_matches('#')
+}
+
 /// Synthesizes the Stage 3 ticket projection for a brief frozen through the conversational
 /// Stage 2 (`ADR-0020`): the snapshot carries the parsed issue summaries (titles, `blocked_by`)
 /// and the implement-flow ledger carries live status per ticket id.
@@ -5805,7 +5936,7 @@ fn tickets_from_spec_snapshot(
             ledger
                 .tickets
                 .iter()
-                .map(|ticket| (ticket.ticket_id.as_str(), ticket.status.as_str()))
+                .map(|ticket| (normalize_ticket_id(&ticket.ticket_id), ticket.status.as_str()))
                 .collect()
         })
         .unwrap_or_default();
@@ -5816,7 +5947,7 @@ fn tickets_from_spec_snapshot(
             let depends_on: Vec<String> = ticket
                 .blocked_by
                 .iter()
-                .map(|token| token.trim().trim_start_matches('#').to_string())
+                .map(|token| normalize_ticket_id(token).to_string())
                 .filter(|token| {
                     !token.is_empty()
                         && token != "无"
@@ -5826,7 +5957,7 @@ fn tickets_from_spec_snapshot(
                 })
                 .collect();
             let status = ledger_statuses
-                .get(ticket.number.as_str())
+                .get(normalize_ticket_id(&ticket.number))
                 .copied()
                 .map(ticket_status_from_ledger)
                 .unwrap_or(TicketStatus::Pending);
@@ -9526,11 +9657,13 @@ mod tests {
         assert_eq!(brief_after.stage, WorkflowStage::Cancelled);
         assert!(brief_after.archived_at_ms.is_some());
 
-        // Detail endpoint hides archived briefs.
-        let (detail_status, _) = h
+        // Detail endpoint remains read-only for archived briefs with `archived_at_ms`.
+        let (detail_status, detail_body) = h
             .get_json(&format!("/api/v1/briefs/{}", h.brief.brief_id))
             .await;
-        assert_eq!(detail_status, StatusCode::NOT_FOUND);
+        assert_eq!(detail_status, StatusCode::OK, "{detail_body}");
+        assert_eq!(detail_body["brief"]["brief_id"], h.brief.brief_id);
+        assert!(detail_body["brief"]["archived_at_ms"].as_i64().is_some());
 
         let commands = h.poll().await;
         assert!(commands.iter().any(|c| matches!(
@@ -9541,15 +9674,15 @@ mod tests {
                     && cancel.integration_branch == integration_branch(&h.brief.brief_id)
         )));
 
-        // Re-cancelling is idempotent.
+        // Re-cancelling an archived brief returns 409 brief_archived.
         let (again_status, again_body) = h
             .post_json(
                 &format!("/api/v1/briefs/{}/cancel", h.brief.brief_id),
                 &json!({}),
             )
             .await;
-        assert_eq!(again_status, StatusCode::OK, "{again_body}");
-        assert_eq!(again_body["stage"], "cancelled");
+        assert_eq!(again_status, StatusCode::CONFLICT, "{again_body}");
+        assert_eq!(again_body["error"], "brief_archived");
     }
 
     #[tokio::test]
@@ -9598,7 +9731,12 @@ mod tests {
                     to: WorkflowStage::Cancelled,
                     ..
                 } if bid == h.brief.brief_id => saw_stage_changed = true,
-                HubEvent::BriefArchived { brief_id, .. } if brief_id == h.brief.brief_id => {
+                HubEvent::BriefArchived {
+                    brief_id,
+                    accepted_mode,
+                    ..
+                } if brief_id == h.brief.brief_id => {
+                    assert_eq!(accepted_mode, None);
                     saw_brief_archived = true;
                 }
                 HubEvent::AttentionCardSuperseded { card_id: cid, .. } if cid == card_id => {
@@ -9628,26 +9766,46 @@ mod tests {
                     && !cmd.already_accepted
         )));
 
-        // Excluded from project brief list and detail returns 404.
+        // Excluded from default project brief list, included when `?include_archived=true`.
         let (list_status, list_body) = h
             .get_json(&format!("/api/v1/projects/{}/briefs", h.project_id))
             .await;
         assert_eq!(list_status, StatusCode::OK);
         assert!(list_body.as_array().unwrap().is_empty());
 
-        let (detail_status, _) = h
+        let (all_status, all_body) = h
+            .get_json(&format!(
+                "/api/v1/projects/{}/briefs?include_archived=true",
+                h.project_id
+            ))
+            .await;
+        assert_eq!(all_status, StatusCode::OK, "{all_body}");
+        let all_briefs = all_body.as_array().unwrap();
+        assert_eq!(all_briefs.len(), 1);
+        assert_eq!(all_briefs[0]["brief_id"], h.brief.brief_id);
+        assert!(all_briefs[0]["archived_at_ms"].as_i64().is_some());
+
+        // Detail returns archived brief read-only with `archived_at_ms`.
+        let (detail_status, detail_body) = h
             .get_json(&format!("/api/v1/briefs/{}", h.brief.brief_id))
             .await;
-        assert_eq!(detail_status, StatusCode::NOT_FOUND);
+        assert_eq!(detail_status, StatusCode::OK, "{detail_body}");
+        assert_eq!(detail_body["brief"]["brief_id"], h.brief.brief_id);
+        assert!(detail_body["brief"]["archived_at_ms"].as_i64().is_some());
 
-        // Re-archiving returns 409 Conflict.
-        let (again_status, _) = h
+        // Re-archiving keeps idempotent 409 conflict ("already archived").
+        let (again_status, again_body) = h
             .post_json(
                 &format!("/api/v1/briefs/{}/archive", h.brief.brief_id),
                 &json!({}),
             )
             .await;
-        assert_eq!(again_status, StatusCode::CONFLICT);
+        assert_eq!(again_status, StatusCode::CONFLICT, "{again_body}");
+        assert_eq!(again_body["error"], "conflict");
+        assert!(again_body["message"]
+            .as_str()
+            .unwrap()
+            .contains("already archived"));
     }
 
     #[tokio::test]
@@ -9668,9 +9826,11 @@ mod tests {
         .await;
         let row = h.state.db.brief(&h.brief.brief_id).await.unwrap().unwrap();
         assert!(row.accepted_at_ms.is_none());
+        assert_eq!(row.accepted_mode, None);
         assert!(row.archived_at_ms.is_none());
 
-        // AcceptanceFinalized (TagArchive) records accepted_at_ms, auto-archives, and emits BriefArchived.
+        // AcceptanceFinalized (TagArchive) records accepted_at_ms, accepted_mode, auto-archives,
+        // and emits BriefArchived with accepted_mode = "tag_archive".
         let mut events_rx = h.state.web.events.subscribe();
         h.publish(vec![WorkerEvent::AcceptanceFinalized(
             AcceptanceFinalizedEvent {
@@ -9685,18 +9845,85 @@ mod tests {
         .await;
         let row = h.state.db.brief(&h.brief.brief_id).await.unwrap().unwrap();
         assert!(row.accepted_at_ms.is_some());
+        assert_eq!(row.accepted_mode, Some(FinalizeAcceptanceMode::TagArchive));
         assert!(row.archived_at_ms.is_some());
 
         let mut saw_brief_archived = false;
         while let Ok(event) = events_rx.try_recv() {
             if matches!(
                 event,
-                HubEvent::BriefArchived { brief_id, .. } if brief_id == h.brief.brief_id
+                HubEvent::BriefArchived {
+                    brief_id,
+                    accepted_mode: Some(mode),
+                    ..
+                } if brief_id == h.brief.brief_id && mode == FinalizeAcceptanceMode::TagArchive
             ) {
                 saw_brief_archived = true;
             }
         }
         assert!(saw_brief_archived);
+
+        let (detail_status, detail_body) = h
+            .get_json(&format!("/api/v1/briefs/{}", h.brief.brief_id))
+            .await;
+        assert_eq!(detail_status, StatusCode::OK, "{detail_body}");
+        assert_eq!(detail_body["brief"]["accepted_mode"], json!("tag_archive"));
+
+        // AcceptanceFinalized (LocalMerge) records accepted_mode = "local_merge".
+        let mut merged_brief = h.brief.clone();
+        merged_brief.brief_id = "brief-local-merged".to_string();
+        merged_brief.project_id = h.project_id.clone();
+        h.state
+            .db
+            .insert_brief(&merged_brief, &Stage2SubState::SpecFrozen, HEAD_COMMIT)
+            .await
+            .unwrap();
+        let mut events_rx = h.state.web.events.subscribe();
+        h.publish(vec![WorkerEvent::AcceptanceFinalized(
+            AcceptanceFinalizedEvent {
+                project_id: h.project_id.clone(),
+                brief_id: merged_brief.brief_id.clone(),
+                mode: FinalizeAcceptanceMode::LocalMerge,
+                commit_sha: "3333333".to_string(),
+                target_branch: Some("main".to_string()),
+                tag: None,
+            },
+        )])
+        .await;
+        let merged_row = h
+            .state
+            .db
+            .brief(&merged_brief.brief_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(merged_row.accepted_at_ms.is_some());
+        assert_eq!(
+            merged_row.accepted_mode,
+            Some(FinalizeAcceptanceMode::LocalMerge)
+        );
+        assert!(merged_row.archived_at_ms.is_some());
+
+        let mut saw_merged_archived = false;
+        while let Ok(event) = events_rx.try_recv() {
+            if matches!(
+                event,
+                HubEvent::BriefArchived {
+                    brief_id,
+                    accepted_mode: Some(mode),
+                    ..
+                } if brief_id == merged_brief.brief_id && mode == FinalizeAcceptanceMode::LocalMerge
+            ) {
+                saw_merged_archived = true;
+            }
+        }
+        assert!(saw_merged_archived);
+
+        let (merged_status, merged_body) = h
+            .get_json(&format!("/api/v1/briefs/{}", merged_brief.brief_id))
+            .await;
+        assert_eq!(merged_status, StatusCode::OK, "{merged_body}");
+        assert_eq!(merged_body["brief"]["accepted_mode"], json!("local_merge"));
 
         // Archiving a legacy accepted-but-not-yet-archived brief sets already_accepted: true.
         let mut legacy_brief = h.brief.clone();
@@ -11897,5 +12124,379 @@ mod tests {
             .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["resolved_card_ids"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn archived_brief_readonly_endpoints_and_write_guards() {
+        let h = harness().await;
+        let gate_card_id = h.reach_spec_gate(&h.brief).await;
+
+        // Attach a WorktreeCleanupFailed alert card before archiving.
+        h.publish(vec![WorkerEvent::WorktreeCleanupFailed(
+            WorktreeCleanupFailedEvent {
+                project_id: h.project_id.clone(),
+                brief_id: Some(h.brief.brief_id.clone()),
+                failed_paths: vec![format!(
+                    "<WORKTREES_DIR>/{}/{}-integration",
+                    h.project_id, h.brief.brief_id
+                )],
+                failed_branches: vec![integration_branch(&h.brief.brief_id)],
+                reason: "directory busy".to_string(),
+            },
+        )])
+        .await;
+
+        // Record a ledger snapshot and a historical spec query result on the brief.
+        let ledger = sealed_ledger_snapshot(&h.brief.brief_id);
+        h.state
+            .db
+            .save_implement_flow_ledger(&h.brief.brief_id, &ledger)
+            .await
+            .unwrap();
+        h.state
+            .db
+            .upsert_spec_query_result(&SpecQueryResult {
+                query_id: "sq_hist_1".to_string(),
+                brief_id: h.brief.brief_id.clone(),
+                question: "How is archiving handled?".to_string(),
+                answer: "Soft-archived with read-only access.".to_string(),
+                cited_files: vec!["docs/adr/0024.md".to_string()],
+                answered_at_ms: now_ms(),
+                error: None,
+            })
+            .await
+            .unwrap();
+
+        // Register managed sessions linked to the brief (by prefix and by attention_cards link).
+        let now = now_ms();
+        let impl_sid = format!("implement-flow-{}", h.brief.brief_id);
+        let grill_sid = format!("stage2-grill-{}-r1", h.brief.brief_id);
+        let linked_sid = "custom-linked-session";
+        for sid in [impl_sid.as_str(), grill_sid.as_str(), linked_sid] {
+            h.state
+                .db
+                .upsert_agent_session(crate::db::AgentSessionUpsert {
+                    session_id: sid,
+                    worker_id: &h.worker_id,
+                    managed: true,
+                    state: AgentRunState::Running,
+                    active_tool: None,
+                    cwd: None,
+                    reported_at_ms: now,
+                    agent_kind: Some(AgentRuntimeKind::Pi),
+                    session_label: None,
+                    tool_started_at_ms: None,
+                })
+                .await
+                .unwrap();
+        }
+        let linked_card = AttentionCard {
+            card_id: "linked_card_archived".to_string(),
+            project_id: h.project_id.clone(),
+            brief_id: Some(h.brief.brief_id.clone()),
+            proposal_round: Some(1),
+            ticket_id: None,
+            session_id: Some(linked_sid.to_string()),
+            agent_kind: None,
+            session_cwd: None,
+            session_label: None,
+            integration_head_commit_sha: None,
+            answer_to: None,
+            tier2_approval: None,
+            kind: AttentionKind::Stage3BlockedQuestion,
+            tier: AttentionTier::TierOne,
+            status: AttentionStatus::Open,
+            title: "Linked session card".to_string(),
+            question: "Test linked session card".to_string(),
+            options: vec![AttentionOption {
+                option_id: "ack".to_string(),
+                label: "Ack".to_string(),
+                description: String::new(),
+            }],
+            priority: AttentionPriorityFactors {
+                downstream_blocked_count: 0,
+                stage_weight: 0.1,
+                quick_win_speed: 0.2,
+                business_priority: 0.0,
+                wait_age_ms: 0,
+            },
+            priority_score: 0.0,
+            batch_group_id: None,
+            created_at_ms: now,
+            resolved_at_ms: None,
+        };
+        h.state.db.insert_attention_card(&linked_card).await.unwrap();
+
+        // Archive the brief.
+        let (archive_status, archive_body) = h
+            .post_json(
+                &format!("/api/v1/briefs/{}/archive", h.brief.brief_id),
+                &json!({}),
+            )
+            .await;
+        assert_eq!(archive_status, StatusCode::OK, "{archive_body}");
+        let archived_at_ms = archive_body["archived_at_ms"].as_i64().unwrap();
+
+        // 1. Default list excludes archived; ?include_archived=true includes it.
+        let (status, list_default) = h
+            .get_json(&format!("/api/v1/projects/{}/briefs", h.project_id))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(list_default.as_array().unwrap().is_empty());
+
+        let (status, list_all) = h
+            .get_json(&format!(
+                "/api/v1/projects/{}/briefs?include_archived=true",
+                h.project_id
+            ))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(list_all.as_array().unwrap().len(), 1);
+        assert_eq!(list_all[0]["archived_at_ms"], json!(archived_at_ms));
+        assert!(list_all[0].get("accepted_mode").is_none());
+
+        // 2. Read-only detail, rounds, round detail, acceptance-bundle all succeed.
+        let (status, detail) = h
+            .get_json(&format!("/api/v1/briefs/{}", h.brief.brief_id))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{detail}");
+        assert_eq!(detail["brief"]["archived_at_ms"], json!(archived_at_ms));
+        assert!(detail["brief"].get("accepted_mode").is_none());
+        assert!(detail["round"].is_object());
+        assert_eq!(
+            detail["implement_flow_ledger"]["brief_id"],
+            h.brief.brief_id
+        );
+        assert_eq!(detail["spec_queries"].as_array().unwrap().len(), 1);
+        assert_eq!(detail["spec_queries"][0]["query_id"], "sq_hist_1");
+
+        let (status, rounds) = h
+            .get_json(&format!("/api/v1/briefs/{}/rounds", h.brief.brief_id))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{rounds}");
+        assert!(!rounds["rounds"].as_array().unwrap().is_empty());
+
+        let (status, round_one) = h
+            .get_json(&format!("/api/v1/briefs/{}/rounds/1", h.brief.brief_id))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{round_one}");
+        assert_eq!(round_one["round"], 1);
+
+        let (status, bundle) = h
+            .get_json(&format!(
+                "/api/v1/briefs/{}/acceptance-bundle",
+                h.brief.brief_id
+            ))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{bundle}");
+        assert_eq!(bundle["brief_id"], h.brief.brief_id);
+
+        // 3. All write endpoints targeting the archived brief return 409 brief_archived.
+        let (status, body) = h
+            .post_json(
+                &format!("/api/v1/briefs/{}/cancel", h.brief.brief_id),
+                &json!({}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"], "brief_archived");
+
+        let (status, body) = h
+            .post_json(
+                &format!("/api/v1/briefs/{}/spec-query", h.brief.brief_id),
+                &json!({ "question": "Should fail on archived brief" }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"], "brief_archived");
+
+        let (status, body) = h
+            .post_json(
+                &format!("/api/v1/attention-inbox/{gate_card_id}/resolve"),
+                &json!({ "chosen_option_id": CARD_OPTION_APPROVE_AND_FREEZE }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"], "brief_archived");
+
+        let (status, body) = h
+            .delete_json(&format!("/api/v1/attention-inbox/{gate_card_id}"))
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"], "brief_archived");
+
+        for (uri, payload) in [
+            (
+                format!("/api/v1/sessions/{impl_sid}/abort"),
+                json!({ "reason": "stop" }),
+            ),
+            (
+                format!("/api/v1/sessions/{impl_sid}/feedback"),
+                json!({ "message": "steer" }),
+            ),
+            (
+                format!("/api/v1/sessions/{grill_sid}/feedback"),
+                json!({ "message": "reply" }),
+            ),
+            (
+                format!("/api/v1/sessions/{linked_sid}/abort"),
+                json!({}),
+            ),
+        ] {
+            let (status, body) = h.post_json(&uri, &payload).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{uri}: {body}");
+            assert_eq!(body["error"], "brief_archived", "{uri}: {body}");
+        }
+
+        // 4. Archive endpoint remains exempt ("already archived").
+        let (status, body) = h
+            .post_json(
+                &format!("/api/v1/briefs/{}/archive", h.brief.brief_id),
+                &json!({}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"], "conflict");
+        assert!(body["message"].as_str().unwrap().contains("already archived"));
+
+        // 5. WorktreeCleanupFailed card remains archive-exempt and resolvable.
+        let inbox = h.inbox().await;
+        let cleanup_cards: Vec<&Value> = inbox["cards"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["kind"] == "worktree_cleanup_failed")
+            .collect();
+        assert_eq!(cleanup_cards.len(), 1, "{inbox}");
+        let cleanup_card_id = cleanup_cards[0]["card_id"].as_str().unwrap().to_string();
+
+        let (status, body) = h
+            .post_json(
+                &format!("/api/v1/attention-inbox/{cleanup_card_id}/resolve"),
+                &json!({ "chosen_option_id": CARD_OPTION_RETRY_WORKTREE_CLEANUP }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let commands = h.poll().await;
+        assert!(commands.iter().any(|c| matches!(
+            c,
+            HubCommand::RetryWorktreeCleanup(cmd)
+                if cmd.brief_id.as_deref() == Some(h.brief.brief_id.as_str())
+        )));
+    }
+
+    #[test]
+    fn tickets_from_spec_snapshot_normalizes_ticket_ids() {
+        let round = Stage2RoundRow {
+            brief_id: "brief-norm".to_string(),
+            round: 1,
+            head_commit_sha: Some("abc1234".to_string()),
+            repo_facts: None,
+            worker_proposal: None,
+            mcp_task_id: None,
+            mcp_proposal: None,
+            comparison_report: None,
+            grill_round: 1,
+            grill_questions: Vec::new(),
+            grill_ledger: None,
+            domain_doc_draft: None,
+            chat_turns: Vec::new(),
+            spec_snapshot: Some(panel_protocol::domain::Stage2SpecSnapshot {
+                brief_id: "brief-norm".to_string(),
+                proposal_round: 1,
+                integration_branch: integration_branch("brief-norm"),
+                head_commit_sha: "abc1234".to_string(),
+                spec_path: ".scratch/brief-norm/spec.md".to_string(),
+                spec_markdown: String::new(),
+                tickets: vec![
+                    panel_protocol::domain::Stage2TicketSummary {
+                        number: "#01".to_string(),
+                        slug: "one".to_string(),
+                        title: "One".to_string(),
+                        status: "ready".to_string(),
+                        blocked_by: vec!["—".to_string()],
+                        path: ".scratch/brief-norm/issues/01-one.md".to_string(),
+                        markdown: String::new(),
+                    },
+                    panel_protocol::domain::Stage2TicketSummary {
+                        number: "02".to_string(),
+                        slug: "two".to_string(),
+                        title: "Two".to_string(),
+                        status: "ready".to_string(),
+                        blocked_by: vec!["#01".to_string(), "none".to_string()],
+                        path: ".scratch/brief-norm/issues/02-two.md".to_string(),
+                        markdown: String::new(),
+                    },
+                    panel_protocol::domain::Stage2TicketSummary {
+                        number: " #03 ".to_string(),
+                        slug: "three".to_string(),
+                        title: "Three".to_string(),
+                        status: "ready".to_string(),
+                        blocked_by: vec![" 02 ".to_string()],
+                        path: ".scratch/brief-norm/issues/03-three.md".to_string(),
+                        markdown: String::new(),
+                    },
+                    panel_protocol::domain::Stage2TicketSummary {
+                        number: "04".to_string(),
+                        slug: "four".to_string(),
+                        title: "Four".to_string(),
+                        status: "ready".to_string(),
+                        blocked_by: vec!["03".to_string()],
+                        path: ".scratch/brief-norm/issues/04-four.md".to_string(),
+                        markdown: String::new(),
+                    },
+                ],
+                domain_doc_commit_sha: None,
+                domain_doc_diff: String::new(),
+            }),
+        };
+        let ledger = ImplementFlowLedgerSnapshot {
+            brief_id: "brief-norm".to_string(),
+            state: panel_protocol::domain::ImplementFlowRunState::Running,
+            integration_branch: integration_branch("brief-norm"),
+            final_review_status: None,
+            tickets: vec![
+                panel_protocol::domain::ImplementFlowTicketRow {
+                    ticket_id: "01".to_string(),
+                    title: "One".to_string(),
+                    status: "done".to_string(),
+                    wave: Some(1),
+                    reviewer_verdict: None,
+                    note: None,
+                },
+                panel_protocol::domain::ImplementFlowTicketRow {
+                    ticket_id: "#02".to_string(),
+                    title: "Two".to_string(),
+                    status: "running".to_string(),
+                    wave: Some(2),
+                    reviewer_verdict: None,
+                    note: None,
+                },
+                panel_protocol::domain::ImplementFlowTicketRow {
+                    ticket_id: "  03 ".to_string(),
+                    title: "Three".to_string(),
+                    status: "blocked".to_string(),
+                    wave: Some(2),
+                    reviewer_verdict: None,
+                    note: None,
+                },
+            ],
+            active_summary: String::new(),
+            notes_excerpt: String::new(),
+            acceptance_guide_excerpt: String::new(),
+            acceptance_gate: None,
+            updated_at_ms: 1,
+        };
+
+        let tickets = tickets_from_spec_snapshot("brief-norm", Some(&round), Some(&ledger));
+        assert_eq!(tickets.len(), 4);
+        assert_eq!(tickets[0].status, TicketStatus::Succeeded);
+        assert!(tickets[0].depends_on.is_empty());
+        assert_eq!(tickets[1].status, TicketStatus::Running);
+        assert_eq!(tickets[1].depends_on, vec!["01"]);
+        assert_eq!(tickets[2].status, TicketStatus::Blocked);
+        assert_eq!(tickets[2].depends_on, vec!["02"]);
+        assert_eq!(tickets[3].status, TicketStatus::Pending);
+        assert_eq!(tickets[3].depends_on, vec!["03"]);
     }
 }

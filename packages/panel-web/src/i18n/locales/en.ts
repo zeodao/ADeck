@@ -143,6 +143,16 @@ export const en = {
     archiveBriefPrompt:
       "Archive \"{{title}}\"? Unfinished briefs will have active sessions aborted, the brief closed, and local Git worktrees and unmerged branches reclaimed. (Briefs completed via Stage 4 sign-off or tag are auto-archived.)",
     archiveBriefConfirm: "Confirm Archive",
+    archived: {
+      bannerTitle: "Read-only archived brief",
+      outcomeMerged: "Merged",
+      outcomeAcceptedTagged: "Accepted (Tagged)",
+      outcomeAccepted: "Accepted (Archived)",
+      outcomeClosed: "Closed (Archived)",
+      archivedAt: "Archived at {{time}}",
+      readOnlyNotice:
+        "This requirement is archived. You are viewing a read-only snapshot; no further actions can be taken.",
+    },
     discuss: {
       title: "Requirement Brief",
       goalLabel: "Goal",

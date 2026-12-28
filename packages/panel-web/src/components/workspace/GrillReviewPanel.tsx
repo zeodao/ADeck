@@ -27,6 +27,7 @@ import {
   type RoundResponse,
   type Stage2ChatTurn,
 } from "../../api/hub_rest";
+import { isBriefArchived } from "../../lib/brief_archive";
 import { messageOf } from "../../lib/format";
 import {
   assembleGrillReplyMarkdown,
@@ -62,6 +63,8 @@ export interface GrillReviewPanelProps {
   card: AttentionCard | null;
   onDecided: (transition: StageTwoTransition) => void;
   readOnly?: boolean;
+  /** When the brief is archived, keep the action dock rendered as disabled and dimmed. */
+  archived?: boolean;
 }
 
 function formatTurnTime(createdAtMs: number): string {
@@ -99,7 +102,10 @@ export function GrillReviewPanel({
   card,
   onDecided,
   readOnly = false,
+  archived = false,
 }: GrillReviewPanelProps): ReactElement {
+  const isArchived = archived || isBriefArchived(brief);
+  const isReadOnly = readOnly || isArchived;
   const { t } = useTranslation();
   const replyInputId = useId();
   const turns: Stage2ChatTurn[] = round?.chat_turns ?? [];
@@ -150,7 +156,7 @@ export function GrillReviewPanel({
 
   // Persist draft to localStorage (or remove key when empty so clearGrillDraft stays clean)
   useEffect(() => {
-    if (readOnly) return;
+    if (isReadOnly) return;
     const isEmpty =
       draft.globalNote === "" &&
       draft.freeformOverride === null &&
@@ -160,7 +166,7 @@ export function GrillReviewPanel({
     } else {
       saveGrillDraft(brief.brief_id, activeRound, latestTurnIndex, draft);
     }
-  }, [brief.brief_id, activeRound, latestTurnIndex, draft, readOnly]);
+  }, [brief.brief_id, activeRound, latestTurnIndex, draft, isReadOnly]);
 
   // Viewport protection when new assistant turn arrives
   useEffect(() => {
@@ -191,14 +197,15 @@ export function GrillReviewPanel({
   }, [turns]);
 
   const isWaitingAnswer = substate === "wait_grill_answer";
-  const isRunning = substate === "worker_exploring" || substate === "wrapping_up";
-  const canInteract = !readOnly && isWaitingAnswer && card !== null;
-  const showDock = !readOnly && ((isWaitingAnswer && card !== null) || isRunning);
+  const isRunning = !isArchived && (substate === "worker_exploring" || substate === "wrapping_up");
+  const canInteract = !isReadOnly && isWaitingAnswer && card !== null;
+  const showDock =
+    isArchived || (!isReadOnly && ((isWaitingAnswer && card !== null) || isRunning));
 
   const argumentRounds = useMemo(() => groupTurnsIntoArgumentRounds(turns), [turns]);
   const partitioned = useMemo(
-    () => partitionArgumentRounds(argumentRounds, { substate, readOnly }),
-    [argumentRounds, substate, readOnly],
+    () => partitionArgumentRounds(argumentRounds, { substate, readOnly: isReadOnly }),
+    [argumentRounds, substate, isReadOnly],
   );
   const { historyRounds, previousRound, activeRound: activeArgRound, inFlightRoundNumber } =
     partitioned;
@@ -215,7 +222,7 @@ export function GrillReviewPanel({
   // Determine the active assistant turn for per-question interactive cards
   const activeAssistantTurn = activeArgRound?.assistantTurn ?? null;
   const isActiveRoundInteractive =
-    !readOnly &&
+    !isReadOnly &&
     activeAssistantTurn !== null &&
     activeArgRound !== null &&
     activeArgRound.commanderTurns.length === 0;
@@ -1137,7 +1144,12 @@ export function GrillReviewPanel({
                 <Maximize2 className="size-3.5 text-ink-muted" aria-hidden="true" />
               </button>
             ) : (
-              <Card className="space-y-3 border-border-strong shadow-[var(--shadow-elevated)]">
+              <Card
+                aria-disabled={isArchived || undefined}
+                className={`space-y-3 border-border-strong shadow-[var(--shadow-elevated)]${
+                  isArchived ? " opacity-50 cursor-not-allowed" : ""
+                }`}
+              >
                 {error !== null && <AlertBanner tone="danger">{error}</AlertBanner>}
 
                 {isRunning && (
@@ -1247,7 +1259,9 @@ export function GrillReviewPanel({
                             variant="ghost"
                             size="sm"
                             data-testid="grill-toggle-freeform-btn"
-                            disabled={!canUseFreeform || busy !== null}
+                            disabled={!canUseFreeform || isArchived || busy !== null}
+                            aria-disabled={!canUseFreeform || isArchived || busy !== null || undefined}
+                            className={isArchived ? "opacity-50 cursor-not-allowed" : undefined}
                             onClick={() =>
                               setDraft((prev) => ({
                                 ...prev,
@@ -1263,7 +1277,9 @@ export function GrillReviewPanel({
                             variant="ghost"
                             size="sm"
                             data-testid="grill-toggle-freeform-btn"
-                            disabled={busy !== null}
+                            disabled={isArchived || busy !== null}
+                            aria-disabled={isArchived || busy !== null || undefined}
+                            className={isArchived ? "opacity-50 cursor-not-allowed" : undefined}
                             onClick={() =>
                               setDraft((prev) => ({
                                 ...prev,
@@ -1328,13 +1344,14 @@ export function GrillReviewPanel({
                       id={replyInputId}
                       rows={4}
                       value={draft.freeformOverride}
-                      disabled={busy !== null}
+                      disabled={isArchived || busy !== null}
+                      aria-disabled={isArchived || busy !== null || undefined}
                       onChange={(e) =>
                         setDraft((prev) => ({ ...prev, freeformOverride: e.target.value }))
                       }
                       onKeyDown={onReplyKeyDown}
                       data-testid="grill-reply-input"
-                      className={`${INPUT_CLASS} [field-sizing:content] min-h-[5rem] max-h-48`}
+                      className={`${INPUT_CLASS} [field-sizing:content] min-h-[5rem] max-h-48 disabled:opacity-50 disabled:cursor-not-allowed`}
                     />
                   </div>
                 ) : showGlobalNoteTextarea ? (
@@ -1343,7 +1360,8 @@ export function GrillReviewPanel({
                     id={replyInputId}
                     rows={activeQuestions.length > 0 ? 2 : 3}
                     value={draft.globalNote}
-                    disabled={busy !== null}
+                    disabled={isArchived || busy !== null}
+                    aria-disabled={isArchived || busy !== null || undefined}
                     onChange={(e) =>
                       setDraft((prev) => ({ ...prev, globalNote: e.target.value }))
                     }
@@ -1354,7 +1372,7 @@ export function GrillReviewPanel({
                         : t("spec.stage2.conversationalGrill.replyPlaceholder")
                     }
                     data-testid="grill-reply-input"
-                    className={`${INPUT_CLASS} [field-sizing:content] min-h-[3.25rem] max-h-36`}
+                    className={`${INPUT_CLASS} [field-sizing:content] min-h-[3.25rem] max-h-36 disabled:opacity-50 disabled:cursor-not-allowed`}
                   />
                 ) : null}
 
@@ -1363,6 +1381,7 @@ export function GrillReviewPanel({
                     type="button"
                     variant="primary"
                     disabled={!canSendReply}
+                    aria-disabled={!canSendReply || undefined}
                     aria-busy={busy === CARD_OPTION_REPLY_GRILL}
                     data-testid="grill-send-reply-btn"
                     onClick={() => void submitReply()}
@@ -1379,6 +1398,7 @@ export function GrillReviewPanel({
                     type="button"
                     variant="secondary"
                     disabled={!canWrapUp}
+                    aria-disabled={!canWrapUp || undefined}
                     aria-busy={busy === CARD_OPTION_WRAP_UP_GRILL}
                     data-testid="grill-wrap-up-btn"
                     onClick={() => setWrapUpConfirmOpen(true)}

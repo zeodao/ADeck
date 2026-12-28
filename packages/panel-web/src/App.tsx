@@ -28,6 +28,7 @@ import type { PanelState } from "./api/sse_store";
 import { CommandPalette } from "./components/command";
 import { type ShellPaneId, Topbar, type TopbarSegmentId } from "./components/layout";
 import { AlertBanner, Button, Card } from "./components/ui";
+import { isBriefArchived } from "./lib/brief_archive";
 import { useBrowserNotifications } from "./lib/browser_notifications";
 import { messageOf } from "./lib/format";
 import {
@@ -289,6 +290,14 @@ export function App({ client, store, now, clipboard }: AppProps): ReactElement {
     }
   }, [route, allBriefs]);
 
+  // Fetch archived briefs on demand when the user enables "Show archived".
+  const projectIdsKey = useMemo(() => projects.map((p) => p.project_id).join(","), [projects]);
+  useEffect(() => {
+    if (!showArchived || session === null || store === undefined || projects.length === 0) return;
+    if (state === null || state.snapshotAtMs === null) return;
+    void store.loadArchivedBriefs(projects.map((p) => p.project_id));
+  }, [showArchived, session, store, projectIdsKey, state?.snapshotAtMs]);
+
   // Fetch AcceptanceBundle when relevant for the active brief.
   const signOffOffered =
     routeBriefId !== null &&
@@ -298,7 +307,8 @@ export function App({ client, store, now, clipboard }: AppProps): ReactElement {
     (signOffOffered ||
       (route.kind === "brief-workspace" && route.stage === "accept") ||
       activeBrief?.stage === "accept" ||
-      activeBrief?.stage === "cancelled");
+      activeBrief?.stage === "cancelled" ||
+      isBriefArchived(activeBrief));
 
   useEffect(() => {
     setBundle(null);
@@ -337,7 +347,7 @@ export function App({ client, store, now, clipboard }: AppProps): ReactElement {
 
     if (route.kind === "brief-redirect" || route.kind === "brief-workspace") {
       const project = mergedProjectsById[route.projectId];
-      const brief = mergedBriefsById[route.briefId];
+      const brief = mergedBriefsById[route.briefId] ?? state.archivedBriefsById?.[route.briefId];
       if (project === undefined || brief === undefined || brief.project_id !== route.projectId) {
         setRouteNotice(t("shell.nav.missingRouteNotice"));
         navigate({ kind: "inbox", filterBriefId: null }, { replace: true });
@@ -436,8 +446,8 @@ export function App({ client, store, now, clipboard }: AppProps): ReactElement {
   }, []);
 
   const handleBriefArchivedLocally = useCallback(
-    (briefId: string): void => {
-      store?.removeBriefLocally(briefId);
+    (briefId: string, archivedAtMs?: number): void => {
+      store?.markBriefArchivedLocally(briefId, archivedAtMs);
       setLocalBriefs((current) => {
         if (current[briefId] === undefined) return current;
         const next = { ...current };
@@ -450,18 +460,10 @@ export function App({ client, store, now, clipboard }: AppProps): ReactElement {
 
   const handleArchiveBrief = useCallback(
     async (brief: BriefSummary): Promise<void> => {
-      await client.archiveBrief(brief.brief_id);
-      handleBriefArchivedLocally(brief.brief_id);
-      if (routeBriefId === brief.brief_id) {
-        navigate({ kind: "inbox", filterBriefId: null });
-      }
+      const reply = await client.archiveBrief(brief.brief_id);
+      handleBriefArchivedLocally(brief.brief_id, reply.archived_at_ms);
     },
-    [client, handleBriefArchivedLocally, routeBriefId],
-  );
-
-  const isArchivedBrief = useCallback(
-    (brief: BriefSummary): boolean => Boolean(brief.archived_at_ms),
-    [],
+    [client, handleBriefArchivedLocally],
   );
 
   const handleSelectSegment = useCallback(
@@ -481,7 +483,7 @@ export function App({ client, store, now, clipboard }: AppProps): ReactElement {
         return;
       }
       const firstBrief =
-        allBriefs.find((b) => b.project_id === targetProjectId && !isArchivedBrief(b)) ??
+        allBriefs.find((b) => b.project_id === targetProjectId && !isBriefArchived(b)) ??
         allBriefs.find((b) => b.project_id === targetProjectId);
       if (firstBrief !== undefined) {
         navigate({
@@ -493,11 +495,11 @@ export function App({ client, store, now, clipboard }: AppProps): ReactElement {
         navigate({ kind: "new-brief", projectId: targetProjectId });
       }
     },
-    [allBriefs, isArchivedBrief, projects, routeProjectId, selectedProjectFilter],
+    [allBriefs, projects, routeProjectId, selectedProjectFilter],
   );
 
   const visibleBriefsForSwitcher = useMemo(() => {
-    const active = allBriefs.filter((b) => !isArchivedBrief(b));
+    const active = allBriefs.filter((b) => !isBriefArchived(b));
     if (!showArchived) return active;
     const byId = new Map<string, BriefSummary>();
     for (const b of allBriefs) byId.set(b.brief_id, b);
@@ -505,12 +507,12 @@ export function App({ client, store, now, clipboard }: AppProps): ReactElement {
       if (!byId.has(b.brief_id)) byId.set(b.brief_id, b);
     }
     return [...byId.values()].sort((a, b) => a.brief_id.localeCompare(b.brief_id));
-  }, [allBriefs, isArchivedBrief, showArchived, state]);
+  }, [allBriefs, showArchived, state]);
 
   const viewProps: ViewProps & {
     activeBrief?: BriefSummary | undefined;
     onBriefCreated?: (brief: BriefSummary) => void;
-    onBriefArchived?: (briefId: string) => void;
+    onBriefArchived?: (briefId: string, archivedAtMs?: number) => void;
   } = {
     client,
     session,
@@ -734,7 +736,7 @@ export function App({ client, store, now, clipboard }: AppProps): ReactElement {
                             value={`${project.project_id}:${b.brief_id}`}
                           >
                             {b.requirement.title}
-                            {isArchivedBrief(b) ? " (archived)" : ""}
+                            {isBriefArchived(b) ? " (archived)" : ""}
                           </option>
                         ))}
                         {!project.is_anonymous && (
@@ -864,7 +866,7 @@ function RouteView({
   view: ViewProps & {
     activeBrief?: BriefSummary | undefined;
     onBriefCreated?: (brief: BriefSummary) => void;
-    onBriefArchived?: (briefId: string) => void;
+    onBriefArchived?: (briefId: string, archivedAtMs?: number) => void;
   };
   projectFilterId: string | null;
 }): ReactElement {

@@ -153,12 +153,13 @@ export function TicketDagEditor({
                   </span>
                   <textarea
                     rows={2}
+                    disabled={readOnly}
                     aria-label={t("spec.stage2.ticketDag.objectiveAria", {
                       ticketId: ticket.ticket_id,
                     })}
                     value={fields.objective}
                     onChange={(event) => edit(ticket.ticket_id, "objective", event.target.value)}
-                    className="w-full rounded-sm border border-border-subtle bg-canvas px-2.5 py-1.5 text-xs text-ink focus-visible:border-accent"
+                    className="w-full rounded-sm border border-border-subtle bg-canvas px-2.5 py-1.5 text-xs text-ink focus-visible:border-accent disabled:cursor-not-allowed disabled:opacity-60"
                   />
                 </div>
 
@@ -168,6 +169,7 @@ export function TicketDagEditor({
                   </span>
                   <textarea
                     rows={2}
+                    disabled={readOnly}
                     aria-label={t("spec.stage2.ticketDag.acceptanceAria", {
                       ticketId: ticket.ticket_id,
                     })}
@@ -175,7 +177,7 @@ export function TicketDagEditor({
                     onChange={(event) =>
                       edit(ticket.ticket_id, "acceptance_criteria", event.target.value)
                     }
-                    className="w-full rounded-sm border border-border-subtle bg-canvas px-2.5 py-1.5 text-xs text-ink focus-visible:border-accent"
+                    className="w-full rounded-sm border border-border-subtle bg-canvas px-2.5 py-1.5 text-xs text-ink focus-visible:border-accent disabled:cursor-not-allowed disabled:opacity-60"
                   />
                 </div>
               </div>
@@ -186,13 +188,14 @@ export function TicketDagEditor({
                 </span>
                 <input
                   type="text"
+                  disabled={readOnly}
                   aria-label={t("spec.stage2.ticketDag.dependsAria", {
                     ticketId: ticket.ticket_id,
                   })}
                   value={fields.depends_on}
                   placeholder={t("spec.stage2.ticketDag.dependsPlaceholder")}
                   onChange={(event) => edit(ticket.ticket_id, "depends_on", event.target.value)}
-                  className="font-mono-tabular w-full rounded-sm border border-border-subtle bg-canvas px-2.5 py-1.5 text-xs text-ink focus-visible:border-accent"
+                  className="font-mono-tabular w-full rounded-sm border border-border-subtle bg-canvas px-2.5 py-1.5 text-xs text-ink focus-visible:border-accent disabled:cursor-not-allowed disabled:opacity-60"
                 />
               </div>
 
@@ -211,12 +214,13 @@ export function TicketDagEditor({
                   </div>
                   <textarea
                     rows={3}
+                    disabled={readOnly}
                     aria-label={t("spec.stage2.ticketDag.verifyAria", {
                       ticketId: ticket.ticket_id,
                     })}
                     value={fields.verify_cmds}
                     onChange={(event) => edit(ticket.ticket_id, "verify_cmds", event.target.value)}
-                    className={`font-mono-tabular w-full rounded-sm border bg-canvas px-2.5 py-2 text-xs text-ink focus-visible:border-accent ${
+                    className={`font-mono-tabular w-full rounded-sm border bg-canvas px-2.5 py-2 text-xs text-ink focus-visible:border-accent disabled:cursor-not-allowed disabled:opacity-60 ${
                       emptyVerify ? "border-danger" : "border-border-subtle"
                     }`}
                   />
@@ -236,12 +240,13 @@ export function TicketDagEditor({
                   </div>
                   <textarea
                     rows={3}
+                    disabled={readOnly}
                     aria-label={t("spec.stage2.ticketDag.ownedAria", {
                       ticketId: ticket.ticket_id,
                     })}
                     value={fields.owned_paths}
                     onChange={(event) => edit(ticket.ticket_id, "owned_paths", event.target.value)}
-                    className={`font-mono-tabular w-full rounded-sm border bg-canvas px-2.5 py-2 text-xs text-ink focus-visible:border-accent ${
+                    className={`font-mono-tabular w-full rounded-sm border bg-canvas px-2.5 py-2 text-xs text-ink focus-visible:border-accent disabled:cursor-not-allowed disabled:opacity-60 ${
                       emptyOwned ? "border-danger" : "border-border-subtle"
                     }`}
                   />

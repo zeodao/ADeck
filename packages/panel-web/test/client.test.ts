@@ -315,4 +315,19 @@ describe("PanelClient", () => {
     expect(req?.credentials).toBe("same-origin");
     expect(req?.body).toEqual({ worker_id: "worker-2" });
   });
+
+  test("listBriefs appends ?include_archived=true only when requested", async () => {
+    const hub = new MockHub()
+      .reply("GET", "/api/v1/projects/proj-1/briefs", [])
+      .reply("GET", "/api/v1/projects/proj-1/briefs?include_archived=true", []);
+    const client = signedInClient(hub);
+
+    await client.listBriefs("proj-1");
+    await client.listBriefs("proj-1", { includeArchived: true });
+
+    expect(hub.requestsTo("GET", "/api/v1/projects/proj-1/briefs")).toHaveLength(1);
+    expect(
+      hub.requestsTo("GET", "/api/v1/projects/proj-1/briefs?include_archived=true"),
+    ).toHaveLength(1);
+  });
 });

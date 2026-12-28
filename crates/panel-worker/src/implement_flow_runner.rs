@@ -37,12 +37,16 @@
 //!    and surgically cleans up brief-owned worktrees.
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
+use notify::event::ModifyKind;
+use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use panel_protocol::{
     AcceptanceBundle, AcceptanceBundleReadyEvent, AcceptanceFinalizeFailedEvent,
     AcceptanceFinalizedEvent, AcceptanceGatePhase, AcceptanceGateStatus, AttentionResolution,
@@ -88,8 +92,20 @@ const MAX_LOG_TAIL_BYTES: usize = 16 * 1024;
 /// Exit code reported for a `global_acceptance_cmds` entry that timed out.
 pub const TIMED_OUT_EXIT_CODE: i32 = 124;
 
-/// Default interval for incremental `.pi/matt-implement/<brief_id>/` tailing.
+/// Default interval for incremental `.pi/matt-implement/<brief_id>/` tailing (also used as the
+/// initial polling interval when `notify` initialization degrades).
 pub const DEFAULT_LEDGER_POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Default debounce window coalescing bursts of filesystem events inside `flow_dir`.
+pub const DEFAULT_LEDGER_DEBOUNCE_WINDOW: Duration = Duration::from_millis(75);
+
+/// Default dynamic backoff schedule for the low-overhead safety-net timer when `notify` is active.
+pub const DEFAULT_LEDGER_BACKOFF_SCHEDULE: [Duration; 4] = [
+    Duration::from_secs(5),
+    Duration::from_secs(15),
+    Duration::from_secs(30),
+    Duration::from_secs(60),
+];
 
 /// Marker written under `~/.panel/state/<project_id>/<brief_id>/stage4-offered`.
 const STAGE4_OFFER_MARKER: &str = "stage4-offered";
@@ -162,12 +178,351 @@ pub enum PreFlightOutcome {
 
 /// Outcome of the [`ImplementFlowRunner::drive_and_tail`] keep-alive loop.
 enum DriveOutcome {
-    /// The shared completion judgment (run on every trigger: `tick`, `TurnCompleted`,
-    /// `SessionSettled`, and the exit paths) saw a sealed ledger with every ticket row `done`.
+    /// The shared completion judgment (run on every trigger: FS event, safety-net tick,
+    /// `TurnCompleted`, `SessionSettled`, and the exit paths) saw a sealed ledger with every
+    /// ticket row `done`.
     Complete(ImplementFlowLedgerSnapshot),
     /// The session process really ended (or the event channel closed) with the run incomplete;
     /// carries the fallback card emitted (or suppressed and marked) during the run, if any.
     Exited(Option<HumanDecisionRequestedEvent>),
+}
+
+/// Result of a single [`ImplementFlowRunner::poll_ledger_and_judge`] pass.
+struct PollOutcome {
+    complete_candidate: Option<ImplementFlowLedgerSnapshot>,
+    changed: bool,
+}
+
+/// Shared context and incremental tail cursor for polling a brief's ledger during a session.
+struct LedgerTailState<'a> {
+    project_id: &'a str,
+    brief_id: &'a str,
+    integration_branch: &'a str,
+    flow_dir: &'a Path,
+    sanitizer: &'a Sanitizer,
+    followup_start_head: Option<&'a str>,
+    events_offset: u64,
+    active_summary: String,
+    last_emitted: Option<ImplementFlowLedgerSnapshot>,
+}
+
+impl<'a> LedgerTailState<'a> {
+    fn new(
+        project_id: &'a str,
+        brief_id: &'a str,
+        integration_branch: &'a str,
+        flow_dir: &'a Path,
+        sanitizer: &'a Sanitizer,
+        followup_start_head: Option<&'a str>,
+    ) -> Self {
+        Self {
+            project_id,
+            brief_id,
+            integration_branch,
+            flow_dir,
+            sanitizer,
+            followup_start_head,
+            events_offset: 0,
+            active_summary: String::new(),
+            last_emitted: None,
+        }
+    }
+
+    async fn poll_and_maybe_complete(
+        &mut self,
+        runner: &ImplementFlowRunner,
+        settled: bool,
+    ) -> Result<Option<ImplementFlowLedgerSnapshot>, ImplementFlowError> {
+        let outcome = runner.poll_ledger_and_judge(self);
+        runner
+            .completion_if_ready(self, outcome.complete_candidate, settled)
+            .await
+    }
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SafetyTick {
+    changed: bool,
+    next_delay: Duration,
+}
+
+/// Dynamic backoff schedule state for the safety-net timer.
+#[derive(Debug, Clone)]
+struct DynamicBackoff {
+    schedule: Vec<Duration>,
+    index: usize,
+}
+
+impl DynamicBackoff {
+    fn new(schedule: Vec<Duration>) -> Self {
+        let schedule = if schedule.is_empty() {
+            DEFAULT_LEDGER_BACKOFF_SCHEDULE.to_vec()
+        } else {
+            schedule
+        };
+        Self { schedule, index: 0 }
+    }
+
+    fn current(&self) -> Duration {
+        self.schedule[self.index.min(self.schedule.len() - 1)]
+    }
+
+    fn escalate(&mut self) -> Duration {
+        if self.index + 1 < self.schedule.len() {
+            self.index += 1;
+        }
+        self.current()
+    }
+
+    fn reset(&mut self) -> Duration {
+        self.index = 0;
+        self.current()
+    }
+}
+
+fn reset_safety_timer(
+    backoff: &mut DynamicBackoff,
+    safety_sleep: std::pin::Pin<&mut tokio::time::Sleep>,
+) {
+    let delay = backoff.reset();
+    safety_sleep.reset(tokio::time::Instant::now() + delay);
+}
+
+/// Builds a controlled exponential backoff schedule when `notify` fails to initialize.
+fn degraded_backoff_schedule(initial: Duration, target_schedule: &[Duration]) -> Vec<Duration> {
+    let cap = target_schedule
+        .last()
+        .copied()
+        .unwrap_or(Duration::from_secs(60))
+        .max(initial);
+    let mut schedule = Vec::new();
+    let mut cur = initial.max(Duration::from_millis(1));
+    while cur < cap {
+        schedule.push(cur);
+        cur = cur.saturating_mul(2).min(cap);
+    }
+    schedule.push(cap);
+    schedule
+}
+
+fn nearest_existing_ancestor(path: &Path) -> Option<PathBuf> {
+    let mut cursor = path;
+    loop {
+        if cursor.is_dir() {
+            return Some(cursor.to_path_buf());
+        }
+        cursor = cursor.parent()?;
+    }
+}
+
+fn next_path_component(flow_dir: &Path, watched: &Path) -> Option<OsString> {
+    let rel = flow_dir.strip_prefix(watched).ok()?;
+    rel.components().next().map(|c| c.as_os_str().to_os_string())
+}
+
+fn is_relevant_flow_event(kind: &EventKind) -> bool {
+    match kind {
+        EventKind::Create(_) | EventKind::Remove(_) | EventKind::Any | EventKind::Other => true,
+        EventKind::Modify(ModifyKind::Metadata(_)) | EventKind::Access(_) => false,
+        EventKind::Modify(_) => true,
+    }
+}
+
+fn is_relevant_ancestor_event(event: &Event, next_component: Option<&OsString>) -> bool {
+    let relevant_kind = matches!(
+        event.kind,
+        EventKind::Create(_)
+            | EventKind::Modify(ModifyKind::Name(_))
+            | EventKind::Remove(_)
+            | EventKind::Any
+            | EventKind::Other
+    );
+    if !relevant_kind {
+        return false;
+    }
+    if event.paths.is_empty() {
+        return true;
+    }
+    match next_component {
+        Some(expected) => event
+            .paths
+            .iter()
+            .any(|path| path.file_name() == Some(expected.as_os_str())),
+        None => true,
+    }
+}
+
+struct WatchTargetState {
+    watching_flow_dir: bool,
+    next_component: Option<OsString>,
+}
+
+/// Directory-level `notify` watcher for `.pi/matt-implement/<brief_id>/` with deferred directory
+/// creation upgrade and trailing-edge debounce coalescing (bounded by `max_debounce_wait`).
+struct FlowDirWatcher {
+    flow_dir: PathBuf,
+    debounce_window: Duration,
+    max_debounce_wait: Duration,
+    watcher: RecommendedWatcher,
+    watched_path: Option<PathBuf>,
+    state: Arc<StdMutex<WatchTargetState>>,
+    pending_event: Arc<AtomicBool>,
+    signal: Arc<tokio::sync::Notify>,
+    debounce_deadline: Option<tokio::time::Instant>,
+    debounce_max_deadline: Option<tokio::time::Instant>,
+}
+
+impl FlowDirWatcher {
+    fn new(flow_dir: &Path, debounce_window: Duration) -> notify::Result<Self> {
+        let initial_target = nearest_existing_ancestor(flow_dir).ok_or_else(|| {
+            notify::Error::path_not_found().add_path(flow_dir.to_path_buf())
+        })?;
+        let watching_flow_dir = initial_target == flow_dir;
+        let next_component = if watching_flow_dir {
+            None
+        } else {
+            next_path_component(flow_dir, &initial_target)
+        };
+        let state = Arc::new(StdMutex::new(WatchTargetState {
+            watching_flow_dir,
+            next_component,
+        }));
+        let pending_event = Arc::new(AtomicBool::new(false));
+        let signal = Arc::new(tokio::sync::Notify::new());
+
+        let cb_state = Arc::clone(&state);
+        let cb_pending = Arc::clone(&pending_event);
+        let cb_signal = Arc::clone(&signal);
+        let mut watcher = RecommendedWatcher::new(
+            move |res: notify::Result<Event>| {
+                let should_wake = match res {
+                    Err(_) => true,
+                    Ok(event) => {
+                        if event.need_rescan() {
+                            true
+                        } else {
+                            let guard = cb_state
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            if guard.watching_flow_dir {
+                                is_relevant_flow_event(&event.kind)
+                            } else {
+                                is_relevant_ancestor_event(&event, guard.next_component.as_ref())
+                            }
+                        }
+                    }
+                };
+                if should_wake {
+                    cb_pending.store(true, Ordering::Release);
+                    cb_signal.notify_one();
+                }
+            },
+            notify::Config::default(),
+        )?;
+        watcher.watch(&initial_target, RecursiveMode::NonRecursive)?;
+
+        let mut this = Self {
+            flow_dir: flow_dir.to_path_buf(),
+            debounce_window,
+            max_debounce_wait: debounce_window.saturating_mul(4),
+            watcher,
+            watched_path: Some(initial_target),
+            state,
+            pending_event,
+            signal,
+            debounce_deadline: None,
+            debounce_max_deadline: None,
+        };
+        // Re-check immediately in case child directories appeared concurrently with `watch()`.
+        this.sync_watch_target();
+        Ok(this)
+    }
+
+    #[cfg(test)]
+    fn watched_path(&self) -> Option<&Path> {
+        self.watched_path.as_deref()
+    }
+
+    fn sync_watch_target(&mut self) {
+        for _ in 0..16 {
+            let Some(target) = nearest_existing_ancestor(&self.flow_dir) else {
+                break;
+            };
+            if self.watched_path.as_deref() == Some(target.as_path()) {
+                break;
+            }
+            if self
+                .watcher
+                .watch(&target, RecursiveMode::NonRecursive)
+                .is_err()
+            {
+                break;
+            }
+            let old = self.watched_path.replace(target.clone());
+            {
+                let mut guard = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.watching_flow_dir = target == self.flow_dir;
+                guard.next_component = if guard.watching_flow_dir {
+                    None
+                } else {
+                    next_path_component(&self.flow_dir, &target)
+                };
+            }
+            if let Some(old_path) = old {
+                if old_path != target {
+                    let _ = self.watcher.unwatch(&old_path);
+                }
+            }
+        }
+    }
+
+    /// Waits for the next debounced filesystem event. Cancellation-safe for `tokio::select!`.
+    async fn next_event(&mut self) {
+        loop {
+            match self.debounce_deadline {
+                None => {
+                    if !self.pending_event.swap(false, Ordering::AcqRel) {
+                        self.signal.notified().await;
+                        if !self.pending_event.swap(false, Ordering::AcqRel) {
+                            continue;
+                        }
+                    }
+                    self.sync_watch_target();
+                    if self.debounce_window.is_zero() {
+                        return;
+                    }
+                    let now = tokio::time::Instant::now();
+                    self.debounce_deadline = Some(now + self.debounce_window);
+                    self.debounce_max_deadline = Some(now + self.max_debounce_wait);
+                }
+                Some(dl) => {
+                    let effective_dl = self
+                        .debounce_max_deadline
+                        .map_or(dl, |max_dl| dl.min(max_dl));
+                    tokio::select! {
+                        biased;
+                        () = self.signal.notified() => {
+                            if self.pending_event.swap(false, Ordering::AcqRel) {
+                                self.sync_watch_target();
+                                self.debounce_deadline =
+                                    Some(tokio::time::Instant::now() + self.debounce_window);
+                            }
+                        }
+                        () = tokio::time::sleep_until(effective_dl) => {
+                            self.debounce_deadline = None;
+                            self.debounce_max_deadline = None;
+                            self.sync_watch_target();
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Result of [`ImplementFlowRunner::run_session`].
@@ -505,11 +860,15 @@ pub struct ImplementFlowRunner {
     verify_cmd_timeout: Duration,
     log_tail_lines: usize,
     ledger_poll_interval: Duration,
+    ledger_debounce_window: Duration,
+    ledger_backoff_schedule: Vec<Duration>,
     sandbox_mode: crate::sandbox::SandboxMode,
     sandbox_writable_paths: Vec<PathBuf>,
     max_acceptance_fix_attempts: u32,
     subagent_drain_grace: Duration,
     force_kill_grace: Duration,
+    #[cfg(test)]
+    safety_tick_tx: Option<tokio::sync::mpsc::UnboundedSender<SafetyTick>>,
 }
 
 impl std::fmt::Debug for ImplementFlowRunner {
@@ -564,11 +923,15 @@ impl ImplementFlowRunner {
             verify_cmd_timeout: DEFAULT_VERIFY_CMD_TIMEOUT,
             log_tail_lines: DEFAULT_LOG_TAIL_LINES,
             ledger_poll_interval: DEFAULT_LEDGER_POLL_INTERVAL,
+            ledger_debounce_window: DEFAULT_LEDGER_DEBOUNCE_WINDOW,
+            ledger_backoff_schedule: DEFAULT_LEDGER_BACKOFF_SCHEDULE.to_vec(),
             sandbox_mode: crate::sandbox::SandboxMode::Off,
             sandbox_writable_paths: Vec::new(),
             max_acceptance_fix_attempts: 2,
             subagent_drain_grace: DEFAULT_SUBAGENT_DRAIN_GRACE,
             force_kill_grace: DEFAULT_FORCE_KILL_GRACE,
+            #[cfg(test)]
+            safety_tick_tx: None,
         }
     }
 
@@ -667,9 +1030,33 @@ impl ImplementFlowRunner {
         self
     }
 
-    /// Overrides the incremental ledger polling interval.
+    /// Overrides the incremental ledger polling interval (used as the initial interval when
+    /// `notify` watcher initialization fails and falls back to controlled backoff polling).
     pub fn with_ledger_poll_interval(mut self, interval: Duration) -> Self {
         self.ledger_poll_interval = interval;
+        self
+    }
+
+    /// Overrides the debounce window used by [`FlowDirWatcher`] to coalesce rapid FS events.
+    pub fn with_ledger_debounce_window(mut self, window: Duration) -> Self {
+        self.ledger_debounce_window = window;
+        self
+    }
+
+    /// Overrides the dynamic backoff schedule used by the safety-net timer.
+    pub fn with_ledger_backoff_schedule(mut self, schedule: Vec<Duration>) -> Self {
+        if !schedule.is_empty() {
+            self.ledger_backoff_schedule = schedule;
+        }
+        self
+    }
+
+    #[cfg(test)]
+    fn with_safety_tick_observer(
+        mut self,
+        tx: tokio::sync::mpsc::UnboundedSender<SafetyTick>,
+    ) -> Self {
+        self.safety_tick_tx = Some(tx);
         self
     }
 
@@ -1097,9 +1484,44 @@ impl ImplementFlowRunner {
         followup_start_head: Option<String>,
         prompt_delivery: PromptDelivery,
     ) -> Result<DriveOutcome, ImplementFlowError> {
-        let mut events_offset: u64 = 0;
-        let mut active_summary = String::new();
-        let mut last_emitted: Option<ImplementFlowLedgerSnapshot> = None;
+        let watcher = match FlowDirWatcher::new(flow_dir, self.ledger_debounce_window) {
+            Ok(w) => Some(w),
+            Err(err) => {
+                eprintln!(
+                    "panel-worker: notify watcher unavailable for {}: {err}; falling back to backoff polling",
+                    flow_dir.display()
+                );
+                None
+            }
+        };
+        let tail = LedgerTailState::new(
+            project_id,
+            brief_id,
+            integration_branch,
+            flow_dir,
+            sanitizer,
+            followup_start_head.as_deref(),
+        );
+        self.drive_and_tail_with_watcher(
+            tail,
+            session,
+            session_id,
+            prompt,
+            prompt_delivery,
+            watcher,
+        )
+        .await
+    }
+
+    async fn drive_and_tail_with_watcher(
+        &self,
+        mut tail: LedgerTailState<'_>,
+        session: &Arc<Mutex<Box<dyn ManagedAgentSession>>>,
+        session_id: &str,
+        prompt: &str,
+        prompt_delivery: PromptDelivery,
+        mut watcher: Option<FlowDirWatcher>,
+    ) -> Result<DriveOutcome, ImplementFlowError> {
         let mut last_assistant_message: Option<String> = None;
         let mut pause_card_emitted = false;
         let mut emitted_card: Option<HumanDecisionRequestedEvent> = None;
@@ -1117,8 +1539,21 @@ impl ImplementFlowRunner {
         let deadline = self
             .agent_turn_timeout
             .map(|budget| tokio::time::Instant::now() + budget);
-        let mut tick = tokio::time::interval(self.ledger_poll_interval);
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let backoff_schedule = if watcher.is_some() {
+            self.ledger_backoff_schedule.clone()
+        } else {
+            degraded_backoff_schedule(self.ledger_poll_interval, &self.ledger_backoff_schedule)
+        };
+        let mut backoff = DynamicBackoff::new(backoff_schedule);
+
+        // Perform one immediate read at startup (matching legacy interval's immediate first tick)
+        // so an already-present ledger is projected without waiting for the first safety-net tick.
+        if let Some(snapshot) = tail.poll_and_maybe_complete(self, false).await? {
+            return Ok(DriveOutcome::Complete(snapshot));
+        }
+
+        let safety_sleep = tokio::time::sleep(backoff.current());
+        tokio::pin!(safety_sleep);
 
         loop {
             let sleep_until_deadline = async {
@@ -1127,26 +1562,42 @@ impl ImplementFlowRunner {
                     None => std::future::pending::<()>().await,
                 }
             };
+            let wait_fs_event = async {
+                match watcher.as_mut() {
+                    Some(w) => w.next_event().await,
+                    None => std::future::pending::<()>().await,
+                }
+            };
 
             tokio::select! {
-                _ = tick.tick() => {
-                    let candidate = self.poll_ledger_and_judge(
-                        project_id,
-                        brief_id,
-                        integration_branch,
-                        flow_dir,
-                        sanitizer,
-                        &mut events_offset,
-                        &mut active_summary,
-                        &mut last_emitted,
-                    );
+                () = wait_fs_event => {
+                    reset_safety_timer(&mut backoff, safety_sleep.as_mut());
+                    if let Some(snapshot) = tail.poll_and_maybe_complete(self, false).await? {
+                        return Ok(DriveOutcome::Complete(snapshot));
+                    }
+                }
+                () = &mut safety_sleep => {
+                    if let Some(w) = watcher.as_mut() {
+                        w.sync_watch_target();
+                    }
+                    let outcome = self.poll_ledger_and_judge(&mut tail);
+                    let next_delay = if outcome.changed {
+                        backoff.reset()
+                    } else {
+                        backoff.escalate()
+                    };
+                    safety_sleep
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + next_delay);
+                    #[cfg(test)]
+                    if let Some(tx) = &self.safety_tick_tx {
+                        let _ = tx.send(SafetyTick {
+                            changed: outcome.changed,
+                            next_delay,
+                        });
+                    }
                     if let Some(snapshot) = self
-                        .completion_if_ready(
-                            integration_branch,
-                            candidate,
-                            followup_start_head.as_deref(),
-                            false,
-                        )
+                        .completion_if_ready(&tail, outcome.complete_candidate, false)
                         .await?
                     {
                         return Ok(DriveOutcome::Complete(snapshot));
@@ -1163,25 +1614,8 @@ impl ImplementFlowRunner {
                         Ok(AgentTelemetryEvent::TurnCompleted { session_id: turned, .. })
                             if turned == session_id =>
                         {
-                            let candidate = self.poll_ledger_and_judge(
-                                project_id,
-                                brief_id,
-                                integration_branch,
-                                flow_dir,
-                                sanitizer,
-                                &mut events_offset,
-                                &mut active_summary,
-                                &mut last_emitted,
-                            );
-                            if let Some(snapshot) = self
-                                .completion_if_ready(
-                                    integration_branch,
-                                    candidate,
-                                    followup_start_head.as_deref(),
-                                    false,
-                                )
-                                .await?
-                            {
+                            reset_safety_timer(&mut backoff, safety_sleep.as_mut());
+                            if let Some(snapshot) = tail.poll_and_maybe_complete(self, false).await? {
                                 return Ok(DriveOutcome::Complete(snapshot));
                             }
                         }
@@ -1192,25 +1626,8 @@ impl ImplementFlowRunner {
                             // the previous round's last assistant message is stale.
                             pause_card_emitted = false;
                             last_assistant_message = None;
-                            let candidate = self.poll_ledger_and_judge(
-                                project_id,
-                                brief_id,
-                                integration_branch,
-                                flow_dir,
-                                sanitizer,
-                                &mut events_offset,
-                                &mut active_summary,
-                                &mut last_emitted,
-                            );
-                            if let Some(snapshot) = self
-                                .completion_if_ready(
-                                    integration_branch,
-                                    candidate,
-                                    followup_start_head.as_deref(),
-                                    false,
-                                )
-                                .await?
-                            {
+                            reset_safety_timer(&mut backoff, safety_sleep.as_mut());
+                            if let Some(snapshot) = tail.poll_and_maybe_complete(self, false).await? {
                                 return Ok(DriveOutcome::Complete(snapshot));
                             }
                         }
@@ -1222,25 +1639,8 @@ impl ImplementFlowRunner {
                             // `agent_end` only closes the current run; the process stays alive and
                             // a native wake can start the next round at any time.
                             last_assistant_message = message;
-                            let candidate = self.poll_ledger_and_judge(
-                                project_id,
-                                brief_id,
-                                integration_branch,
-                                flow_dir,
-                                sanitizer,
-                                &mut events_offset,
-                                &mut active_summary,
-                                &mut last_emitted,
-                            );
-                            if let Some(snapshot) = self
-                                .completion_if_ready(
-                                    integration_branch,
-                                    candidate,
-                                    followup_start_head.as_deref(),
-                                    false,
-                                )
-                                .await?
-                            {
+                            reset_safety_timer(&mut backoff, safety_sleep.as_mut());
+                            if let Some(snapshot) = tail.poll_and_maybe_complete(self, false).await? {
                                 return Ok(DriveOutcome::Complete(snapshot));
                             }
                         }
@@ -1248,17 +1648,10 @@ impl ImplementFlowRunner {
                             session_id: settled,
                             ..
                         }) if settled == session_id => {
-                            let candidate = self.poll_ledger_and_judge(
-                                project_id,
-                                brief_id,
-                                integration_branch,
-                                flow_dir,
-                                sanitizer,
-                                &mut events_offset,
-                                &mut active_summary,
-                                &mut last_emitted,
-                            );
-                            if followup_start_head.is_none() {
+                            reset_safety_timer(&mut backoff, safety_sleep.as_mut());
+                            let outcome = self.poll_ledger_and_judge(&mut tail);
+                            let candidate = outcome.complete_candidate;
+                            if tail.followup_start_head.is_none() {
                                 if let Some(snapshot) = candidate {
                                     return Ok(DriveOutcome::Complete(snapshot));
                                 }
@@ -1279,12 +1672,7 @@ impl ImplementFlowRunner {
                                 if !self.active_subagents.has_active_runs(&identities) && !has_open_ask
                                 {
                                     if let Some(snapshot) = self
-                                        .completion_if_ready(
-                                            integration_branch,
-                                            candidate,
-                                            followup_start_head.as_deref(),
-                                            true,
-                                        )
+                                        .completion_if_ready(&tail, candidate, true)
                                         .await?
                                     {
                                         return Ok(DriveOutcome::Complete(snapshot));
@@ -1302,19 +1690,20 @@ impl ImplementFlowRunner {
                                         .unwrap_or_default()
                                 };
                                 if !self.active_subagents.has_active_runs(&identities) {
-                                    let notes_excerpt = last_emitted
+                                    let notes_excerpt = tail
+                                        .last_emitted
                                         .as_ref()
                                         .map(|snapshot| snapshot.notes_excerpt.clone());
                                     let mut card = self.build_pause_card(
                                         session_id,
-                                        project_id,
-                                        brief_id,
-                                        integration_branch,
+                                        tail.project_id,
+                                        tail.brief_id,
+                                        tail.integration_branch,
                                         last_assistant_message.clone(),
                                         notes_excerpt,
-                                        sanitizer,
+                                        tail.sanitizer,
                                     );
-                                    sanitizer.scrub_and_validate(&mut card)?;
+                                    tail.sanitizer.scrub_and_validate(&mut card)?;
                                     // An open L1 `/ipc/v1/human/ask` card or an explicit
                                     // cancel/abort suppresses the duplicate fallback card, but the
                                     // pause is still marked handled (`ADR-0017`).
@@ -1342,18 +1731,9 @@ impl ImplementFlowRunner {
                         Ok(AgentTelemetryEvent::ProcessExited {
                             session_id: exited,
                         }) if exited == session_id => {
-                            let candidate = self.poll_ledger_and_judge(
-                                project_id,
-                                brief_id,
-                                integration_branch,
-                                flow_dir,
-                                sanitizer,
-                                &mut events_offset,
-                                &mut active_summary,
-                                &mut last_emitted,
-                            );
-                            if followup_start_head.is_none() {
-                                if let Some(snapshot) = candidate {
+                            let outcome = self.poll_ledger_and_judge(&mut tail);
+                            if tail.followup_start_head.is_none() {
+                                if let Some(snapshot) = outcome.complete_candidate {
                                     return Ok(DriveOutcome::Complete(snapshot));
                                 }
                             }
@@ -1371,18 +1751,9 @@ impl ImplementFlowRunner {
                         }
                         Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
                         Err(broadcast::error::RecvError::Closed) => {
-                            let candidate = self.poll_ledger_and_judge(
-                                project_id,
-                                brief_id,
-                                integration_branch,
-                                flow_dir,
-                                sanitizer,
-                                &mut events_offset,
-                                &mut active_summary,
-                                &mut last_emitted,
-                            );
-                            if followup_start_head.is_none() {
-                                if let Some(snapshot) = candidate {
+                            let outcome = self.poll_ledger_and_judge(&mut tail);
+                            if tail.followup_start_head.is_none() {
+                                if let Some(snapshot) = outcome.complete_candidate {
                                     return Ok(DriveOutcome::Complete(snapshot));
                                 }
                             }
@@ -1451,52 +1822,53 @@ impl ImplementFlowRunner {
     /// [`WorkerEvent::ImplementFlowLedgerUpdated`] on change, then judges the shared completion
     /// criterion ([`is_run_complete`]: ledger sealed **and** every ticket row `done`).
     ///
-    /// Returns `Some(snapshot)` when the run is complete — the caller decides the destination
-    /// (completion path) — and `None` while the run stays open.
-    #[allow(clippy::too_many_arguments)]
-    fn poll_ledger_and_judge(
-        &self,
-        project_id: &str,
-        brief_id: &str,
-        integration_branch: &str,
-        flow_dir: &Path,
-        sanitizer: &Sanitizer,
-        events_offset: &mut u64,
-        active_summary: &mut String,
-        last_emitted: &mut Option<ImplementFlowLedgerSnapshot>,
-    ) -> Option<ImplementFlowLedgerSnapshot> {
-        if let Some(summary) = tail_events_jsonl(&flow_dir.join("events.jsonl"), events_offset) {
-            *active_summary = summary;
+    /// Returns [`PollOutcome`] containing `complete_candidate` (`Some(snapshot)` when the run is
+    /// complete) and `changed` (whether a new snapshot was emitted).
+    fn poll_ledger_and_judge(&self, tail: &mut LedgerTailState<'_>) -> PollOutcome {
+        if let Some(summary) =
+            tail_events_jsonl(&tail.flow_dir.join("events.jsonl"), &mut tail.events_offset)
+        {
+            tail.active_summary = summary;
         }
         let Ok(Some(mut snapshot)) = read_ledger_snapshot(
-            flow_dir,
-            brief_id,
-            integration_branch,
-            active_summary,
-            sanitizer,
+            tail.flow_dir,
+            tail.brief_id,
+            tail.integration_branch,
+            &tail.active_summary,
+            tail.sanitizer,
         ) else {
-            return None;
+            return PollOutcome {
+                complete_candidate: None,
+                changed: false,
+            };
         };
-        let changed = match last_emitted {
+        let changed = match &tail.last_emitted {
             Some(prev) => !snapshots_equivalent(prev, &snapshot),
             None => true,
         };
         if changed {
-            if scrub_ledger_snapshot_preserving_guide(sanitizer, &mut snapshot).is_err() {
-                return None;
+            if scrub_ledger_snapshot_preserving_guide(tail.sanitizer, &mut snapshot).is_err() {
+                return PollOutcome {
+                    complete_candidate: None,
+                    changed: false,
+                };
             }
             let _ = self.emit(WorkerEvent::ImplementFlowLedgerUpdated(
                 ImplementFlowLedgerUpdatedEvent {
-                    project_id: project_id.to_string(),
+                    project_id: tail.project_id.to_string(),
                     snapshot: snapshot.clone(),
                 },
             ));
-            *last_emitted = Some(snapshot);
+            tail.last_emitted = Some(snapshot);
         }
-        last_emitted
-            .as_ref()
-            .filter(|snapshot| is_run_complete(snapshot))
-            .cloned()
+        PollOutcome {
+            complete_candidate: tail
+                .last_emitted
+                .as_ref()
+                .filter(|snapshot| is_run_complete(snapshot))
+                .cloned(),
+            changed,
+        }
     }
 
     /// Decides whether a judged-complete ledger snapshot actually represents the completion of
@@ -1511,21 +1883,20 @@ impl ImplementFlowRunner {
     /// - the turn to have settled with no active detached subagent runs.
     async fn completion_if_ready(
         &self,
-        integration_branch: &str,
+        tail: &LedgerTailState<'_>,
         candidate: Option<ImplementFlowLedgerSnapshot>,
-        followup_start_head: Option<&str>,
         settled: bool,
     ) -> Result<Option<ImplementFlowLedgerSnapshot>, ImplementFlowError> {
         let Some(snapshot) = candidate else {
             return Ok(None);
         };
-        let Some(start_head) = followup_start_head else {
+        let Some(start_head) = tail.followup_start_head else {
             return Ok(Some(snapshot));
         };
         if !settled {
             return Ok(None);
         }
-        let head = self.integration_head(integration_branch).await?;
+        let head = self.integration_head(tail.integration_branch).await?;
         if head == start_head {
             return Ok(None);
         }
@@ -9646,5 +10017,585 @@ mod tests {
             outcome.snapshot.acceptance_guide_excerpt,
             "## 模块：存量需求\n- [ ] 直接回填 —— 无须唤醒会话\n"
         );
+    }
+
+    struct SilentSession {
+        events: broadcast::Sender<AgentTelemetryEvent>,
+    }
+
+    impl SilentSession {
+        fn pair() -> (Arc<Mutex<Box<dyn ManagedAgentSession>>>, broadcast::Sender<AgentTelemetryEvent>) {
+            let (events, _) = broadcast::channel(32);
+            let tx = events.clone();
+            (Arc::new(Mutex::new(Box::new(Self { events }))), tx)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ManagedAgentSession for SilentSession {
+        async fn send_prompt(&mut self, _message: &str) -> Result<(), DriverError> {
+            Ok(())
+        }
+
+        async fn inject_feedback(&mut self, _message: &str) -> Result<(), DriverError> {
+            Ok(())
+        }
+
+        async fn abort(&mut self) -> Result<(), DriverError> {
+            Ok(())
+        }
+
+        fn subscribe_events(&self) -> broadcast::Receiver<AgentTelemetryEvent> {
+            self.events.subscribe()
+        }
+
+        fn subscribe_diagnostics(&self) -> broadcast::Receiver<AgentDiagnostic> {
+            let (_, rx) = broadcast::channel(1);
+            rx
+        }
+    }
+
+    fn ledger_updates(sink: &RecordingSink) -> Vec<ImplementFlowLedgerSnapshot> {
+        sink.events()
+            .into_iter()
+            .filter_map(|e| match e {
+                WorkerEvent::ImplementFlowLedgerUpdated(u) => Some(u.snapshot),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn make_watcher_runner(
+        dir: &Path,
+        repo: &Path,
+        sink: Arc<RecordingSink>,
+        debounce: Duration,
+        backoff: Vec<Duration>,
+    ) -> ImplementFlowRunner {
+        let driver = Arc::new(ScriptedDriver::new(vec![]));
+        make_runner(dir, repo, driver, sink)
+            .with_ledger_debounce_window(debounce)
+            .with_ledger_backoff_schedule(backoff)
+    }
+
+    async fn wait_for_updates(sink: &RecordingSink, min_count: usize, timeout: Duration) {
+        let deadline = tokio::time::Instant::now() + timeout;
+        while tokio::time::Instant::now() < deadline {
+            if ledger_updates(sink).len() >= min_count {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!(
+            "timed out waiting for {min_count} ImplementFlowLedgerUpdated events (got {})",
+            ledger_updates(sink).len()
+        );
+    }
+
+    #[tokio::test]
+    async fn notify_wakes_immediately_on_write_and_atomic_rename() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let flow_dir = repo.join(".pi/matt-implement/brief-notify");
+        std::fs::create_dir_all(&flow_dir).unwrap();
+
+        let sink = Arc::new(RecordingSink::default());
+        let runner = Arc::new(make_watcher_runner(
+            dir.path(),
+            &repo,
+            Arc::clone(&sink),
+            Duration::from_millis(40),
+            vec![Duration::from_secs(60)],
+        ));
+        let sanitizer = runner.session_sanitizer(&repo);
+        let (session, tx) = SilentSession::pair();
+        let flow_dir_task = flow_dir.clone();
+        let runner_task = Arc::clone(&runner);
+        let drive_handle = tokio::spawn(async move {
+            runner_task
+                .drive_and_tail(
+                    "proj-1",
+                    "brief-notify",
+                    "panel/brief-notify/integration",
+                    &flow_dir_task,
+                    &sanitizer,
+                    &session,
+                    "implement-flow-brief-notify",
+                    "go",
+                    None,
+                    PromptDelivery::Fresh,
+                )
+                .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let started = Instant::now();
+        // Atomic tmp -> rename write (must be caught by directory-level watch).
+        let tmp_file = flow_dir.join(".ledger.md.tmp");
+        std::fs::write(
+            &tmp_file,
+            "---\nstate: running\nfinal: none\n---\n\n| Ticket | Status |\n| :--- | :--- |\n| 01 | running |\n",
+        )
+        .unwrap();
+        std::fs::rename(&tmp_file, flow_dir.join("ledger.md")).unwrap();
+
+        wait_for_updates(&sink, 1, Duration::from_secs(2)).await;
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "notify should wake immediately rather than wait for 60s safety-net"
+        );
+        let updates = ledger_updates(&sink);
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].tickets[0].status, "running");
+
+        let _ = tx.send(AgentTelemetryEvent::ProcessExited {
+            session_id: "implement-flow-brief-notify".to_string(),
+        });
+        let _ = drive_handle.await.expect("join").expect("drive");
+    }
+
+    #[tokio::test]
+    async fn notify_debounces_rapid_consecutive_writes_into_single_report() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let flow_dir = repo.join(".pi/matt-implement/brief-debounce");
+        std::fs::create_dir_all(&flow_dir).unwrap();
+
+        let sink = Arc::new(RecordingSink::default());
+        let runner = Arc::new(make_watcher_runner(
+            dir.path(),
+            &repo,
+            Arc::clone(&sink),
+            Duration::from_millis(120),
+            vec![Duration::from_secs(60)],
+        ));
+        let sanitizer = runner.session_sanitizer(&repo);
+        let (session, tx) = SilentSession::pair();
+        let flow_dir_task = flow_dir.clone();
+        let runner_task = Arc::clone(&runner);
+        let drive_handle = tokio::spawn(async move {
+            runner_task
+                .drive_and_tail(
+                    "proj-1",
+                    "brief-debounce",
+                    "panel/brief-debounce/integration",
+                    &flow_dir_task,
+                    &sanitizer,
+                    &session,
+                    "implement-flow-brief-debounce",
+                    "go",
+                    None,
+                    PromptDelivery::Fresh,
+                )
+                .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        for step in 1..=5 {
+            std::fs::write(
+                flow_dir.join("ledger.md"),
+                format!(
+                    "---\nstate: running\nfinal: none\n---\n\n| Ticket | Status |\n| :--- | :--- |\n| 0{step} | running |\n"
+                ),
+            )
+            .unwrap();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        wait_for_updates(&sink, 1, Duration::from_secs(2)).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let updates = ledger_updates(&sink);
+        assert_eq!(
+            updates.len(),
+            1,
+            "rapid consecutive writes should coalesce into a single report, got {}",
+            updates.len()
+        );
+        assert_eq!(updates[0].tickets[0].ticket_id, "05");
+
+        let _ = tx.send(AgentTelemetryEvent::ProcessExited {
+            session_id: "implement-flow-brief-debounce".to_string(),
+        });
+        let _ = drive_handle.await.expect("join").expect("drive");
+    }
+
+    #[tokio::test]
+    async fn equivalent_ledger_overwrite_emits_no_duplicate_event() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let flow_dir = repo.join(".pi/matt-implement/brief-dedup");
+        std::fs::create_dir_all(&flow_dir).unwrap();
+        let ledger_v1 = "---\nstate: running\nfinal: none\n---\n\n| Ticket | Status |\n| :--- | :--- |\n| 01 | running |\n";
+        let ledger_v2_equiv = "---\nstate: running\nfinal: none\n---\n\n\n| Ticket | Status |\n| :--- | :--- |\n| 01 | running |\n\n";
+        std::fs::write(flow_dir.join("ledger.md"), ledger_v1).unwrap();
+
+        let sink = Arc::new(RecordingSink::default());
+        let runner = Arc::new(make_watcher_runner(
+            dir.path(),
+            &repo,
+            Arc::clone(&sink),
+            Duration::from_millis(40),
+            vec![Duration::from_secs(60)],
+        ));
+        let sanitizer = runner.session_sanitizer(&repo);
+        let (session, tx) = SilentSession::pair();
+        let flow_dir_task = flow_dir.clone();
+        let runner_task = Arc::clone(&runner);
+        let drive_handle = tokio::spawn(async move {
+            runner_task
+                .drive_and_tail(
+                    "proj-1",
+                    "brief-dedup",
+                    "panel/brief-dedup/integration",
+                    &flow_dir_task,
+                    &sanitizer,
+                    &session,
+                    "implement-flow-brief-dedup",
+                    "go",
+                    None,
+                    PromptDelivery::Fresh,
+                )
+                .await
+        });
+
+        // Initial read emits the first snapshot.
+        wait_for_updates(&sink, 1, Duration::from_secs(2)).await;
+
+        // Overwrite with identical bytes and then equivalent formatting.
+        std::fs::write(flow_dir.join("ledger.md"), ledger_v1).unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        std::fs::write(flow_dir.join("ledger.md"), ledger_v2_equiv).unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        assert_eq!(
+            ledger_updates(&sink).len(),
+            1,
+            "equivalent overwrites must emit zero duplicate ImplementFlowLedgerUpdated events"
+        );
+
+        let _ = tx.send(AgentTelemetryEvent::ProcessExited {
+            session_id: "implement-flow-brief-dedup".to_string(),
+        });
+        let _ = drive_handle.await.expect("join").expect("drive");
+    }
+
+    #[tokio::test]
+    async fn deferred_flow_dir_creation_upgrades_watcher_and_captures_immediately() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let flow_dir = repo.join(".pi/matt-implement/brief-deferred");
+        assert!(!flow_dir.exists());
+
+        // Unit-level assertion that watcher attaches to nearest existing ancestor and upgrades.
+        let mut raw_watcher =
+            FlowDirWatcher::new(&flow_dir, Duration::from_millis(30)).expect("watcher");
+        assert_eq!(raw_watcher.watched_path(), Some(repo.as_path()));
+
+        // Drive-loop assertion with 60s safety-net: creating flow_dir and writing ledger.md
+        // must automatically upgrade and emit within < 2s.
+        let sink = Arc::new(RecordingSink::default());
+        let runner = Arc::new(make_watcher_runner(
+            dir.path(),
+            &repo,
+            Arc::clone(&sink),
+            Duration::from_millis(40),
+            vec![Duration::from_secs(60)],
+        ));
+        let sanitizer = runner.session_sanitizer(&repo);
+        let (session, tx) = SilentSession::pair();
+        let flow_dir_task = flow_dir.clone();
+        let runner_task = Arc::clone(&runner);
+        let drive_handle = tokio::spawn(async move {
+            runner_task
+                .drive_and_tail(
+                    "proj-1",
+                    "brief-deferred",
+                    "panel/brief-deferred/integration",
+                    &flow_dir_task,
+                    &sanitizer,
+                    &session,
+                    "implement-flow-brief-deferred",
+                    "go",
+                    None,
+                    PromptDelivery::Fresh,
+                )
+                .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let started = Instant::now();
+        std::fs::create_dir_all(&flow_dir).unwrap();
+        std::fs::write(
+            flow_dir.join("ledger.md"),
+            "---\nstate: running\nfinal: none\n---\n\n| Ticket | Status |\n| :--- | :--- |\n| 01 | claimed |\n",
+        )
+        .unwrap();
+
+        wait_for_updates(&sink, 1, Duration::from_secs(2)).await;
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let updates = ledger_updates(&sink);
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].tickets[0].status, "claimed");
+
+        raw_watcher.sync_watch_target();
+        assert_eq!(raw_watcher.watched_path(), Some(flow_dir.as_path()));
+
+        let _ = tx.send(AgentTelemetryEvent::ProcessExited {
+            session_id: "implement-flow-brief-deferred".to_string(),
+        });
+        let _ = drive_handle.await.expect("join").expect("drive");
+    }
+
+    #[test]
+    fn dynamic_backoff_escalates_when_unchanged_and_resets_on_change() {
+        let mut backoff = DynamicBackoff::new(DEFAULT_LEDGER_BACKOFF_SCHEDULE.to_vec());
+        assert_eq!(backoff.current(), Duration::from_secs(5));
+        assert_eq!(backoff.escalate(), Duration::from_secs(15));
+        assert_eq!(backoff.escalate(), Duration::from_secs(30));
+        assert_eq!(backoff.escalate(), Duration::from_secs(60));
+        // Stays capped at 60s.
+        assert_eq!(backoff.escalate(), Duration::from_secs(60));
+        // Immediately resets to 5s.
+        assert_eq!(backoff.reset(), Duration::from_secs(5));
+        assert_eq!(backoff.current(), Duration::from_secs(5));
+
+        let degraded = degraded_backoff_schedule(
+            DEFAULT_LEDGER_POLL_INTERVAL,
+            &DEFAULT_LEDGER_BACKOFF_SCHEDULE,
+        );
+        assert_eq!(degraded.first().copied(), Some(Duration::from_millis(500)));
+        assert_eq!(degraded.last().copied(), Some(Duration::from_secs(60)));
+        assert!(degraded.windows(2).all(|w| w[0] < w[1]));
+
+        // Empty schedule falls back to default.
+        let fallback = DynamicBackoff::new(vec![]);
+        assert_eq!(fallback.current(), Duration::from_secs(5));
+    }
+
+    async fn recv_safety_tick(
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<SafetyTick>,
+    ) -> SafetyTick {
+        tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("timed out waiting for safety-net tick")
+            .expect("safety tick channel closed unexpectedly")
+    }
+
+    #[tokio::test]
+    async fn drive_and_tail_backoff_escalates_and_resets_on_fs_change() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let flow_dir = repo.join(".pi/matt-implement/brief-backoff-notify");
+        std::fs::create_dir_all(&flow_dir).unwrap();
+        std::fs::write(
+            flow_dir.join("ledger.md"),
+            "---\nstate: running\nfinal: none\n---\n\n| Ticket | Status |\n| :--- | :--- |\n| 01 | running |\n",
+        )
+        .unwrap();
+
+        let (tick_tx, mut tick_rx) = tokio::sync::mpsc::unbounded_channel();
+        let sink = Arc::new(RecordingSink::default());
+        let runner = Arc::new(
+            make_watcher_runner(
+                dir.path(),
+                &repo,
+                Arc::clone(&sink),
+                Duration::from_millis(40),
+                vec![
+                    Duration::from_millis(50),
+                    Duration::from_millis(150),
+                    Duration::from_millis(300),
+                ],
+            )
+            .with_safety_tick_observer(tick_tx),
+        );
+        let sanitizer = runner.session_sanitizer(&repo);
+        let (session, tx) = SilentSession::pair();
+        let flow_dir_task = flow_dir.clone();
+        let runner_task = Arc::clone(&runner);
+        let drive_handle = tokio::spawn(async move {
+            runner_task
+                .drive_and_tail(
+                    "proj-1",
+                    "brief-backoff-notify",
+                    "panel/brief-backoff-notify/integration",
+                    &flow_dir_task,
+                    &sanitizer,
+                    &session,
+                    "implement-flow-brief-backoff-notify",
+                    "go",
+                    None,
+                    PromptDelivery::Fresh,
+                )
+                .await
+        });
+
+        wait_for_updates(&sink, 1, Duration::from_secs(2)).await;
+
+        // Unchanged safety-net ticks escalate 50ms -> 150ms -> 300ms with no redundant events.
+        assert_eq!(
+            recv_safety_tick(&mut tick_rx).await,
+            SafetyTick {
+                changed: false,
+                next_delay: Duration::from_millis(150),
+            }
+        );
+        assert_eq!(
+            recv_safety_tick(&mut tick_rx).await,
+            SafetyTick {
+                changed: false,
+                next_delay: Duration::from_millis(300),
+            }
+        );
+        assert_eq!(
+            ledger_updates(&sink).len(),
+            1,
+            "unchanged escalated ticks must not emit redundant ImplementFlowLedgerUpdated events"
+        );
+
+        // A snapshot change caught by notify runs reset_safety_timer back to tier 0 (50ms),
+        // so the following unchanged tick escalates from 50ms -> 150ms rather than staying at 300ms.
+        std::fs::write(
+            flow_dir.join("ledger.md"),
+            "---\nstate: running\nfinal: none\n---\n\n| Ticket | Status |\n| :--- | :--- |\n| 01 | done |\n",
+        )
+        .unwrap();
+        wait_for_updates(&sink, 2, Duration::from_secs(2)).await;
+        assert_eq!(
+            recv_safety_tick(&mut tick_rx).await,
+            SafetyTick {
+                changed: false,
+                next_delay: Duration::from_millis(150),
+            }
+        );
+        assert_eq!(ledger_updates(&sink).len(), 2);
+
+        let _ = tx.send(AgentTelemetryEvent::ProcessExited {
+            session_id: "implement-flow-brief-backoff-notify".to_string(),
+        });
+        let _ = drive_handle.await.expect("join").expect("drive");
+    }
+
+    #[tokio::test]
+    async fn drive_and_tail_degraded_polling_escalates_and_resets_on_change() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let flow_dir = repo.join(".pi/matt-implement/brief-backoff-degraded");
+        std::fs::create_dir_all(&flow_dir).unwrap();
+        std::fs::write(
+            flow_dir.join("ledger.md"),
+            "---\nstate: running\nfinal: none\n---\n\n| Ticket | Status |\n| :--- | :--- |\n| 01 | running |\n",
+        )
+        .unwrap();
+
+        let (tick_tx, mut tick_rx) = tokio::sync::mpsc::unbounded_channel();
+        let sink = Arc::new(RecordingSink::default());
+        let runner = Arc::new(
+            make_watcher_runner(
+                dir.path(),
+                &repo,
+                Arc::clone(&sink),
+                Duration::from_millis(40),
+                vec![
+                    Duration::from_millis(50),
+                    Duration::from_millis(150),
+                    Duration::from_millis(300),
+                ],
+            )
+            .with_ledger_poll_interval(Duration::from_millis(50))
+            .with_safety_tick_observer(tick_tx),
+        );
+        let sanitizer = runner.session_sanitizer(&repo);
+        let (session, tx) = SilentSession::pair();
+        let flow_dir_task = flow_dir.clone();
+        let runner_task = Arc::clone(&runner);
+        let drive_handle = tokio::spawn(async move {
+            let tail = LedgerTailState::new(
+                "proj-1",
+                "brief-backoff-degraded",
+                "panel/brief-backoff-degraded/integration",
+                &flow_dir_task,
+                &sanitizer,
+                None,
+            );
+            runner_task
+                .drive_and_tail_with_watcher(
+                    tail,
+                    &session,
+                    "implement-flow-brief-backoff-degraded",
+                    "go",
+                    PromptDelivery::Fresh,
+                    None,
+                )
+                .await
+        });
+
+        wait_for_updates(&sink, 1, Duration::from_secs(2)).await;
+
+        // Degraded schedule: degraded_backoff_schedule(50ms, [50, 150, 300]) = [50, 100, 200, 300].
+        assert_eq!(
+            recv_safety_tick(&mut tick_rx).await,
+            SafetyTick {
+                changed: false,
+                next_delay: Duration::from_millis(100),
+            }
+        );
+        assert_eq!(
+            recv_safety_tick(&mut tick_rx).await,
+            SafetyTick {
+                changed: false,
+                next_delay: Duration::from_millis(200),
+            }
+        );
+        assert_eq!(
+            recv_safety_tick(&mut tick_rx).await,
+            SafetyTick {
+                changed: false,
+                next_delay: Duration::from_millis(300),
+            }
+        );
+        assert_eq!(
+            ledger_updates(&sink).len(),
+            1,
+            "unchanged degraded ticks must not emit redundant ImplementFlowLedgerUpdated events"
+        );
+
+        // Snapshot change observed by safety_sleep resets the delay immediately to tier 0 (50ms).
+        std::fs::write(
+            flow_dir.join("ledger.md"),
+            "---\nstate: running\nfinal: none\n---\n\n| Ticket | Status |\n| :--- | :--- |\n| 01 | done |\n",
+        )
+        .unwrap();
+        assert_eq!(
+            recv_safety_tick(&mut tick_rx).await,
+            SafetyTick {
+                changed: true,
+                next_delay: Duration::from_millis(50),
+            }
+        );
+        let updates = ledger_updates(&sink);
+        assert_eq!(updates.len(), 2);
+        assert_eq!(updates[1].tickets[0].status, "done");
+
+        // Subsequent unchanged tick escalates again from tier 0 (50ms -> 100ms).
+        assert_eq!(
+            recv_safety_tick(&mut tick_rx).await,
+            SafetyTick {
+                changed: false,
+                next_delay: Duration::from_millis(100),
+            }
+        );
+        assert_eq!(ledger_updates(&sink).len(), 2);
+
+        let _ = tx.send(AgentTelemetryEvent::ProcessExited {
+            session_id: "implement-flow-brief-backoff-degraded".to_string(),
+        });
+        let _ = drive_handle.await.expect("join").expect("drive");
     }
 }

@@ -55,7 +55,8 @@ import {
   SSE_EVENT_NAMES,
   type PanelData,
 } from "./events";
-import type { AgentSessionResponse, BriefSummary, TicketResponse } from "./hub_rest";
+import type { AcceptedMode, AgentSessionResponse, BriefSummary, TicketResponse } from "./hub_rest";
+import { isBriefArchived } from "../lib/brief_archive";
 
 /** Where the subscription stands. */
 export type ConnectionState = "idle" | "connecting" | "live" | "reconnecting";
@@ -163,25 +164,86 @@ export class SseStore {
     };
   }
 
-  /** Remove a brief from local store state immediately (e.g. after archiving). */
-  removeBriefLocally(briefId: string): void {
-    if (this.state.briefsById[briefId] === undefined) return;
-    const briefsById = { ...this.state.briefsById };
-    delete briefsById[briefId];
-    const roundsByBriefId = { ...this.state.roundsByBriefId };
-    delete roundsByBriefId[briefId];
-    const implementFlowLedgersByBriefId = { ...this.state.implementFlowLedgersByBriefId };
-    delete implementFlowLedgersByBriefId[briefId];
-    const specQueriesByBriefId = { ...this.state.specQueriesByBriefId };
-    delete specQueriesByBriefId[briefId];
+  /**
+   * Transition a brief into `archivedBriefsById` locally (e.g. after archiving),
+   * preserving its rounds, ledgers, tickets, and spec queries for read-only viewing.
+   */
+  markBriefArchivedLocally(
+    briefId: string,
+    archivedAtMs?: number,
+    acceptedMode?: AcceptedMode | null,
+  ): void {
+    const existing = this.state.briefsById[briefId];
+    if (existing === undefined) return;
+    const next = applyEvent(this.state, {
+      type: "brief_archived",
+      data: {
+        project_id: existing.project_id,
+        brief_id: briefId,
+        archived_at_ms: archivedAtMs ?? existing.archived_at_ms ?? this.clock(),
+        ...(acceptedMode !== undefined ? { accepted_mode: acceptedMode } : {}),
+      },
+    });
+    if (next !== this.state) {
+      this.state = { ...this.state, ...next };
+      this.notify();
+    }
+  }
+
+  /**
+   * Fetch archived briefs on demand for the given projects (`?include_archived=true`)
+   * and merge them into `archivedBriefsById`.
+   */
+  async loadArchivedBriefs(projectIds: readonly string[]): Promise<void> {
+    if (this.disconnected || projectIds.length === 0) return;
+    const generation = this.generation;
+    const fetchedArchived: BriefSummary[] = [];
+
+    for (const projectId of projectIds) {
+      try {
+        const list = await this.client.listBriefs(projectId, { includeArchived: true });
+        for (const brief of list) {
+          if (isBriefArchived(brief)) {
+            fetchedArchived.push(brief);
+          }
+        }
+      } catch (error) {
+        if (error instanceof ApiError && error.isUnauthenticated) throw error;
+        // Skip individual project errors so other visible projects still load.
+      }
+      if (this.disconnected || this.generation !== generation) return;
+    }
+
+    if (fetchedArchived.length === 0) return;
+    const existing = this.state.archivedBriefsById ?? {};
+    let changed = false;
+    const nextArchived: Record<string, BriefSummary> = { ...existing };
+    for (const brief of fetchedArchived) {
+      const prev = existing[brief.brief_id];
+      if (
+        prev === undefined ||
+        prev.archived_at_ms !== brief.archived_at_ms ||
+        prev.accepted_at_ms !== brief.accepted_at_ms ||
+        prev.accepted_mode !== brief.accepted_mode ||
+        prev.stage !== brief.stage ||
+        prev.active_round !== brief.active_round
+      ) {
+        nextArchived[brief.brief_id] = brief;
+        changed = true;
+      }
+    }
+    if (!changed) return;
     this.state = {
       ...this.state,
-      briefsById,
-      roundsByBriefId,
-      implementFlowLedgersByBriefId,
-      specQueriesByBriefId,
+      archivedBriefsById: nextArchived,
     };
     this.notify();
+  }
+
+  /** Fetch one brief's detail (`GET /api/v1/briefs/{brief_id}`), including archived read-only briefs. */
+  async loadBriefDetail(briefId: string): Promise<void> {
+    if (this.disconnected || briefId === "") return;
+    await this.refreshBrief(briefId, this.generation);
   }
 
   /** Re-read `GET /api/v1/projects` immediately on user request (e.g. Stage 1 baseline refresh). */
@@ -556,12 +618,23 @@ export class SseStore {
         nextQueries[briefId] = detail.spec_queries;
       }
 
+      const isArchived = isBriefArchived(detail.brief);
+      const nextBriefs = { ...this.state.briefsById };
+      const nextArchived = { ...(this.state.archivedBriefsById ?? {}) };
+      if (isArchived) {
+        delete nextBriefs[briefId];
+        nextArchived[briefId] = detail.brief;
+      } else if (nextArchived[briefId] !== undefined) {
+        // Never let a stale non-archived GET response resurrect a brief already archived locally or via SSE.
+        delete nextBriefs[briefId];
+      } else {
+        nextBriefs[briefId] = detail.brief;
+      }
+
       this.state = {
         ...this.state,
-        briefsById: {
-          ...this.state.briefsById,
-          [briefId]: detail.brief,
-        },
+        briefsById: nextBriefs,
+        archivedBriefsById: nextArchived,
         roundsByBriefId: nextRounds,
         ticketsByBriefId: {
           ...this.state.ticketsByBriefId,

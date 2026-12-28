@@ -117,6 +117,9 @@ export interface ProjectResponse {
   is_anonymous?: boolean;
 }
 
+/** How Stage 4 acceptance finalized (`local_merge` or `tag_archive`). */
+export type AcceptedMode = "local_merge" | "tag_archive";
+
 /** One frozen requirement brief, as the Spec Studio and ticket board read it. */
 export interface BriefSummary {
   brief_id: string;
@@ -130,6 +133,10 @@ export interface BriefSummary {
   stage?: WorkflowStage;
   /** Unix ms timestamp when the brief was archived and its local worktrees reclaimed. */
   archived_at_ms?: number | null;
+  /** Unix ms timestamp when Stage 4 acceptance finalized (merge or tag archive). */
+  accepted_at_ms?: number | null;
+  /** How Stage 4 acceptance finalized (`local_merge` or `tag_archive`), when accepted. */
+  accepted_mode?: AcceptedMode | null;
 }
 
 /** `GET /api/v1/projects/{project_id}`: one project plus the briefs frozen against it. */

@@ -268,6 +268,24 @@ impl CommanderClient {
         assert_eq!(status, 200, "the inbox must answer: {body}");
         body
     }
+
+    /// Open `GET /api/v1/events/stream` as the authenticated Commander for live SSE assertions.
+    pub async fn event_stream(&self) -> reqwest::Response {
+        let response = self
+            .client
+            .get(format!("{}/api/v1/events/stream", self.base_url))
+            .header(reqwest::header::COOKIE, &self.cookie)
+            .header(reqwest::header::ACCEPT, "text/event-stream")
+            .send()
+            .await
+            .expect("the SSE endpoint answers");
+        assert_eq!(
+            response.status(),
+            200,
+            "the SSE stream must open with HTTP 200"
+        );
+        response
+    }
 }
 
 async fn read(response: reqwest::Response) -> (u16, Value) {

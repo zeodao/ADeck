@@ -40,7 +40,7 @@ use panel_protocol::domain::{
     Stage2SpecSnapshot, TicketDAGDraft, TicketSpec, VerifyReport, ANONYMOUS_PROJECT_NAME,
 };
 use panel_protocol::state::{AgentRunState, Stage2SubState, TicketStatus, WorkflowStage};
-use panel_protocol::wire::{WorkerEvent, WorkerEventEnvelope};
+use panel_protocol::wire::{FinalizeAcceptanceMode, WorkerEvent, WorkerEventEnvelope};
 
 use crate::random_hex;
 
@@ -129,7 +129,7 @@ pub const CORE_TABLES: [&str; 11] = [
 /// additive schema change is listed here as `(table, column, ddl)` and [`Db::init`] applies the ones
 /// the file is still missing. A fresh file already has the column from [`SCHEMA_SQL`] and the entry
 /// becomes a no-op, which is what makes the migration idempotent.
-const MIGRATIONS: [(&str, &str, &str); 21] = [
+const MIGRATIONS: [(&str, &str, &str); 22] = [
     (
         "projects",
         "default_target_branch",
@@ -233,6 +233,11 @@ const MIGRATIONS: [(&str, &str, &str); 21] = [
         "ALTER TABLE briefs ADD COLUMN accepted_at_ms INTEGER",
     ),
     (
+        "briefs",
+        "accepted_mode",
+        "ALTER TABLE briefs ADD COLUMN accepted_mode TEXT",
+    ),
+    (
         "attention_cards",
         "worktree_cleanup_targets_json",
         "ALTER TABLE attention_cards ADD COLUMN worktree_cleanup_targets_json TEXT",
@@ -334,7 +339,8 @@ CREATE TABLE IF NOT EXISTS briefs (
     implement_flow_ledger_json TEXT,
     stage                      TEXT NOT NULL,
     archived_at_ms             INTEGER,
-    accepted_at_ms             INTEGER
+    accepted_at_ms             INTEGER,
+    accepted_mode              TEXT
 );
 
 CREATE TABLE IF NOT EXISTS stage2_rounds (
@@ -661,6 +667,8 @@ pub struct BriefRow {
     pub archived_at_ms: Option<i64>,
     /// When Stage 4 `AcceptanceFinalized` completed, in Unix milliseconds (`None` while unaccepted).
     pub accepted_at_ms: Option<i64>,
+    /// Stage 4 finalization mode (`local_merge` or `tag_archive`), when accepted.
+    pub accepted_mode: Option<FinalizeAcceptanceMode>,
 }
 
 /// Persisted verbatim cleanup targets for a [`AttentionKind::WorktreeCleanupFailed`] card.
@@ -2022,11 +2030,24 @@ impl Db {
         Ok(())
     }
 
+    /// Look up the most recent non-null `brief_id` linked to `session_id` via `attention_cards`.
+    pub async fn brief_id_for_session(&self, session_id: &str) -> Result<Option<String>> {
+        let brief_id: Option<String> = sqlx::query_scalar(
+            "SELECT brief_id FROM attention_cards \
+             WHERE session_id = ? AND brief_id IS NOT NULL \
+             ORDER BY rowid DESC LIMIT 1",
+        )
+        .bind(session_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(brief_id)
+    }
+
     /// Load one frozen brief and where its Stage 2 round stands.
     pub async fn brief(&self, brief_id: &str) -> Result<Option<BriefRow>> {
         let row = sqlx::query(
             "SELECT brief_id, project_id, requirement_json, fast_track, stage2_substate, \
-                    active_round, stage, archived_at_ms, accepted_at_ms \
+                    active_round, stage, archived_at_ms, accepted_at_ms, accepted_mode \
              FROM briefs WHERE brief_id = ?",
         )
         .bind(brief_id)
@@ -2037,12 +2058,25 @@ impl Db {
 
     /// Every unarchived brief of `project_id`, newest last — the Stage 1 list read model.
     pub async fn briefs(&self, project_id: &str) -> Result<Vec<BriefRow>> {
+        self.briefs_with_options(project_id, false).await
+    }
+
+    /// Every brief of `project_id`, newest last; archived briefs are included only when
+    /// `include_archived` is `true`.
+    pub async fn briefs_with_options(
+        &self,
+        project_id: &str,
+        include_archived: bool,
+    ) -> Result<Vec<BriefRow>> {
         let rows = sqlx::query(
             "SELECT brief_id, project_id, requirement_json, fast_track, stage2_substate, \
-                    active_round, stage, archived_at_ms, accepted_at_ms \
-             FROM briefs WHERE project_id = ? AND archived_at_ms IS NULL ORDER BY rowid ASC",
+                    active_round, stage, archived_at_ms, accepted_at_ms, accepted_mode \
+             FROM briefs \
+             WHERE project_id = ?1 AND (?2 = 1 OR archived_at_ms IS NULL) \
+             ORDER BY rowid ASC",
         )
         .bind(project_id)
+        .bind(i64::from(include_archived))
         .fetch_all(&self.pool)
         .await?;
         rows.iter().map(brief_from_row).collect()
@@ -2098,7 +2132,8 @@ impl Db {
     ) -> Result<Vec<(BriefRow, String)>> {
         let rows = sqlx::query(
             "SELECT b.brief_id, b.project_id, b.requirement_json, b.fast_track, b.stage2_substate, \
-                    b.active_round, b.stage, b.archived_at_ms, b.accepted_at_ms, p.default_target_branch \
+                    b.active_round, b.stage, b.archived_at_ms, b.accepted_at_ms, b.accepted_mode, \
+                    p.default_target_branch \
              FROM briefs b \
              JOIN projects p ON p.project_id = b.project_id \
              WHERE p.worker_id = ? \
@@ -2136,12 +2171,18 @@ impl Db {
         &self,
         brief_id: &str,
         accepted_at_ms: i64,
+        accepted_mode: FinalizeAcceptanceMode,
     ) -> Result<bool> {
+        let accepted_mode = wire(&accepted_mode, "briefs.accepted_mode")?;
         let mut tx = self.pool.begin().await?;
         sqlx::query(
-            "UPDATE briefs SET accepted_at_ms = COALESCE(accepted_at_ms, ?) WHERE brief_id = ?",
+            "UPDATE briefs \
+             SET accepted_at_ms = COALESCE(accepted_at_ms, ?), \
+                 accepted_mode = COALESCE(accepted_mode, ?) \
+             WHERE brief_id = ?",
         )
         .bind(accepted_at_ms)
+        .bind(accepted_mode)
         .bind(brief_id)
         .execute(&mut *tx)
         .await?;
@@ -4431,6 +4472,11 @@ fn project_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<ProjectRow> {
 
 fn brief_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<BriefRow> {
     let requirement_json: String = row.get("requirement_json");
+    let accepted_mode_raw: Option<String> = row.get("accepted_mode");
+    let accepted_mode = accepted_mode_raw
+        .as_deref()
+        .map(|s| from_wire("briefs.accepted_mode", s))
+        .transpose()?;
     Ok(BriefRow {
         brief_id: row.get("brief_id"),
         project_id: row.get("project_id"),
@@ -4444,6 +4490,7 @@ fn brief_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<BriefRow> {
         stage: from_wire("briefs.stage", &row.get::<String, _>("stage"))?,
         archived_at_ms: row.get("archived_at_ms"),
         accepted_at_ms: row.get("accepted_at_ms"),
+        accepted_mode,
     })
 }
 

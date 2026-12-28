@@ -41,6 +41,7 @@ import type {
   WslMountWarningEvent,
 } from "../../../../schemas/typescript/panel-protocol";
 import type {
+  AcceptedMode,
   BriefSummary,
   ProjectResponse,
   QuickBatch,
@@ -203,7 +204,12 @@ const FRAMES = {
     return { brief: brief as unknown as BriefSummary };
   }),
   /** A stopped `RequirementBrief` was soft-archived and hidden from active views. */
-  brief_archived: frame<{ project_id: string; brief_id: string; archived_at_ms: number }>((data) => {
+  brief_archived: frame<{
+    project_id: string;
+    brief_id: string;
+    archived_at_ms: number;
+    accepted_mode?: AcceptedMode | null;
+  }>((data) => {
     if (
       typeof data["project_id"] !== "string" ||
       typeof data["brief_id"] !== "string" ||
@@ -211,10 +217,18 @@ const FRAMES = {
     ) {
       return null;
     }
+    const rawMode = data["accepted_mode"];
+    const acceptedMode: AcceptedMode | null | undefined =
+      rawMode === "local_merge" || rawMode === "tag_archive"
+        ? rawMode
+        : rawMode === null
+          ? null
+          : undefined;
     return {
       project_id: data["project_id"],
       brief_id: data["brief_id"],
       archived_at_ms: data["archived_at_ms"],
+      ...(acceptedMode !== undefined ? { accepted_mode: acceptedMode } : {}),
     };
   }),
   /** An agent session heartbeat, managed or unmanaged. */
@@ -575,21 +589,20 @@ export function applyEvent(data: PanelData, event: HubEvent): PanelData {
       delete briefsById[briefId];
       const archivedBriefsById = {
         ...(data.archivedBriefsById ?? {}),
-        [briefId]: { ...existing, archived_at_ms: event.data.archived_at_ms },
+        [briefId]: {
+          ...existing,
+          archived_at_ms: event.data.archived_at_ms,
+          ...(event.data.accepted_mode !== undefined
+            ? { accepted_mode: event.data.accepted_mode }
+            : {}),
+        },
       };
-      const roundsByBriefId = { ...data.roundsByBriefId };
-      delete roundsByBriefId[briefId];
-      const implementFlowLedgersByBriefId = { ...data.implementFlowLedgersByBriefId };
-      delete implementFlowLedgersByBriefId[briefId];
-      const specQueriesByBriefId = { ...data.specQueriesByBriefId };
-      delete specQueriesByBriefId[briefId];
+      // Preserve historical rounds, ledgers, tickets, and spec queries so an open workspace
+      // transitions smoothly in-place to read-only archived mode without flicker or data loss.
       return {
         ...data,
         briefsById,
         archivedBriefsById,
-        roundsByBriefId,
-        implementFlowLedgersByBriefId,
-        specQueriesByBriefId,
       };
     }
     case "agent_telemetry": {
@@ -645,15 +658,87 @@ export function applyEvent(data: PanelData, event: HubEvent): PanelData {
     case "implement_flow_ledger_updated":
     case "implement_flow_completed": {
       const snapshot = event.data.snapshot;
+      const currentTickets = data.ticketsByBriefId[snapshot.brief_id];
+      const nextTickets = projectLedgerTickets(currentTickets, snapshot);
+      const ticketsByBriefId =
+        nextTickets !== currentTickets && nextTickets !== undefined
+          ? { ...data.ticketsByBriefId, [snapshot.brief_id]: nextTickets }
+          : data.ticketsByBriefId;
       return {
         ...data,
         implementFlowLedgersByBriefId: {
           ...data.implementFlowLedgersByBriefId,
           [snapshot.brief_id]: snapshot,
         },
+        ticketsByBriefId,
       };
     }
   }
+}
+
+// ---------------------------------------------------------------------------
+// Realtime DAG ticket projection
+// ---------------------------------------------------------------------------
+
+/** Normalize a ticket ID for matching ledger rows against DAG tickets (handles `#01` / `##01` vs `01`). */
+export function normalizeTicketId(raw: string): string {
+  return raw.trim().replace(/^#+/, "");
+}
+
+/**
+ * Map an implement-flow ledger status string onto the canonical Stage 3 `TicketStatus`.
+ * Mirrors `panel-hub::web_api::ticket_status_from_ledger`.
+ */
+export function ticketStatusFromLedger(status: string): TicketStatus {
+  switch (status.trim().toLowerCase()) {
+    case "done":
+    case "resolved":
+    case "succeeded":
+      return "succeeded";
+    case "running":
+    case "claimed":
+    case "in_progress":
+      return "running";
+    case "blocked":
+    case "paused":
+    case "escalated":
+      return "blocked";
+    case "failed":
+    case "cancelled":
+      return "failed";
+    default:
+      return "pending";
+  }
+}
+
+/**
+ * Project `snapshot.tickets` onto `currentTickets` in place.
+ * Returns the exact same object reference when no ticket status changes.
+ */
+export function projectLedgerTickets(
+  currentTickets: Record<string, TicketResponse> | undefined,
+  snapshot: ImplementFlowLedgerSnapshot,
+): Record<string, TicketResponse> | undefined {
+  if (currentTickets === undefined || !snapshot.tickets || snapshot.tickets.length === 0) {
+    return currentTickets;
+  }
+  const statusByNormalizedId = new Map<string, TicketStatus>();
+  for (const row of snapshot.tickets) {
+    statusByNormalizedId.set(normalizeTicketId(row.ticket_id), ticketStatusFromLedger(row.status));
+  }
+
+  let changed = false;
+  const next: Record<string, TicketResponse> = {};
+  for (const [key, ticket] of Object.entries(currentTickets)) {
+    const projected = statusByNormalizedId.get(normalizeTicketId(ticket.ticket_id));
+    if (projected !== undefined && ticket.status !== projected) {
+      next[key] = { ...ticket, status: projected };
+      changed = true;
+    } else {
+      next[key] = ticket;
+    }
+  }
+  return changed ? next : currentTickets;
 }
 
 // ---------------------------------------------------------------------------

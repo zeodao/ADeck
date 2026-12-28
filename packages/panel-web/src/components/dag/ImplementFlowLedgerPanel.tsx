@@ -31,6 +31,7 @@ export interface ImplementFlowLedgerPanelProps {
   stage?: WorkflowStage | undefined;
   briefId?: string | undefined;
   onOpenAccept?: (() => void) | undefined;
+  readOnly?: boolean;
 }
 
 function acceptanceGateMessage(gate: AcceptanceGateStatus, t: TFunction): string {
@@ -74,6 +75,7 @@ export function ImplementFlowLedgerPanel({
   stage,
   briefId,
   onOpenAccept,
+  readOnly = false,
 }: ImplementFlowLedgerPanelProps): ReactElement | null {
   const { t } = useTranslation();
   const [selectedSessionId, setSelectedSessionId] = useState<string>(
@@ -294,8 +296,9 @@ export function ImplementFlowLedgerPanel({
 
       {hasSessionControls && (
         <div
-          className="border-t border-border-subtle pt-3 space-y-2.5"
+          className={`border-t border-border-subtle pt-3 space-y-2.5${readOnly ? " opacity-60" : ""}`}
           data-testid="implement-flow-session-controls"
+          aria-disabled={readOnly || undefined}
         >
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="text-xs font-semibold text-ink-secondary">
@@ -305,8 +308,9 @@ export function ImplementFlowLedgerPanel({
               <select
                 aria-label={t("dag.implementFlow.sessionSelectAria")}
                 value={activeSessionId}
+                disabled={readOnly || sendingFeedback || aborting}
                 onChange={(event) => setSelectedSessionId(event.target.value)}
-                className="font-mono-tabular rounded-sm border border-border-subtle bg-canvas px-2.5 py-1 text-xs text-ink"
+                className="font-mono-tabular rounded-sm border border-border-subtle bg-canvas px-2.5 py-1 text-xs text-ink disabled:cursor-not-allowed disabled:opacity-60"
               >
                 {sessions.map((session) => (
                   <option key={session.session_id} value={session.session_id}>
@@ -327,16 +331,16 @@ export function ImplementFlowLedgerPanel({
               aria-label={t("fleet.feedbackFor", { sessionId: activeSessionId })}
               placeholder={t("dag.implementFlow.feedbackPlaceholder")}
               value={feedback}
-              disabled={sendingFeedback || aborting}
+              disabled={readOnly || sendingFeedback || aborting}
               onChange={(event) => setFeedback(event.target.value)}
-              className="flex-1 rounded-sm border border-border-subtle bg-canvas px-3 py-1.5 text-sm text-ink placeholder:text-ink-muted focus-visible:border-accent"
+              className="flex-1 rounded-sm border border-border-subtle bg-canvas px-3 py-1.5 text-sm text-ink placeholder:text-ink-muted focus-visible:border-accent disabled:cursor-not-allowed disabled:opacity-60"
             />
             <div className="flex flex-wrap items-center gap-2">
               <Button
                 type="button"
                 variant="secondary"
                 size="sm"
-                disabled={sendingFeedback || aborting || feedback.trim() === ""}
+                disabled={readOnly || sendingFeedback || aborting || feedback.trim() === ""}
                 onClick={() => void sendFeedback()}
               >
                 <Send className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
@@ -348,7 +352,7 @@ export function ImplementFlowLedgerPanel({
                 type="button"
                 variant="danger"
                 size="sm"
-                disabled={sendingFeedback || aborting}
+                disabled={readOnly || sendingFeedback || aborting}
                 onClick={() => {
                   setConfirmingAbort(true);
                   setError(null);

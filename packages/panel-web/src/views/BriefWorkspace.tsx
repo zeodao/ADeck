@@ -1,7 +1,8 @@
 import type { WorkflowStage } from "../api/client";
 import type { AcceptanceBundle, PanelClient } from "../api/client";
 import type { BriefSummary } from "../api/hub_rest";
-import { useState, type ReactElement } from "react";
+import { Archive } from "lucide-react";
+import { useEffect, useRef, useState, type ReactElement } from "react";
 import type { SseStore } from "../api/sse_store";
 import { selectOpenCards } from "../api/sse_store";
 import { Stage4Review } from "../components/dag";
@@ -18,7 +19,12 @@ import {
   useArchiveBrief,
   useCancelBrief,
 } from "../components/ui";
-import { isBriefArchivable } from "../lib/brief_archive";
+import {
+  archivedOutcomeKey,
+  formatArchivedTimestamp,
+  isBriefArchivable,
+  isBriefArchived,
+} from "../lib/brief_archive";
 import {
   DiscussReadOnlyView,
   SpecifyTab,
@@ -41,7 +47,7 @@ export interface BriefWorkspaceProps {
   bundle: AcceptanceBundle | null;
   briefOverride?: BriefSummary | undefined;
   onBriefCreated?: (brief: BriefSummary) => void;
-  onBriefArchived?: (briefId: string) => void;
+  onBriefArchived?: (briefId: string, archivedAtMs?: number) => void;
   now?: () => number;
 }
 
@@ -87,13 +93,23 @@ export function BriefWorkspace({
   const { t } = useTranslation();
   const state = usePanelState(store);
   const [localBrief, setLocalBrief] = useState<BriefSummary | null>(null);
+  const loadedArchivedBriefIdRef = useRef<string | null>(null);
   const project = state.projectsById[projectId] ?? null;
   const brief =
     briefId !== null
       ? (state.briefsById[briefId] ??
+        state.archivedBriefsById?.[briefId] ??
         (briefOverride?.brief_id === briefId ? briefOverride : null) ??
         (localBrief?.brief_id === briefId ? localBrief : null))
       : null;
+
+  const isArchivedBrief = isBriefArchived(brief);
+  useEffect(() => {
+    if (briefId === null || !isArchivedBrief) return;
+    if (loadedArchivedBriefIdRef.current === briefId) return;
+    loadedArchivedBriefIdRef.current = briefId;
+    void store.loadBriefDetail(briefId);
+  }, [briefId, isArchivedBrief, store]);
 
   const cancelBrief = useCancelBrief(
     client,
@@ -104,9 +120,15 @@ export function BriefWorkspace({
   const archiveBrief = useArchiveBrief(
     client,
     briefId ?? undefined,
-    (archivedId) => {
-      onBriefArchived?.(archivedId);
-      navigate({ kind: "inbox", filterBriefId: null });
+    (archivedId, archivedAtMs) => {
+      // Mark already-loaded so the in-place transition doesn't trigger a redundant refetch.
+      loadedArchivedBriefIdRef.current = archivedId;
+      if (onBriefArchived !== undefined) {
+        onBriefArchived(archivedId, archivedAtMs);
+      } else {
+        store.markBriefArchivedLocally(archivedId, archivedAtMs);
+      }
+      // Stay on the workspace so the brief transitions smoothly in-place to read-only archived mode.
     },
   );
 
@@ -173,16 +195,20 @@ export function BriefWorkspace({
     ticketCount,
   });
 
-  const isArchived = Boolean(brief.archived_at_ms);
+  const isArchived = isBriefArchived(brief);
   const isCancelled = cancelBrief.isCancelled || briefStage === "cancelled";
   const isAcceptSignedOff =
     stage === "accept" && bundle !== null && signOffCard === undefined;
   const isHistoricalRound =
     stage === "specify" && round !== null && round !== undefined && round !== brief.active_round;
-  const showCancelButton = !isArchived && !isCancelled && !isAcceptSignedOff && !isHistoricalRound;
+  const showCancelButton = isArchived || (!isCancelled && !isAcceptSignedOff && !isHistoricalRound);
   const ledger = state.implementFlowLedgersByBriefId[briefId] ?? null;
   const showArchiveButton =
-    !isArchived && !isHistoricalRound && isBriefArchivable(brief, openCards.length, ledger);
+    isArchived || (!isHistoricalRound && isBriefArchivable(brief, openCards.length, ledger));
+  const archivedTimeText =
+    isArchived && brief.archived_at_ms != null
+      ? formatArchivedTimestamp(brief.archived_at_ms)
+      : "";
 
   const isSpecifyReadOnly =
     isArchived || isCancelled || stageIndex(lastReached) > stageIndex("specify");
@@ -200,6 +226,11 @@ export function BriefWorkspace({
           <Badge tone={STAGE_BADGE_TONE[briefStage]} data-testid="workspace-brief-stage">
             {t(STAGE_LABEL_KEY[briefStage])}
           </Badge>
+          {isArchived && (
+            <Badge tone="neutral" data-testid="workspace-brief-archived-badge">
+              {t(archivedOutcomeKey(brief))}
+            </Badge>
+          )}
         </div>
 
         {(showArchiveButton || showCancelButton) && (
@@ -207,6 +238,7 @@ export function BriefWorkspace({
             {showArchiveButton && (
               <ArchiveBriefButton
                 archiving={archiveBrief.archiving}
+                disabled={isArchived}
                 label={t("workspace.archiveBriefButton")}
                 archivingLabel={t("workspace.archivingBrief")}
                 testId="workspace-archive-brief-btn"
@@ -216,6 +248,7 @@ export function BriefWorkspace({
             {showCancelButton && (
               <CancelBriefButton
                 cancelling={cancelBrief.cancelling}
+                disabled={isArchived}
                 label={t("workspace.cancelBriefButton")}
                 cancellingLabel={t("workspace.cancellingBrief")}
                 testId="workspace-cancel-brief-btn"
@@ -225,6 +258,30 @@ export function BriefWorkspace({
           </div>
         )}
       </header>
+
+      {isArchived && (
+        <AlertBanner
+          tone="info"
+          liveRole="status"
+          data-testid="workspace-brief-archived-banner"
+          title={
+            <div className="flex flex-wrap items-center gap-2">
+              <Archive className="size-4 shrink-0 text-ink-secondary" strokeWidth={1.75} aria-hidden="true" />
+              <span className="font-semibold text-ink">{t("workspace.archived.bannerTitle")}</span>
+              <Badge tone="neutral" data-testid="workspace-brief-archived-outcome">
+                {t(archivedOutcomeKey(brief))}
+              </Badge>
+              {archivedTimeText !== "" && (
+                <span className="font-mono-tabular text-xs text-ink-secondary" data-testid="workspace-brief-archived-time">
+                  {t("workspace.archived.archivedAt", { time: archivedTimeText })}
+                </span>
+              )}
+            </div>
+          }
+        >
+          {t("workspace.archived.readOnlyNotice")}
+        </AlertBanner>
+      )}
 
       <ArchiveBriefErrorBanner error={archiveBrief.error} />
       <CancelBriefFeedback
@@ -274,6 +331,7 @@ export function BriefWorkspace({
             bundle={bundle}
             hideStage4
             hideCancelBrief
+            readOnly={isArchived}
           />
         )}
         {stage === "accept" && (
@@ -283,6 +341,7 @@ export function BriefWorkspace({
             bundle={bundle}
             client={client}
             ledger={ledger}
+            readOnly={isArchived}
             {...(project?.default_target_branch !== undefined
               ? { defaultTargetBranch: project.default_target_branch }
               : {})}

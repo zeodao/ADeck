@@ -144,6 +144,15 @@ export const zhCN: TranslationSchema = {
     archiveBriefPrompt:
       "确认归档“{{title}}”？归档未完成需求将中止活跃会话、关闭该需求，并将本地 Git 工作树与未合入分支一并回收（Stage 4 签收合入或打标完成后由系统自动归档回收）。",
     archiveBriefConfirm: "确认归档",
+    archived: {
+      bannerTitle: "已归档只读需求",
+      outcomeMerged: "已合并",
+      outcomeAcceptedTagged: "已打标归档",
+      outcomeAccepted: "已验收归档",
+      outcomeClosed: "已关闭归档",
+      archivedAt: "归档时间：{{time}}",
+      readOnlyNotice: "此需求已归档，当前为只读视图，不可继续操作。",
+    },
     discuss: {
       title: "需求规格 (RequirementBrief)",
       goalLabel: "目标",

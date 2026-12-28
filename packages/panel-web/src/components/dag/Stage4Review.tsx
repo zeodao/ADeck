@@ -39,6 +39,7 @@ export interface Stage4ReviewProps {
   client: PanelClient | undefined;
   defaultTargetBranch?: string;
   ledger?: ImplementFlowLedgerSnapshot | null | undefined;
+  readOnly?: boolean;
 }
 
 /** The Stage 4 review: the sanitized `AcceptanceBundle`, target branch, and acceptance actions. */
@@ -48,6 +49,7 @@ export function Stage4Review({
   client,
   defaultTargetBranch,
   ledger,
+  readOnly: readOnlyProp = false,
 }: Stage4ReviewProps): ReactElement | null {
   const { t } = useTranslation();
   const briefId = card?.brief_id;
@@ -83,7 +85,7 @@ export function Stage4Review({
   }
 
   const signOffCard = card;
-  const readOnly = signOffCard === undefined;
+  const readOnly = readOnlyProp || signOffCard === undefined;
   const acceptanceGuide = (ledger?.acceptance_guide_excerpt ?? "").trim();
   const guideHeadKey = bundle?.head_commit_sha ?? ledger?.integration_branch ?? "";
   const guideBriefId = signOffCard?.brief_id ?? bundle?.brief_id ?? "";
@@ -122,10 +124,10 @@ export function Stage4Review({
   const gitLogCommand = `git log --oneline ${effectiveTargetBranch}..${integrationBranch}`;
   const gitDiffCommand = `git diff ${effectiveTargetBranch}..${integrationBranch}`;
 
-  const canMerge = client !== undefined && mergeOption !== undefined && trimmedBranch !== "";
-  const canTag = client !== undefined && tagOption !== undefined;
+  const canMerge = !readOnly && client !== undefined && mergeOption !== undefined && trimmedBranch !== "";
+  const canTag = !readOnly && client !== undefined && tagOption !== undefined;
   const canRework =
-    client !== undefined && reworkOption !== undefined && reworkFeedback.trim() !== "";
+    !readOnly && client !== undefined && reworkOption !== undefined && reworkFeedback.trim() !== "";
 
   async function copyCommand(key: string, command: string): Promise<void> {
     try {
@@ -233,12 +235,16 @@ export function Stage4Review({
         </div>
       </div>
 
-      {readOnly ? (
+      {readOnly && (
         <AlertBanner tone="info" liveRole="status" data-testid="stage4-readonly-notice">
           {t("workspace.accept.readOnlyNotice")}
         </AlertBanner>
-      ) : (
-      <div className="rounded-md border border-border-strong bg-elevated/70 p-4 space-y-4">
+      )}
+      {(readOnlyProp || signOffCard !== undefined) && (
+      <div
+        className={`rounded-md border border-border-strong bg-elevated/70 p-4 space-y-4${readOnly ? " opacity-60" : ""}`}
+        aria-disabled={readOnly || undefined}
+      >
         <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
           <div className="space-y-1 sm:max-w-xs flex-1">
             <label
@@ -252,12 +258,12 @@ export function Stage4Review({
               name="target-branch"
               type="text"
               value={targetBranch}
-              disabled={busy}
+              disabled={readOnly || busy}
               onChange={(event) => {
                 setBranchTouched(true);
                 setTargetBranch(event.target.value);
               }}
-              className="font-mono-tabular h-9 w-full rounded-sm border border-border-subtle bg-canvas px-3 text-sm text-ink focus-visible:border-accent"
+              className="font-mono-tabular h-9 w-full rounded-sm border border-border-subtle bg-canvas px-3 text-sm text-ink focus-visible:border-accent disabled:cursor-not-allowed disabled:opacity-60"
             />
           </div>
 
@@ -293,7 +299,7 @@ export function Stage4Review({
           </div>
         </div>
 
-        {reworkOption !== undefined && (
+        {(reworkOption !== undefined || readOnlyProp) && (
           <div className="border-t border-border-subtle pt-3 space-y-2">
             <label
               htmlFor="stage4-rework-feedback"
@@ -306,17 +312,19 @@ export function Stage4Review({
                 id="stage4-rework-feedback"
                 rows={2}
                 value={reworkFeedback}
-                disabled={busy}
+                disabled={readOnly || busy}
                 placeholder={t("dag.stage4.reworkFeedbackPlaceholder")}
                 onChange={(event) => setReworkFeedback(event.target.value)}
-                className="flex-1 rounded-sm border border-border-subtle bg-canvas px-3 py-2 text-sm text-ink placeholder:text-ink-muted focus-visible:border-accent resize-y"
+                className="flex-1 rounded-sm border border-border-subtle bg-canvas px-3 py-2 text-sm text-ink placeholder:text-ink-muted focus-visible:border-accent resize-y disabled:cursor-not-allowed disabled:opacity-60"
               />
               <Button
                 type="button"
                 variant="danger"
                 disabled={!canRework || busy}
                 data-testid="stage4-rework-button"
-                onClick={() => void finalizeWith(reworkOption, reworkFeedback.trim())}
+                onClick={() => {
+                  if (reworkOption !== undefined) void finalizeWith(reworkOption, reworkFeedback.trim());
+                }}
               >
                 <RotateCcw className="size-4" strokeWidth={1.75} aria-hidden="true" />
                 <span>

@@ -89,6 +89,7 @@ export function useCancelBrief(
 
 export interface CancelBriefButtonProps {
   cancelling: boolean;
+  disabled?: boolean;
   label: string;
   cancellingLabel: string;
   testId: string;
@@ -98,6 +99,7 @@ export interface CancelBriefButtonProps {
 /** Danger trigger button for cancelling an active requirement brief. */
 export function CancelBriefButton({
   cancelling,
+  disabled = false,
   label,
   cancellingLabel,
   testId,
@@ -109,7 +111,8 @@ export function CancelBriefButton({
       variant="danger"
       size="sm"
       data-testid={testId}
-      disabled={cancelling}
+      disabled={cancelling || disabled}
+      className={disabled ? "opacity-50 cursor-not-allowed" : undefined}
       onClick={onClick}
     >
       <XCircle className="size-3.5" strokeWidth={1.75} aria-hidden="true" />

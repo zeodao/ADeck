@@ -25,7 +25,7 @@ export interface UseArchiveBriefState {
 export function useArchiveBrief(
   client: PanelClient | undefined,
   briefId: string | undefined,
-  onArchived?: (briefId: string) => void,
+  onArchived?: (briefId: string, archivedAtMs?: number) => void,
 ): UseArchiveBriefState {
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [archiving, setArchiving] = useState(false);
@@ -42,8 +42,8 @@ export function useArchiveBrief(
     setError(null);
     setArchiving(true);
     try {
-      await client.archiveBrief(briefId);
-      onArchived?.(briefId);
+      const reply = await client.archiveBrief(briefId);
+      onArchived?.(briefId, reply?.archived_at_ms);
     } catch (failure) {
       setError(messageOf(failure));
     } finally {
@@ -64,6 +64,7 @@ export function useArchiveBrief(
 
 export interface ArchiveBriefButtonProps {
   archiving: boolean;
+  disabled?: boolean;
   label: string;
   archivingLabel: string;
   testId: string;
@@ -73,6 +74,7 @@ export interface ArchiveBriefButtonProps {
 /** Secondary trigger button for soft-archiving a stopped requirement brief. */
 export function ArchiveBriefButton({
   archiving,
+  disabled = false,
   label,
   archivingLabel,
   testId,
@@ -84,7 +86,8 @@ export function ArchiveBriefButton({
       variant="ghost"
       size="sm"
       data-testid={testId}
-      disabled={archiving}
+      disabled={archiving || disabled}
+      className={disabled ? "opacity-50 cursor-not-allowed" : undefined}
       onClick={onClick}
     >
       <Archive className="size-3.5" strokeWidth={1.75} aria-hidden="true" />

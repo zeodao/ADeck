@@ -1,5 +1,6 @@
 //! The harness modules; see [`crate`] for the map.
 
+pub mod brief_helpers;
 pub mod certs;
 pub mod fixtures;
 pub mod gate;

@@ -52,6 +52,8 @@ export interface ReportPanelProps {
   domainDocDraft?: RoundResponse["domain_doc_draft"];
   onDecided: (transition: StageTwoTransition) => void;
   readOnly?: boolean;
+  /** When the brief is archived, keep the decision bar rendered as disabled and dimmed. */
+  archived?: boolean;
 }
 
 export function focusFirstUnansweredQuestion(unanswered: readonly OpenQuestion[]): void {
@@ -87,7 +89,10 @@ export function ReportPanel({
   domainDocDraft,
   onDecided,
   readOnly = false,
+  archived = false,
 }: ReportPanelProps): ReactElement {
+  const isReadOnly = readOnly || archived;
+  const showDecisionBar = !readOnly || archived;
   const { t } = useTranslation();
   const [answers, setAnswers] = useState<Record<string, string>>({});
   const [editablePlan, setEditablePlan] = useState<TicketDAGDraft>(() => report.execution_plan);
@@ -115,14 +120,14 @@ export function ReportPanel({
       : unansweredMandatory.length > 0
         ? t("spec.stage2.gate.unanswered", { count: unansweredMandatory.length })
         : (problems[0] ?? null);
-  const canApprove = blocker === null;
+  const canApprove = !isReadOnly && blocker === null;
 
   async function decide(
     optionId: string,
     body: Omit<ResolveCardRequest, "chosen_option_id">,
     transition: StageTwoTransition,
   ): Promise<void> {
-    if (gate === null || readOnly) return;
+    if (gate === null || isReadOnly) return;
     setBusy(optionId);
     setError(null);
     try {
@@ -135,7 +140,7 @@ export function ReportPanel({
     }
   }
 
-  const cannotDecide = readOnly || gate === null || busy !== null;
+  const cannotDecide = isReadOnly || gate === null || busy !== null;
   const canRefineMcp =
     !report.fast_track &&
     !report.degraded_single_proposal &&
@@ -150,7 +155,7 @@ export function ReportPanel({
         <OpenQuestionPicker
           questions={report.open_questions}
           answers={answers}
-          readOnly={readOnly}
+          readOnly={isReadOnly}
           onAnswer={(questionId, answer) =>
             setAnswers((current) => ({ ...current, [questionId]: answer }))
           }
@@ -171,7 +176,7 @@ export function ReportPanel({
         onAddTicket={addTicket}
         onDeleteTicket={deleteTicket}
         errorCount={problems.length}
-        readOnly={readOnly}
+        readOnly={isReadOnly}
       />
 
       {/* 5. Domain Doc Draft */}
@@ -202,10 +207,13 @@ export function ReportPanel({
       <RawProposalsPanel report={report} />
 
       {/* 9. Sticky Decision Bar */}
-      {!readOnly && (
+      {showDecisionBar && (
         <div
           data-testid="sticky-decision-bar"
-          className="sticky bottom-[calc(58px+env(safe-area-inset-bottom))] md:bottom-3 z-20 rounded-xl border border-border-strong bg-panel/95 p-3 shadow-[var(--shadow-elevated)] backdrop-blur-md space-y-2.5"
+          aria-disabled={isReadOnly || undefined}
+          className={`sticky bottom-[calc(58px+env(safe-area-inset-bottom))] md:bottom-3 z-20 rounded-xl border border-border-strong bg-panel/95 p-3 shadow-[var(--shadow-elevated)] backdrop-blur-md space-y-2.5${
+            isReadOnly ? " opacity-50 cursor-not-allowed" : ""
+          }`}
         >
           <div className="flex flex-col gap-2 lg:flex-row lg:items-center lg:justify-between">
             <div className="space-y-0.5">
@@ -213,7 +221,7 @@ export function ReportPanel({
                 {t("spec.stage2.decision.heading")}
               </h3>
               {blocker !== null ? (
-                unansweredMandatory.length > 0 ? (
+                unansweredMandatory.length > 0 && !isReadOnly ? (
                   <button
                     type="button"
                     data-testid="approve-gate"
@@ -245,6 +253,7 @@ export function ReportPanel({
                 void approve();
               }}
               disabled={!canApprove || busy !== null}
+              aria-disabled={!canApprove || busy !== null || undefined}
             >
               <Lock className="size-4" strokeWidth={1.75} aria-hidden="true" />
               <span>
@@ -268,10 +277,12 @@ export function ReportPanel({
                   id="stage2-feedback"
                   name="stage2-feedback"
                   rows={1}
+                  disabled={isReadOnly || busy !== null}
+                  aria-disabled={isReadOnly || busy !== null || undefined}
                   placeholder={t("spec.stage2.decision.feedbackPlaceholder")}
                   value={feedback}
                   onChange={(event) => setFeedback(event.target.value)}
-                  className={`${INPUT_CLASS} min-h-[36px] py-1.5 resize-y`}
+                  className={`${INPUT_CLASS} min-h-[36px] py-1.5 resize-y disabled:opacity-50 disabled:cursor-not-allowed`}
                 />
               </div>
 
@@ -280,6 +291,7 @@ export function ReportPanel({
                   variant="secondary"
                   size="sm"
                   disabled={cannotDecide || feedback.trim() === ""}
+                  aria-disabled={cannotDecide || feedback.trim() === "" || undefined}
                   onClick={() =>
                     void decide(
                       CARD_OPTION_REJECT_AND_RE_EXPLORE,
@@ -296,6 +308,7 @@ export function ReportPanel({
                     variant="secondary"
                     size="sm"
                     disabled={cannotDecide || feedback.trim() === ""}
+                    aria-disabled={cannotDecide || feedback.trim() === "" || undefined}
                     onClick={() =>
                       void decide(
                         CARD_OPTION_REFINE_MCP_SOLUTION,

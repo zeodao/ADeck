@@ -28,6 +28,7 @@ import {
   realityCheckCounts,
   validateTicketDag,
 } from "../components/workspace";
+import { isBriefArchived } from "../lib/brief_archive";
 import { usePanelState } from "../lib/use_panel_state";
 
 export {
@@ -67,6 +68,7 @@ export function SpecStudio({
     activeBriefId === null
       ? null
       : (state.briefsById[activeBriefId] ??
+        state.archivedBriefsById?.[activeBriefId] ??
         (frozen?.brief_id === activeBriefId ? frozen : null));
   const project = state.projectsById[projectId] ?? null;
 
@@ -101,6 +103,7 @@ export function SpecStudio({
           round={state.roundsByBriefId[activeBriefId] ?? null}
           cards={selectOpenCards(state).filter((card) => card.brief_id === activeBriefId)}
           specQueries={state.specQueriesByBriefId[activeBriefId] ?? []}
+          readOnly={isBriefArchived(summary) || summary.stage === "cancelled"}
         />
       )}
     </section>

@@ -94,7 +94,7 @@ pub use web_api::{
     AttentionInboxResponse, BatchResolveReply, BatchResolveRequest, BriefDetailResponse,
     BriefSummary, CancelBriefReply, CreateBriefReply, CreateBriefRequest, CreateProjectRequest,
     DeleteCardQuery, DeleteCardReply, DismissNoticesReply, DismissNoticesRequest, EventBus,
-    HubEvent, ImplementFlowScheduler, InjectFeedbackRequest, PostSpecQueryRequest,
+    HubEvent, ImplementFlowScheduler, InjectFeedbackRequest, ListBriefsQuery, PostSpecQueryRequest,
     ProjectDetailResponse, ProjectResponse, ResolveCardRequest, ResolveReply, RoundListResponse,
     RoundOutcome, RoundResponse, RoundSummary, SchedulerConfig, SessionActionReply,
     SessionListQuery, SessionListResponse, SpecQueryAcceptedReply, TicketResponse,
@@ -196,6 +196,12 @@ pub enum HubError {
     /// No `briefs` row carries this identifier.
     #[error("unknown brief `{0}`")]
     UnknownBrief(String),
+    /// The brief has been archived and is read-only.
+    #[error("brief `{brief_id}` is archived and read-only")]
+    BriefArchived {
+        /// The archived requirement.
+        brief_id: String,
+    },
     /// The event belongs to a round the brief has already left behind.
     #[error("brief `{brief_id}` round {round} is not the active round {active_round}")]
     StaleRound {

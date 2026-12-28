@@ -11,6 +11,7 @@ publish = false
 axum = "0.8"
 getrandom = "0.4"
 jsonschema = { version = "0.63.2", default-features = false }
+notify = "8"
 panel-protocol = { path = "../panel-protocol" }
 panel-process = { path = "../panel-process" }
 async-trait = "0.1"

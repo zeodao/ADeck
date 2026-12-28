@@ -11,6 +11,7 @@ import {
   type BriefSummary,
   type RoundResponse,
 } from "../../api/hub_rest";
+import { isBriefArchived } from "../../lib/brief_archive";
 import { messageOf } from "../../lib/format";
 import { groupTurnsIntoArgumentRounds, partitionArgumentRounds } from "../../lib/grill_composer";
 import { navigate } from "../../lib/router";
@@ -114,6 +115,8 @@ export function SpecifyTab({
     };
   }, [client, brief.brief_id, isHistorical, viewingRound]);
 
+  const isArchived = isBriefArchived(brief);
+  const effectiveReadOnly = readOnly || isArchived;
   const isCancelled = cancelBrief.isCancelled || brief.stage === "cancelled";
   const substate = pending?.substate ?? hubSubstate;
   const activeRound = pending?.round ?? hubRound;
@@ -128,7 +131,7 @@ export function SpecifyTab({
   const argumentRounds = groupTurnsIntoArgumentRounds(round?.chat_turns ?? []);
   const partitionedRounds = partitionArgumentRounds(argumentRounds, {
     substate,
-    readOnly: readOnly || isCancelled || isHistorical,
+    readOnly: effectiveReadOnly || isCancelled || isHistorical,
   });
 
   return (
@@ -140,6 +143,7 @@ export function SpecifyTab({
         {!hideCancelBrief && !isCancelled && !isHistorical && (
           <CancelBriefButton
             cancelling={cancelBrief.cancelling}
+            disabled={effectiveReadOnly}
             label={t("spec.stage2.cancelBriefButton")}
             cancellingLabel={t("spec.stage2.cancellingBrief")}
             testId="cancel-brief-btn"
@@ -232,7 +236,7 @@ export function SpecifyTab({
         briefId={brief.brief_id}
         activeRound={isHistorical && viewingRound !== null ? viewingRound : activeRound}
         queries={specQueries}
-        readOnly={isHistorical || isCancelled}
+        readOnly={effectiveReadOnly || isHistorical || isCancelled}
       />
 
       {!hideCancelBrief && (
@@ -325,6 +329,7 @@ export function SpecifyTab({
             gate={null}
             onDecided={setPending}
             readOnly
+            archived={isArchived}
           />
         ) : report !== null ? (
           <ReportPanel
@@ -336,10 +341,17 @@ export function SpecifyTab({
             domainDocDraft={report.domain_doc_draft ?? round?.domain_doc_draft ?? null}
             onDecided={setPending}
             readOnly
+            archived={isArchived}
           />
         ) : null
       ) : substate === "failed_degraded" ? (
-        <DegradedRecovery client={client} round={activeRound} card={recovery} onDecided={setPending} />
+        <DegradedRecovery
+          client={client}
+          round={activeRound}
+          card={recovery}
+          onDecided={setPending}
+          readOnly={effectiveReadOnly}
+        />
       ) : (substate === "worker_exploring" ||
           substate === "wrapping_up" ||
           substate === "worker_comparing") &&
@@ -349,6 +361,7 @@ export function SpecifyTab({
           round={activeRound}
           substate={substate}
           card={recovery}
+          readOnly={effectiveReadOnly}
         />
       ) : substate === "worker_exploring" ||
         substate === "wait_grill_answer" ||
@@ -361,10 +374,11 @@ export function SpecifyTab({
           substate={substate}
           card={grillCard}
           onDecided={setPending}
-          readOnly={readOnly}
+          readOnly={effectiveReadOnly}
+          archived={isArchived}
         />
       ) : specSnapshot !== null &&
-        (substate === "wait_decision" || (readOnly && substate === "spec_frozen")) ? (
+        (substate === "wait_decision" || (effectiveReadOnly && substate === "spec_frozen")) ? (
         <SpecSnapshotGatePanel
           client={client}
           projectId={effectiveProjectId}
@@ -373,9 +387,11 @@ export function SpecifyTab({
           chatTurns={round?.chat_turns ?? []}
           gate={gate}
           onDecided={setPending}
-          readOnly={readOnly}
+          readOnly={effectiveReadOnly}
+          archived={isArchived}
         />
-      ) : report !== null && (substate === "wait_decision" || (readOnly && substate === "spec_frozen")) ? (
+      ) : report !== null &&
+        (substate === "wait_decision" || (effectiveReadOnly && substate === "spec_frozen")) ? (
         <ReportPanel
           client={client}
           report={report}
@@ -384,7 +400,8 @@ export function SpecifyTab({
           grillLedger={round?.grill_ledger ?? null}
           domainDocDraft={report.domain_doc_draft ?? round?.domain_doc_draft ?? null}
           onDecided={setPending}
-          readOnly={readOnly}
+          readOnly={effectiveReadOnly}
+          archived={isArchived}
         />
       ) : substate === "spec_frozen" ? (
         <AlertBanner tone="success" liveRole="status">
@@ -421,18 +438,20 @@ function DegradedRecovery({
   round,
   card,
   onDecided,
+  readOnly = false,
 }: {
   client: PanelClient;
   round: number;
   card: AttentionCard | null;
   onDecided: (transition: StageTwoTransition) => void;
+  readOnly?: boolean;
 }): ReactElement {
   const { t } = useTranslation();
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   async function recover(optionId: string, substate: Stage2SubState): Promise<void> {
-    if (card === null) return;
+    if (card === null || readOnly) return;
     setBusy(optionId);
     setError(null);
     try {
@@ -452,11 +471,15 @@ function DegradedRecovery({
       className="space-y-3"
     >
       <p className="m-0">{card?.question ?? t("spec.stage2.degraded.fallbackQuestion")}</p>
-      <div className="flex flex-wrap gap-2 pt-2">
+      <div
+        aria-disabled={readOnly || undefined}
+        className={`flex flex-wrap gap-2 pt-2${readOnly ? " opacity-50 cursor-not-allowed" : ""}`}
+      >
         <Button
           variant="primary"
           size="sm"
-          disabled={card === null || busy !== null}
+          disabled={readOnly || card === null || busy !== null}
+          aria-disabled={readOnly || card === null || busy !== null || undefined}
           onClick={() => void recover(CARD_OPTION_RETRY_MCP, "mcp_solving")}
         >
           {busy === CARD_OPTION_RETRY_MCP
@@ -466,7 +489,8 @@ function DegradedRecovery({
         <Button
           variant="secondary"
           size="sm"
-          disabled={card === null || busy !== null}
+          disabled={readOnly || card === null || busy !== null}
+          aria-disabled={readOnly || card === null || busy !== null || undefined}
           onClick={() => void recover(CARD_OPTION_DEGRADE_TO_SINGLE_PROPOSAL, "worker_comparing")}
         >
           {t("spec.stage2.degraded.degradeSingle")}
@@ -482,11 +506,13 @@ function Stage2SessionRecovery({
   round,
   substate,
   card,
+  readOnly = false,
 }: {
   client: PanelClient;
   round: number;
   substate: "worker_exploring" | "wrapping_up" | "worker_comparing";
   card: AttentionCard;
+  readOnly?: boolean;
 }): ReactElement {
   const { t } = useTranslation();
   const [busy, setBusy] = useState(false);
@@ -499,6 +525,7 @@ function Stage2SessionRecovery({
   const alreadyRetried = retriedCardId === card.card_id;
 
   async function retrySession(): Promise<void> {
+    if (readOnly) return;
     setBusy(true);
     setError(null);
     try {
@@ -524,11 +551,15 @@ function Stage2SessionRecovery({
       data-testid="stage2-session-recovery"
     >
       <p className="m-0">{card.question}</p>
-      <div className="mt-3 flex flex-wrap items-center gap-2">
+      <div
+        aria-disabled={readOnly || undefined}
+        className={`mt-3 flex flex-wrap items-center gap-2${readOnly ? " opacity-50 cursor-not-allowed" : ""}`}
+      >
         <Button
           variant="primary"
           size="sm"
-          disabled={busy || alreadyRetried}
+          disabled={readOnly || busy || alreadyRetried}
+          aria-disabled={readOnly || busy || alreadyRetried || undefined}
           onClick={() => void retrySession()}
         >
           {busy

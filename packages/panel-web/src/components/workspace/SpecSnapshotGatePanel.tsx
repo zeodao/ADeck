@@ -37,6 +37,8 @@ export interface SpecSnapshotGatePanelProps {
   gate: AttentionCard | null;
   onDecided: (transition: StageTwoTransition) => void;
   readOnly?: boolean;
+  /** When the brief is archived, keep the decision dock rendered as disabled and dimmed. */
+  archived?: boolean;
 }
 
 function prefersReducedMotion(): boolean {
@@ -56,6 +58,7 @@ export function SpecSnapshotGatePanel({
   gate,
   onDecided,
   readOnly = false,
+  archived = false,
 }: SpecSnapshotGatePanelProps): ReactElement {
   const { t } = useTranslation();
   const feedbackId = useId();
@@ -72,7 +75,9 @@ export function SpecSnapshotGatePanel({
   const historySectionRef = useRef<HTMLDetailsElement | null>(null);
 
   const trimmedFeedback = feedback.trim();
-  const canDecide = !readOnly && gate !== null;
+  const isReadOnly = readOnly || archived;
+  const canDecide = !isReadOnly && gate !== null;
+  const showDecisionDock = canDecide || archived;
   const allTicketsExpanded =
     snapshot.tickets.length > 0 && snapshot.tickets.every((tk) => Boolean(expandedTickets[tk.number]));
 
@@ -140,7 +145,7 @@ export function SpecSnapshotGatePanel({
 
   return (
     <div
-      className={`space-y-5 ${canDecide ? "pb-48 md:pb-40" : ""}`}
+      className={`space-y-5 ${showDecisionDock ? "pb-48 md:pb-40" : ""}`}
       data-testid="spec-snapshot-gate-panel"
     >
       {/* Sticky section jump nav */}
@@ -356,7 +361,7 @@ export function SpecSnapshotGatePanel({
       )}
 
       {/* Floating Bottom Decision Dock */}
-      {canDecide && (
+      {showDecisionDock && (
         <div
           className="fixed inset-x-0 bottom-[calc(56px+env(safe-area-inset-bottom))] md:bottom-4 z-30 pointer-events-none px-3 sm:px-6"
           data-testid="snapshot-decision-bar"
@@ -379,7 +384,12 @@ export function SpecSnapshotGatePanel({
                 </Button>
               </div>
             ) : (
-              <Card className="space-y-3 border-border-strong shadow-[var(--shadow-elevated)]">
+              <Card
+                aria-disabled={archived || undefined}
+                className={`space-y-3 border-border-strong shadow-[var(--shadow-elevated)]${
+                  archived ? " opacity-50 cursor-not-allowed" : ""
+                }`}
+              >
                 {error !== null && <AlertBanner tone="danger">{error}</AlertBanner>}
 
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -387,7 +397,8 @@ export function SpecSnapshotGatePanel({
                     <Button
                       type="button"
                       variant="primary"
-                      disabled={busy !== null}
+                      disabled={!canDecide || busy !== null}
+                      aria-disabled={!canDecide || busy !== null || undefined}
                       aria-busy={busy === CARD_OPTION_APPROVE_AND_FREEZE}
                       data-testid="approve-and-freeze-btn"
                       onClick={() => void approveAndFreeze()}
@@ -403,7 +414,8 @@ export function SpecSnapshotGatePanel({
                     <Button
                       type="button"
                       variant="secondary"
-                      disabled={busy !== null}
+                      disabled={!canDecide || busy !== null}
+                      aria-disabled={!canDecide || busy !== null || undefined}
                       data-testid="toggle-return-to-grill-btn"
                       onClick={() => setShowReturnForm((v) => !v)}
                     >
@@ -436,16 +448,18 @@ export function SpecSnapshotGatePanel({
                       id={feedbackId}
                       rows={3}
                       value={feedback}
-                      disabled={busy !== null}
+                      disabled={!canDecide || busy !== null}
+                      aria-disabled={!canDecide || busy !== null || undefined}
                       onChange={(event) => setFeedback(event.target.value)}
                       placeholder={t("spec.stage2.specSnapshotGate.feedbackPlaceholder")}
                       data-testid="return-to-grill-input"
-                      className={`${INPUT_CLASS} [field-sizing:content] min-h-[4rem] max-h-40`}
+                      className={`${INPUT_CLASS} [field-sizing:content] min-h-[4rem] max-h-40 disabled:opacity-50 disabled:cursor-not-allowed`}
                     />
                     <Button
                       type="button"
                       variant="danger"
-                      disabled={busy !== null || trimmedFeedback === ""}
+                      disabled={!canDecide || busy !== null || trimmedFeedback === ""}
+                      aria-disabled={!canDecide || busy !== null || trimmedFeedback === "" || undefined}
                       aria-busy={busy === CARD_OPTION_RETURN_TO_GRILL}
                       data-testid="submit-return-to-grill-btn"
                       onClick={() => void returnToGrill()}

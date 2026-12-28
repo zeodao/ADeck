@@ -96,11 +96,12 @@ export function SpecQueryDrawer({
         </Button>
       </div>
 
-      {!readOnly && (
       <form
-        className="space-y-2.5"
+        className={`space-y-2.5${readOnly ? " opacity-60" : ""}`}
+        aria-disabled={readOnly || undefined}
         onSubmit={(event) => {
           event.preventDefault();
+          if (readOnly) return;
           void submitQuestion(question);
         }}
       >
@@ -115,10 +116,10 @@ export function SpecQueryDrawer({
             id="spec-query-input"
             rows={2}
             value={question}
-            disabled={submitting}
+            disabled={readOnly || submitting}
             placeholder={t("spec.stage2.specQuery.questionPlaceholder")}
             onChange={(event) => setQuestion(event.target.value)}
-            className="w-full rounded-sm border border-border-subtle bg-canvas px-3 py-2 text-sm text-ink placeholder:text-ink-muted focus-visible:border-accent"
+            className="w-full rounded-sm border border-border-subtle bg-canvas px-3 py-2 text-sm text-ink placeholder:text-ink-muted focus-visible:border-accent disabled:cursor-not-allowed disabled:opacity-60"
           />
         </div>
 
@@ -127,7 +128,7 @@ export function SpecQueryDrawer({
             type="button"
             variant="secondary"
             size="sm"
-            disabled={submitting}
+            disabled={readOnly || submitting}
             onClick={() => void submitQuestion(t("spec.stage2.specQuery.summarizePrompt"))}
           >
             <Sparkles className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
@@ -138,7 +139,7 @@ export function SpecQueryDrawer({
             type="submit"
             variant="primary"
             size="sm"
-            disabled={submitting || question.trim() === ""}
+            disabled={readOnly || submitting || question.trim() === ""}
           >
             <Send className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
             <span>
@@ -149,7 +150,6 @@ export function SpecQueryDrawer({
           </Button>
         </div>
       </form>
-      )}
 
       {isPendingResult && (
         <div
