@@ -4128,9 +4128,12 @@ The answer is applied by the Worker (first two options) or left to you (third)."
 
 /// The explicit pi skill command that loads the Stage 3 orchestration instructions.
 ///
-/// pi's RPC input expansion only recognises `/skill:<name>` (`docs/rpc-commands.md`); sending
-/// the bare `/pi-matt-implement-flow` text leaves the skill unloaded (it is additionally hidden
-/// from model selection by `disable-model-invocation: true`), so the agent never reads SKILL.md.
+/// pi's RPC input expansion (`_expandSkillCommand`) only recognises `/skill:<name>` at byte 0 and
+/// splits the skill name from its arguments strictly on an ASCII space (`text.indexOf(" ")`), NOT
+/// on newlines. Passing `"/skill:pi-matt-implement-flow\n\n..."` silently passes through unexpanded;
+/// always separate the command from the following prompt with `" "`. Sending the bare
+/// `/pi-matt-implement-flow` text also leaves the skill unloaded (it is additionally hidden from
+/// model selection by `disable-model-invocation: true`), so the agent never reads SKILL.md.
 const IMPLEMENT_FLOW_SKILL_COMMAND: &str = "/skill:pi-matt-implement-flow";
 
 /// Shared Acceptance Guide format rule embedded across every Stage 3 / Rework / Self-Repair /
@@ -4168,7 +4171,7 @@ pub fn build_implement_flow_prompt(
     let guide_rule = acceptance_guide_rule(brief_id);
     match mode {
         ImplementFlowMode::Initial => format!(
-            "{IMPLEMENT_FLOW_SKILL_COMMAND}\n\n\
+            "{IMPLEMENT_FLOW_SKILL_COMMAND} \
              {zh_rule}\n\n\
              Execute the implementation flow for brief `{brief_id}` on branch `{integration_branch}`.\n\
              Spec: `{normalized_spec}`\n\
@@ -4202,7 +4205,7 @@ pub fn build_implement_flow_prompt(
                 )
             };
             format!(
-                "{IMPLEMENT_FLOW_SKILL_COMMAND}\n\n\
+                "{IMPLEMENT_FLOW_SKILL_COMMAND} \
                  {zh_rule}\n\n\
                  Cold Resume for brief `{brief_id}` on branch `{integration_branch}`.\n\
                  Spec: `{normalized_spec}`\n\
@@ -4214,7 +4217,7 @@ pub fn build_implement_flow_prompt(
             )
         }
         ImplementFlowMode::Stage4Rework { feedback } => format!(
-            "{IMPLEMENT_FLOW_SKILL_COMMAND}\n\n\
+            "{IMPLEMENT_FLOW_SKILL_COMMAND} \
              {zh_rule}\n\n\
              Stage 4 Reject & Rework for brief `{brief_id}` on branch `{integration_branch}`.\n\
              Spec: `{normalized_spec}`\n\
@@ -4259,7 +4262,7 @@ pub fn build_live_commander_prompt(brief_id: &str, resolution: &AttentionResolut
         )
         };
     format!(
-        "{IMPLEMENT_FLOW_SKILL_COMMAND}\n\n\
+        "{IMPLEMENT_FLOW_SKILL_COMMAND} \
          {zh_rule}\n\n\
          {decision_line}\n\n\
          Spec: `.scratch/{brief_id}/spec.md`\n\
@@ -8491,7 +8494,8 @@ mod tests {
     fn build_live_commander_prompt_carries_decision_note_and_resume_contract() {
         let prompt = build_live_commander_prompt("brief-wake", &wake_resolution("Ship wave 2."));
 
-        assert!(prompt.starts_with("/skill:pi-matt-implement-flow\n"));
+        assert!(prompt.starts_with("/skill:pi-matt-implement-flow "));
+        assert!(!prompt.starts_with("/skill:pi-matt-implement-flow\n"));
         assert!(prompt.contains(crate::stage2_grill_runner::MANDATORY_ZH_CN_PROMPT_RULE));
         assert!(prompt.contains("card-live-wake"), "must name the card id");
         assert!(prompt.contains("Acknowledge & Resume"));
@@ -8565,8 +8569,12 @@ mod tests {
         );
         for prompt in [initial, cold, rework] {
             assert!(
-                prompt.starts_with("/skill:pi-matt-implement-flow\n"),
-                "prompt must use pi's explicit skill command: {prompt:?}"
+                prompt.starts_with("/skill:pi-matt-implement-flow "),
+                "prompt must follow pi's /skill:<name> <args> ASCII space format: {prompt:?}"
+            );
+            assert!(
+                !prompt.starts_with("/skill:pi-matt-implement-flow\n"),
+                "newline after /skill:<name> prevents pi _expandSkillCommand expansion: {prompt:?}"
             );
             assert!(
                 !prompt.starts_with("/pi-matt-implement-flow"),

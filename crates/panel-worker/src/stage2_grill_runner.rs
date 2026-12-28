@@ -34,13 +34,14 @@ pub const MANDATORY_ZH_CN_PROMPT_RULE: &str = "【强制语言规范】\n\
 代码标识符、文件路径、命令、环境变量保持原始英文不变。\n\
 编辑目标仓库既有 `GLOSSARY.md` 或 `docs/adr/` 时跟随其既有语言风格；新建文件时默认使用简体中文。";
 
-/// The explicit pi skill command that loads the Stage 2 grilling interview protocol.
+/// The explicit pi skill command that loads the Stage 2 `grill-with-docs` workflow.
 ///
-/// pi's RPC input expansion only recognises `/skill:<name>` at byte 0 of the prompt.
-/// We invoke `/skill:grilling` directly rather than `/skill:grill-with-docs` because
-/// `grill-with-docs` delegates via Claude Code's `Skill` tool, which `pi` does not expose;
-/// `domain-modeling` guidance is carried inline in the Stage 2 prompt.
-const STAGE2_GRILL_SKILL_COMMAND: &str = "/skill:grilling";
+/// pi's `_expandSkillCommand` only recognises `/skill:<name>` at byte 0 and splits the skill name
+/// from its arguments strictly on an ASCII space (`text.indexOf(" ")`), NOT on newlines. Passing
+/// `"/skill:grill-with-docs\n\n..."` silently passes through unexpanded. Once expanded with a
+/// trailing ASCII space, pi loads `grill-with-docs/SKILL.md` and follows its instructions via
+/// `read` to load both `grilling` and `domain-modeling` (verified on local `pi 1.0.0`).
+const STAGE2_GRILL_SKILL_COMMAND: &str = "/skill:grill-with-docs";
 
 const DEFAULT_TURN_TIMEOUT: Duration = Duration::from_secs(1800);
 const MAX_WRAP_UP_RETRIES: usize = 2;
@@ -486,7 +487,7 @@ fn build_prompt(cmd: &DispatchStage2GrillCommand, was_cold_started: bool) -> Str
             cmd.mode,
             Stage2GrillDispatchMode::Initial | Stage2GrillDispatchMode::CommanderReply { .. }
         ) {
-            format!("{STAGE2_GRILL_SKILL_COMMAND}\n\n{MANDATORY_ZH_CN_PROMPT_RULE}\n\n{body}")
+            format!("{STAGE2_GRILL_SKILL_COMMAND} {MANDATORY_ZH_CN_PROMPT_RULE}\n\n{body}")
         } else {
             format!("{MANDATORY_ZH_CN_PROMPT_RULE}\n\n{body}")
         }
@@ -1158,7 +1159,7 @@ mod tests {
     }
 
     #[test]
-    fn build_prompt_triggers_grilling_skill_and_enforces_stage2_contract() {
+    fn build_prompt_triggers_grill_with_docs_skill_and_enforces_stage2_contract() {
         let cmd_initial = DispatchStage2GrillCommand {
             brief: sample_brief("brief_1"),
             proposal_round: 1,
@@ -1168,8 +1169,9 @@ mod tests {
         };
         let initial_prompt = build_prompt(&cmd_initial, true);
         let skill_prefix =
-            format!("{STAGE2_GRILL_SKILL_COMMAND}\n\n{MANDATORY_ZH_CN_PROMPT_RULE}\n\n");
-        assert!(initial_prompt.starts_with("/skill:grilling\n\n"));
+            format!("{STAGE2_GRILL_SKILL_COMMAND} {MANDATORY_ZH_CN_PROMPT_RULE}\n\n");
+        assert!(initial_prompt.starts_with("/skill:grill-with-docs "));
+        assert!(!initial_prompt.starts_with("/skill:grill-with-docs\n"));
         assert!(initial_prompt.starts_with(&skill_prefix));
         assert!(initial_prompt.contains("Stage 3"));
         assert!(initial_prompt.contains("严禁编写、修改或重构任何业务源码"));
