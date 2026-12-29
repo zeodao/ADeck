@@ -966,14 +966,20 @@ impl ImplementFlowRunner {
         self
     }
 
-    fn sandbox_spec(&self, project_id: &str, brief_id: &str) -> crate::sandbox::ManagedSandboxSpec {
+    fn sandbox_spec(
+        &self,
+        project_id: &str,
+        brief_id: &str,
+        worktree_path: &Path,
+    ) -> crate::sandbox::ManagedSandboxSpec {
         let mut spec = crate::sandbox::ManagedSandboxSpec::new(
             self.sandbox_mode,
             self.worktrees.repo_root().to_path_buf(),
             self.worktrees.worktrees_dir().to_path_buf(),
             project_id,
             Some(brief_id.to_string()),
-        );
+        )
+        .with_worktree_path(worktree_path);
         spec.extra_writable_paths = self.sandbox_writable_paths.clone();
         spec
     }
@@ -1277,7 +1283,7 @@ impl ImplementFlowRunner {
                 pi_binary_path: self.agent.pi_binary_path.clone(),
                 extension_paths: self.extension_paths.clone(),
                 brief_id: Some(brief_id.to_string()),
-                sandbox: Some(self.sandbox_spec(project_id, brief_id)),
+                sandbox: Some(self.sandbox_spec(project_id, brief_id, &integration_worktree)),
             })
             .await?;
 
@@ -2094,7 +2100,11 @@ impl ImplementFlowRunner {
                             pi_binary_path: self.agent.pi_binary_path.clone(),
                             extension_paths: self.extension_paths.clone(),
                             brief_id: Some(brief_id.to_string()),
-                            sandbox: Some(self.sandbox_spec(project_id, brief_id)),
+                            sandbox: Some(self.sandbox_spec(
+                                project_id,
+                                brief_id,
+                                &integration_worktree,
+                            )),
                         })
                         .await?;
                     let session = Arc::new(Mutex::new(boxed_session));
@@ -3109,7 +3119,7 @@ impl ImplementFlowRunner {
                 pi_binary_path: self.agent.pi_binary_path.clone(),
                 extension_paths: self.extension_paths.clone(),
                 brief_id: Some(brief_id.clone()),
-                sandbox: Some(self.sandbox_spec(&project_id, &brief_id)),
+                sandbox: Some(self.sandbox_spec(&project_id, &brief_id, &integration_worktree)),
             })
             .await?;
         let provenance = self
@@ -4254,7 +4264,7 @@ The answer is applied by the Worker (first two options) or left to you (third)."
             integration_head_sha,
         ])
         .await?;
-        let sandbox = self.sandbox_spec(project_id, brief_id);
+        let sandbox = self.sandbox_spec(project_id, brief_id, &path);
         let report = self.run_verify_cmds(&path, cmds, Some(&sandbox)).await;
         Self::remove_checkout(&git, &path).await;
         Ok(report)
@@ -6018,6 +6028,33 @@ mod tests {
             },
         )
         .with_ledger_poll_interval(Duration::from_millis(20))
+    }
+
+    #[tokio::test]
+    async fn stage3_sandbox_spec_allows_top_level_worktree_symlink_targets() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo = tmp.path().join("repo");
+        init_repo(&repo);
+        let sink = Arc::new(RecordingSink::default());
+        let driver = Arc::new(ScriptedDriver::new(vec![]));
+        let runner = make_runner(tmp.path(), &repo, Arc::clone(&driver) as _, sink);
+
+        let wt = runner
+            .worktrees
+            .ensure_integration_worktree("proj-1", "brief-sandbox", "main", None)
+            .await
+            .expect("integration worktree");
+        let shared = repo.join("runtime");
+        std::fs::create_dir_all(shared.join("sdk")).expect("shared runtime");
+        let link = wt.join("runtime");
+        if !link.exists() {
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&shared, &link).expect("runtime symlink");
+        }
+
+        let spec = runner.sandbox_spec("proj-1", "brief-sandbox", &wt);
+        let paths = spec.resolve_writable_paths().expect("writable paths");
+        assert!(paths.contains(&std::fs::canonicalize(&shared).expect("canonical runtime")));
     }
 
     #[tokio::test]
